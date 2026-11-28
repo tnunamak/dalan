@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { Store } from '../src/store.mjs';
 import { handleQuestions, recoverAnswers } from '../integrations/t3/questions.mjs';
 import { journalPath, readJournal, prepare } from '../src/answer-journal.mjs';
@@ -79,5 +80,46 @@ try {
   resumed.elicit=async()=>({action:'decline'});
   await handleQuestions(resumed);
   assert.equal(store.questions(id).find(q=>q.question_id==='D').answer,null,'decline leaves the native question open');
+  // Drive the adapter's own loop unchanged, with an isolated Store/transport.
+  // A handler may return normally with a saved answer whose receipt was lost.
+  store.askQuestion(id,claim.claim_id,'M','Mid-turn fixture?',subject,'dot',{...context('ask-M'),epoch:claim.epoch});
+  const source=fs.readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');
+  const first=source.indexOf('async function waitLoop('), last=source.indexOf('\n}\n',first);
+  assert.ok(first>=0&&last>first,'find the adapter wait loop');
+  const midPath=journalPath(receiptsDir,id,'M'), sent=[];
+  const answerCall=loseReply=>async(route,job,opts)=>{
+    if(route.startsWith('/questions'))return {questions:store.questions(job)};
+    assert.equal(route,'/answer');
+    const body=opts.payload;sent.push(body);
+    const result=store.answerQuestion(job,body.question_id,body.text,{key:body.command_key,revision:body.expected_revision},token);
+    if(loseReply)throw Object.assign(new Error('mid-turn reply lost'),{kind:'transport'});
+    return result;
+  };
+  let waits=0;
+  const ctl={pending:{rid:id},abort:new AbortController()};
+  const waitLoop=runInNewContext(`(${source.slice(first,last+2)})`,{
+    path,P:{stateDir:root},HEARTBEAT_MS:1,sleep:async()=>{},relayProgress:async()=>{},
+    readRowOrThrow:async()=>({}),resultText:async()=> 'done',trackBuild:()=>{},publishPending:()=>{},
+    recoverAnswers:async()=>recoverAnswers({...resumed,ctl,call:answerCall(false)}),
+    handleQuestions:async()=>{
+      await prepare(id,'M','JSON',{receiptsDir,readRevision:async()=>store.protocolRevision(id)});
+      try { await recoverAnswers({...resumed,ctl,call:answerCall(true)}); }
+      catch(error) { assert.match(error.message,/mid-turn reply lost/); }
+      assert.equal(readJournal(midPath,id,'M').state,'prepared','the mid-turn reply was not recorded');
+    },
+    call:async route=>{
+      assert.match(route,/^\/wait\?/);
+      if(++waits===1)return {status:'question'};
+      assert.equal(readJournal(midPath,id,'M').state,'committed','reconcile before the next wait');
+      return {status:'finished'};
+    },
+    acp:{RequestError:class extends Error{}},Refusal:class extends Error{},
+    transient:()=>false,refuse:message=>new Error(message),
+  });
+  assert.equal((await waitLoop({},ctl,async()=>{},{})).text,'done');
+  assert.equal(waits,2);
+  assert.ok(sent.length>=2,'lost reply needs an exact envelope replay');
+  assert.ok(sent.every(body=>JSON.stringify(body)===JSON.stringify(sent[0])));
+  assert.equal(store.protocolFacts(id).filter(x=>x.type==='answered'&&x.details.question_id==='M').length,1);
   console.log('PASS keyed question event, pending restart, saved-before-send, lost receipt, adapter restart and answer-once');
 } finally {store?.db.close();fs.rmSync(root,{recursive:true,force:true});}

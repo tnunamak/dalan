@@ -358,7 +358,6 @@ async function waitLoop(s, ctl, say, client) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
-        answersRecovered = false;
         if (error instanceof acp.RequestError) throw error;
         const message = String(error?.message ?? error);
         if (ctl.lastQuestionError !== message) {
@@ -366,6 +365,8 @@ async function waitLoop(s, ctl, say, client) {
           await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
         }
       }
+      // A normal return can still leave a saved answer without a receipt.
+      answersRecovered = false;
       await sleep(Math.min(1000, HEARTBEAT_MS), signal);
       continue;
     }
