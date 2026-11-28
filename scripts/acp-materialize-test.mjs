@@ -40,7 +40,12 @@ try {
   executable(process.env.DALAN_GH,`const fs=require('node:fs');const a=process.argv.slice(2);
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
-    else console.log('https://github.com/example-owner/example-repo/pull/1');`);
+    else if(a[1]==='create') {
+      const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
+      if(fs.existsSync(marker)) process.exit(1);
+      fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
@@ -54,7 +59,7 @@ try {
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
-  const count=pushCount(); await answer(); assert.equal(pushCount(),count,'second call pushes nothing');
+  const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
   fs.unlinkSync(grant);
   const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.ok(noGrant.includes('```diff\n'+patch));
@@ -68,6 +73,9 @@ try {
   assert.ok(fetched.includes('Branch: dalan/materialize_acp_fetch'),fetched);
   assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
   assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
+  assert.ok((await answer(row,root)).includes('Not published: materialize: verify checkout failed'));
+  const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{getCurrent:async()=>row});
+  assert.ok(noDirectory.includes('Not published: materialize requires a checkout directory'));
   // Ambiguous push remotes and stale publication authority must fail without losing evidence.
   git(work,'remote','add','duplicate',remote);
   assert.ok((await answer()).includes('Not published: materialize requires one matching GitHub push URL'));
