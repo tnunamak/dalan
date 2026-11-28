@@ -33,6 +33,10 @@ try {
   assert.equal(store.reserve(retry.code), true);
   const replaced = store.commitApproval({ code: retry.code, worker: 'lark', grantId: 'retry-grant', snapshot, replace: true });
   assert.equal(replaced.replaced.connection_id, original.connection_id);
+  assert.equal(replaced.pending, true);
+  assert.equal(store.activeConnection('lark').connection_id, original.connection_id);
+  assert.equal(store.pendingReplacements()[0].expires_at, retry.expires_at, 'the stored pairing sets the expiry');
+  assert.equal(store.activateIssuedConnection('retry-grant', snapshot.client_id), true);
   assert.equal(store.activeConnection('lark').connection_id, replaced.connection_id);
-  console.log('PASS failed approval replacement rolls back both connection writes; restart and later replacement work');
+  console.log('PASS failed approval rolls back; a later replacement activates only after token issuance');
 } finally { store.close(); fs.rmSync(home, { recursive: true, force: true }); }

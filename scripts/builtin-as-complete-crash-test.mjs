@@ -93,7 +93,9 @@ async function recovers(c, label) {
   const issued = await exchange(c.clientId, c.flow, code);
   assert.equal(issued.status, 200, `${label}: code exchange gave ${issued.status}`);
   assert.equal(await live(issued.body.access_token), true);
-  assert.equal(connectionCount(), before, `${label}: a retry made another connection`);
+  const expected = before + (c.approval.pending ? 1 : 0);
+  assert.equal(connectionCount(), expected, `${label}: a retry created more than its one connection`);
+  assert.equal(as.store.db.prepare('SELECT count(*) n FROM connections WHERE grant_id=?').get(c.approval.grant_id).n, 1);
   assert.equal(as.store.connectionByGrant(c.approval.grant_id).revoked_at, null);
   assert.equal(as.store.pairingByUid(new URL(pub + c.flow.loc).pathname.split('/').pop()).state, 'done');
   return { code, issued };
@@ -149,7 +151,8 @@ await check('C5', 'a revoked approval is not completed on retry', async () => {
   await hit(pub + c.flow.loc, c.flow.jar); restore();
   as.ops.revoke({ worker: 'lark' });
   const retry = await hit(pub + c.flow.loc, c.flow.jar);
-  assert.equal(retry.status, 409);
+  // Revocation makes the pairing terminal before the interaction handler resumes.
+  assert.equal(retry.status, 410);
   assert.ok(!retry.headers.get('location'));
 });
 

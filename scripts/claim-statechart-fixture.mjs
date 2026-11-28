@@ -21,7 +21,10 @@ export function approve(auth,name,worker='dot',replace=false,grantId='grant-'+na
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
   if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+  const approval=auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace});
+  // This helper's callers request a connected client, not approval alone.
+  if(approval.pending&&!auth.activateIssuedConnection(grantId,client_id)) throw new Error('fixture activation failed');
+  return {...approval,grantId,client_id};
 }
 export function fixture(t) {
   const dir=fs.mkdtempSync(path.join(root,'store-')),file=path.join(dir,'bridge.db');

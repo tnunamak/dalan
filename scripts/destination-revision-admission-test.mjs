@@ -512,7 +512,10 @@ function builtinFixture(t) {
       resource:'https://fixture.invalid/mcp',scopes:'dot-bridge.work',interaction_expires_at:Date.now()+600000};
     const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
     assert.equal(auth.reserve(pairing.code),true);
-    return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+    const approval=auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace});
+    // This helper's callers request a connected client, not approval alone.
+    if(approval.pending&&!auth.activateIssuedConnection(grantId,client_id)) throw new Error('fixture activation failed');
+    return {...approval,grantId,client_id};
   };
   return {f,auth,approve};
 }

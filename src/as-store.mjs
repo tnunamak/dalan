@@ -466,6 +466,8 @@ export class AsStore {
     return this.tx(() => {
       const now = this.now();
       this.#purgePendingReplacements(now);
+      const pairing = this.db.prepare("SELECT expires_at FROM pairings WHERE code=? AND worker=? AND state='approving'").get(code, worker);
+      if (!pairing) throw new Error('pairing is no longer being approved');
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       const active = this.db.prepare('SELECT * FROM connections WHERE worker=? AND revoked_at IS NULL').get(worker);
       if (active && !replace) throw new Error(`worker ${worker} already has an active connection. With --replace, the new client receives every queued and future job for worker ${worker}, including briefs approved before the switch, once it receives its first token. Approve only a code you started yourself`);
@@ -475,7 +477,7 @@ export class AsStore {
       const resource = this.#seal(snapshot.resource, `connections:${connectionId}`);
       if (active) {
         this.db.prepare('INSERT INTO pending_replacements(connection_id,worker,grant_id,replaces_grant_id,client_id,redirect_uri,resource,scopes,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-          .run(connectionId, worker, grantId, active.grant_id, snapshot.client_id, snapshot.redirect_uri, resource, snapshot.scopes, now, snapshot.expires_at);
+          .run(connectionId, worker, grantId, active.grant_id, snapshot.client_id, snapshot.redirect_uri, resource, snapshot.scopes, now, pairing.expires_at);
       } else {
         this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
           .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, resource, snapshot.scopes, now);

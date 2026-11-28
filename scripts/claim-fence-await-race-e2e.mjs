@@ -102,6 +102,8 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     const c=approve(auth,name,replace,resource),iat=Math.floor(Date.now()/1000),token=randomUUID().replaceAll('-','');
     auth.upsert('Grant',c.grantId,{jti:c.grantId,kind:'Grant',accountId:'owner',clientId:c.client_id,iat,exp:iat+3600},3600);
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
+    // The synthetic token above plays the role of the client's first issued token.
+    if(c.pending) assert.equal(auth.activateIssuedConnection(c.grantId,c.client_id),true);
     return {...c,token};
   }
   function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
