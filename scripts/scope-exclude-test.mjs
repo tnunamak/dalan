@@ -11,9 +11,27 @@ import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
 
+import { withholdExcludedPaths } from '../src/workspace.mjs';
+
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+// A stale exclusion can name an empty directory; remove it without recursively deleting anything.
+{
+  const dir = fs.mkdtempSync(join(tmpdir(), 'dalan-withhold-directory-'));
+  try {
+    assert.equal(spawnSync('git', ['init', '-q', dir]).status, 0);
+    fs.mkdirSync(join(dir, 'withheld'));
+    const assignment = task(['.'], { scope_excluded: [{ path: 'withheld', reason: 'fixture' }] });
+    withholdExcludedPaths(dir, assignment);
+    assert.equal(fs.existsSync(join(dir, 'withheld')), false);
+    fs.mkdirSync(join(dir, 'withheld'));
+    fs.writeFileSync(join(dir, 'withheld', 'nested.txt'), 'fixture');
+    assert.throws(() => withholdExcludedPaths(dir, assignment), /excluded directory is not empty/);
+    assert.equal(fs.readFileSync(join(dir, 'withheld', 'nested.txt'), 'utf8'), 'fixture');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
 
 // Overflow is a plain client error, through the same git helper used by scanInput.
 for (const operation of ['diff', 'ls-tree']) {
@@ -66,7 +84,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
 }
 // Precise secret words in a code file's name, extensionless secret names and password stores stay
 // sensitive; images are not exempt; growth is capped; secret-shaped values refuse, local fixture URLs do not
-{ const tree = ['src/config/credentials.ts', 'src/secrets.py', 'src/keys/private-key.ts', 'src/owner-credential.ts', 'src/service-account.ts', 'config/jwt_secret', 'config/client_secret', 'auth/passwords.txt', 'auth/htpasswd', 'img/recovery-key.png', 'auth/github-recovery-codes.txt', 'src/recovery-key.ts', 'src/logout-cancels-credential-setup.test.ts', 'docs/secrets.md', 'src/ok.ts'];
+{ const tree = ['src/config/credentials.ts', 'src/secrets.py', 'src/keys/private-key.ts', 'src/owner-credential.ts', 'src/service-account.ts', 'config/jwt_secret', 'config/client_secret', 'auth/passwords.txt', 'auth/htpasswd', 'img/recovery-key.png', 'auth/github-recovery-codes.txt', 'src/recovery-key.ts', 'src/recovery-keys.ts', 'src/logout-cancels-credential-setup.test.ts', 'docs/secrets.md', 'src/ok.ts'];
   const one = f => () => validateSubmission(task([f]), { scanInput: () => ({ files: tree, diffFiles: [], diff: '', symlinks: [] }) });
   for (const f of tree.filter(f => !['src/logout-cancels-credential-setup.test.ts', 'src/ok.ts'].includes(f))) assert.throws(one(f), /sensitive/, f);
   for (const f of ['src/logout-cancels-credential-setup.test.ts', 'src/ok.ts']) assert.doesNotThrow(one(f), f);

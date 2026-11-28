@@ -399,7 +399,16 @@ export function withholdExcludedPaths(dir,assignment) {
   for(const file of excluded) {
     const parent=path.posix.dirname(file);
     if(parent!=='.') safePath(dir,parent);
-    fs.rmSync(path.join(dir,file),{force:true});
+    const target=path.join(dir,file), stat=fs.lstatSync(target,{throwIfNoEntry:false});
+    if(stat?.isDirectory()) {
+      // Only an empty directory can be omitted without deleting unlisted descendants.
+      try { fs.rmdirSync(target); }
+      catch(error) {
+        if(error.code==='ENOTEMPTY'||error.code==='EEXIST') throw new Error('excluded directory is not empty',{cause:error});
+        if(error.code!=='ENOENT') throw error;
+      }
+    } else if(stat?.isFile()||stat?.isSymbolicLink()) fs.rmSync(target,{force:true});
+    else if(stat) throw new Error('excluded path has an unsupported file type');
     // Prune empty ancestors too: a sensitive directory name must not remain in
     // the execution checkout after its last withheld file is removed.
     for(let ancestor=parent;ancestor!=='.';ancestor=path.posix.dirname(ancestor)) {
