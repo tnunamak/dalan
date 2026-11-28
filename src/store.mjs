@@ -1455,15 +1455,19 @@ export class Store {
     const targetId=supersedes?.target_id??null;
     const previous=this.db.prepare('SELECT target_id FROM submit_supersedes WHERE request_id=?').get(payload.request_id);
     if(targetId===payload.request_id) throw new Error('supersede_cycle');
-    // A correction names the job it revises and proves the owner capability of that job, as a supersede does. It cancels nothing.
+    // A correction proves the prior owner's capability. Withdrawal is a separate, keyed opt-in.
     if(revises!==null) {
-      if(!revises||typeof revises!=='object'||Array.isArray(revises)||Object.keys(revises).some(k=>!['prior_id','prior_token'].includes(k))||
-        typeof revises.prior_id!=='string'||!/^[-\w]{8,128}$/.test(revises.prior_id)||typeof revises.prior_token!=='string') throw new Error('invalid revises: use {prior_id, prior_token}');
+      if(!revises||typeof revises!=='object'||Array.isArray(revises)||Object.keys(revises).some(k=>!['prior_id','prior_token','withdraw_prior'].includes(k))||
+        typeof revises.prior_id!=='string'||!/^[-\w]{8,128}$/.test(revises.prior_id)||typeof revises.prior_token!=='string') throw new Error('invalid revises: use {prior_id, prior_token, withdraw_prior?}');
+      if(Object.hasOwn(revises,'withdraw_prior')&&revises.withdraw_prior!==true) throw new Error('withdraw_prior must be true when supplied');
+      if(revises.withdraw_prior&&commandKey===null) throw new Error('withdraw_prior requires command_key');
       if(supersedes) throw new Error('revises_and_supersedes: a correction does not cancel its prior job; send one of them');
       if(revises.prior_id===payload.request_id) throw new Error('revises_cycle');
-      const prior=this.db.prepare('SELECT revision FROM assignments WHERE request_id=?').get(revises.prior_id);
+      const prior=this.db.prepare('SELECT revision,status FROM assignments WHERE request_id=?').get(revises.prior_id);
       if(!prior) throw new Error('revises_prior_not_found');
       this.owner(revises.prior_id,revises.prior_token);
+      if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
+        throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
       if(m.revision!==null&&prior.revision!==null&&canonicalMetaValue('revision',prior.revision)===canonicalMetaValue('revision',m.revision)) throw new Error('revises_same_revision: a correction must carry a different --revision (meta.revision) from the job it revises');
     }
@@ -1502,8 +1506,9 @@ export class Store {
     if(commandKey!==null) {
       if(!command||command.key_digest!==hash(commandKey)) throw new Error('EXISTS: assignment already submitted under another command');
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??old.target_worker,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
-      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
-      return {...JSON.parse(command.receipt),duplicate:true,...(approval?{destination_approval:approval}:{})};
+      const receipt=JSON.parse(command.receipt);
+      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
+      return {...receipt,duplicate:true,...(approval?{destination_approval:approval}:{})};
     }
     if(command) throw new Error('EXISTS: command_key required to retry this assignment');
     if ((previous?.target_id??null)!==targetId || (previousRevision?.prior_id??null)!==priorId || (targetWorker!==undefined&&old.target_worker!==targetWorker) || (execution!==null&&old.execution!==execution) || (requiredCapabilities!==null&&old.required_capabilities!==JSON.stringify(requiredCapabilities)) || old.payload_hash!==payloadHash || old.delivery!==deliveryValue || old.environment_id!==(environmentId??'') || old.owner_hash!==ownerHash || !!old.review!==!!review || old.priority!==priority || metaFields.some(k=>old[k]!=null&&m[k]!=null&&canonicalMetaValue(k,old[k])!==canonicalMetaValue(k,m[k]))) throw new Error('request_id conflict');
@@ -1539,7 +1544,7 @@ export class Store {
     } else relationship=this.relationshipForSubmission(targetWorker,relationshipId);
     const id=payload.request_id, body=JSON.stringify(payload),payloadHash=hash(JSON.stringify(canonical(identity))),ownerHash=inheritedOwnerHash??hash(ownerToken);
     // checkRetry validated this target in the same transaction; only counts containing it gain room.
-    const supersededId=supersedes?.target_id??null;
+    const supersededId=supersedes?.target_id??(revises?.withdraw_prior?revises.prior_id:null);
     if(destinationRevision!==null&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
     const disclosure=this.destinationSnapshot(targetWorker??'dot',execution??defaultExecution,payload,{required:destinationRevision!==null});
     if(disclosure&&destinationRevision===null)throw destinationError({error:'destination_approval_required',request_id:id,current:disclosure,message:'Review the destination disclosure and submit its exact destination_revision.'});
@@ -1601,12 +1606,17 @@ export class Store {
       this.cancelInTransaction(supersedes.target_id,'superseded');
     }
     if(revises) {
-      // The link and the note commit with the correction. A retry returned above, so neither is written twice.
+      // The link and withdrawal or legacy note commit with the correction. Exact retries already returned.
       this.db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,?,?)').run(id,revises.prior_id,m.revision,this.stamp());
-      this.announceRevisionInTransaction(revises.prior_id,id,m.revision);
+      if(revises.withdraw_prior) {
+        const prior=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(revises.prior_id);
+        if(prior.status==='queued'||prior.status==='claimed') this.cancelInTransaction(revises.prior_id,'revised');
+      } else {
+        this.announceRevisionInTransaction(revises.prior_id,id,m.revision);
+      }
     }
     for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
-    const receipt={request_id:id,status:'queued',duplicate:false,...(protocol?{revision:1}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status:'queued',duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:1}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);
