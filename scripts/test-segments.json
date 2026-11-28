@@ -49,6 +49,7 @@
   "node --test scripts/service-update-runtime-test.mjs",
   "node --test scripts/service-update-journey-test.mjs",
   "node scripts/service-update-gate-test.mjs",
+  "node --test scripts/service-update-prepared-rollback.test.mjs",
   "node scripts/one-bridge-workers-e2e.mjs",
   "node scripts/test-listing-test.mjs",
   "node --test scripts/dalan-cli-errors-test.mjs",
@@ -189,6 +190,7 @@
   "node scripts/deadman-publication-crash-test.mjs",
   "node scripts/deadman-readonly-status-test.mjs",
   "node scripts/deadman-transport-test.mjs",
+  "node --test scripts/dot-deadman-clock.test.mjs",
   "node scripts/host-health-test.mjs",
   "node scripts/heartbeat-e2e.mjs",
   "node scripts/question-lifecycle-test.mjs",
@@ -276,7 +278,6 @@
   "node scripts/acp-packer-test.mjs",
   "node scripts/acp-prose-check-test.mjs",
   "node scripts/acp-regression-test.mjs",
-  "node scripts/pr-head-reviewer-test.mjs",
   "node scripts/diagnostics-redaction-test.mjs",
   "node scripts/execution-capability-test.mjs",
   "node scripts/adapter-qualification-test.mjs",
@@ -436,5 +437,7 @@
   "node scripts/answer-journal-retention-test.mjs",
   "node scripts/characterize-native-questions-e2e.mjs",
   "node scripts/characterize-native-submit-e2e.mjs",
-  "node scripts/characterize-native-authority-e2e.mjs"
+  "node scripts/characterize-native-authority-e2e.mjs",
+  "node --test src/kx_bh_*.test.mjs",
+  "node scripts/acp-crash-points-e2e.mjs"
 ]
