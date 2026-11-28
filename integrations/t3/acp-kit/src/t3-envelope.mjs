@@ -64,5 +64,7 @@ export function parseIdentity(input, { prefix, idPattern = /^[-\w]{8,128}$/ }) {
   if (!/^[\w-]+$/.test(prefix)) throw new Error('prefix must be word characters and hyphens');
   const text = stripRolePreamble(stripAgentAttribution(input.replace(/^\s*\n/, '')));
   const m = new RegExp(`^\\[${prefix}:([^\\]\\s]+)\\][ \\t]*(?:\\r?\\n|$)`).exec(text);
-  return { id: m && idPattern.test(m[1]) ? m[1] : null, text, brief: (m ? text.slice(m[0].length) : text).trim() };
+  // RegExp.test mutates global and sticky patterns; each ID starts at offset zero.
+  const matcher = idPattern.global || idPattern.sticky ? new RegExp(idPattern) : idPattern;
+  return { id: m && matcher.test(m[1]) ? m[1] : null, text, brief: (m ? text.slice(m[0].length) : text).trim() };
 }
