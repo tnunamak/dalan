@@ -216,6 +216,19 @@ try {
   const unitsBeforeStop = contentsBeforeStop();
   const receiptFile = path.join(defaultPath(lin.home, '.config/dot-bridge'), 'service-install.json');
   const receiptBeforeStop = fs.readFileSync(receiptFile, 'utf8');
+  const failedRouteSpawns = [];
+  let closeTried = false;
+  await assert.rejects(uninstallService({ home: lin.home, confirmRouteStop: async () => true }, {
+    ...linux.seams,
+    gozar: { ...linux.gozar, async closeRoute() { closeTried = true; throw new Error('fixture route close failure'); } },
+    spawn(command, args) { failedRouteSpawns.push([command, ...args]); return { status: 0 }; },
+  }), /Public route removal is unconfirmed|fixture route close failure/);
+  assert.equal(closeTried, true, 'the saved route close was attempted');
+  assert.deepEqual(failedRouteSpawns, [], 'failed route close never reaches service stop');
+  assert.deepEqual(contentsBeforeStop(), unitsBeforeStop);
+  assert.equal(fs.readFileSync(receiptFile, 'utf8'), receiptBeforeStop);
+  assert.equal(readDefaultHome(linux.env), lin.home);
+
   const failedStopCalls = [];
   await assert.rejects(uninstallService({ home: lin.home, confirmRouteStop: async () => true }, {
     ...linux.seams,
@@ -223,12 +236,15 @@ try {
       failedStopCalls.push(args);
       assert.equal(command, 'systemctl');
       assert.ok(spawnOptions.timeout > 0);
-      return { status: null, signal: 'SIGTERM', error: new Error('fixture stop timeout') };
+      return { status: null, signal: 'SIGTERM' };
     },
-  }), /fixture stop timeout/);
+  }), /failed \(exit SIGTERM\)/);
   assert.equal(failedStopCalls.length, 1, 'unconfirmed stop never reaches reload');
   assert.deepEqual(contentsBeforeStop(), unitsBeforeStop);
-  assert.equal(fs.readFileSync(receiptFile, 'utf8'), receiptBeforeStop);
+  const { route_handle: _released, ...routeClosedReceipt } = linuxReceipt;
+  assert.deepEqual(JSON.parse(fs.readFileSync(receiptFile, 'utf8')), routeClosedReceipt,
+    'confirmed route release is persisted before the failed unit stop');
+  assert.equal(linux.closed.length, 1);
   assert.equal(readDefaultHome(linux.env), lin.home);
   const removedLinux = await uninstallService({ home: lin.home, confirmRouteStop: async () => true }, linux.seams);
   assert.ok(removedLinux.removed.some(line => line.endsWith('.service')));

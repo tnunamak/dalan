@@ -626,7 +626,6 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   }
   const units = mac ? [] : [`${receipt.unit}.service`, `${receipt.unit}-target.socket`, `${receipt.unit}-target.service`, `${receipt.unit}-update.service`, `${receipt.unit}-update.timer`].filter(unit => fs.existsSync(path.join(unitDir, unit)));
   const spawn = seams.spawn ?? spawnSync;
-  if (units.length) runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env, spawn });
   if (receipt.route_handle) {
     const home = receipt.gozar_home ?? gozarHomeFor(env);
     const gozar = seams.gozar ?? await resolveGozar({ env, home, custody: receipt.route_custody });
@@ -639,6 +638,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     if (pending?.handle && JSON.stringify(pending.handle) === JSON.stringify(receipt.route_handle)) fs.rmSync(pendingPath, { force: true });
     removed.push('public route released');
   }
+  if (units.length) runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env, spawn });
   if (mac) {
     if (receipt.auto_update) {
       await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform });
