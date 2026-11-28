@@ -870,20 +870,22 @@ export class Workspace {
       // Every host check looks up prepared dependencies for the whole checkout, so a lockfile the host cannot prepare
       // (workspaces, local dependencies) fails them all: say so here instead of offering checks that cannot run.
       const unsupported=baseRefusal||!readiness.ready?null:this.dependenciesUnsupported(assignment,dir,worker);
-      const noHost=baseRefusal||(!readiness.ready?readiness.reason:null)||(unsupported?`dependencies_unsupported: ${unsupported}; run_check cannot run in this repository`:null);
+      const readinessRefusal=!readiness.ready?(readiness.reason||'host execution unavailable'):null;
+      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; run_check cannot run in this repository`:null);
+      const refusalCode=refusal=>refusal.match(/^([a-z][a-z0-9_]*)(?::|$)/)?.[1]??'host_execution_unavailable';
+      const noHostCode=baseRefusal?refusalCode(baseRefusal):readinessRefusal?'host_execution_unavailable':unsupported?'dependencies_unsupported':null;
       const ownerIds=namedRequested?declared.filter(id=>!isNamedCheck(id)):declared;
-      const candidates=noHost?[]:ownerIds.filter(id=>!hostCheckRefusal(assignment,repo,id,null,absent));
+      const ownerRefusals=new Map(ownerIds.map(id=>[id,noHost||hostCheckRefusal(assignment,repo,id,null,absent)]));
+      const candidates=ownerIds.filter(id=>!ownerRefusals.get(id));
       const namedMissing=namedRequested&&!defaultSpec?'named_check_default_missing: configure a default check before declaring checks':null;
       const available=[...candidates,...named.map(([id])=>id)];
       const namedRefusals=new Map(named.map(([id])=>[id,noHost||hostCheckRefusal(assignment,repo,id,null,absent)]));
       const {namedDetails,runnable,reason}=summarizeCheckAvailability(candidates,named,noHost,namedMissing,id=>namedRefusals.get(id));
       const details={...(candidates.length?this.checkDetails(assignment,repo,candidates,dir,worker):{}),...namedDetails};
-      // Machine-readable admission snapshot; keep descriptions and the aggregate result intact.
-      const available_check_runnable=Object.fromEntries(available.map(id=>{
-        const refusal=namedRefusals.get(id);
-        const code=refusal?(refusal.match(/^([a-z][a-z0-9_]*)(?::|$)/)?.[1]??'host_execution_unavailable'):null;
-        return [id,{runnable:!refusal,reason:code}];
-      }));
+      // Report every declared check, even when unavailable on this host; leave the runnable list unchanged.
+      const available_check_runnable=Object.fromEntries([...ownerRefusals,...namedRefusals].map(([id,refusal])=>[
+        id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
+      ]));
       return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:CHECK_GUIDANCE}:{}),
         host_execution_available:runnable,host_execution_unavailable_reason:reason};
     } catch(error) {

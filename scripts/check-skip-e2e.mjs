@@ -139,6 +139,13 @@ if(process.argv.includes('--fixture-server')) {
       assert.equal(shown.status,'skipped');assert.equal(shown.skipped_segments,1);
       assert.deepEqual(shown.skipped_segment_names,[segment]);
     }
+    fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,
+      checks:Object.keys(checks).filter(check_id=>check_id!=='default').map(check_id=>({repo:'test/fixture',check_id}))}),{mode:0o600});
+    const deniedDefault=await call('get',{request_id});
+    assert(!deniedDefault.available_checks.includes('default'));
+    assert.deepEqual(deniedDefault.available_check_runnable.default, {runnable:false,reason:'host_check_not_allowlisted'});
+    assert.deepEqual(deniedDefault.available_check_runnable.direct, {runnable:true,reason:null});
+    assert.equal(deniedDefault.host_execution_available,true);
     console.log('PASS current-head MCP check journey: real exit-77 segments persist and surface skipped rows with segment names');
   } finally {
     db?.close();if(service.exitCode===null&&service.signalCode===null){service.kill('SIGTERM');await new Promise(resolve=>service.once('exit',resolve));}
