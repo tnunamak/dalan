@@ -157,10 +157,13 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
           '--title',title,'--body',summary],'open draft pull request');
       } catch(error) {
-        if(!tip) throw error;
-        // A replay can find the draft already opened by the first publication.
-        pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
-          '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+        // A create call can fail after the draft was opened, and a replay can find the draft
+        // the first publication opened. Look for it before reporting failure.
+        try {
+          pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
+            '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+        } catch { throw error; }
+        if(!pr_url) throw error;
       }
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {

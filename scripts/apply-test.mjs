@@ -265,6 +265,7 @@ try {
   git(checkout,'remote','set-url','origin',remote);
   const gitBin = path.join(base,'materialize-git'), ghBin = path.join(base,'materialize-gh');
   const trace = path.join(base,'materialize-gh.log'), fail = path.join(base,'fail-materialize-push');
+  const createFails = path.join(base,'fail-after-draft-created');
   const executable = (to, contents) => fs.writeFileSync(to, '#!'+process.execPath+'\n'+contents, {mode:0o700});
   executable(gitBin,`
     const fs=require('node:fs'), {spawnSync}=require('node:child_process');
@@ -279,6 +280,10 @@ try {
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+      // The draft is created, but the create call itself reports failure.
+      if(fs.existsSync(${JSON.stringify(createFails)})) process.exit(1);
+      console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(args[0]==='pr' && args[1]==='list' && fs.existsSync(${JSON.stringify(createFails)})) {
       console.log('https://github.com/example-owner/example-repo/pull/1');
     } else process.exit(1);
   `);
@@ -307,7 +312,10 @@ try {
   empty();
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   fs.unlinkSync(fail);
+  // pr create fails after a fresh push although the draft exists: the draft is found, not stranded.
+  fs.writeFileSync(createFails,'');
   const published=await materialize('--approve');
+  fs.unlinkSync(createFails);
   assert.equal(published.code,0,published.stderr);
   assert.equal(JSON.parse(published.stdout).branch,'dalan/'+RID);
   assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
