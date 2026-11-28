@@ -417,7 +417,16 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = phase => writeJournal({ phase, generation, origin, routeId }, env);
   // A halt lifts the fence (a no-op when nothing moved) and leaves the old ingress and the old sign-in state exactly as found.
-  const halt = async (reason, extra = {}) => { await unfence().catch(() => {}); removeJournal(env); return { migrated: false, reason, ...extra }; };
+  const halt = async (reason, extra = {}) => {
+    try { await unfence(); }
+    catch (cause) {
+      // An incomplete unwind is not a clean refusal. Keep the journal for the next attempt.
+      throw Object.assign(new Error('Route migration rollback failed; recovery journal retained.', { cause }),
+        { code: 'migration_rollback_failed' });
+    }
+    removeJournal(env);
+    return { migrated: false, reason, ...extra };
+  };
 
   const existing = readJournal(env);
   if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }

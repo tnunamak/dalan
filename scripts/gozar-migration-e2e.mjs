@@ -119,6 +119,28 @@ async function legacyInstall() {
 }
 const adopts = gozar => gozar.fake.state.effects.filter(e => e.type === 'adopt').length;
 
+test('a failed pre-adoption rollback retains the fenced recovery journal', async () => {
+  const home = path.join(tmp, 'failed-rollback');
+  const env = { HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') };
+  const origin = 'https://rollback.invalid', routeId = 'dalan-rollback';
+  const calls = [];
+  const rollbackError = Object.assign(new Error('injected unfence failure'), { code: 'EIO' });
+  const unexpected = name => async () => { calls.push(name); assert.fail('unexpected '+name); };
+  await assert.rejects(migrateLegacyRoute({
+    gozar: { inspectLegacyRoute: async () => ({ state: 'adoptable', migrationRef: 'legacy-test' }),
+      catalogRoutes: async () => ({ candidates: [] }), adoptRoute: unexpected('adopt') },
+    env, gozarHome: path.join(home, 'gozar'), origin, routeId, bridgeHome: home,
+    target: '127.0.0.1:51999', generation: 1, stateFiles: () => [],
+    fence: async () => { calls.push('fence'); },
+    unfence: async () => { calls.push('unfence'); if (calls.includes('fence')) throw rollbackError; },
+    restart: unexpected('restart'), authenticatedCheck: unexpected('authenticate'), consent: unexpected('consent'),
+  }), error => error.code === 'migration_rollback_failed' && error.cause === rollbackError);
+  assert.equal(readJournal(env)?.phase, 'old-owner-fenced');
+  assert.equal(readJournal(env)?.routeId, routeId);
+  assert.equal(readRouteSetting(env), null);
+  assert.deepEqual(calls, ['unfence', 'fence', 'unfence']);
+});
+
 for (const point of CRASH_POINTS) {
   test(`a crash at ${point} resumes to the same end state: exactly one adopt, the same origin, secret path, issuer keys, client and grant`, async () => {
     const x = await legacyInstall();
