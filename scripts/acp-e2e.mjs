@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
-import { buildIneligible, buildResultText, runBuildProseCheck, isBuild, buildScope, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
+import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, buildScope, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
@@ -51,6 +51,11 @@ try {
     assert.deepEqual(a.scope_paths, ['a.py']); assert.deepEqual(a.output_paths, ['a_test.py']);
     assert.equal('output_paths' in buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }), false);
   }
+  // A build asks for the operator's chosen execution; host is where the bridge runs its checks.
+  assert.equal(buildExecution({}), null);
+  assert.equal(buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'host' }), 'host');
+  assert.equal(buildExecution({ DOT_ACP_BUILD_EXECUTION: 'host' }), 'host');
+  assert.throws(() => buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'cloud' }), /must be none, worker or host/);
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));

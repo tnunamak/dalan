@@ -295,6 +295,17 @@ export function buildIneligible(repo, files, env = process.env) {
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do.';
 
+// Where a build runs its checks. The bridge applies the patch and runs the repo's named checks only on host execution
+// (run_check, and the default check it runs itself before finish); the profile default is often none, which leaves a
+// delegated build unchecked. Host checks need the operator's opt-in on the bridge, so the adapter asks for host only
+// when DALAN_ACP_BUILD_EXECUTION (legacy DOT_ACP_BUILD_EXECUTION) says so. Unset keeps the profile default.
+export function buildExecution(env = process.env) {
+  const value = env.DALAN_ACP_BUILD_EXECUTION || env.DOT_ACP_BUILD_EXECUTION || '';
+  if (!value) return null;
+  if (!['none', 'worker', 'host'].includes(value)) throw new Refusal(`DALAN_ACP_BUILD_EXECUTION must be none, worker or host, not ${value.slice(0, 40)}`);
+  return value;
+}
+
 export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [] }) {
   const created = build ? newFiles : [];
   return {
