@@ -220,6 +220,7 @@
   "node scripts/objectives-e2e.mjs",
   "node scripts/revises-stale-guard-test.mjs",
   "node scripts/revises-e2e.mjs",
+  "node --test scripts/followup-link-test.mjs",
   "node scripts/jsonl-test.mjs",
   "node scripts/wake-test.mjs",
   "node scripts/list-triage-test.mjs",
