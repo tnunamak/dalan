@@ -742,6 +742,35 @@ for (const failed of [false, true]) {
   });
 }
 
+test('a handoff cleanup error does not prevent trial shutdown or revocation reporting', async t => {
+  let revocations = 0;
+  const run = await hostedRun('handoff-cleanup-error', {
+    revokeWorkerAccess: async () => {
+      revocations++;
+      throw new Error('fixture-only revocation error');
+    },
+  });
+  await run.handoff();
+  const rm = fs.rmSync;
+  let injected = 0;
+  const mock = t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(run.home, 'resource-url') && injected++ === 0) {
+      throw new Error('fixture-only handoff cleanup error');
+    }
+    return rm(file, ...args);
+  });
+  try {
+    const done = await run.close();
+    assert.match(done.error?.message ?? '', /handoff cleanup/i);
+    assert.equal(revocations, 1);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(fs.existsSync(path.join(run.home, '.hosted-lock')), false);
+    assert.match(run.out, /worker access revocation not confirmed/);
+  } finally {
+    mock.mock.restore();
+  }
+});
+
 test('route loss during approval revokes connections and closes bridge and gate', async () => {
   const run = await hostedRun('approval-loss');
   try {

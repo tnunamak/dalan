@@ -487,12 +487,18 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (signal?.aborted) { /* a normal stop */ }
     else throw error;
   } finally {
+    let cleanupError;
+    const cleanup = async (step, run) => {
+      try { await run(); }
+      catch (cause) {
+        cleanupError ??= new Error(`Trial shutdown could not confirm ${step}.`, { cause });
+      }
+    };
     lines.close();
     clearTimeout(expireTimer);
-    await identityWatcher?.stop();
+    await cleanup('identity watcher cleanup', () => identityWatcher?.stop());
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
-    try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
-    catch (error) { if (!route?.handoffFailure?.()) throw error; }
+    await cleanup('handoff cleanup', () => fs.rmSync(path.join(home, 'resource-url'), { force: true }));
     if (errorContext.started) {
       if (exited) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
       else {
@@ -505,19 +511,35 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       }
     }
     errorContext.stopResult = stopResult;
-    if (route) routeStopped = await route.stop().catch(error => ({ removed: false, detail: safeDiagnostic(error.message, 240) }));
-    else if (dispatchedHere && routeRef && !routeNotDispatched(routeRef)) routeStopped = await closeExactRoute(gozar, routeRef);
-    if (routeRef && routeStopped?.removed) fs.rmSync(referenceFile, { force: true });
+    if (route || (dispatchedHere && routeRef && !routeNotDispatched(routeRef))) {
+      await cleanup('route cleanup', async () => {
+        try { routeStopped = route ? await route.stop() : await closeExactRoute(gozar, routeRef); }
+        catch (error) {
+          routeStopped = { removed: false, detail: safeDiagnostic(error.message, 240) };
+          throw error;
+        }
+      });
+    }
+    if (routeRef && routeStopped?.removed) {
+      await cleanup('route reference cleanup', () => fs.rmSync(referenceFile, { force: true }));
+    }
     if (routeRef && !routeStopped?.removed) errorContext.freshTrialCommand = retry(true).trim();
-    await stopServer();
+    await cleanup('bridge shutdown', stopServer);
     // The connector URL and the bridge's secrets are no use after the trial and stay on disk for nobody.
-    removeTrialSecrets(home, configDir, { keepConfig: stableAddress });
-    releaseHome();
+    await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress }));
+    await cleanup('trial home release', releaseHome);
     if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
     cleaned = routeStopped ? routeStopped.removed : true;
     if (!cleaned) out.write(`dalan: Bridge stopped; public-route cleanup is unconfirmed: ${terminalSafe(routeStopped.detail)}\n`);
+    if (cleanupError) {
+      stopResult.cleanupWarning = cleanupError.message;
+      out.write(`dalan: ${cleanupError.message}\n`);
+    }
   }
   if (!cleaned) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
+  if (stopResult.cleanupWarning) {
+    throw Object.assign(new Error(stopResult.cleanupWarning), { tryKind: 'unexpected' });
+  }
   if (route) say(durable ? 'Bridge stopped. The saved route remains.' : 'Public route removed. Bridge stopped.');
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
   else say('No public route was started. Bridge stopped.');
