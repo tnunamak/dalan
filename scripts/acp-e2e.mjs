@@ -46,6 +46,11 @@ try {
   assert.ok(isBuild('[dot-build] a.py b.py\nx')); assert.ok(isBuild('[dot-build]\nx')); assert.ok(!isBuild('fix [dot-build] a.py')); assert.ok(!isBuild('[dot-build]x a.py'));
   assert.deepEqual(buildScope('[dot-build]  a.py\tb/c.py \nx'), ['a.py', 'b/c.py']); assert.deepEqual(buildScope('[dot-build]\nx'), []);
   assert.equal(buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }).execution_scope, 'implementation');
+  { // A listed path that does not exist at HEAD is a new file: it goes to output_paths, never to scope_paths.
+    const a = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'] });
+    assert.deepEqual(a.scope_paths, ['a.py']); assert.deepEqual(a.output_paths, ['a_test.py']);
+    assert.equal('output_paths' in buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }), false);
+  }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
@@ -395,11 +400,11 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const buildBase = git(work, 'rev-parse', 'HEAD').trim();
   const dirBuild = await ig.prompt(bs, '[dot-decision:dec_build_dir]\n[dot-build] sub\nfix sub');
   assert.match(dirBuild.error?.message ?? '', /lists a directory \(sub\)/, JSON.stringify(dirBuild));
-  const buildBrief = '[dot-build] a.txt\nIn a.txt, change one to uno. Check: default.';
+  const buildBrief = '[dot-build] a.txt a_note.txt\nIn a.txt, change one to uno, and write a_note.txt. Check: default.';
   const bt = ig.prompt(bs, `[dot-decision:dec_build_1]\n${buildBrief}`);
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
-  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['a.txt']);
+  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['a.txt']); assert.deepEqual(buildRow.output_paths, ['a_note.txt']);
   assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');

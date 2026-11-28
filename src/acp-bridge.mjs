@@ -231,6 +231,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
   const build = isBuild(request.brief);
+  const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note)) throw new Refusal(BUILD_NEEDS_PUSHED);
@@ -238,10 +239,15 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
     if (why) throw new Refusal(why);
     // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
-    for (const p of buildScope(request.brief)) if ((await git(cwd, ['cat-file', '-t', `HEAD:${p}`])).out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+    // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
+    for (const p of buildScope(request.brief)) {
+      const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
+      if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+      if (!kind.ok) newFiles.push(p);
+    }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build }), acp_brief_hash: sha256(request.brief) };
+  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles }), acp_brief_hash: sha256(request.brief) };
   if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
   return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
@@ -289,10 +295,12 @@ export function buildIneligible(repo, files, env = process.env) {
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do.';
 
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false }) {
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [] }) {
+  const created = build ? newFiles : [];
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build ? buildScope(brief) : ['.'] } : {}),
+    ...(inputs.length ? { scope_paths: build ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
+    ...(inputs.length && created.length ? { output_paths: created } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
