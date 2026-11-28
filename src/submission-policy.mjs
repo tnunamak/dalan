@@ -105,15 +105,38 @@ export function renderAssignment(assignment) {
 }
 function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
-  const file=defaultPath(serviceHomeFor(process.env),policyName);
-  if(!fs.lstatSync(file,{throwIfNoEntry:false})) {
-    const legacy=defaultPath(os.homedir(),policyName);
-    if(path.resolve(file)!==path.resolve(legacy)&&fs.lstatSync(legacy,{throwIfNoEntry:false}))
-      throw new Error(`sensitive_policy_unavailable: move the submission policy to ${file}`);
+  const serviceHome=serviceHomeFor(process.env);
+  const file=defaultPath(serviceHome,policyName);
+  const legacy=defaultPath(os.homedir(),policyName);
+  const differentHomes=path.resolve(file)!==path.resolve(legacy);
+  const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
+  const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
+  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
+  try {
+    entry=fs.lstatSync(file,{throwIfNoEntry:false});
+    legacyEntry=differentHomes&&fs.lstatSync(legacy,{throwIfNoEntry:false});
+    if(entry) {
+      resolved=fs.realpathSync(file);
+      canonicalHome=fs.realpathSync(serviceHome);
+      stat=fs.statSync(resolved);
+      if(legacyEntry) {
+        try { resolvedLegacy=fs.realpathSync(legacy); }
+        catch(error) { if(error.code!=='ENOENT') throw error; }
+      }
+    }
+  } catch { throw unreadable(); }
+  if(!entry) {
+    if(legacyEntry) throw legacyLocation();
     return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
   }
-  if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
-  const p=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
+  const relative=path.relative(canonicalHome,resolved);
+  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()) throw unreadable();
+  if((stat.mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
+  let raw;
+  try { raw=fs.readFileSync(resolved,'utf8'); } catch { throw unreadable(); }
+  let p;
+  try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
   paths(p.sensitive_paths?.length?p.sensitive_paths:['placeholder'],'sensitive_paths');
   for(const e of p.exceptions||[]) {

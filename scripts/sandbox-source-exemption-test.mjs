@@ -33,8 +33,22 @@ import { fileURLToPath } from 'node:url';
     install(owner,['legacy-fixture']);
     const legacy=examine(owner);
     assert.deepEqual(legacy.paths,[],'legacy policy must not silently replace the selected policy');
-    assert.equal(legacy.error,`sensitive_policy_unavailable: move the submission policy to ${policyPath(service)}`);
+    assert.match(legacy.error,/^policy_legacy_location:/);
+    assert.ok(!legacy.error.includes(root),'errors disclose no temporary host paths');
     assert.equal(fs.existsSync(policyPath(service)),false,'no implicit migration');
+
+    fs.symlinkSync(policyPath(owner),policyPath(service));
+    const linked=examine(owner);
+    assert.deepEqual(linked.paths,[],'a link cannot select the legacy policy');
+    assert.match(linked.error,/^policy_legacy_location:/);
+    assert.ok(!linked.error.includes(root));
+    fs.rmSync(policyPath(service));
+    fs.symlinkSync(path.join(root,'missing-policy.json'),policyPath(service));
+    const dangling=examine(owner);
+    assert.deepEqual(dangling.paths,[]);
+    assert.match(dangling.error,/^policy_unreadable:/);
+    assert.ok(!dangling.error.includes(root));
+    fs.rmSync(policyPath(service));
 
     // Simulate an owner with a different selected service and a legacy policy.
     // The require-host preflight is supposed to refuse only for its test
