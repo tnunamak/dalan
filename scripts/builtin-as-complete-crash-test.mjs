@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
 import { createAs } from '../src/as.mjs';
+import { AsStore } from '../src/as-store.mjs';
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dbcomplete-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -156,6 +157,34 @@ await check('C5', 'a revoked approval is not completed on retry', async () => {
   assert.ok(!retry.headers.get('location'));
 });
 
+await check('C6', 'expired reservation is refused before any approval write', async () => {
+  const now = 50_000;
+  const fixture = new AsStore(path.join(root, 'expiration-boundary.db'), { now: () => now });
+  const db = fixture.db;
+  // This synthetic row is the boundary input only, not a live pairing or client.
+  // Refuse any approval operation beyond the read-only deadline check.
+  fixture.db = {
+    exec(sql) {
+      assert.ok(['BEGIN IMMEDIATE', 'ROLLBACK'].includes(sql));
+      db.exec(sql);
+    },
+    prepare(sql) {
+      if (sql.startsWith('SELECT grant_id FROM pending_replacements')) return { all: () => [] };
+      if (sql.startsWith('SELECT expires_at FROM pairings')) return { get: () => ({ expires_at: now }) };
+      assert.fail('expired reservation advanced beyond the deadline guard');
+    },
+  };
+  try {
+    assert.throws(() => fixture.commitApproval({
+      code: 'fixture-only', worker: 'fixture-only', snapshot: {}, replace: true,
+    }), { message: 'pairing expired before approval' });
+    assert.equal(db.prepare('SELECT count(*) AS n FROM pending_replacements').get().n, 0);
+  } finally {
+    fixture.db = db;
+    fixture.close();
+  }
+});
+
 server.close(); as.close();
-console.log(failures.length ? `\nFAILED: ${failures.join(', ')}` : '\nRESULT {"PASS":5}');
+console.log(failures.length ? `\nFAILED: ${failures.join(', ')}` : '\nRESULT {"PASS":6}');
 process.exit(failures.length ? 1 : 0);

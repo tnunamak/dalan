@@ -468,6 +468,7 @@ export class AsStore {
       this.#purgePendingReplacements(now);
       const pairing = this.db.prepare("SELECT expires_at FROM pairings WHERE code=? AND worker=? AND state='approving'").get(code, worker);
       if (!pairing) throw new Error('pairing is no longer being approved');
+      if (pairing.expires_at <= now) throw new Error('pairing expired before approval');
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       const active = this.db.prepare('SELECT * FROM connections WHERE worker=? AND revoked_at IS NULL').get(worker);
       if (active && !replace) throw new Error(`worker ${worker} already has an active connection. With --replace, the new client receives every queued and future job for worker ${worker}, including briefs approved before the switch, once it receives its first token. Approve only a code you started yourself`);
