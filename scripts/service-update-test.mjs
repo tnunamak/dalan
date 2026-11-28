@@ -386,6 +386,7 @@ try {
   for (const warnDurability of [false, true]) {
     const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
     fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
+    const oldMarker = fs.readFileSync(failedMarker, 'utf8');
     const rm = fs.rmSync, rename = fs.renameSync;
     fs.rmSync = function (file, ...rest) {
       if (file === failedMarker) throw Object.assign(new Error('fixture marker removal failed'), { code: 'EIO' });
@@ -402,11 +403,22 @@ try {
     try { result = await updateService({ home: f.home, retry: true }, f.seams); }
     finally { fs.rmSync = rm; fs.renameSync = rename; }
     assert.equal(result.outcome, 'updated');
-    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the active exact release is not failed');
+    assert.match(status.last_result.cleanup_warning, /failed release marker cleanup failed/);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), path.join(f.home, 'versions', release.version, 'node_modules', '@tnunamak', 'dalan'));
     assert.ok(fs.existsSync(failedMarker));
     assert.match(result.cleanup_warning ?? '', /failed release marker cleanup failed/);
     if (warnDurability) assert.match(result.cleanup_warning, /durability check failed/);
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'status leaves the marker unchanged');
+    const followUp = await updateService({ home: f.home }, f.seams);
+    assert.equal(followUp.outcome, 'up_to_date');
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'no-op update leaves the marker unchanged');
+
+    // A same-version marker with different bytes is not the active release.
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: 'sha512-other' }));
+    assert.equal(serviceStatus({ home: f.home }).failed_release, release.version);
   }
   for (const [label, next] of [['newer version', { version: '0.8.0', dist: { integrity: 'sha512-test' } }], ['different integrity', { dist: { integrity: 'sha512-other' } }]]) {
     const f = fixture(); let armed = true;

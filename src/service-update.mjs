@@ -67,10 +67,15 @@ function clearFailedReleaseMarker(home, warnings) {
   try { fs.rmSync(failedFile(home), { force: true }); }
   catch { warnings.push('failed release marker cleanup failed'); }
 }
-function readFailed(home) {
+function readFailed(home, active) {
   try {
     const v = JSON.parse(fs.readFileSync(failedFile(home), 'utf8'));
-    return typeof v?.version === 'string' && typeof v.integrity === 'string' ? v : null;
+    if (typeof v?.version !== 'string' || typeof v.integrity !== 'string') return null;
+    // A cleanup failure may leave the marker for the very bytes now selected.
+    // Do not infer integrity from the version alone or rewrite the marker here.
+    if (active?.repo && active.receipt.repo === active.repo && active.receipt.version === active.version &&
+        v.version === active.version && v.integrity === active.receipt.release_integrity) return null;
+    return v;
   } catch { return null; }
 }
 function copyTree(src, dst) {
@@ -300,7 +305,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const workers = actualWorkers(home);
     const r = await latest(receipt), forward = releaseVersion(r, oldVersion);
     if (!forward) { result = { outcome: 'up_to_date', current_version: oldVersion, latest_version: r.version }; return result; }
-    const failed = readFailed(home);
+    const failed = readFailed(home, { repo: oldRepo, version: oldVersion, receipt });
     if (!retry && failed && failed.version === r.version && failed.integrity === r.dist.integrity) {
       const reason = failed.outcome === 'commit_uncertain' ? 'has an uncertain earlier commit' : 'was rolled back earlier';
       result = { outcome: 'skipped_failed_release', current_version: oldVersion, latest_version: r.version, failed_version: failed.version, message: `Release ${r.version} ${reason}; not retrying automatically. Run dalan service update --retry to try it again.` };
@@ -347,7 +352,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
-      receipt.repo = candidate; receipt.version = r.version;
+      receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
@@ -417,8 +422,8 @@ const UPDATE_RESULT_FIELDS = [
 export function serviceStatus({ home }) {
   home = path.resolve(home ?? fail('home is required'));
   const { value: receipt } = readReceipt(home), current = path.join(home, 'current');
-  let version = receipt.version;
-  if (fs.existsSync(current)) version = JSON.parse(fs.readFileSync(path.join(fs.realpathSync(current), 'package.json'), 'utf8')).version;
+  const repo = fs.existsSync(current) ? fs.realpathSync(current) : null;
+  const version = repo ? JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version : receipt.version;
   let last_result = null;
   let raw;
   try { raw = fs.readFileSync(path.join(home, 'update-result.json'), 'utf8'); }
@@ -436,5 +441,5 @@ export function serviceStatus({ home }) {
       last_result = { status: 'unavailable', reason: 'malformed' };
     }
   }
-  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home)?.version ?? null };
+  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
 }
