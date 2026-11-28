@@ -71,7 +71,7 @@ export const TOOLS = [
     description: 'Answer an identified clarification through the CLI answer journal. Exact retries reuse the saved envelope; different text for the same saved attempt is refused. Then call dalan_wait again. This cannot answer human-only questions with owner authority alone.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'question_id', 'text'], properties: {
       id: requestId,
-      question_id: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+      question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_status', title: 'Bridge status',
@@ -196,6 +196,7 @@ const handlers = {
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
     // The CLI treats leading dashes as options and argv cannot carry NUL.
     if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('answer text must not start with a dash or contain NUL');
+    if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer'));

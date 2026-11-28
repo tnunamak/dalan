@@ -108,6 +108,13 @@ try {
 
   assert.deepEqual(byName.dalan_questions.inputSchema.required, ['id']);
   assert.deepEqual(byName.dalan_answer.inputSchema.required, ['id', 'question_id', 'text']);
+  // Test the answer identifier boundary as data only: invalid inputs are
+  // never sent through the child runner. The normal answer roundtrip below
+  // separately proves that a valid question ID still works.
+  const qidPattern = new RegExp(byName.dalan_answer.inputSchema.properties.question_id.pattern);
+  assert.doesNotMatch('-fixture', qidPattern);
+  assert.doesNotMatch('fixture' + String.fromCharCode(0) + 'question', qidPattern);
+  assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
