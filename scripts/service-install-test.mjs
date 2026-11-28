@@ -481,12 +481,21 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
       : { status: 0, stdout: '', stderr: '' }, waitForSocket: async () => true,
   });
   const legacyResult = await legacyInstall();
+  const legacyReceipt = defaultPath(legacyHome, '.config/dot-bridge', 'service-install.json');
+  assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'initial service receipt is private');
   const legacyFile = path.join(xdg, 'systemd/user', legacyResult.unit);
   const fresh = fs.readFileSync(legacyFile, 'utf8');
   assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
   fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecStartPre=')).join('\n'), { mode: 0o600 });
   await legacyInstall();
   assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecStartPre is still enrolled and gains recovery');
+  assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'enrolling the legacy unit kept its rewritten receipt private');
+  const uninstalledLegacy = await uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
+    env, platform: 'linux', gozar: legacyGozar, spawn: () => ({ status: 0, stdout: '', stderr: '' }),
+  });
+  assert.ok(uninstalledLegacy.moved_to);
+  assert.ok(!fs.existsSync(legacyFile), 'a rewritten receipt allows uninstall');
+  assert.equal(fs.lstatSync(defaultPath(uninstalledLegacy.moved_to, '.config/dot-bridge', 'service-install.json')).mode & 0o777, 0o600);
 
   for (const field of ['origin', 'target', 'proof-generation']) {
     const mismatchHome = path.join(root, `mismatch-${field}`);
