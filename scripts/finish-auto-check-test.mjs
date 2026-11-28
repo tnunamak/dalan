@@ -160,6 +160,25 @@ try {
   console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
 
+  // 5b. A skip caused by an error stores a stable code, never the raw error: a scope violation's JSON body or a path.
+  const { checkSkipReason } = await import('../src/workspace.mjs');
+  assert.equal(checkSkipReason(new Error(JSON.stringify({error:'scope_violation',message:'outside.txt is outside /home/x/work'}))),'scope_violation');
+  assert.equal(checkSkipReason(new Error('ENOENT: no such file or directory, open \'/home/x/work/a\'')),'check_before_finish_error');
+  assert.equal(checkSkipReason(new Error('host_check_not_allowlisted: owner allowlist does not permit this pair')),'host_check_not_allowlisted');
+  assert.equal(checkSkipReason(new Error('')),'check_before_finish_error');
+  const v=submit('host',{scope_paths:['a.txt']}),vClaim=await claimJob(v);
+  await call('apply_patch',{request_id:v,claim_id:vClaim,patch:patch('a.txt')});
+  const vDir=rows('SELECT path FROM workspaces WHERE request_id=?',v)[0]?.path;
+  assert(vDir,'workspace path recorded');
+  fs.writeFileSync(path.join(vDir,'outside.txt'),'planted\n');
+  const vResult=await finishRaw(v,vClaim);
+  assert(vResult.isError,'a scope violation still fails finish');
+  assert.equal(events(v)[0]?.reason,'scope_violation',JSON.stringify(events(v)));
+  // Release the claim so later sections have a free lane: remove the planted file and finish normally.
+  fs.unlinkSync(path.join(vDir,'outside.txt'));
+  await finish(v,vClaim);
+  console.log('PASS an out-of-scope diff stores scope_violation, not the raw error');
+
   // 6. A check that is still running when the wait ends stops this finish with a retryable error; the next finish takes the result.
   // check() answers 'running' after 20 s; the wait budget (24 s here, 330 s by default) covers that time, so the wait ends 4 s later.
   writeCheck('setTimeout(()=>console.log("SLOW_CHECK_DONE"),30000)',60000);

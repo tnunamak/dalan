@@ -95,6 +95,17 @@ const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts
 // Scoped, calm errors for a workspace that is closed to this claim. Each names the request and says only that request is affected.
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
 const coded=(error,message)=>new Error(JSON.stringify({error,message}));
+// A skip reason stored as evidence and shown to the caller is a stable code, never a raw error: git and fs errors carry absolute
+// paths, and coded errors carry a JSON body. Short plain messages without path or JSON characters pass through.
+export const checkSkipReason=error=>{
+  const message=String(error?.message??'');
+  if(!message) return 'check_before_finish_error';
+  try { const parsed=JSON.parse(message); if(typeof parsed?.error==='string'&&/^[a-z][a-z0-9_]*$/.test(parsed.error)) return parsed.error; } catch {}
+  const prefix=/^([a-z][a-z0-9_]+):/.exec(message);
+  if(prefix) return prefix[1];
+  if(message.length<=200&&!/[/{}\\]/.test(message)) return message;
+  return 'check_before_finish_error';
+};
 function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='finished') return coded('assignment_finished',`assignment ${requestId} is finished; its workspace closed when it finished. This affects only ${requestId}; your other assignments are unchanged.`);
   if(a.cancelled_at||a.status==='cancelled') return coded('assignment_cancelled',`assignment ${requestId} was cancelled${a.cancelled_reason?` (cancelled_reason: ${a.cancelled_reason})`:''}; its workspace is closed. This affects only ${requestId}; your other assignments are unchanged.`);
@@ -1130,8 +1141,10 @@ export class Workspace {
     const skipped=reason=>{
       this.store.transaction(()=>{
         this.store.assertClaim(requestId,claimId,subject,worker);
-        if(!this.store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped'").get(requestId,claimId))
-          this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,redactOutput(String(reason)).slice(0,200),{claim_id:claimId});
+        const detail=redactOutput(String(reason)).slice(0,200);
+        // Skip only an identical repeat: a retried finish with a new reason must be recorded, because the result shows the latest.
+        const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
       });
       return null;
     };
@@ -1149,12 +1162,13 @@ export class Workspace {
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
       await settle();
+      // Only host jobs get a bridge check; say so before materializing a worktree whose errors would hide this reason.
+      if(a.execution!=='host') return skipped('execution_not_host');
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
       const diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));
       // Covered means a check ran to its check phase on this diff: a job that ended in the install phase, or never completed, shows no test result.
       diffSha=diff.sha256;
       if(covered()) return null;
-      if(a.execution!=='host') return skipped('execution_not_host');
       if(!diff.paths.length) return skipped('no_changes');
       if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
@@ -1169,7 +1183,7 @@ export class Workspace {
       if(error instanceof FinishCheckPending) throw error;
       // Cleanup may throw after check() has already persisted a completed result.
       if(covered()) return null;
-      return skipped(error.message);
+      return skipped(checkSkipReason(error));
     }
   }
   // Classify original output before redacting metadata and storing the row atomically;
