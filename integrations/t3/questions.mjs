@@ -1,7 +1,28 @@
 // Foreground ACP question route. Detached parent questions require T3 external admission.
-import { answerThroughJournal, journalPath, readJournal } from '../../../../src/answer-journal.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { answerThroughJournal, journalPath, readJournal } from '../../src/answer-journal.mjs';
+
+// Replay prepared attempts before checking whether a question is still open. A committed
+// answer can already be consumed (or the job finished) when its reply was lost.
+export async function recoverAnswers({ctl, receiptsDir, call, readRow}) {
+  const rid=ctl.pending.rid;
+  if (!fs.existsSync(path.join(receiptsDir,`${rid}.answers`))) return;
+  const questions=(await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions ?? [];
+  for (const q of questions) {
+    if (ctl.cancelled) return;
+    if ((q.purpose ?? 'clarification') !== 'clarification') continue;
+    const saved=readJournal(journalPath(receiptsDir,rid,q.question_id),rid,q.question_id);
+    if (!saved || saved.state === 'committed') continue;
+    await answerThroughJournal({receiptsDir,job:rid,questionId:q.question_id,text:saved.text,
+      readRevision:async()=> (await readRow(rid)).protocol_revision ?? null,
+      post:payload=>call('/answer',rid,{method:'POST',payload}),
+      readQuestion:async()=> (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item=>item.question_id===q.question_id)});
+  }
+}
 
 export async function handleQuestions({sessionId, ctl, say, elicit, notice, receiptsDir, call, readRow}) {
+  await recoverAnswers({ctl,receiptsDir,call,readRow});
   const rid = ctl.pending.rid;
   const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed

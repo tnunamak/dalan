@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
-import { handleQuestions } from '../integrations/t3/acp-kit/src/questions.mjs';
-import { journalPath, readJournal } from '../src/answer-journal.mjs';
+import { handleQuestions, recoverAnswers } from '../integrations/t3/questions.mjs';
+import { journalPath, readJournal, prepare } from '../src/answer-journal.mjs';
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'w1-'));
 const file=path.join(root,'store.db'),receiptsDir=path.join(root,'answers');
@@ -44,7 +44,10 @@ try {
     }});
   await assert.rejects(handleQuestions(options()),/reply lost/);
   assert.equal(posts,3);assert.equal(elicitations,1);
-  const originalReceipt=receipt,revision=store.protocolRevision(id);
+  const originalReceipt=receipt;
+  store.consumeAnswer(id,claim.claim_id,'Q',subject,'dot',{...context('consume'),epoch:claim.epoch});
+  const revision=store.protocolRevision(id);
+  assert(revision>originalReceipt.revision,'worker advances revision before recovery');
   store.db.close();store=open();
   const resumed=options();resumed.call=async(route,job,opts)=>{
     if(route.startsWith('/questions'))return {questions:store.questions(job)};
@@ -52,7 +55,7 @@ try {
     receipt=store.answerQuestion(job,opts.payload.question_id,opts.payload.text,{key:opts.payload.command_key,revision:opts.payload.expected_revision},token);
     return receipt;
   };
-  await handleQuestions(resumed);
+  await recoverAnswers(resumed);
   assert.equal(readJournal(journalPath(receiptsDir,id,'Q'),id,'Q').state,'committed','restart must reconcile the saved attempt even when the question is already answered');
   assert.equal(elicitations,1,'saved answer never elicits again');
   assert.equal(posts,4,'recovery replays the original envelope once');
@@ -61,5 +64,20 @@ try {
   assert.equal(store.protocolRevision(id),revision,'receipt replay does not mutate work');
   assert.equal(store.protocolFacts(id).filter(x=>x.type==='answered').length,1);
   assert.throws(()=>store.answerQuestion(id,'Q','other',context('other-answer'),token),/ALREADY_ANSWERED/);
+  // A saved answer whose first send never happened is also recovered without elicitation.
+  store.askQuestion(id,claim.claim_id,'B','Second format?',subject,'dot',{...context('ask-B'),epoch:claim.epoch});
+  await prepare(id,'B','JSON',{receiptsDir,readRevision:async()=>store.protocolRevision(id)});
+  store.db.close();store=open();
+  await recoverAnswers(resumed);
+  assert.equal(store.questions(id).find(q=>q.question_id==='B').answer,'JSON');
+  assert.equal(elicitations,1,'prepared but unsent answer resumes without a second decision');
+  store.askQuestion(id,claim.claim_id,'H','Grant permission?',subject,'dot',{...context('ask-H'),epoch:claim.epoch},null,'tool_permission');
+  await handleQuestions(resumed);
+  assert.equal(elicitations,1,'human-only request never elicits to the agent');
+  assert.equal(store.questions(id).find(q=>q.question_id==='H').answer,null);
+  store.askQuestion(id,claim.claim_id,'D','Decline fixture?',subject,'dot',{...context('ask-D'),epoch:claim.epoch});
+  resumed.elicit=async()=>({action:'decline'});
+  await handleQuestions(resumed);
+  assert.equal(store.questions(id).find(q=>q.question_id==='D').answer,null,'decline leaves the native question open');
   console.log('PASS keyed question event, pending restart, saved-before-send, lost receipt, adapter restart and answer-once');
 } finally {store?.db.close();fs.rmSync(root,{recursive:true,force:true});}

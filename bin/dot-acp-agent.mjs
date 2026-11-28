@@ -5,7 +5,7 @@
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
-import { handleQuestions as handleWorkerQuestions } from '../integrations/t3/acp-kit/src/questions.mjs';
+import { handleQuestions as handleWorkerQuestions, recoverAnswers } from '../integrations/t3/questions.mjs';
 import { randomUUID } from 'node:crypto';
 import * as acp from '@agentclientprotocol/sdk';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -299,10 +299,23 @@ async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
   let reportedWaiterConflict = false;
+  let answersRecovered = false;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
     let r, row, waiting = true;
+    // Recovery also runs when /wait would return timeout or finished rather than question.
+    if (!answersRecovered) {
+      try {
+        await recoverAnswers({ctl,receiptsDir:path.join(P.stateDir,'answers'),call,readRow:readRowOrThrow});
+        answersRecovered = true;
+      } catch (error) {
+        if (ctl.lastQuestionError !== error.message) {
+          ctl.lastQuestionError = error.message;
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: saved answer delivery remains unresolved: ${error.message}\n\n`);
+        }
+      }
+    }
     try {
       r = await call(`/wait?id=${encodeURIComponent(ctl.pending.rid)}&timeout=${slice}&peek=1`, ctl.pending.rid, { signal });
       waiting = false;
@@ -345,6 +358,7 @@ async function waitLoop(s, ctl, say, client) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
+        answersRecovered = false;
         if (error instanceof acp.RequestError) throw error;
         const message = String(error?.message ?? error);
         if (ctl.lastQuestionError !== message) {
