@@ -63,6 +63,10 @@ function atomic(file, text) {
   privateDir(path.dirname(file)); writeAtomic(file, text);
 }
 const failedFile = home => path.join(home, 'update-failed.json');
+function clearFailedReleaseMarker(home, warnings) {
+  try { fs.rmSync(failedFile(home), { force: true }); }
+  catch { warnings.push('failed release marker cleanup failed'); }
+}
 function readFailed(home) {
   try {
     const v = JSON.parse(fs.readFileSync(failedFile(home), 'utf8'));
@@ -354,8 +358,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
         catch { error.preserveCandidate = true; throw error; }
         if (journal.phase === 'committed' && journal.home === home) {
           tx.phase = 'committed';
-          try { fs.rmSync(failedFile(home), { force: true }); } catch { /* see above */ }
-          result = { outcome: 'updated', previous_version: oldVersion, version: r.version, cleanup_warning: `committed journal is visible but its durability check failed: ${error.message}; recovery data was preserved` };
+          const cleanupWarnings = [`committed journal is visible but its durability check failed: ${error.message}; recovery data was preserved`];
+          clearFailedReleaseMarker(home, cleanupWarnings);
+          result = { outcome: 'updated', previous_version: oldVersion, version: r.version, cleanup_warning: cleanupWarnings.join('; ') };
           return result;
         }
         if (journal.phase !== 'switched') { error.preserveCandidate = true; throw error; }
@@ -363,8 +368,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(legacy ? { adopted_legacy_server: true } : {}) };
-      try { fs.rmSync(failedFile(home), { force: true }); } catch { /* stale record only skips the same release */ }
       const cleanupWarnings = [];
+      clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch (error) { cleanupWarnings.push(`transaction marker cleanup failed: ${error.message}`); }
       try { fs.rmSync(txDir, { recursive: true, force: true }); } catch (error) { cleanupWarnings.push(`backup cleanup failed: ${error.message}`); }
       try { pruneVersions(home, r.version, oldVersion); } catch (error) { cleanupWarnings.push(`version pruning failed: ${error.message}`); }

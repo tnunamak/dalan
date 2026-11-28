@@ -383,6 +383,31 @@ try {
     assert.equal(serviceStatus({ home: f.home }).failed_release, null);
     assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
   }
+  for (const warnDurability of [false, true]) {
+    const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
+    const rm = fs.rmSync, rename = fs.renameSync;
+    fs.rmSync = function (file, ...rest) {
+      if (file === failedMarker) throw Object.assign(new Error('fixture marker removal failed'), { code: 'EIO' });
+      return rm.call(fs, file, ...rest);
+    };
+    if (warnDurability) fs.renameSync = function (from, to) {
+      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed') {
+        rename.call(fs, from, to);
+        throw new Error('fixture committed journal durability check failed');
+      }
+      return rename.call(fs, from, to);
+    };
+    let result;
+    try { result = await updateService({ home: f.home, retry: true }, f.seams); }
+    finally { fs.rmSync = rm; fs.renameSync = rename; }
+    assert.equal(result.outcome, 'updated');
+    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), path.join(f.home, 'versions', release.version, 'node_modules', '@tnunamak', 'dalan'));
+    assert.ok(fs.existsSync(failedMarker));
+    assert.match(result.cleanup_warning ?? '', /failed release marker cleanup failed/);
+    if (warnDurability) assert.match(result.cleanup_warning, /durability check failed/);
+  }
   for (const [label, next] of [['newer version', { version: '0.8.0', dist: { integrity: 'sha512-test' } }], ['different integrity', { dist: { integrity: 'sha512-other' } }]]) {
     const f = fixture(); let armed = true;
     f.seams.controlService = async (_r, action) => { if (action === 'daemon-reload' && armed) { armed = false; throw new Error('reload failed'); } f.events.push(action); };
