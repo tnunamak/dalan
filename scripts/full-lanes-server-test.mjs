@@ -9,7 +9,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
-const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));
+const home=fs.mkdtempSync(path.join(root,'full-lanes-server-'));
 const env={...fixtureEnv(home),HOME:home,DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
 fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify({max_claimed_outer_assignments:8,worker_lane_capacity:8}),{mode:0o600});
@@ -40,6 +40,7 @@ try {
   assert.equal(listed.free_lanes,8);
   // Reproduce the observed client: list, claim one by id, then follow the exact next call in the reply.
   const first=parse(await rpc('claim',{request_id:listed.assignments[0].request_id,claimant:'fixture'}));
+  const earlyProgress=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'starting'}));
   const held=[first,...(first.claims??[])];
   const next=/^claim with next=(\d+) now$/.exec(first.next_action??'');
   if(next) held.push(...parse(await rpc('claim',{next:Number(next[1]),claimant:'fixture',acquisition_id:'literal-first-cycle'})).claims);
@@ -52,6 +53,8 @@ try {
   check(listed,8,10);
   assert.equal(listed.next_action,'claim with next=8 now');
   check(first,7,9);
+  check(earlyProgress,7,9);
+  assert.equal(earlyProgress.next_action,'claim with next=7 now');
   const progress=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'working'}));
   check(progress,0,2);
   assert.doesNotMatch(progress.next_action,/claim with next=/);
@@ -61,6 +64,20 @@ try {
   const replacement=parse(await rpc('claim',{next:1,claimant:'fixture',acquisition_id:'literal-finish-cycle'}));
   check(replacement,0,1);
   assert.equal(replacement.claims.length,1);
+  // Admission state wins over free capacity: never invite a claim during maintenance.
+  const second=held[1];
+  parse(await rpc('finish',{request_id:second.request_id,claim_id:second.claim_id,outcome:'completed',result:'done'}));
+  const op={'x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()};
+  assert.equal((await admin('/pause',{reason:'fixture'},op)).status,200);
+  const paused=parse(await rpc('list_pending'));
+  check(paused,1,1);
+  assert.doesNotMatch(paused.next_action,/claim with next=/);
+  assert.match(paused.next_action,/paused/);
+  assert.equal((await admin('/resume',{},op)).status,200);
+  assert.equal((await admin('/quiesce',{on:true},op)).status,200);
+  const quiesced=parse(await rpc('list_pending'));
+  check(quiesced,1,1);
+  assert.doesNotMatch(quiesced.next_action,/claim with next=/);
   console.log('PASS literal batch reply follower fills eight lanes and refills after finish');
 } finally {
   if(!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;}
