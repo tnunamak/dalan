@@ -343,6 +343,7 @@ test('two conversations sharing one approved connector do not share claim custod
   // B uses the same approved token and claimant, but a different acquisition.
   // The dot lists the queue and claims by request id; a job A holds is not offered to B.
   const listed = await f.rpc(approved, 'list_pending', {});
+  assert.equal(listed.error, undefined, JSON.stringify(listed));
   assert.ok(!JSON.stringify(listed).includes(id), 'list_pending does not offer B the job A holds');
   const explicit = await f.rpc(approved, 'claim', f.claimArgs(id, {acquisition_id:b1}));
   assert.match(explicit.error ?? '', /busy|already claimed/i);
