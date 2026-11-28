@@ -50,6 +50,31 @@ try {
   assert(/status==='cancelled'&&row\.cancelled_reason\?\{cancelled_reason/.test(server),'waitSummary lacks cancelled_reason');
   log('get shows cancelled_reason skipped_by_worker; wait summary carries cancelled_reason for cancelled rows (exit 4)');
 
+  // Work performed on a different execution lane is not a refusal of the build.
+  let busyNow = now;
+  const busy = new Store(join(home, 'busy.db'), { now:()=>busyNow, capacity:6, backgroundMaxInFlight:12, skipExpireMs:5*MIN });
+  try {
+    const build = { ...payload('sk_waiting_build'), execution_scope:'implementation' };
+    const queue = (p, execution) => busy.submit(p, {mode:'none'}, '', 'owner', false, null, 'normal', null, p, null, 'dot', execution);
+    queue(build, 'host');
+    const reviews = Array.from({length:10}, (_, i)=>payload('sk_waiting_review_'+i));
+    for (const review of reviews) queue(review, 'worker');
+    for (const review of reviews) {
+      const listed = busy.listPending();
+      assert(listed.find(x=>x.kind==='assignment')?.request_id===build.request_id, 'older build fell behind a newer review');
+      busy.recordListed(listed, 1);
+      const grant = busy.claim(review.request_id, 'dot', 'local-principal', 6);
+      busy.finish(review.request_id, grant.claim_id, 'completed', 'done', 'done');
+      busyNow += 3*MIN;
+    }
+    busy.recordListed(busy.listPending(), 1);
+    const state = busy.db.prepare('SELECT status, skipped_at, passed_over FROM assignments WHERE request_id=?').get(build.request_id);
+    assert(state.status==='queued' && state.skipped_at===null && state.passed_over===0, 'working reviews charged a waiting build as skipped');
+    assert(busy.listPending().find(x=>x.kind==='assignment')?.request_id===build.request_id, 'build lost its queue position');
+    assert(!busy.sweepSkipped().includes(build.request_id), 'skip sweep cancelled the waiting build');
+    log('different-execution reviews leave an older host build queued and unskipped');
+  } finally { busy.db.close(); }
+
   // configurable threshold
   const u=new Store(join(home,'u.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:4,skipExpireMs:HOUR});
   u.submit(payload('sk_short'),{mode:'none'},'','owner');
