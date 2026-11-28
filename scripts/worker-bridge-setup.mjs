@@ -771,7 +771,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
 
   if (o.retryPublicCheck) {
     const { url, secret, urlFile, configDir } = verifyRetryTarget(o, { platform, env });
-    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent });
+    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent, platform });
   }
 
   // Check everything before the first write so a refusal leaves nothing behind.
@@ -844,7 +844,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
     return;
   }
   const secret = /^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
-  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent, serviceRetained: Boolean(unitDir) });
+  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent, platform });
 }
 
 function readWorkerRouteReference(home, file) {
@@ -864,7 +864,7 @@ export function workerRouteReference(home, retained, view, custody) {
   };
 }
 
-export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic, observeRoute = observeRetainedRoute, serviceRetained = true }) {
+export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic, observeRoute = observeRetainedRoute, platform = process.platform }) {
   const reference = path.join(configDir, 'route-reference.json');
   let ref = readReference(o.home, reference);
   const home = ref?.home ?? gozarHomeFor(env);
@@ -883,17 +883,29 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     consent, remember, recovery: ref, external: true,
   });
   if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
+  const retainedInstall = () => {
+    const dir = unitDirFor(platform, env);
+    const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
+    const entry = file => {
+      if (!file) return undefined;
+      try { return fs.lstatSync(file, { throwIfNoEntry: false }); }
+      catch { return undefined; } // A failed stat cannot establish retention or replace the verification error.
+    };
+    return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
+  };
+  let retained;
   try {
     if (external) requireExternalRoute(view, url, target);
     if (!isPublished(view) || view.published !== url) {
-      const retained = serviceRetained ? 'The service and home were left in place.' : 'The home was left in place; no service unit was installed.';
-      const error = routeFailure(view, `Gozar could not verify the public route. ${retained} Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
+      retained = retainedInstall();
+      const status = `Home ${retained.homeRetained ? 'retained' : 'not confirmed'}; service unit ${retained.serviceRetained ? 'retained' : 'not confirmed'}.`;
+      const error = routeFailure(view, `Gozar could not verify the public route. ${status} Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
       if (error.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
       throw error;
     }
   } catch (error) {
     error.partialSetup = {
-      phase: 'public_verification', homeRetained: true, serviceRetained, resourceUrlRewritten: false,
+      phase: 'public_verification', ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
     };
     throw error;
   }
