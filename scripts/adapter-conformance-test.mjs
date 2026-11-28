@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,7 +49,7 @@ try {
   const row = rid => { const d = db(); try { return d.prepare('SELECT request_id,status,payload,cancelled_reason,valid_until,valid_until_source FROM assignments WHERE request_id=?').get(rid); } finally { d.close(); } };
   const count = like => { const d = db(); try { return d.prepare('SELECT count(*) n FROM assignments WHERE request_id LIKE ?').get(like).n; } finally { d.close(); } };
   const cli = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
-  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', join(work, 'w'), ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', join(work, 'w'), ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   // Five selected-worker/read-only observations recommend a window longer than the old 30-minute ACP default.
   {
     let sampleNow=Date.now();const now=sampleNow,store=new Store(join(home,'.local/share/dalan/bridge.db'),{now:()=>sampleNow});
@@ -64,7 +65,7 @@ try {
     const first=store.defaultValidUntil('dot','read-only'),other=store.defaultValidUntil('lark','read-only');
     assert.equal(first.source,'queue_p90');assert.ok(Date.parse(first.valid_until)-now>30*60_000);assert.equal(other.source,'insufficient_history');store.db.close();
   }
-  spawnSync('git', ['init', '-q', '--bare', join(work, 'origin.git')]); spawnSync('git', ['init', '-q', '-b', 'main', join(work, 'w')]);
+  spawnSync('git', ['init', '-q', '--bare', join(work, 'origin.git')], { env: gitEnv() }); spawnSync('git', ['init', '-q', '-b', 'main', join(work, 'w')], { env: gitEnv() });
   await writeFile(join(work, 'w', 'a.txt'), 'one\n'); await writeFile(join(work, 'w', '.env.base'), 'SENSITIVE\n');
   git('add', '.'); git('commit', '-qm', 'one'); git('remote', 'add', 'origin', join(work, 'origin.git')); git('push', '-q', '-u', 'origin', 'main');
   const head = git('rev-parse', 'HEAD'); git('remote', 'set-url', 'origin', 'https://github.com/acme/packer.git');
