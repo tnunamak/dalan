@@ -923,6 +923,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
     }
     const audit=t3Audit.prepareT3Audit(name,a,principal.worker);
     t3Audit.appendT3Audit(store.db,audit,principal.subject,'started');
+    let blockedByThreadGrant=false;
     try {
       if((name==='t3_thread_list'||name==='t3_thread_read')&&t3ReadToolsOff()) {
         t3Audit.appendT3Audit(store.db,audit,principal.subject,'blocked: t3_read_tools=off');
@@ -936,7 +937,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
         const t3=await import('./t3.mjs');
         const authorize=()=>{
           const threads=toolRegistry.t3Threads(name,principal);
-          if(name!=='t3_thread_list' && !threads.has(a.threadId)) throw new RegistryError('tool_unavailable','tool unavailable');
+          if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
+            blockedByThreadGrant=true;
+            throw new RegistryError('tool_unavailable',"thread not in this worker's grant");
+          }
           return threads;
         };
         // Linearization point: this synchronous live-grant read follows the last await before
@@ -959,7 +963,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
       return result;
     } catch(error) {
-      t3Audit.appendT3Audit(store.db,audit,principal.subject,`error: ${redactSinkText(error.message).slice(0,300)}`);
+      t3Audit.appendT3Audit(store.db,audit,principal.subject,blockedByThreadGrant?'blocked: thread not granted':`error: ${redactSinkText(error.message).slice(0,300)}`);
       throw error;
     }
   }
@@ -1187,7 +1191,7 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal) {
+async function dispatch(message,principal,signal,callId) {
   const p=message.params??{};
   switch(message.method) {
     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
@@ -1196,7 +1200,30 @@ async function dispatch(message,principal,signal) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):tools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': {
+      const args=p.arguments??{};
+      let claimsReturned=0;
+      try {
+        const result=await tool(p.name,args,principal,notifyTools.has(p.name)?p._meta:undefined,signal);
+        const reply={content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
+        if(p.name==='claim') claimsReturned=Array.isArray(result?.claims)?result.claims.length:typeof result?.claim_id==='string'?1:0;
+        return reply;
+      } catch(e) {
+        const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
+        return error;
+      } finally {
+        // Count the outer RPC, never the recursive single claims used to fill a batch.
+        if(p.name==='claim') {
+          const batch=Object.hasOwn(args,'next');
+          const next=batch&&Number.isSafeInteger(args.next)&&args.next>=1&&args.next<=8?args.next:undefined;
+          try {
+            log({kind:'claim_call',call_id:callId,worker:principal.worker,mode:batch?'next':'request_id',
+              ...(next===undefined?{}:{next}),claims_returned:claimsReturned});
+          } catch { /* diagnostic must not change the claim result */ }
+        }
+      }
+    }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1242,7 +1269,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal)}},eventStream); }
+    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id)}},eventStream); }
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
