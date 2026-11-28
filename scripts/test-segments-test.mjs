@@ -57,6 +57,23 @@ async function check(name, fn) {
 }
 
 try {
+  await check('an unreadable skip report fails only its segment and redacts the read error', async () => {
+    const preload = path.join(root, 'unreadable-skip.cjs');
+    await fs.writeFile(preload, `const f=require('node:fs'),p=f.promises,read=p.readFile.bind(p);let rejected=false;
+p.readFile=async (file,...args)=>{if(!rejected&&require('node:path').basename(String(file))==='skips.jsonl'){rejected=true;throw Object.assign(new Error('PRIVATE_FIXTURE_PATH'),{code:'EIO'});} return read(file,...args);};
+require('node:module').syncBuiltinESMExports();`);
+    for (const [childCode, expected] of [[0,1],[7,7]]) {
+      const f = await fixture('unreadable-skip-'+childCode, [`${node} -e 'process.exit(${childCode})'`,
+        `${node} -e 'console.log("LATER_SEGMENT_RAN")'`], {NODE_OPTIONS:`--require=${preload}`});
+      const result = await f.ended;
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, /^LATER_SEGMENT_RAN$/m);
+      assert.match(result.output, new RegExp('SEGMENT 1/2: FAIL exit='+expected));
+      assert.match(result.output, /SEGMENT 2\/2: PASS/);
+      assert.match(result.output, /unreadable skip report/);
+      assert.doesNotMatch(result.output, /PRIVATE_FIXTURE_PATH/);
+    }
+  });
   if(process.platform==='linux') await check('process disappearance between existence and stat probes is stopped; permission failures remain errors',async()=>{
     const originalKill=process.kill,originalReadFile=fs.readFile;
     try {
