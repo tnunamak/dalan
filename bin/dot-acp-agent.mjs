@@ -23,6 +23,7 @@ const IN_FLIGHT_CAP = num('DOT_ACP_INFLIGHT_CAP', 10);
 const VALID_MS = num('DOT_ACP_VALID_MINUTES', 30) * 60_000;
 const OUTAGE_MS = num('DOT_ACP_OUTAGE_MS', 600_000);
 const CANCEL_BUDGET_MS = cancelBudgetMs(process.env.DOT_ACP_CANCEL_BUDGET_MS); // T3 allows 10 s for the prompt to return after session/cancel
+const BREAK_WAIT_MS = num('DALAN_ACP_BREAK_WAIT_MS', 30 * 60_000);
 // Submit does server-side work that reads never do (it reads the pinned repository to scan the scope, checks pull request
 // state and, for builds, runs the check-readiness probes), so it gets its own deadline; every other call keeps the 5 s
 // DOT_ACP_HTTP_TIMEOUT_MS. A submit that times out is retried by request id, which the bridge treats as the same job.
@@ -300,6 +301,7 @@ async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
   let reportedWaiterConflict = false;
+  let stalledSince = null;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -337,9 +339,26 @@ async function waitLoop(s, ctl, say, client) {
     if (ctl.cancelled) return { cancelled: true };
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
     await relayProgress(s, ctl, say, row);
+    const isBreak = r.status === 'worker_break';
+    const queued = row.status === 'queued';
+    const isStalled = (r.status === 'timeout' && queued) ||
+      (isBreak && (queued || row.status === 'claimed'));
+    if (isStalled) {
+      stalledSince ??= Date.now();
+      if (Date.now() - stalledSince >= BREAK_WAIT_MS) {
+        const rid = ctl.pending.rid;
+        const until = r.until ?? r.expected_end;
+        const reason = isBreak
+          ? (until ? `The worker is on a break until ${until}.` : 'The worker is on a break; its end time is unknown.')
+          : 'The worker has not picked up this request yet.';
+        return { resumable: true, text: `${reason} Request ${rid} stays ${queued ? 'queued' : 'open'}. Continue this conversation to check again.` };
+      }
+    } else {
+      stalledSince = null;
+    }
     if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
-    if (r.status === 'worker_break') {
-      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
+    if (isBreak) {
+      await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
       continue;
     }
     if (r.status === 'question' || r.status === 'blocker') {
@@ -524,6 +543,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
       if (outcome.cancelled) { await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]); await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}\n`); return { stopReason: 'cancelled' }; }
+      if (outcome.resumable) {
+        // A yielded wait is not a terminal receipt. Keep the request attached for a later prompt.
+        publishPending(s, ctl);
+        await say('agent_message_chunk', outcome.text);
+        return { stopReason: 'end_turn' };
+      }
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
       // Record completion before sending: a crash between the two then replays the saved result once on
       // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.

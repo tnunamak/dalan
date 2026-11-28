@@ -122,9 +122,15 @@ try {
   // Forwards to the bridge. `holdRequest` delays the submit before the bridge sees it; `holdReply` delays the answer after the
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
+  let fixtureBreak = false;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
+      if (fixtureBreak && req.url.startsWith('/wait?')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'worker_break', until: '2099-01-01T00:00:00Z' }));
+        return;
+      }
       const submit = req.url === '/submit'; /* the adapter's dedicated preview is not a submit */ if (submit) submits++;
       const first = submit && submits === 1;
       if (first) await sleep(delays.holdRequest);
@@ -171,6 +177,33 @@ try {
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
   });
   if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
+  await step('a long worker break yields a resumable turn without cancelling work', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const rid = 'fixture_worker_break_1';
+      let result;
+      const prompt = adapter.prompt(sid, '[dot-decision:fixture_worker_break_1]\nwait for the worker');
+      prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
+      await waitFor(() => result, 'resumable break turn', 4000);
+      assert.equal(result.result?.stopReason, 'end_turn', JSON.stringify(result));
+      assert.match(adapter.text('agent_message_chunk'), /worker is on a break until 2099-01-01T00:00:00Z/);
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      fixtureBreak = false;
+      const resumed = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+      await finishJob(rid);
+      const final = await resumed;
+      assert.equal(final.result?.stopReason, 'end_turn', JSON.stringify(final));
+      assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid);
+      assert.equal(rows().filter(row => row.request_id.startsWith(rid)).length, 1);
+    } finally {
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
+  });
 } finally {
   adapter?.child.kill('SIGKILL'); proxy?.close();
   service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));
