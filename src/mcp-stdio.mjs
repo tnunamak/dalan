@@ -54,7 +54,7 @@ export const TOOLS = [
       revises: requestId, ...submitProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_wait', title: 'Wait for a job',
-    description: `Wait for a job to reach a stop (finished, blocker, question, cancelled, worker_break). Returns after at most timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) with the current state; status "timeout" means it is still running, so call again. If dalan_wait reports a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
+    description: `Wait for a job to reach a stop (finished, blocker, question, cancelled, worker_break). Waits up to timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) before reporting the current state; status "timeout" means it is still running, so call again. A transport error with kind "deadline" and retryable true also permits waiting again; "launch_failure" is not retryable. If dalan_wait reports a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
       request_id: requestId,
       timeout_seconds: { type: 'integer', minimum: 1, maximum: WAIT_MAX, default: WAIT_DEFAULT, description: `Seconds to wait; values above ${WAIT_MAX} are lowered to ${WAIT_MAX}.` } } },
@@ -109,13 +109,16 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
     const child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
-    const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ code: null, stdout, stderr: `${stderr}dalan did not answer within ${Math.round(timeoutMs / 1000)}s` }); }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', error => finish({ code: null, stdout, stderr: error.message }));
+    const timer = setTimeout(() => {
+      finish({ code: null, stdout, stderr: `${stderr}dalan did not answer within ${Math.round(timeoutMs / 1000)}s`, termination: 'deadline' });
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    child.on('error', error => finish({ code: null, stdout, stderr: error.message, ...(child.pid === undefined ? { termination: 'launch_failure' } : {}) }));
     child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
-    child.stdin.on('error', () => {});
-    child.stdin.end(input ?? '');
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input ?? '');
   });
 }
 const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
@@ -123,6 +126,13 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
 export function cliError(run, label) {
+  if (run.termination === 'deadline' || run.termination === 'launch_failure') {
+    return { isError: true, value: {
+      kind: run.termination,
+      retryable: label === 'wait' && run.termination === 'deadline',
+      error: safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output',
+    } };
+  }
   const body = lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) return { isError: true, value: body };
   const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
@@ -153,7 +163,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.execution) flags.push('--execution', args.execution);
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(args.assignment) });
-  const value = parseJson(run.stdout);
+  const value = run.termination ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
@@ -178,7 +188,7 @@ const handlers = {
     const seconds = Math.min(args.timeout_seconds ?? WAIT_DEFAULT, WAIT_MAX);
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
-    const value = parseJson(run.stdout);
+    const value = run.termination ? undefined : parseJson(run.stdout);
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
   },
   async dalan_result(args) {
