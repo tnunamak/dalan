@@ -92,7 +92,7 @@ async function withTrialPort(home, start) {
 }
 
 // ---- a hosted run ------------------------------------------------------------------------------------------------------
-async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity } = {}) {
+async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
@@ -104,7 +104,7 @@ async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, r
   run.finished = withTrialPort(home, port => runTry({
     argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`) },
     out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(trialMs ? { trialMs } : {}) },
+    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(trialMs ? { trialMs } : {}) },
   })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
   run.gozar = route.gozar;
   run.until = async (pattern, ms = 60_000) => {
@@ -721,6 +721,26 @@ test('denial or input EOF never exposes a route', async () => {
     assert.equal(run.gozar.fake.state.effects.length, 0, `${name}: no route cleanup is needed`);
   }
 });
+
+for (const failed of [false, true]) {
+  test(`stopping a hosted trial reports only an unconfirmed worker revocation (failed=${failed})`, async () => {
+    let revocations = 0;
+    const warning = 'worker access revocation not confirmed';
+    const run = await hostedRun(`worker-revocation-${failed}`, {
+      revokeWorkerAccess: async () => {
+        revocations++;
+        if (failed) throw new Error('fixture-only revocation failure');
+      },
+    });
+    try { await run.handoff(); }
+    finally { assert.equal((await run.close()).error, undefined); }
+    assert.equal(revocations, 1);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(run.errorContext.stopResult?.workerAccessRevocationWarning, failed ? warning : null);
+    assert.equal(run.out.split(warning).length - 1, failed ? 1 : 0);
+    assert.doesNotMatch(run.out, /fixture-only revocation failure/);
+  });
+}
 
 test('route loss during approval revokes connections and closes bridge and gate', async () => {
   const run = await hostedRun('approval-loss');

@@ -202,6 +202,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
 
   let gozar, route = null, routeStopped = null, cleaned = true;
+  const stopResult = { workerAccessRevocationWarning: null };
   const referenceFile = path.join(home, '.route-reference.json');
   let routeRef, dispatchedHere = false;
   const remember = ref => {
@@ -378,7 +379,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
       await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
     }
-    if (stopRequested()) return;
+    if (stopRequested()) return stopResult;
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
     if (!sdkPublished || trialOver()) throw Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' });
@@ -492,7 +493,18 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
     try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
     catch (error) { if (!route?.handoffFailure?.()) throw error; }
-    if (errorContext.started && !exited) await dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }).catch(() => {});
+    if (errorContext.started) {
+      if (exited) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
+      else {
+        try {
+          const revoke = deps.revokeWorkerAccess ?? (() => dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }));
+          await revoke();
+        } catch {
+          stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
+        }
+      }
+    }
+    errorContext.stopResult = stopResult;
     if (route) routeStopped = await route.stop().catch(error => ({ removed: false, detail: safeDiagnostic(error.message, 240) }));
     else if (dispatchedHere && routeRef && !routeNotDispatched(routeRef)) routeStopped = await closeExactRoute(gozar, routeRef);
     if (routeRef && routeStopped?.removed) fs.rmSync(referenceFile, { force: true });
@@ -501,6 +513,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     // The connector URL and the bridge's secrets are no use after the trial and stay on disk for nobody.
     removeTrialSecrets(home, configDir, { keepConfig: stableAddress });
     releaseHome();
+    if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
     cleaned = routeStopped ? routeStopped.removed : true;
     if (!cleaned) out.write(`dalan: Bridge stopped; public-route cleanup is unconfirmed: ${terminalSafe(routeStopped.detail)}\n`);
   }
@@ -510,4 +523,5 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   else say('No public route was started. Bridge stopped.');
   say(`Trial history kept at ${home}`);
   say(`To run it again: ${retry(!!routeRef && !routeStopped?.removed).trim()}`);
+  return stopResult;
 }
