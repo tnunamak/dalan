@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
-import { installService as install } from '../src/service.mjs';
+import * as service from '../src/service.mjs';
+const { installService: install, uninstallService } = service;
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,6 +68,71 @@ const privateState = home => {
 };
 
 try {
+  {
+    const badHome = path.join(root, 'malformed-uninstall-receipt');
+    const file = defaultPath(badHome, '.config/dot-bridge', 'service-install.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, '{broken', { mode: 0o600 });
+    const unexpectedSpawn = () => assert.fail('invalid receipt must stop before service manager changes');
+    await assert.rejects(uninstallService({ home: badHome }, { env, platform: 'linux', spawn: unexpectedSpawn }), /service receipt is missing or invalid/);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{broken');
+  }
+
+  {
+    const failedHome = path.join(root, 'autoupdate-setup-failure');
+    let attemptedTimer = false;
+    await assert.rejects(installService({ home: failedHome, origin: route.origin, port: 8787,
+      target: route.target, lanPort: 8787, workers: ['dot'] }, {
+      env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
+      gozar: makeGozar(), waitForSocket: async () => true,
+      spawn(command, args, options) {
+        if (command === 'systemctl' && args.includes('enable') && args.some(arg => arg.endsWith('-update.timer'))) {
+          attemptedTimer = true;
+          return { status: 1, stdout: '', stderr: 'fixture update timer failure' };
+        }
+        return spawn(command, args, options);
+      },
+    }), /fixture update timer failure/);
+    assert.ok(attemptedTimer);
+    assert.ok(fs.existsSync(defaultPath(failedHome, '.config/dot-bridge', 'service-install.json')));
+    assert.equal(fs.existsSync(path.join(failedHome, 'resource-url')), false);
+  }
+
+  {
+    const oldTime = Date.now, oldTimer = globalThis.setTimeout, oldConnect = net.connect;
+    const oldPerformanceNow = Object.getOwnPropertyDescriptor(performance, 'now');
+    let wall = 100_000, monotonic = 0, ready, attempts = 0;
+    const timers = [];
+    Date.now = () => wall;
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => monotonic });
+    globalThis.setTimeout = fn => { timers.push(fn); return null; };
+    net.connect = () => {
+      attempts++;
+      const probe = new EventEmitter();
+      probe.destroy = () => {};
+      probe.setTimeout = () => {};
+      queueMicrotask(() => probe.emit('error', new Error('fixture socket unreachable')));
+      return probe;
+    };
+    try {
+      assert.equal(typeof service.socketIsReady, 'function');
+      void service.socketIsReady('unused-fixture-socket', 100).then(value => { ready = value; });
+      await Promise.resolve();
+      wall -= 60_000;
+      monotonic += 200;
+      assert.equal(timers.length, 1);
+      timers.shift()();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(ready, false);
+      assert.deepEqual([attempts, timers.length], [2, 0]);
+    } finally {
+      Date.now = oldTime; globalThis.setTimeout = oldTimer; net.connect = oldConnect;
+      if (oldPerformanceNow) Object.defineProperty(performance, 'now', oldPerformanceNow);
+      else delete performance.now;
+    }
+  }
+
   // The service installer takes Gozar from the install tree (an injected Gozar here); no executable on PATH is searched.
   const bundledCalls = [];
   const bundledHome = path.join(root, 'bundled-only');

@@ -138,9 +138,23 @@ async function withRouteInstallLock(env, home, action) {
   try { return await action(); } finally { unlock(); }
 }
 
-function readReceipt(home) {
+function readReceipt(home, { strict = false } = {}) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  if (!strict) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  }
+  let st;
+  try { st = fs.lstatSync(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    fail(`service receipt is missing or invalid: ${file}`);
+  }
+  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { fail(`service receipt is missing or invalid: ${file}`); }
+  if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+  return value;
 }
 
 function firstFreePort(start) {
@@ -350,12 +364,12 @@ function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } =
   return result.stdout ?? '';
 }
 
-function socketIsReady(socketPath, timeoutMs = 30000) {
+export function socketIsReady(socketPath, timeoutMs = 30000) {
   return new Promise(resolve => {
-    const started = Date.now();
+    const started = performance.now();
     const attempt = () => {
       const probe = net.connect(socketPath);
-      const done = ready => { probe.destroy(); if (ready) resolve(true); else if (Date.now() - started >= timeoutMs) resolve(false); else setTimeout(attempt, 200); };
+      const done = ready => { probe.destroy(); if (ready) resolve(true); else if (performance.now() - started >= timeoutMs) resolve(false); else setTimeout(attempt, 200); };
       probe.once('connect', () => done(true));
       probe.once('error', () => done(false));
       probe.setTimeout(1000, () => done(false));
@@ -573,7 +587,6 @@ async function installServiceLocked(o, seams) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
-  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   if (needsEnrollmentRestart) {
@@ -581,6 +594,7 @@ async function installServiceLocked(o, seams) {
     delete enrolled.enrollment_pending;
     writeAtomic(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
   }
+  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate };
@@ -596,7 +610,7 @@ export async function uninstallService({ home, confirmRouteStop }, seams = {}) {
 
 async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   const env = seams.env ?? process.env, platform = seams.platform ?? process.platform, mac = platform === 'darwin';
-  const receipt = readReceipt(home);
+  const receipt = readReceipt(home, { strict: true });
   const pendingPath = pendingInstallPath(env, home);
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
