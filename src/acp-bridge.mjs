@@ -238,7 +238,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   if (build && !repoScope && !files.length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note)) throw new Refusal(BUILD_NEEDS_PUSHED);
   if (build) {
-    if (repoScope && files.some(p => path.posix.isAbsolute(p) || path.win32.isAbsolute(p) ||
+    if (files.some(p => path.posix.isAbsolute(p) || path.win32.isAbsolute(p) ||
       /^[a-z]:/i.test(p) || p.split(/[\\/]/).includes('..'))) {
       throw new Refusal('[dot-build] paths must be repository-relative');
     }
