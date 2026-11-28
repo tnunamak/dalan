@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
-// A patch must not reach finish unchecked: when the worker finishes a host implementation job with a diff and never called run_check,
-// the bridge runs the owner's default check itself, so a check_* lifecycle event exists whether or not the worker remembered.
+// Build finish prompts once for an available check, then preserves an honest unchecked result.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,26 +36,8 @@ await new Promise(resolve => jwks.listen(0, '127.0.0.1', resolve));
 const jwksPort = jwks.address().port, issuer = `http://127.0.0.1:${jwksPort}/realm`;
 fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{workspaceAllowed:true,connections:[{issuer,subject:'dot',client_id:'fixture-client'}],repos:['example-owner/fixture']}}}),{mode:0o600});
 fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`, { mode: 0o600 });
-const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DALAN_FINISH_CHECK_WAIT_MS: '24000', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo };
-// Inject a one-shot cleanup failure in the fixture server only, on its private digest scratch.
-const cleanupFault = path.join(home, 'throw-on-digest-cleanup');
-const cleanupMarker = path.join(home, 'digest-cleanup-threw');
-const installCleanupFault = `
-  import fs from 'node:fs';
-  import path from 'node:path';
-  const marker = ${JSON.stringify(cleanupMarker)};
-  const trigger = ${JSON.stringify(cleanupFault)};
-  const remove = fs.rmSync;
-  fs.rmSync = (target, options) => {
-    if (typeof target === 'string' && target.startsWith(${JSON.stringify(home + path.sep)}) &&
-        path.basename(target).startsWith('digest-') && fs.existsSync(trigger)) {
-      fs.unlinkSync(trigger);
-      fs.writeFileSync(marker, 'synthetic cleanup failure');
-      throw new Error('synthetic digest cleanup failure');
-    }
-    return remove(target, options);
-  };`;
-const service = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(installCleanupFault), 'src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
+const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo };
+const service = spawn(process.execPath, ['src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
 let ready = false, stderr = '';
 let stdout = '';
 service.stdout.on('data', b => { stdout += String(b); port = portFromListeningBanner(stdout); if (port) ready = true; });
@@ -84,11 +65,11 @@ try {
   const dbPath = path.join(home, '.local/share/dot-bridge/bridge.db');
   const budget={cpu_ms:10000,wall_ms:15000,memory_bytes:256*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
   const writeCheck=(code,wallMs=15000)=>fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:{argv:['/runtime/node','-e',code],host_budget:{...budget,wall_ms:wallMs},timeout_ms:wallMs,output_bytes:8192},slow:{argv:['/runtime/node','-e','setTimeout(()=>console.log("SLOW_DONE"),6000)'],host_budget:budget,timeout_ms:15000,output_bytes:8192}}}}),{mode:0o600});
-  writeCheck('console.log("AUTO_CHECK_RAN")');
+  writeCheck('console.log("CHECK_RAN")');
   fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'},{repo:'example-owner/fixture',check_id:'slow'}]}),{mode:0o600});
   const patch=name=>`diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+hello\n`;
-  const submit=execution=>{
-    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation'};
+  const submit=(execution,scope='implementation')=>{
+    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:scope};
     const store=new Store(dbPath);
     try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.db.close();}
     return id;
@@ -103,154 +84,90 @@ try {
   };
   const reported=id=>rows('SELECT 1 FROM reports WHERE request_id=?',id).length===1;
 
-  // 1. A patch and no run_check: the bridge runs the check and records the outcome.
+  // The first finish is actionable; the second cannot trap the worker.
   const a=submit('host'),aClaim=await claimJob(a);
   await call('apply_patch',{request_id:a,claim_id:aClaim,patch:patch('hello.txt')});
+  const refused=await finishRaw(a,aClaim);
+  assert.equal(refused.isError,true,'unchecked build finish must be refused once');
+  assert.match(refused.content[0].text,/run_check.*check_id.*default/);
+  assert.match(refused.content[0].text,/own host.*compiler.*toolchain/);
+  assert.match(refused.content[0].text,/workspace_result/);
+  assert(!reported(a),'refusal must not store a report');
+  assert.equal(rows('SELECT 1 FROM check_jobs WHERE request_id=?',a).length,0);
   await finish(a,aClaim);
-  const aEvents=events(a);
-  assert.deepEqual(aEvents.map(e=>e.type),['check_started','check_passed'],JSON.stringify(aEvents));
-  assert.match(aEvents[1].reason,/check_id=default/);
-  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='completed'",a)[0].n,1);
-  assert(reported(a),'the worker report is stored after the automatic check');
-  console.log('PASS a patch finished without run_check gets a check_started and check_passed event from the bridge');
+  assert(reported(a),'second finish accepts the unchecked report');
+  const row=new Store(dbPath);let finished;
+  try { finished=row.get(a); } finally { row.db.close(); }
+  const {buildResultText}=await import('../src/acp-bridge.mjs');
+  assert.match(buildResultText(finished,'done',null),/check not run/);
+  assert.equal(rows("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND reason='finish_without_check'",a,aClaim).length,1,'refusal is durable and claim-bound');
+  console.log('PASS unchecked build is refused once with guidance, then reports check not run');
 
-  // 2. The worker already checked this exact diff: no second run.
   const b=submit('host'),bClaim=await claimJob(b);
   await call('apply_patch',{request_id:b,claim_id:bClaim,patch:patch('hello.txt')});
-  const ran=await call('run_check',{request_id:b,claim_id:bClaim,check_id:'default'});
-  assert.equal(ran.status,'completed',JSON.stringify(ran));
+  assert.equal((await call('run_check',{request_id:b,claim_id:bClaim,check_id:'default'})).status,'completed');
   await finish(b,bClaim);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',b)[0].n,1,'one check for one diff');
-  console.log('PASS a diff the worker already checked is not checked again');
+  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',b)[0].n,1);
+  console.log('PASS a checked build finishes on its first attempt');
 
-  // 3. The worker checked an earlier diff and patched more: the new diff is checked.
-  const c=submit('host'),cClaim=await claimJob(c);
-  await call('apply_patch',{request_id:c,claim_id:cClaim,patch:patch('one.txt')});
-  assert.equal((await call('run_check',{request_id:c,claim_id:cClaim,check_id:'default'})).status,'completed');
-  await call('apply_patch',{request_id:c,claim_id:cClaim,patch:patch('two.txt')});
-  await finish(c,cClaim);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status=?',c,'completed')[0].n,2,'the changed diff is checked again');
-  console.log('PASS a diff changed after the worker\'s check is checked again');
+  // A receipt from an earlier holder cannot stand in for this claim's check.
+  const stale=submit('host'),staleClaim=await claimJob(stale);
+  await call('run_check',{request_id:stale,claim_id:staleClaim,check_id:'default'});
+  const previous=new Store(dbPath);
+  try {
+    previous.db.prepare("UPDATE check_jobs SET claim_id='previous_claim' WHERE request_id=?").run(stale);
+    previous.db.prepare("UPDATE check_runs SET claim_id='previous_claim' WHERE request_id=?").run(stale);
+  } finally { previous.db.close(); }
+  assert.equal((await finishRaw(stale,staleClaim)).isError,true);
+  await finish(stale,staleClaim);
+  assert.deepEqual(JSON.parse(rows('SELECT workspace_evidence FROM reports WHERE request_id=?',stale)[0].workspace_evidence).checks,[]);
+  console.log('PASS an earlier claim check neither bypasses the prompt nor appears as current evidence');
 
-  // 4. A failing check is recorded and the report is still stored.
   writeCheck('process.exit(3)');
-  const d=submit('host'),dClaim=await claimJob(d);
-  await call('apply_patch',{request_id:d,claim_id:dClaim,patch:patch('hello.txt')});
-  await finish(d,dClaim);
-  assert.deepEqual(events(d).map(e=>e.type),['check_started','check_failed'],JSON.stringify(events(d)));
-  assert.match(events(d)[1].reason,/phase=check/);
-  assert(reported(d),'a failed check does not block the report');
-  console.log('PASS a failing automatic check records check_failed and the report is still stored');
+  const failed=submit('host'),failedClaim=await claimJob(failed);
+  await call('run_check',{request_id:failed,claim_id:failedClaim,check_id:'default'});
+  await finish(failed,failedClaim);
+  assert(reported(failed));
+  assert.deepEqual(events(failed).map(e=>e.type),['check_started','check_failed']);
+  console.log('PASS a failed check allows first finish');
 
-  // 5. No diff, or a job that may not run host checks: nothing runs.
-  writeCheck('console.log("AUTO_CHECK_RAN")');
-  const e=submit('host'),eClaim=await claimJob(e);
-  await finish(e,eClaim);
-  assert.deepEqual(events(e),[],'no patch, no check');
-  const f=submit('worker'),fClaim=await claimJob(f);
-  await call('apply_patch',{request_id:f,claim_id:fClaim,patch:patch('hello.txt')});
-  await finish(f,fClaim);
-  assert.deepEqual(events(f),[],'a job without host execution is never checked by the bridge');
-  console.log('PASS no patch and no host execution run no automatic check');
-
-  // 6. A check that is still running when the wait ends stops this finish with a retryable error; the next finish takes the result.
-  // check() answers 'running' after 20 s; the wait budget (24 s here, 330 s by default) covers that time, so the wait ends 4 s later.
-  writeCheck('setTimeout(()=>console.log("SLOW_CHECK_DONE"),30000)',60000);
-  const g=submit('host'),gClaim=await claimJob(g);
-  await call('apply_patch',{request_id:g,claim_id:gClaim,patch:patch('hello.txt')});
-  const early=await finishRaw(g,gClaim);
-  assert(early.isError,'a check still running after the wait must stop the finish '+JSON.stringify(early).slice(0,300)+JSON.stringify(events(g)));
-  assert.match(early.content[0].text,/default check is still running; call finish again/);
-  assert(!reported(g),'no report while the check runs');
-  for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",g).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
-  await finish(g,gClaim);
-  assert(reported(g),'the retried finish stores the report');
-  assert.deepEqual(events(g).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(g)));
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',g)[0].n,1,'the retry reuses the first check');
-  console.log('PASS a check still running after the wait stops finish with a retryable error and the retry stores the report');
-
-  // 7. A check job that failed to complete does not stand in for a check of that diff.
-  writeCheck('console.log("AUTO_CHECK_RAN")');
-  const h=submit('host'),hClaim=await claimJob(h);
-  await call('apply_patch',{request_id:h,claim_id:hClaim,patch:patch('hello.txt')});
-  assert.equal((await call('run_check',{request_id:h,claim_id:hClaim,check_id:'default'})).status,'completed');
-  const db=new Store(dbPath);try{db.db.prepare("UPDATE check_jobs SET status='failed' WHERE request_id=?").run(h);}finally{db.db.close();}
-  await finish(h,hClaim);
-  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='completed'",h)[0].n,1,'the bridge ran its own check');
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',h)[0].n,2);
-  console.log('PASS a failed check job does not count as a check of that diff');
-
-  // 8. The worker started a different check and finishes while it runs: finish waits for it. Its completed run covers the diff.
-  writeCheck('console.log("AUTO_CHECK_RAN")');
-  const k=submit('host'),kClaim=await claimJob(k);
-  await call('apply_patch',{request_id:k,claim_id:kClaim,patch:patch('hello.txt')});
-  const slow=call('run_check',{request_id:k,claim_id:kClaim,check_id:'slow'});
-  for(let i=0;i<100&&!events(k).length;i++)await new Promise(resolve=>setTimeout(resolve,50));
-  assert.equal(events(k).length,1,'the slow check is running');
-  await finish(k,kClaim);
-  assert(reported(k),'finish waited for the worker\'s own check and stored the report');
+  const running=submit('host'),runningClaim=await claimJob(running);
+  await call('apply_patch',{request_id:running,claim_id:runningClaim,patch:patch('hello.txt')});
+  const slow=call('run_check',{request_id:running,claim_id:runningClaim,check_id:'slow'});
+  for(let i=0;i<100&&!events(running).length;i++)await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(events(running)[0]?.type,'check_started');
+  await finish(running,runningClaim);
+  assert(reported(running),'finish accepts a check that is still running');
+  const runningReport=rows('SELECT workspace_evidence FROM reports WHERE request_id=?',running)[0];
+  assert.equal(JSON.parse(runningReport.workspace_evidence).checks[0].status,'running');
   await slow;
-  assert.deepEqual(events(k).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(k)));
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',k)[0].n,1,'a completed check of any id covers the exact diff');
-  console.log('PASS finish waits for a check the worker started under another id, and that check covers the diff');
+  console.log('PASS a running check allows first finish and its status is captured');
 
-  // 9. The worker's own check is running and there is nothing for the bridge to check (no patch): finish still waits for it.
-  const m=submit('host'),mClaim=await claimJob(m);
-  const slow2=call('run_check',{request_id:m,claim_id:mClaim,check_id:'slow'});
-  for(let i=0;i<100&&!events(m).length;i++)await new Promise(resolve=>setTimeout(resolve,50));
-  assert.equal(events(m).length,1,'the slow check is running on an empty diff');
-  await finish(m,mClaim);
-  assert(reported(m),'finish waited for the worker\'s own check even with no patch');
-  await slow2;
-  console.log('PASS finish waits for the worker\'s own check even when there is no patch to check');
+  const empty=submit('host'),emptyClaim=await claimJob(empty);
+  assert.equal((await finishRaw(empty,emptyClaim)).isError,true,'builds without a patch also prompt');
+  await finish(empty,emptyClaim);
+  console.log('PASS an implementation without a patch still prompts once');
 
-  // 10. A worker check that ended in the install phase shows no test result and does not cover the diff.
-  const n=submit('host'),nClaim=await claimJob(n);
-  await call('apply_patch',{request_id:n,claim_id:nClaim,patch:patch('hello.txt')});
-  assert.equal((await call('run_check',{request_id:n,claim_id:nClaim,check_id:'default'})).status,'completed');
-  const db2=new Store(dbPath);try{db2.db.prepare("UPDATE check_runs SET phase='install' WHERE request_id=?").run(n);}finally{db2.db.close();}
-  await finish(n,nClaim);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',n)[0].n,2,'the bridge ran its own check after an install-only worker check');
-  console.log('PASS a worker check that ended in the install phase does not cover the diff');
-  // 11. A cleanup exception after recording the check must not strand finish.
-  const cleanup=submit('host'),cleanupClaim=await claimJob(cleanup);
-  await call('apply_patch',{request_id:cleanup,claim_id:cleanupClaim,patch:patch('cleanup.txt')});
-  fs.writeFileSync(cleanupFault,'armed');
-  await finish(cleanup,cleanupClaim);
-  assert.equal(fs.readFileSync(cleanupMarker,'utf8'),'synthetic cleanup failure');
-  assert(reported(cleanup),'finish stores one report despite scratch cleanup failure');
-  assert.deepEqual(events(cleanup).map(e=>e.type),['check_started','check_passed']);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',cleanup)[0].n,1);
-  console.log('PASS scratch cleanup failure after recording the check does not strand finish');
+  const read=submit('none','read-only'),readClaim=await claimJob(read);
+  await finish(read,readClaim);
+  assert(reported(read));assert.deepEqual(events(read),[]);
+  console.log('PASS read-only finish needs no check');
 
-  // 12. A late failing automatic check is recorded once; retry does not restart it.
-  writeCheck('setTimeout(()=>process.exit(3),30000)',60000);
-  const late=submit('host'),lateClaim=await claimJob(late);
-  await call('apply_patch',{request_id:late,claim_id:lateClaim,patch:patch('late.txt')});
-  const lateEarly=await finishRaw(late,lateClaim);
-  assert(lateEarly.isError,JSON.stringify(lateEarly));
-  assert.match(lateEarly.content[0].text,/default check is still running; call finish again/);
-  assert(!reported(late),'no report while the late check runs');
-  for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",late).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
-  await finish(late,lateClaim);
-  assert(reported(late),'retry stores exactly one report after the failure');
-  assert.deepEqual(events(late).map(e=>e.type),['check_started','check_failed']);
-  assert.match(events(late)[1].reason,/phase=check/);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',late)[0].n,1);
-  console.log('PASS retry after a late failed automatic check stores the report without starting another check');
-
-  // 13. A registered default outside the host allowlist is skipped, not started.
-  writeCheck('console.log("DEFAULT_MUST_NOT_START")');
   fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'slow'}]}),{mode:0o600});
-  const denied=submit('host'),deniedClaim=await claimJob(denied);
-  await call('apply_patch',{request_id:denied,claim_id:deniedClaim,patch:patch('hello.txt')});
-  await finish(denied,deniedClaim);
-  const deniedEvents=events(denied);
-  assert.deepEqual(deniedEvents.map(e=>e.type),['check_skipped'],JSON.stringify(deniedEvents));
-  assert.match(deniedEvents[0].reason,/host_check_not_allowlisted/);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',denied)[0].n,0);
-  assert(reported(denied),'a policy-skipped default check does not prevent storing the worker report');
-  console.log('PASS a registered default outside the host allowlist is skipped without starting a check job');
+  const alternate=submit('host'),alternateClaim=await claimJob(alternate);
+  const alternateRefusal=await finishRaw(alternate,alternateClaim);
+  assert.equal(alternateRefusal.isError,true);
+  assert.match(alternateRefusal.content[0].text,/check_id 'slow'/);
+  await finish(alternate,alternateClaim);
+  console.log('PASS guidance uses an available check when default is unavailable');
+
+  fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[]}),{mode:0o600});
+  const none=submit('host'),noneClaim=await claimJob(none);
+  await call('apply_patch',{request_id:none,claim_id:noneClaim,patch:patch('hello.txt')});
+  await finish(none,noneClaim);
+  assert(reported(none));assert.deepEqual(events(none),[]);
+  console.log('PASS a build with no available check finishes normally');
+
 } finally {
   await stopChild(service);
   await new Promise(resolve => jwks.close(resolve));
