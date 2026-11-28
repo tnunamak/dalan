@@ -93,7 +93,7 @@ try {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;
     assert.equal(status(), null, 'only an absent result means no update attempt');
-    for (const text of ['fixture-non-json', '7', 'null', '[]', '{"outcome":7}']) {
+    for (const text of ['fixture-non-json', '7', 'null', '[]', '{"outcome":7}', '{"outcome":"fixture-unknown","message":"fixture-private"}']) {
       fs.writeFileSync(file, text);
       assert.deepEqual(status(), { status: 'unavailable', reason: 'malformed' });
     }
