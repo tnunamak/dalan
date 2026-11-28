@@ -49,7 +49,24 @@ const sleep = (ms, signal) => new Promise(resolve => {
 const sessions = new Map();
 const MAX_RESIDENT_SESSIONS = 256;
 function requireResidentSessionCapacity() {
-  if (sessions.size >= MAX_RESIDENT_SESSIONS) throw acp.RequestError.invalidRequest(null, 'session capacity reached');
+  if (sessions.size < MAX_RESIDENT_SESSIONS) return;
+  // Insertion order is LRU order. A live controller means a prompt (including
+  // its wait/cleanup) owns this object; only a quiescent entry may be removed.
+  for (const [id, session] of sessions) {
+    if (session.ctl === null) {
+      sessions.delete(id);
+      return;
+    }
+  }
+  throw acp.RequestError.invalidRequest(null, 'session capacity reached');
+}
+function touchSession(id) {
+  const session = sessions.get(id);
+  if (session) {
+    sessions.delete(id);
+    sessions.set(id, session);
+  }
+  return session;
 }
 const sessionFile = id => {
   try { return sessionPath(P.stateDir, id); }
@@ -467,7 +484,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   })
   .onRequest(acp.methods.agent.session.load, ({ params }) => {
     sessionFile(params.sessionId); // validates the id
-    const resident = sessions.get(params.sessionId);
+    const resident = touchSession(params.sessionId);
     if (resident) return { configOptions: configOptions(resident.model) }; // Keep any active or unpersisted state.
     requireResidentSessionCapacity();
     const saved = readSession(params.sessionId); // a session without an assignment has no file: it restores empty
@@ -475,14 +492,14 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     return { configOptions: configOptions(MODEL) };
   })
   .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
-    const s = sessions.get(params.sessionId);
+    const s = touchSession(params.sessionId);
     if (!s) throw acp.RequestError.invalidParams(null, 'unknown session');
     // T3 lists a `default` slug beside the advertised model, so accept it as the same single model.
     if (params.configId !== 'model' || ![MODEL, 'default'].includes(params.value)) throw acp.RequestError.invalidParams(null, `only model "${MODEL}" exists`);
     return { configOptions: configOptions(MODEL) };
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client, requestId }) => {
-    const s = sessions.get(params.sessionId);
+    const s = touchSession(params.sessionId);
     if (!s) throw acp.RequestError.invalidParams(null, `unknown session ${params.sessionId}`);
     if (s.ctl) throw acp.RequestError.invalidRequest(null, 'prompt already active');
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
@@ -541,7 +558,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       await say('agent_message_chunk', outcome.text + notes);
       return { stopReason: 'end_turn' };
     } finally {
-      if (currentTurn(s, ctl)) s.ctl = null;
+      if (currentTurn(s, ctl)) {
+        s.ctl = null;
+        touchSession(s.id);
+      }
       lock?.release();
     }
   })
