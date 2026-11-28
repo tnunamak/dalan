@@ -1,3 +1,4 @@
+import { materialize } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
 // request-id rules, submit eligibility and the payload builder. Nothing here speaks ACP.
@@ -413,14 +414,27 @@ function diffstat(patch) {
 }
 // One line that asks the requester for the one word that records what the result was worth.
 export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|useful_no_change|useful_negative|not_useful`;
-// The text a build task returns to its T3 parent: the worker's own result, then what to apply and how to record the verdict.
+// A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
-export function buildResultText(row, text, patch, proseCheck = null) {
+// Publication is best effort: keep all build evidence and the patch on every failure.
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent}) {
+  let publication;
+  try {
+    const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
+      grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
+      download:async()=>patch, standingOnly:true, fetchBase:true});
+    publication=result.published ? `Branch: ${result.branch}\nDraft PR: ${result.pr_url}` : `Not published: ${result.reason}`;
+  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+  return buildResultText(row,text,patch,proseCheck,publication);
+}
+
+export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
+  if (publication) lines.push(publication);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');

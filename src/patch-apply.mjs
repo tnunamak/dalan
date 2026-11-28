@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 const git = (dir, args, input, env, encoding = "utf8") => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env });
 
@@ -54,6 +55,45 @@ export function materializeDecision(grant, repo, requestId) {
 }
 
 
+// Shared owner-side publication path. Approval and formatting belong to the caller.
+export async function materialize({id, got, dir, grantFile, download, recheck,
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false}) {
+  const grant=readMaterializeGrant(grantFile);
+  if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
+  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+    throw new Error('materialize needs one repository and a sealed patch');
+  }
+  const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
+  if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
+  const decision=materializeDecision(grant,repo,id);
+  const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
+  if(standingOnly && !decision.push) return result;
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-'));
+  try {
+    const body=Buffer.from(await download(art));
+    if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
+    result.files=listPatchFiles(temp,body);
+    if(!dryRun && (decision.push || decision.needs_approval && approve)) {
+      const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
+      const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
+      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
+        repo,branch:decision.branch,title,summary,fetchBase,recheck:async()=>{
+          const current=await recheck();
+          if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
+            throw new Error('materialize result changed before publication; nothing pushed');
+          }
+          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id);
+          if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
+            throw new Error('materialize grant changed before publication; nothing pushed');
+          }
+        }}));
+    }
+    result.published=!!result.pr_url;
+    return result;
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+}
+
 // Only a matching GitHub push URL is eligible. Match the exact path, not a substring
 // or an arbitrary remote helper. Do not use an implicit push refspec or default remote.
 function githubPushRepo(url) {
@@ -62,7 +102,8 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-export async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck}) {
+export async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck, fetchBase=false}) {
+  if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
@@ -75,13 +116,19 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
   const gitCmd = (cwd, args, label) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label);
   const ghRepo = 'github.com/' + repo;
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label);
-  const urls = new Set();
+  // Require a real checkout, including when it is a linked worktree.
+  gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
+  const urls = new Map();
   for(const remote of gitCmd(dir,['remote'],'list remotes').split(/\r?\n/).filter(Boolean)) {
     const values = gitCmd(dir,['remote','get-url','--push','--all','--',remote],'read push URL').split(/\r?\n/);
-    if (values.length === 1 && githubPushRepo(values[0]) === repo.toLowerCase()) urls.add(values[0]);
+    if (values.length === 1 && githubPushRepo(values[0]) === repo.toLowerCase()) urls.set(remote,values[0]);
   }
   if (urls.size !== 1) throw new Error('materialize requires one matching GitHub push URL');
-  const [remote] = urls;
+  const [[, remote]] = urls;
+  if(fetchBase && git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
+    // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
+    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit');
+  }
   const targetBase = ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify repository default branch');
@@ -106,8 +153,18 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
     let pr_url;
     try {
-      pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-        '--title',title,'--body',summary],'open draft pull request');
+      try {
+        pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
+          '--title',title,'--body',summary],'open draft pull request');
+      } catch(error) {
+        // A create call can fail after the draft was opened, and a replay can find the draft
+        // the first publication opened. Look for it before reporting failure.
+        try {
+          pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
+            '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+        } catch { throw error; }
+        if(!pr_url) throw error;
+      }
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
         throw new Error('materialize did not receive the draft pull request URL');
