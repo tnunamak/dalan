@@ -456,7 +456,8 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
-  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}`);
+  const skippedReason=ev.checks_skipped?.at(-1)?.reason;
+  lines.push(`worker checks: ${checks.length ? checks.join('; ') : `none run${skippedReason ? ` (check not run: ${skippedReason})` : ''}`}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   if (publication) lines.push(publication);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');

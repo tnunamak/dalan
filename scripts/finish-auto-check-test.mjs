@@ -87,8 +87,8 @@ try {
   writeCheck('console.log("AUTO_CHECK_RAN")');
   fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'},{repo:'example-owner/fixture',check_id:'slow'}]}),{mode:0o600});
   const patch=name=>`diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+hello\n`;
-  const submit=execution=>{
-    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation'};
+  const submit=(execution,extra={})=>{
+    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation',...extra};
     const store=new Store(dbPath);
     try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.db.close();}
     return id;
@@ -146,11 +146,18 @@ try {
   writeCheck('console.log("AUTO_CHECK_RAN")');
   const e=submit('host'),eClaim=await claimJob(e);
   await finish(e,eClaim);
-  assert.deepEqual(events(e),[],'no patch, no check');
   const f=submit('worker'),fClaim=await claimJob(f);
   await call('apply_patch',{request_id:f,claim_id:fClaim,patch:patch('hello.txt')});
   await finish(f,fClaim);
-  assert.deepEqual(events(f),[],'a job without host execution is never checked by the bridge');
+  const evidence=id=>{const db=new Store(dbPath);try{return db.get(id).report.workspace_evidence;}finally{db.db.close();}};
+  assert.equal(evidence(f).checks.length,0);
+  const narrow=submit('host',{scope_paths:['a.txt']}),narrowClaim=await claimJob(narrow);
+  await call('apply_patch',{request_id:narrow,claim_id:narrowClaim,patch:patch('a.txt')});
+  await finish(narrow,narrowClaim);
+  assert.equal(evidence(narrow).checks.length,0);
+  assert.deepEqual([e,f,narrow].map(id=>evidence(id).checks_skipped?.at(-1)?.reason?.split(':')[0]),['no_changes','execution_not_host','scope_paths_read_isolation_unavailable']);
+  assert.deepEqual(events(narrow).map(e=>e.type),['check_skipped']);
+  console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
 
   // 6. A check that is still running when the wait ends stops this finish with a retryable error; the next finish takes the result.

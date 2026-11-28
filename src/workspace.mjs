@@ -1120,12 +1120,22 @@ export class Workspace {
   // A patch must not reach finish unchecked. When the worker finishes an implementation job on a host repository with a diff and
   // no check has run on that exact diff, the bridge runs the owner's `default` check itself and waits for it, so a check_passed or
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
-  // worker's report as it was (check() already records check_skipped with the reason). Only a check still running after the wait stops
+  // worker's report as it was, with a claim-bound reason when no check ran. Only a check still running after the wait stops
   // this finish, with a retryable error: the snapshot cannot be taken while a check runs, and the next finish picks the check up.
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS}={}) {
+    const a=this.store.get(requestId);
+    if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
+    let diffSha=null;
+    const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
+    const skipped=reason=>{
+      this.store.transaction(()=>{
+        this.store.assertClaim(requestId,claimId,subject,worker);
+        if(!this.store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped'").get(requestId,claimId))
+          this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,redactOutput(String(reason)).slice(0,200),{claim_id:claimId});
+      });
+      return null;
+    };
     try {
-      const a=this.store.get(requestId);
-      if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
       // waitMs bounds the whole step. A check still running when it ends would make the finish snapshot throw 'check still running'
       // with no hint what to do, so say so plainly: the check keeps going and the next finish picks it up, so nothing is lost.
       const began=Date.now();
@@ -1139,23 +1149,28 @@ export class Workspace {
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
       await settle();
-      if(this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId)?.execution!=='host') return null;
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
       const diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));
-      if(!diff.paths.length) return null;
-      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return null;
       // Covered means a check ran to its check phase on this diff: a job that ended in the install phase, or never completed, shows no test result.
-      const covered=this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diff.sha256);
-      if(covered) return null;
+      diffSha=diff.sha256;
+      if(covered()) return null;
+      if(a.execution!=='host') return skipped('execution_not_host');
+      if(!diff.paths.length) return skipped('no_changes');
+      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
-      if(this.autoChecked.has(attempt)) return null;
+      if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
       this.autoChecked.add(attempt);
       const started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
       await settle();
       return {check_id:CHECK_BEFORE_FINISH,started:started?.check_run_id??null};
-    } catch(error) { if(error instanceof FinishCheckPending) throw error; return null; }
+    } catch(error) {
+      if(error instanceof FinishCheckPending) throw error;
+      // Cleanup may throw after check() has already persisted a completed result.
+      if(covered()) return null;
+      return skipped(error.message);
+    }
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
@@ -1225,6 +1240,7 @@ export class Workspace {
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(check=>({...check,id:check.check_run_id,applies_to_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256,matches_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256}));
+    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
     let display=redactSecrets(diff.patch).text;
     if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';
     if(diff.patch) {
@@ -1235,7 +1251,7 @@ export class Workspace {
         if(privateKeyHeader.test(full)) display='[redacted secret: diff contains private key material; owner patch required]';
       } catch { display='[diff preview unavailable: complete secret scan failed]'; }
     }
-    return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,artifacts});
+    return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,checks_skipped,artifacts});
   }
   snapshot(requestId,claimId,subject,worker='dot') {
     const rollback=[];
