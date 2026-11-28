@@ -209,6 +209,7 @@
   "node scripts/claim-capacity-test.mjs",
   "node scripts/claim-hint-test.mjs",
   "node scripts/claim-hint-server-test.mjs",
+  "node scripts/full-lanes-server-test.mjs",
   "node scripts/post-start-hold-test.mjs",
   "node scripts/claim-throttle-test.mjs",
   "node scripts/destination-adapter-test.mjs",
