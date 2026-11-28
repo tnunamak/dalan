@@ -2,6 +2,8 @@
 // names the configured worker, not a vendor.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { join } from 'node:path';
 import { startAdapter } from './acp-client.mjs';
@@ -35,9 +37,58 @@ await check('without DOT_ACP_WORKER the default label names no vendor', { DOT_AC
 await check('DOT_ACP_LABEL still overrides the label', { DOT_ACP_WORKER: 'review_bot', DOT_ACP_LABEL: 'Review bot' }, 'Review bot');
 const execution = { DOT_ACP_WORKER: '', DALAN_ACP_BUILD_EXECUTION: '', DOT_ACP_BUILD_EXECUTION: '' };
 await check('unset build execution emits a startup warning', execution, 'Dalan worker', true);
-await check('host build execution suppresses the warning', { ...execution, DALAN_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
-await check('legacy build execution suppresses the warning', { ...execution, DOT_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
+await check('host build execution suppresses the non-host warning', { ...execution, DALAN_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
+await check('legacy build execution suppresses the non-host warning', { ...execution, DOT_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
 await check('a value other than host still warns', { ...execution, DALAN_ACP_BUILD_EXECUTION: 'hots' }, 'Dalan worker', true);
+try {
+  const repo = join(root, 'repo'), bare = join(root, 'origin.git'), socket = join(root, 'fake-checks.sock');
+  const git = (...args) => execFileSync('git', args, { stdio: 'ignore' });
+  const inRepo = (...args) => git('-C', repo, ...args);
+  git('init', '-q', '--bare', bare);
+  git('init', '-q', '-b', 'main', repo);
+  fs.writeFileSync(join(repo, 'fixture.js'), 'export const n = 1;\n');
+  inRepo('add', 'fixture.js');
+  inRepo('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
+  inRepo('remote', 'add', 'origin', bare);
+  inRepo('push', '-qu', 'origin', 'main');
+  inRepo('remote', 'set-url', 'origin', 'https://github.com/example-org/example-repo.git');
+  const config = join(root, 'producer.json');
+  fs.writeFileSync(config, JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: [] }));
+  let previewed = false;
+  const reason = 'The bridge has no registered host check for this repository';
+  const fixture = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (url.startsWith('/get?')) { res.statusCode = 404; res.end(JSON.stringify({ error: 'assignment not found' })); return; }
+    if (url === '/status') { res.end('{}'); return; }
+    if (url === '/submit-preview') {
+      previewed = true;
+      res.end(JSON.stringify({ verdict: 'defer', reasons: [{ message: reason, fix: 'register the intended check' }] }));
+      return;
+    }
+    res.statusCode = 500;
+    res.end(JSON.stringify({ error: 'unexpected fixture request' }));
+  });
+  await new Promise((resolve, reject) => fixture.once('error', reject).listen(socket, resolve));
+  const a = startAdapter({ ...base, ...execution, DALAN_ACP_BUILD_EXECUTION: 'host', DOT_ACP_SOCKET: socket,
+    DALAN_ACP_BUILD_OWNERS: 'example-org', DALAN_ACP_REPO_CONFIG: config }, repo);
+  try {
+    await a.init();
+    const session = await a.newSession(repo);
+    const result = await a.prompt(session.sessionId, '[dot-decision:fixture_no_check]\n[dot-build] fixture.js\nUpdate the fixture.');
+    assert.equal(previewed, true);
+    assert.match(JSON.stringify(result.error), new RegExp(reason));
+    assert.match(a.stderr(), /host mode is configured; bridge check availability is determined per build/);
+    console.log('ok configured host mode reports the first build refusal');
+  } finally {
+    a.kill('SIGTERM'); await a.exited;
+    await new Promise(resolve => fixture.close(resolve));
+  }
+} catch (error) {
+  failed++;
+  console.log('FAIL configured host mode reports the first build refusal: ' + error.message);
+}
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) { console.log(`${failed} failed`); process.exit(1); }
 console.log('all passed');

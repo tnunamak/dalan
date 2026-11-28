@@ -565,8 +565,10 @@ process.stdin.on('end', () => process.exit(0));
 process.stdin.on('close', () => process.exit(0));
 agent.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
 const buildExecutionSetting = process.env.DALAN_ACP_BUILD_EXECUTION || process.env.DOT_ACP_BUILD_EXECUTION || '';
-// Only host makes the bridge run the repo's checks on a build; a typo or another value must not silence this.
-if (buildExecutionSetting !== 'host') {
+// The adapter can request host execution without knowing whether the bridge can run this build's checks.
+if (buildExecutionSetting === 'host') {
+  log('builds: host mode is configured; bridge check availability is determined per build. A build can still be refused or left unchecked.');
+} else {
   log(`builds: DALAN_ACP_BUILD_EXECUTION is ${buildExecutionSetting ? `${JSON.stringify(buildExecutionSetting.slice(0, 20))}, not host` : 'unset'}, so delegated builds may run without the bridge's checks; set it to host where the bridge runs host checks (docs/t3-integration.md)`);
 }
 log('ready');
