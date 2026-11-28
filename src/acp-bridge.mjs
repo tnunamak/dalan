@@ -243,11 +243,13 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     for (const p of buildScope(request.brief)) {
       const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
       if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+      // Only a path git reports as absent from HEAD is a new file; any other git failure (timeout, bad object store) refuses.
+      if (!kind.ok && !/does not exist in|exists on disk, but not in|Not a valid object name|invalid object name/i.test(kind.err)) throw new Refusal(`[dot-build] could not read ${p} at HEAD: ${kind.err.slice(0, 160)}`);
       if (!kind.ok) newFiles.push(p);
     }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles }), acp_brief_hash: sha256(request.brief) };
+  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
   if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
   return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
@@ -306,11 +308,14 @@ export function buildExecution(env = process.env) {
   return value;
 }
 
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [] }) {
+// repoScope: on host execution the bridge's checks run only on a whole-repository scope (src/host-execution-policy.mjs#hostCheckRefusal
+// refuses a narrow one), so a host build reads and changes the repository with sensitive paths excluded at submit, as the
+// fleet's own host builds do. The [dot-build] list still names the files the change is about and stays in the brief.
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [], repoScope = false }) {
   const created = build ? newFiles : [];
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
+    ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
     ...(inputs.length && created.length ? { output_paths: created } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,

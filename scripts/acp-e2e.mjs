@@ -56,6 +56,10 @@ try {
   assert.equal(buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.equal(buildExecution({ DOT_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.throws(() => buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'cloud' }), /must be none, worker or host/);
+  { // A host build gets the whole repository as scope (host checks refuse a narrow one); new files still go to output_paths.
+    const h = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'], repoScope: true });
+    assert.deepEqual(h.scope_paths, ['.']); assert.deepEqual(h.output_paths, ['a_test.py']); assert.equal(h.execution_scope, 'implementation');
+  }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
