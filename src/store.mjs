@@ -2610,37 +2610,42 @@ export class Store {
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) { return this.hasQueuedFor([worker])||this.idleClaims(worker).length>0; }
-  // Persist the selected IDs before any asynchronous preflight. An exact retry
-  // may recover existing live grants but must never consume new queue entries,
-  // even after a process restart or an interrupted/partly refused first call.
+  // Persist selected IDs before asynchronous preflight. A retry can recover
+  // live grants, or try the same nonempty plan if it never granted anything.
+  // It cannot select different IDs or issue new grants after any grant landed.
   async claimBatch({next,available,worker,subject,connectionId,claimant,acquisitionId,leaseMs},grant) {
     if(!Number.isInteger(next)||next<1||next>8) throw new Error('invalid next');
     if(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId)) throw new Error('batch claim requires acquisition_id');
     if(this.paused()) throw new Error(pausedClaimMessage);
     const hash=(...values)=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
-    const key='claim_batch_v1_'+hash(worker,subject,acquisitionId);
+    const digest=hash(worker,subject,acquisitionId);
+    const key='claim_batch_v1_'+digest;
     const parameters=hash(connectionId,claimant,next,leaseMs??null);
     const plan=this.transaction(()=>{
       const previous=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key);
       if(previous) {
         const saved=JSON.parse(previous.value);
         if(saved.parameters!==parameters) throw new Error('batch acquisition parameters changed');
-        return {ids:saved.ids,retry:true};
+        return {...saved,retry:true};
       }
       const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
         .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
-      this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify({parameters,ids}));
-      return {ids,retry:false};
+      const fresh={parameters,ids,format:2,granted:false};
+      this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
+      return {...fresh,retry:false};
     });
+    // Old plans did not record completed grants; keep their conservative
+    // replay-only behavior rather than possibly reissuing an ended claim.
+    const replayOnly=plan.retry&&(plan.granted||plan.format!==2);
     const replies=[];
-    for(const id of plan.ids) {
-      const perJob='batch_'+hash(key,id);
-      if(plan.retry) {
+    for(const [slot,id] of plan.ids.entries()) {
+      const perJob=plan.format===2?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
+      if(replayOnly) {
         const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
         if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob)) continue;
       }
       try {
-        const reply=await grant(id,perJob,plan.retry?'retry':'queued');
+        const reply=await grant(id,perJob,replayOnly?'retry':'queued');
         if(!reply?.claim_id||reply.error)break;
         replies.push(reply);
       } catch {
@@ -2648,9 +2653,17 @@ export class Store {
         break;
       }
     }
-    // A reused acquisition_id names a batch that is over: say so instead of answering with an empty batch forever.
-    if(plan.retry&&!replies.length) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
+    if(plan.retry&&!replies.length&&(plan.ids.length===0||replayOnly)) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims:replies,retry:plan.retry};
+  }
+
+  // Called inside the transaction that actually writes the claim, so a crash
+  // or lost reply cannot make a completed grant look like a zero-grant plan.
+  markBatchGrant(id,acquisitionId) {
+    const match=typeof acquisitionId==='string'&&/^batch_([0-9a-f]{64})_([0-7])$/.exec(acquisitionId);
+    if(!match)return;
+    this.db.prepare("UPDATE bridge_state SET value=json_set(value,'$.granted',json('true')) WHERE key=? AND json_extract(value,'$.format')=2 AND json_extract(value,?)=?")
+      .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
   }
 
   listPending(worker='dot',{batch=false}={}) {
@@ -2835,6 +2848,7 @@ export class Store {
     this.setClaimDeadlineInTransaction(id,leaseMs);
     if(a.status==='queued') this.recordPassedOver(id,worker);
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
+    this.markBatchGrant(id,acquisitionId);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
     return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
@@ -2857,6 +2871,7 @@ export class Store {
     this.setClaimDeadlineInTransaction(id,leaseMs);
     this.rebindClaim(id,claimId);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
+    this.markBatchGrant(id,acquisitionId);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
     return {request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
   }

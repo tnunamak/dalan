@@ -7,6 +7,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { Store } from '../src/store.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
@@ -117,4 +118,35 @@ if(!batchFixture) {
   const result=spawnSync(process.execPath,[new URL(import.meta.url).pathname],{env:{...process.env,DALAN_BATCH_CLAIM_FIXTURE:'1'},stdio:'inherit',timeout:30000});
   if(result.error) throw result.error;
   assert.equal(result.status,0,'opt-in MCP fixture failed');
+}
+
+if(!batchFixture) {
+  // Supply the stale availability observed before an async preflight; the
+  // actual Store claim below still sees the occupied lane and refuses it.
+  const store=new Store(':memory:');
+  try {
+    const held='req_batch_capacity_holder', ready='req_batch_capacity_ready';
+    for(const id of [held,ready]) store.submit(assignment(id),{mode:'none'},null,'owner');
+    const subject='local-principal',worker='dot',claimant='batch-worker';
+    const occupy=store.claim(held,claimant,subject,1,null,worker);
+    const calls=[];
+    const grant=async (id,perJob,kind)=>{
+      calls.push({id,kind});
+      return store.claim(id,claimant,subject,1,null,worker,perJob);
+    };
+    const options={next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'capacity-retry',leaseMs:undefined};
+    assert.deepEqual(await store.claimBatch(options,grant),{claims:[],retry:false});
+    assert.deepEqual(calls,[{id:ready,kind:'queued'}]);
+    assert.equal(store.get(ready).status,'queued');
+    store.finish(held,occupy.claim_id,'completed','done','done',subject,null,worker);
+    const resumed=await store.claimBatch(options,grant);
+    assert.equal(resumed.retry,true);
+    assert.deepEqual(resumed.claims.map(row=>row.request_id),[ready]);
+    assert.deepEqual(calls,[{id:ready,kind:'queued'},{id:ready,kind:'queued'}]);
+    const recovered=await store.claimBatch(options,grant);
+    assert.deepEqual(recovered.claims.map(row=>row.claim_id),resumed.claims.map(row=>row.claim_id));
+    store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
+    await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
+    console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+  } finally {store.db.close();}
 }
