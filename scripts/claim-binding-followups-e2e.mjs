@@ -331,6 +331,45 @@ test('legacy restart: a queued repository job gets the legacy refusal on claim, 
   assert.doesNotMatch(result.error,/destination_configuration_invalid/);
 });
 
+test('two conversations sharing one approved connector do not share claim custody', {timeout:60000}, async t => {
+  const f = await fixture(t, {workers:noDestination()});
+  const approved = f.connect('one-approved-connection');
+  const id = 'req_shared_session_claim', a1 = 'conversation-a-1', b1 = 'conversation-b-1';
+  await f.submit(id);
+  const argsA = f.claimArgs(id, {acquisition_id:a1});
+  const grantA = await f.rpc(approved, 'claim', argsA);
+  assert.ok(grantA.claim_id, 'conversation A acquired the fixture job');
+
+  // B uses the same approved token and claimant, but a different acquisition.
+  // The dot lists the queue and claims by request id; a job A holds is not offered to B.
+  const listed = await f.rpc(approved, 'list_pending', {});
+  assert.ok(!JSON.stringify(listed).includes(id), 'list_pending does not offer B the job A holds');
+  const explicit = await f.rpc(approved, 'claim', f.claimArgs(id, {acquisition_id:b1}));
+  assert.match(explicit.error ?? '', /busy|already claimed/i);
+  assert.ok(!Object.hasOwn(explicit, 'claim_id'), 'busy does not return a grant');
+
+  const metadata = await f.rpc(approved, 'get', {request_id:id});
+  assert.equal(metadata.status, 'claimed');
+  assert.doesNotMatch(JSON.stringify(metadata), /"(?:claim_id|acquisition_id)"\s*:/);
+  const before = f.mutationState(id);
+  assert.ok((await f.rpc(approved, 'progress', {request_id:id, note:'fixture should not record'})).error);
+  assert.ok((await f.rpc(approved, 'finish', {request_id:id, outcome:'completed', result:'fixture should not record'})).error);
+  const after = f.mutationState(id);
+  assert.deepEqual(after.progress, before.progress);
+  assert.deepEqual(after.reports, before.reports);
+  assert.equal(after.status[0].status, 'claimed');
+
+  const retry = await f.rpc(approved, 'claim', argsA);
+  assert.equal(retry.claim_id, grantA.claim_id, 'conversation A retains its exact retry grant');
+
+  // Positive control: B claims genuinely unclaimed work by request id with its own acquisition.
+  const other = 'req_shared_session_other';
+  await f.submit(other);
+  const picked = await f.rpc(approved, 'claim', f.claimArgs(other, {acquisition_id:'conversation-b-2'}));
+  assert.ok(picked.claim_id, JSON.stringify(picked));
+  assert.notEqual(picked.claim_id, grantA.claim_id);
+});
+
 // ---- A worker with no destination block is fenced to its granting connection ----------------------------------
 
 for(const native of [false,true]) test('replacement connection cannot recover a grant for a worker with no destination ('+(native?'native receipt':'duplicate')+')',{timeout:60000},async t=>{
