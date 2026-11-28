@@ -140,7 +140,8 @@ function download(id,output,ownerHeaders) {
       res.on('end',()=>{
         const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
         if(digest!==res.headers['x-artifact-sha256']) return reject(new Error('artifact digest mismatch'));
-        fs.writeFileSync(output,data,{flag:'wx',mode:0o600});
+        try { fs.writeFileSync(output,data,{flag:'wx',mode:0o600}); }
+        catch (error) { return reject(error); }
         resolve({artifact_id:id,output,bytes:data.length,sha256:digest});
       });
     });
