@@ -138,6 +138,17 @@ test('a failed pre-adoption rollback retains the fenced recovery journal', async
   assert.equal(readJournal(env)?.phase, 'old-owner-fenced');
   assert.equal(readJournal(env)?.routeId, routeId);
   assert.equal(readRouteSetting(env), null);
+
+  const saved = readJournal(env);
+  const retryError = new Error('injected recovery lookup failure');
+  await assert.rejects(migrateLegacyRoute({
+    gozar: { ensureRoute: async () => { throw retryError; } },
+    env, gozarHome: path.join(home, 'gozar'), origin, routeId, bridgeHome: home,
+    target: '127.0.0.1:51999', generation: 1, stateFiles: () => [],
+    fence: unexpected('fence'), unfence: unexpected('unfence'),
+    restart: unexpected('restart'), authenticatedCheck: unexpected('authenticate'), consent: unexpected('consent'),
+  }), error => error === retryError);
+  assert.deepEqual(readJournal(env), saved);
   assert.deepEqual(calls, ['unfence', 'fence', 'unfence']);
 });
 

@@ -430,7 +430,16 @@ export async function migrateLegacyRoute({
 
   const existing = readJournal(env);
   if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
-  journal('prepared'); crash('after-prepared');
+  if (existing && (existing.routeId !== routeId || existing.origin !== origin)) {
+    throw new Error('A different route migration has a recovery journal; finish that recovery first.');
+  }
+  if (existing?.transfer) {
+    await unfence();
+    await gozar.confirmHandBack({ routeId, transfer: existing.transfer, home: gozarHome });
+    removeJournal(env);
+    return { migrated: false, reason: 'the existing sign-in did not work through the new route; the old route was handed back' };
+  }
+  if (!existing) { journal('prepared'); crash('after-prepared'); }
 
   // Already adopted by an earlier, interrupted run? An ensure without approval returns an existing pin and can never create one.
   let adopted = null;
@@ -441,6 +450,7 @@ export async function migrateLegacyRoute({
   if (!adopted) {
     // Gozar reads the old state where it was written: lift an earlier fence, inspect, then fence again.
     await unfence();
+    if (existing) { journal('prepared'); crash('after-prepared'); }
     const inspected = await gozar.inspectLegacyRoute({ home: gozarHome, owner: OWNER, source: { stateFiles: stateFiles() }, origin, target });
     if (inspected.state !== 'adoptable') return halt(inspected.reasonCode ?? inspected.state, { nextAction: inspected.nextAction ?? null });
     try { await fence(); } catch (error) { return halt(`the old exposure could not be fenced (${safeDiagnostic(error.message, 160)})`); }
