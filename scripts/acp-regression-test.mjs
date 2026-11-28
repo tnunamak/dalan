@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -105,6 +106,51 @@ try {
     assert.deepEqual((await repoInputs(join(root, 'does-not-exist'))).inputs, []);
   });
   git('clean', '-fdq');
+
+  await step('resident session cap does not evict earlier sessions', async () => {
+    const child = spawn(process.execPath, ['bin/dot-acp-agent.mjs'], {
+      cwd: resolve(new URL('..', import.meta.url).pathname),
+      env: { ...process.env, DOT_ACP_SOCKET: join(root, 'nonexistent.sock'), DOT_ACP_MODEL: 'dot' },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const replies = lines[Symbol.asyncIterator]();
+    let id = 0;
+    const call = async (method, params) => {
+      const sentId = ++id;
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: sentId, method, params }) + '\n');
+      const timeout = AbortSignal.timeout(3000);
+      const { value, done } = await Promise.race([replies.next(), new Promise((_, reject) => timeout.addEventListener('abort', () => reject(new Error('ACP fixture reply timed out')), { once: true }))]);
+      assert.equal(done, false, 'agent closed stdout');
+      const reply = JSON.parse(value);
+      assert.equal(reply.id, sentId);
+      return reply;
+    };
+    try {
+      assert.ok((await call('initialize', { protocolVersion: 1, clientCapabilities: {} })).result);
+      const ids = new Set();
+      for (let i = 0; i < 256; i++) {
+        const reply = await call('session/new', { cwd: work, mcpServers: [] });
+        assert.ok(reply.result?.sessionId, JSON.stringify(reply));
+        ids.add(reply.result.sessionId);
+      }
+      assert.equal(ids.size, 256);
+      const overflow = await call('session/new', { cwd: work, mcpServers: [] });
+      assert.equal(typeof overflow.error?.code, 'number', JSON.stringify(overflow));
+      assert.match(overflow.error.message, /session capacity reached/);
+      const first = ids.values().next().value;
+      const loaded = await call('session/load', { sessionId: first, cwd: work, mcpServers: [] });
+      assert.ok(loaded.result, JSON.stringify(loaded));
+      const config = await call('session/set_config_option', { sessionId: first, configId: 'model', value: 'default' });
+      assert.ok(config.result?.configOptions, JSON.stringify(config));
+      const loadOverflow = await call('session/load', { sessionId: randomUUID(), cwd: work, mcpServers: [] });
+      assert.match(loadOverflow.error?.message ?? '', /session capacity reached/);
+    } finally {
+      lines.close();
+      child.stdin.end();
+      child.kill();
+    }
+  });
 
   // ---- F4: submit deadline
   const home = process.env.HOME, repo = resolve(new URL('..', import.meta.url).pathname);

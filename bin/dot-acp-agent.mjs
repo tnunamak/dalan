@@ -47,6 +47,10 @@ const sleep = (ms, signal) => new Promise(resolve => {
 // ---------------------------------------------------------------- durable session state
 // One file per session (several adapter processes share the directory). Written atomically, mode 0600.
 const sessions = new Map();
+const MAX_RESIDENT_SESSIONS = 256;
+function requireResidentSessionCapacity() {
+  if (sessions.size >= MAX_RESIDENT_SESSIONS) throw acp.RequestError.invalidRequest(null, 'session capacity reached');
+}
 const sessionFile = id => {
   try { return sessionPath(P.stateDir, id); }
   catch (e) { if (e.code === 'invalid_session_id') throw acp.RequestError.invalidParams(null, 'invalid session id'); throw e; }
@@ -456,12 +460,16 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   }))
   // Free and instant: T3's discovery probe calls this every refresh. Never touches the bridge; params.mcpServers is ignored.
   .onRequest(acp.methods.agent.session.new, ({ params }) => {
+    requireResidentSessionCapacity();
     const s = { id: randomUUID(), cwd: params.cwd, model: MODEL, pending: null, ctl: null };
     sessions.set(s.id, s);
     return { sessionId: s.id, configOptions: configOptions(s.model) };
   })
   .onRequest(acp.methods.agent.session.load, ({ params }) => {
     sessionFile(params.sessionId); // validates the id
+    const resident = sessions.get(params.sessionId);
+    if (resident) return { configOptions: configOptions(resident.model) }; // Keep any active or unpersisted state.
+    requireResidentSessionCapacity();
     const saved = readSession(params.sessionId); // a session without an assignment has no file: it restores empty
     sessions.set(params.sessionId, { id: params.sessionId, cwd: params.cwd ?? saved?.cwd, model: MODEL, pending: saved?.pending ?? null, builds: saved?.builds ?? [], completed: saved?.completed ?? [], loaded: true, ctl: null });
     return { configOptions: configOptions(MODEL) };
