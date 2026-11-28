@@ -270,6 +270,7 @@
   "node scripts/cancel-if-queued-test.mjs",
   "node scripts/narrow-supersede-test.mjs",
   "node scripts/acp-e2e.mjs",
+  "node --test scripts/acp-artifact-test.mjs",
   "node scripts/acp-review-test.mjs",
   "node scripts/acp-settings-test.mjs",
   "node scripts/acp-robustness-e2e.mjs",

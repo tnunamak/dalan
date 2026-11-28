@@ -43,7 +43,7 @@ const fakeLaunchctl = () => {
   return { spawn, loaded, log };
 };
 const systemctlCalls = [];
-const spawnSystemctl = (cmd, args) => { systemctlCalls.push([cmd, ...args]); return { status: 0, stdout: '', stderr: '' }; };
+const spawnSystemctl = (cmd, args) => { systemctlCalls.push([cmd, ...args]); return { status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' }; };
 const seamsFor = (name, platform, extra = {}) => {
   const box = sandbox(name), launchctl = fakeLaunchctl(), gozar = createFakeGozar({ providerIds: { cand_stable: 'qz-opaque-17' } });
   const closed = [];
@@ -210,18 +210,18 @@ try {
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(installed.home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
     assert.ok(fs.readdirSync(receipt.unit_dir).length > 0);
     const calls = [];
-    const gone = await uninstallService({ home: installed.home, confirmRouteStop: async () => true }, {
+    const units = fs.readdirSync(receipt.unit_dir);
+    await assert.rejects(uninstallService({ home: installed.home, confirmRouteStop: async () => true }, {
       ...box.seams,
       spawn(command, args) {
         calls.push([command, ...args]);
         return { status: 1, stdout: '', stderr: 'Failed to connect to bus: No medium found' };
       },
-    });
+    }), /Failed to connect to bus/);
     assert.deepEqual(calls, [['systemctl', '--user', 'show-environment']]);
-    assert.deepEqual(fs.readdirSync(receipt.unit_dir), []);
-    assert.equal(fs.existsSync(installed.home), false);
-    assert.ok(fs.existsSync(path.join(gone.moved_to, 'resource-url')));
-    assert.equal(box.closed.length, 1, 'systemd bus absence does not skip confirmed route cleanup');
+    assert.deepEqual(fs.readdirSync(receipt.unit_dir), units);
+    assert.equal(fs.existsSync(installed.home), true);
+    assert.equal(box.closed.length, 0, 'unconfirmed service stop does not release the route');
   }
 
   const linux = seamsFor('linux', 'linux');
@@ -248,6 +248,19 @@ try {
     },
   }), /fixture stop timeout/);
   assert.deepEqual(failedStopCalls.map(args => args[1]), ['show-environment', 'disable'], 'unconfirmed stop never reaches reload');
+  assert.deepEqual(contentsBeforeStop(), unitsBeforeStop);
+  assert.equal(fs.readFileSync(receiptFile, 'utf8'), receiptBeforeStop);
+  assert.equal(readDefaultHome(linux.env), lin.home);
+  const activeStopCalls = [];
+  await assert.rejects(uninstallService({ home: lin.home, confirmRouteStop: async () => true }, {
+    ...linux.seams,
+    spawn(command, args) {
+      assert.equal(command, 'systemctl');
+      activeStopCalls.push(args[1]);
+      return { status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=active\n' : '', stderr: '' };
+    },
+  }), /could not confirm.*stopped/i);
+  assert.deepEqual(activeStopCalls, ['show-environment', 'disable', 'show']);
   assert.deepEqual(contentsBeforeStop(), unitsBeforeStop);
   assert.equal(fs.readFileSync(receiptFile, 'utf8'), receiptBeforeStop);
   assert.equal(readDefaultHome(linux.env), lin.home);

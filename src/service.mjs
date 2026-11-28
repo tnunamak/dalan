@@ -624,19 +624,23 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   if (receipt.route_handle && (!confirmRouteStop || !await confirmRouteStop(receipt.route_handle))) {
     fail('Public route stop requires explicit approval for the saved handle.');
   }
-  const units = mac ? [] : [`${receipt.unit}.service`, `${receipt.unit}-target.socket`, `${receipt.unit}-target.service`, `${receipt.unit}-update.service`, `${receipt.unit}-update.timer`].filter(unit => fs.existsSync(path.join(unitDir, unit)));
+  const unitNames = mac ? [] : [`${receipt.unit}.service`, `${receipt.unit}-target.socket`, `${receipt.unit}-target.service`, `${receipt.unit}-update.service`, `${receipt.unit}-update.timer`];
+  const units = unitNames.filter(unit => fs.existsSync(path.join(unitDir, unit)));
   const spawn = seams.spawn ?? spawnSync;
-  let managerAbsent = false;
-  if (units.length) {
-    // Refuse ambiguous failures: lack of permission, timeout or a missing executable does not prove the manager is down.
+  if (!mac) {
+    // An unavailable user bus does not prove the service is absent. Do not change files or route custody.
     const systemdEnv = { ...env, LC_ALL: 'C' };
-    try { runCommand('systemctl', ['--user', 'show-environment'], { env: systemdEnv, spawn }); }
-    catch (error) {
-      if (!/^systemctl --user show-environment failed \(exit \d+\): Failed to connect to (?:the )?(?:user scope )?bus(?: via local transport)?: (?:No medium found|No such file or directory|Connection refused|Host is down)(?:\r?\n|$)/i.test(error.message)) throw error;
-      managerAbsent = true;
+    runCommand('systemctl', ['--user', 'show-environment'], { env: systemdEnv, spawn });
+    if (units.length) runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env: systemdEnv, spawn });
+    // Query even units whose files are missing: systemd can still have them loaded.
+    for (const unit of unitNames) {
+      const status = runCommand('systemctl', ['--user', 'show', '--property=LoadState', '--property=ActiveState', unit], { env: systemdEnv, spawn });
+      const loadState = /^LoadState=(\S+)$/m.exec(status)?.[1];
+      const activeState = /^ActiveState=(\S+)$/m.exec(status)?.[1];
+      const stopped = activeState === 'inactive' || activeState === 'failed';
+      const absent = loadState === 'not-found' && activeState === undefined;
+      if (!stopped && !absent) fail(`Could not confirm ${unit} stopped; service files and home were retained.`);
     }
-    if (managerAbsent) removed.push('systemd user bus unavailable; skipped stopping units');
-    else runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env, spawn });
   }
   if (receipt.route_handle) {
     const home = receipt.gozar_home ?? gozarHomeFor(env);
@@ -661,10 +665,8 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
       fs.rmSync(path.join(unitDir, unit));
       removed.push(`removed ${path.join(unitDir, unit)}`);
     }
-    if (!managerAbsent) {
-      try { runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn }); }
-      catch (error) { removed.push(`systemd daemon-reload failed after removal: ${error.message}`); }
-    }
+    try { runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn }); }
+    catch (error) { removed.push(`systemd daemon-reload failed after removal: ${error.message}`); }
   }
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.

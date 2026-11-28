@@ -71,7 +71,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
+export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallClockMs = 30_000) {
   return new Promise(resolve => {
     let timer, settled = false;
     const finish = value => {
@@ -95,7 +95,7 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
     req.on('error', () => finish(null));
     const expire = () => { if (finish(null)) req.destroy(); };
     req.setTimeout(timeoutMs, expire);
-    timer = setTimeout(expire, timeoutMs);
+    timer = setTimeout(expire, wallClockMs);
     req.end();
   });
 }
