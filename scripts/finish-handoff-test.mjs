@@ -19,7 +19,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const WAIT_MS = 1500;
 const assignment = request_id => ({ schema_version: 1, request_id, brief: `Synthetic fixture ${request_id}`, inputs: [], expected_output: 'One line', execution_scope: 'read-only' });
 
-async function startBridge(label, workerExtra, limits, extraEnv = {}) {
+async function startBridge(label, workerExtra, limits, extraEnv = {}, { traceCandidates = false } = {}) {
   const home = fs.mkdtempSync(path.join(root, `finish-handoff-${label}-`));
   const env = fixtureEnv(home, { DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_RESUME_IDLE_MS: '0', ...extraEnv });
   delete env.DALAN_LEGACY_PROFILE;
@@ -28,7 +28,30 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
-  const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const traceFile = path.join(home, 'handoff-candidate-scans.jsonl');
+  const nodeArgs = [];
+  if (traceCandidates) {
+    const hook = path.join(home, 'trace-handoff-candidates.mjs');
+    fs.writeFileSync(hook, `
+import fs from 'node:fs';
+import { Store } from ${JSON.stringify(new URL('../src/store.mjs', import.meta.url).href)};
+const list = Store.prototype.listPending;
+Store.prototype.listPending = function(worker, options) {
+  const rows = list.call(this, worker, options);
+  if (options?.handoff === true || options?.limit === Infinity) {
+    fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({
+      limit: Number.isFinite(options.limit) ? options.limit : 'unbounded', returned: rows.length,
+    }) + '\\n');
+  }
+  return rows;
+};
+`);
+    nodeArgs.push('--import', hook);
+  }
+  const candidateScans = () => fs.existsSync(traceFile)
+    ? fs.readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
+    : [];
+  const server = spawn(process.execPath, [...nodeArgs, 'src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
   server.once('exit', () => { exited = true; });
   server.stdout.on('data', b => { output += b; const m = /^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(output); if (m) port = Number(m[1]); });
@@ -65,7 +88,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
       db.exec('COMMIT');
     } finally { db.close(); }
   };
-  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, seedUntouchedLapses };
+  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, seedUntouchedLapses, candidateScans };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -442,6 +465,23 @@ try {
     assert.equal(result.next_job?.request_id, eligible);
     assert.deepEqual(await b.queuedIds(), lapsed.slice(0,50), 'lapsed rows remain queued for explicit pickup');
     pass('finish reaches an eligible row behind a full page of lapsed work');
+  }
+
+  {
+    const b = await start('bounded-handoff-scan', { finish_handoff: { wait_ms: 0, max_jobs: 2 } },
+      { max_claimed_outer_assignments: 4 }, {}, { traceCandidates: true });
+    const first = await b.claimNew('req_bounded_scan_finish');
+    const lapsed = Array.from({ length: 64 }, (_, i) => `req_bounded_scan_a${String(i).padStart(2, '0')}`);
+    for (const id of lapsed) await b.submit(id);
+    const eligible = ['req_bounded_scan_z1', 'req_bounded_scan_z2'];
+    for (const id of eligible) await b.submit(id);
+    b.seedUntouchedLapses(lapsed);
+    const result = await b.finish(first);
+    assert.deepEqual(result.next_jobs?.map(job => job.request_id), eligible);
+    assert.deepEqual(b.candidateScans(), [{ limit: 7, returned: 2 }],
+      'one actual bounded candidate listing for a multi-job finish');
+    assert.deepEqual(await b.queuedIds(), lapsed.slice(0, 50));
+    pass('finish scans one bounded candidate list without handing off lapsed jobs');
   }
 
 } finally {

@@ -679,44 +679,35 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
       for(const prior of priors) { const job=prior.state==='active'&&prior.status==='claimed'?await claim(prior.request_id,prior.acquisition_id):null; if(job) jobs.push(job); }
       return jobs.length?{jobs}:{};
     }
-    const started=Date.now(),tried=new Set();
-    let sawQueued=false;
-    // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
+    const started=Date.now();
+    // only_when_empty: existing work is the worker's to claim.
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
-    // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
-    const pick=free=>store.nextQueued(free,null,worker,{applyHint:false,acceptCandidate:x=>!tried.has(x.request_id)&&!store.handoffLapsed(x.request_id,worker)}).next_queued??[];
+    const free=()=>store.freeLanes(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+    const partial=()=>jobs.length?{jobs}:{};
     for(;;) {
-      if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
-      const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      if(free_lanes<=0) return jobs.length?{jobs}:{};
+      if(signal?.aborted||store.paused()||free()<=0) return partial();
       if(store.hasQueuedFor([worker])) {
-        sawQueued=true;
-        // A lost race or an unclaimable head moves on to the next job; an unclaimable queue ends in the old hint.
-        // After the first job the same loop refills the other freed lanes, up to maxJobs and the free lanes.
-        for(let fresh=pick(free_lanes);fresh.length&&tried.size<HANDOFF_MAX_ATTEMPTS+maxJobs;) {
-          // A claim that errored after it committed leaves a grant under this slot's key. Settle that grant first: take it
-          // (an exact retry returns it) or stop. Never claim a different job against an unsettled slot.
-          const slot=acquisitionFor(jobs.length),stuck=store.db.prepare('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').get(worker,subject,slot);
+        const candidates=store.listPending(worker,{handoff:true,limit:maxJobs+HANDOFF_MAX_ATTEMPTS});
+        const acquired=store.db.prepare('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?');
+        let i=0;
+        while(jobs.length<maxJobs) {
+          // A failed response may follow a committed claim. Resolve exactly that slot before
+          // spending another candidate; even the last attempted slot must be settled.
+          const slot=acquisitionFor(jobs.length),stuck=acquired.get(worker,subject,slot);
           if(stuck) {
             const job=stuck.state==='active'?await claim(stuck.request_id,slot):null;
-            if(!job) return jobs.length?{jobs}:{};
-            jobs.push(job); tried.add(stuck.request_id);
-            if(jobs.length>=maxJobs) return {jobs};
-            fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
+            if(!job) return partial();
+            jobs.push(job);
             continue;
           }
-          tried.add(fresh[0].request_id);
-          const job=await claim(fresh[0].request_id,slot);
-          if(job) { jobs.push(job); if(jobs.length>=maxJobs) return {jobs}; }
-          const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-          if(left<=0) return jobs.length?{jobs}:{};
-          fresh=pick(left);
+          if(i>=candidates.length||signal?.aborted||store.paused()||free()<=0) return partial();
+          const job=await claim(candidates[i++].request_id,slot);
+          if(job) jobs.push(job);
         }
-        // Only rows that lapsed untouched are queued: hand nothing and do not hold the finish; the old hint lists them.
-        if(jobs.length||tried.size||!pick(free_lanes).length) return jobs.length?{jobs}:{};
+        return partial();
       }
       const left=started+waitMs-Date.now();
-      if(left<=0) return sawQueued?{}:{empty:true,waited_ms:Date.now()-started};
+      if(left<=0) return {empty:true,waited_ms:Date.now()-started};
       await nap(Math.min(HANDOFF_POLL_MS,left),signal);
     }
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
