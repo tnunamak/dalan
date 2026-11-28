@@ -23,7 +23,7 @@ async function check(name, env, expected, buildWarning) {
     if (buildWarning !== undefined) {
       for (let i = 0; i < 50 && !a.stderr().includes('[dot-acp] ready'); i++) await new Promise(resolve => setTimeout(resolve, 20));
       assert.match(a.stderr(), /\[dot-acp\] ready/, 'startup stderr was not received');
-      assert.equal(a.stderr().split('\n').filter(line => line.includes('builds: DALAN_ACP_BUILD_EXECUTION is unset')).length, buildWarning ? 1 : 0);
+      assert.equal(a.stderr().split('\n').filter(line => line.includes('builds: DALAN_ACP_BUILD_EXECUTION is ')).length, buildWarning ? 1 : 0);
     }
     console.log(`ok ${name}`);
   } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message.split('\n')[0]}`); }
@@ -37,6 +37,7 @@ const execution = { DOT_ACP_WORKER: '', DALAN_ACP_BUILD_EXECUTION: '', DOT_ACP_B
 await check('unset build execution emits a startup warning', execution, 'Dalan worker', true);
 await check('host build execution suppresses the warning', { ...execution, DALAN_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
 await check('legacy build execution suppresses the warning', { ...execution, DOT_ACP_BUILD_EXECUTION: 'host' }, 'Dalan worker', false);
+await check('a value other than host still warns', { ...execution, DALAN_ACP_BUILD_EXECUTION: 'hots' }, 'Dalan worker', true);
 fs.rmSync(root, { recursive: true, force: true });
 if (failed) { console.log(`${failed} failed`); process.exit(1); }
 console.log('all passed');
