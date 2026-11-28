@@ -1,15 +1,64 @@
 #!/usr/bin/env node
-import './require-host-checks.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-const scratchRoot=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratchRoot,{recursive:true});
-const home=fs.mkdtempSync(path.join(scratchRoot,'dalan-source-exemption-'));
+// The selected service home is authoritative even from an owner's shell.
+{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-policy-location-'));
+  const owner=path.join(root,'owner'), service=path.join(root,'service');
+  const policyPath=base=>path.join(base,'.config','dot-bridge','submission-policy.json');
+  const install=(base,paths)=>{
+    const file=policyPath(base);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
+  };
+  const moduleUrl=new URL('../src/submission-policy.mjs',import.meta.url).href;
+  const examine=home=>{
+    const result=spawnSync(process.execPath, ['--input-type=module','-e',
+      'const {sensitivePolicyPaths}=await import(process.argv[1]); console.log(JSON.stringify(sensitivePolicyPaths()));',moduleUrl],
+      {env:{...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:service},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    install(service,['private-fixture']);
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null});
+    assert.deepEqual(examine(service),examine(owner),'daemon and owner read the same explicit service policy');
+    fs.rmSync(policyPath(service));
+    install(owner,['legacy-fixture']);
+    const legacy=examine(owner);
+    assert.deepEqual(legacy.paths,[],'legacy policy must not silently replace the selected policy');
+    assert.equal(legacy.error,`sensitive_policy_unavailable: move the submission policy to ${policyPath(service)}`);
+    assert.equal(fs.existsSync(policyPath(service)),false,'no implicit migration');
+
+    // Simulate an owner with a different selected service and a legacy policy.
+    // The require-host preflight is supposed to refuse only for its test
+    // sandbox limits; it must not consult either caller policy.
+    const guardUrl=new URL('./require-host-checks.mjs',import.meta.url);
+    const guard=spawnSync(process.execPath,[fileURLToPath(guardUrl)],{
+      env:{...process.env,HOME:owner,USERPROFILE:owner,DALAN_HOME:service,DALAN_HOST_CHECKS:'0',DOT_BRIDGE_HOST_CHECKS:'0'},
+      encoding:'utf8',
+    });
+    assert.equal(guard.status,77,guard.stderr||guard.stdout);
+    assert.match(guard.stdout,/SKIP host executor journey/);
+    assert.doesNotMatch(guard.stderr,/sensitive_policy_unavailable/);
+    fs.rmSync(policyPath(owner));
+    assert.deepEqual(examine(owner),{paths:[],sourceExemptions:[],error:null});
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+}
+
+await import('./require-host-checks.mjs');
+
+const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-source-exemption-'));
 process.env.HOME=home;
+process.env.USERPROFILE=home;
+process.env.DALAN_HOME=home;
+process.env.XDG_CONFIG_HOME=path.join(home,'.config');
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 process.env.DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL='1';
 const {Store}=await import('../src/store.mjs');

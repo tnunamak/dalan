@@ -1,4 +1,5 @@
 import { defaultPath } from './paths.mjs';
+import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
@@ -103,8 +104,14 @@ export function renderAssignment(assignment) {
   return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\nRead allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
 }
 function loadPolicy() {
-  const file=defaultPath(os.homedir(),'.config/dot-bridge/submission-policy.json');
-  if(!fs.existsSync(file)) return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
+  const policyName='.config/dot-bridge/submission-policy.json';
+  const file=defaultPath(serviceHomeFor(process.env),policyName);
+  if(!fs.lstatSync(file,{throwIfNoEntry:false})) {
+    const legacy=defaultPath(os.homedir(),policyName);
+    if(path.resolve(file)!==path.resolve(legacy)&&fs.lstatSync(legacy,{throwIfNoEntry:false}))
+      throw new Error(`sensitive_policy_unavailable: move the submission policy to ${file}`);
+    return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
+  }
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
   const p=JSON.parse(fs.readFileSync(file,'utf8'));
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
