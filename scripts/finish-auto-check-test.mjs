@@ -160,6 +160,24 @@ try {
   console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
 
+  // A worker's refused attempt is already the evidence that the check did not run.
+  const refused=submit('worker'),refusedClaim=await claimJob(refused);
+  await call('apply_patch',{request_id:refused,claim_id:refusedClaim,patch:patch('hello.txt')});
+  const attempt=await call('run_check',{request_id:refused,claim_id:refusedClaim,check_id:'default'});
+  assert.equal(attempt.status,'capability_not_available');
+  assert.match(attempt.reason,/execution=worker/);
+  await finish(refused,refusedClaim);
+  assert.deepEqual(events(refused).map(e=>e.type),['check_skipped']);
+  assert.match(events(refused)[0].reason,/^check_id=default;/);
+  const reportStore=new Store(dbPath);
+  try {
+    const report=reportStore.get(refused).report;
+    assert.equal(report.workspace_evidence.checks_skipped.length,1);
+    const { buildResultText } = await import('../src/acp-bridge.mjs');
+    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/check not run/i);
+  } finally { reportStore.db.close(); }
+  console.log('PASS a refused check is counted once and remains in the build result');
+
   // 5b. A skip caused by an error stores a stable code, never the raw error: a scope violation's JSON body or a path.
   const { checkSkipReason } = await import('../src/workspace.mjs');
   assert.equal(checkSkipReason(new Error(JSON.stringify({error:'scope_violation',message:'outside.txt is outside /home/x/work'}))),'scope_violation');

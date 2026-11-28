@@ -1142,8 +1142,11 @@ export class Workspace {
       this.store.transaction(()=>{
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
-        // Skip only an identical repeat: a retried finish with a new reason must be recorded, because the result shows the latest.
-        const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        // A worker refusal already describes a skipped check unless a later check actually started.
+        const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        if(recent?.type==='check_skipped') return;
+        // A retried finish with a different reason must still be recorded.
+        const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
         if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
       });
       return null;
