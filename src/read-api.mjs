@@ -5,6 +5,18 @@ import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
 import { parseWhen } from './inbox.mjs';
 
 const schemaVersion = 1;
+const jobStatuses = ['queued', 'claimed', 'finished', 'cancelled'];
+const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
+const defaultKinds = ['build', 'fix-loop', 'review'];
+const eventTypes = ['queued', 'claimed', 'working', 'waiting', 'blocked', 'completed', 'consumed', 'accepted',
+  'integrated', 'abandoned', 'cancelled', 'delivery_sent', 'delivery_uncertain', 'reconciled',
+  'check_started', 'check_passed', 'check_failed', 'check_skipped'];
+
+function requireAllowed(flag, value, allowed) {
+  if (value !== undefined && !allowed.includes(value)) {
+    throw new Error(`invalid --${flag}; allowed values: ${allowed.join(', ')}`);
+  }
+}
 
 function optionsFor(command, args) {
   const allowed = new Set(['worker', 'since', 'cursor', 'limit', ...(command === 'jobs' ? ['status', 'kind', 'source'] : ['type'])]);
@@ -17,6 +29,9 @@ function optionsFor(command, args) {
     if (!value || value.startsWith('--') || Object.hasOwn(options, match[1])) throw new Error(`--${match[1]} needs one value`);
     options[match[1]] = value;
   }
+  requireAllowed('status', options.status, jobStatuses);
+  requireAllowed('source', options.source === undefined ? undefined : canonicalMetaValue('source', options.source), jobSources);
+  requireAllowed('type', options.type, eventTypes);
   const limit = options.limit === undefined ? 100 : Number(options.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('--limit must be an integer from 1 to 1000');
   const since = options.since === undefined ? null : parseWhen(options.since);
@@ -25,13 +40,17 @@ function optionsFor(command, args) {
 
 function positionFor(cursor, command) {
   if (!cursor) return null;
-  try {
-    const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-    if (value.schema_version !== schemaVersion || value.command !== command ||
-        (command === 'events' ? !Number.isSafeInteger(value.id) || value.id < 1 :
-          typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at)) || typeof value.id !== 'string')) throw new Error();
-    return value;
-  } catch { throw new Error(`invalid ${command} cursor`); }
+  const invalid = () => new Error(`invalid ${command} cursor`);
+  let value;
+  try { value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); }
+  catch { throw invalid(); }
+  if (value?.command !== command || !Number.isSafeInteger(value.schema_version)) throw invalid();
+  if (value.schema_version !== schemaVersion) {
+    throw new Error(`${command} cursor schema version ${value.schema_version}; expected ${schemaVersion}`);
+  }
+  if (command === 'events' ? !Number.isSafeInteger(value.id) || value.id < 1 :
+      typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at)) || typeof value.id !== 'string') throw invalid();
+  return value;
 }
 
 export function readPage(file, command, options) {
@@ -71,6 +90,12 @@ export function readPage(file, command, options) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout=5000');
+    if (command === 'jobs' && options.kind !== undefined) {
+      // Unlike the other vocabularies, task_kind is open submission metadata.
+      const present = db.prepare('SELECT DISTINCT task_kind FROM assignments WHERE task_kind IS NOT NULL').all();
+      const kinds = [...new Set([...defaultKinds, ...present.map(row => canonicalMetaValue('task_kind', row.task_kind))])].sort();
+      requireAllowed('kind', canonicalMetaValue('task_kind', options.kind), kinds);
+    }
     const rows = db.prepare(`${select}${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY ${order} LIMIT ?`).all(...params, options.limit + 1);
     const more = rows.length > options.limit;
     const page = rows.slice(0, options.limit);

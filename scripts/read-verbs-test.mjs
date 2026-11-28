@@ -50,7 +50,7 @@ try {
     const id = `req_read_000${i}`;
     const payload = { schema_version: 1, request_id: id, brief: `fixture ${i}`, inputs: [{github_repo:'example/repo'}], expected_output: 'report', execution_scope: 'read-only' };
     store.submit(payload, { mode: 'none' }, null, i === 3 ? 'other-owner' : 'fixture-owner', false, null,
-      'normal', { source: i === 3 ? 'agent' : 'drainer', task_kind: i === 3 ? 'build' : 'review', objective_key: `fixture:${i}` }, payload, null, i === 3 ? 'muse' : 'dot');
+      'normal', { source: i === 3 ? 'agent' : 'drainer', task_kind: i === 3 ? 'custom-fixture' : 'review', objective_key: `fixture:${i}` }, payload, null, i === 3 ? 'muse' : 'dot');
   }
   store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id='req_read_0000'").run();
   store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,worker) VALUES(?,?,?,?,?,?,?,?)")
@@ -101,6 +101,24 @@ try {
   assert.equal(page('events','--worker','absent').events.length,0);
   assert.equal(page('jobs','--since','all').jobs.length,4);
   assert.equal(page('jobs','--worker=absent').jobs.length,0);
+  for (const [verb, flag, expected] of [
+    ['jobs', 'status', /allowed values: .*queued/], ['jobs', 'source', /allowed values: .*drainer/],
+    ['jobs', 'kind', /allowed values: .*review/], ['events', 'type', /allowed values: .*completed/],
+  ]) {
+    const result = run(verb, `--${flag}`, 'fixture-typo');
+    assert.equal(result.status, 1, flag);
+    assert.equal(result.stdout, '');
+    assert.match(JSON.parse(result.stderr).error, expected);
+  }
+  assert.equal(page('jobs', '--kind', 'custom-fixture').jobs.length, 1);
+  assert.equal(page('jobs', '--kind', 'build').jobs.length, 0);
+  const oldCursor = Buffer.from(JSON.stringify({ schema_version: 2, command: 'jobs',
+    at: '2026-11-01T00:00:00Z', id: 'req_read_0000' })).toString('base64url');
+  const wrongVersion = run('jobs', '--cursor', oldCursor);
+  assert.equal(wrongVersion.status, 1);
+  assert.equal(wrongVersion.stdout, '');
+  assert.match(JSON.parse(wrongVersion.stderr).error, /jobs cursor schema version 2; expected 1/);
+
   const missingHome = path.join(home, 'missing');
   fs.mkdirSync(missingHome);
   const missing = spawnSync(process.execPath, [cli,'jobs','--json'], {
