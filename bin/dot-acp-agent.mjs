@@ -564,4 +564,7 @@ async function cancelPending(s, ctl) {
 process.stdin.on('end', () => process.exit(0));
 process.stdin.on('close', () => process.exit(0));
 agent.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+if (!(process.env.DALAN_ACP_BUILD_EXECUTION || process.env.DOT_ACP_BUILD_EXECUTION)) {
+  log("builds: DALAN_ACP_BUILD_EXECUTION is unset, so delegated builds may run without the bridge's checks; set it to host where the bridge runs host checks (docs/t3-integration.md)");
+}
 log('ready');
