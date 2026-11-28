@@ -313,8 +313,21 @@ function withOutputPaths(result) {
 // scope paths; the check sandbox uses them to mask the same files (src/workspace.mjs). Exceptions are per-submission and do not unmask.
 // A refusal caused by one sensitive path carries that path as `sensitive_path`, apart from its display text.
 const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensitive_path:file});
+const hardSensitiveRepoPath=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
 export function isSensitiveRepoPath(file,policyPaths=[]) {
-  return hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')))||softName(file)||policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
+  return hardSensitiveRepoPath(file)||softName(file)||ownerSensitiveRepoPath(file,policyPaths);
+}
+// Soft ancestors describe a code topic, not a credential store. Keep the
+// established source exception, but never for a hard or owner-denied ancestor.
+export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
+  if(directory) return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
+  if(isSensitiveRepoPath(file,policyPaths)) return true;
+  const parts=file.split('/');
+  return parts.slice(1).some((_,i)=>{
+    const ancestor=parts.slice(0,i+1).join('/');
+    return hardSensitiveRepoPath(ancestor)||(!codeFile.test(file)&&softName(ancestor));
+  });
 }
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
@@ -558,8 +571,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // implementations retain refusal because their source tree is not stripped of exclusions.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
-      if(repositoryImplementation&&isSensitiveRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:sensitiveReason(file)});continue;
+      if(repositoryImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
+        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
       }
       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
         dropped.push({path:file,reason:'soft sensitive name (dropped, not refused)'});continue;

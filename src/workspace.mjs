@@ -8,7 +8,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
-import { secretContent, isSensitiveRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
+import { secretContent, isSensitiveRepoPath, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
@@ -411,7 +411,7 @@ function withholdExcludedPaths(dir,assignment) {
   const omitted=excluded.filter(file=>tracked.has(file));
   if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','--',...omitted]);
 }
-function excludedPathsAbsent(dir,assignment) {
+export function excludedPathsAbsent(dir,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   if(!dir) return false;
   const policy=sensitivePolicyPaths();
@@ -426,15 +426,16 @@ function excludedPathsAbsent(dir,assignment) {
   const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
     if(entry.name==='.git') return true;
     const file=base?`${base}/${entry.name}`:entry.name;
-    if(isSensitiveRepoPath(file,policy.paths)) return false;
-    return !entry.isDirectory()||walk(file);
+    const directory=entry.isDirectory();
+    if(withheldRepoPath(file,policy.paths,{directory})) return false;
+    return !directory||walk(file);
   });
   return walk('');
 }
 // The same proof as excludedPathsAbsent, made from the pinned tree for callers with no checkout. Withholding removes exactly the paths in
-// scope_excluded, so the proof holds when no other path in the tree (or any directory above it) is sensitive under the current policy.
+// scope_excluded, so the proof holds when no other file in the pinned tree is withheld under the current policy.
 // A sensitive file the record does not list, a malformed record, an unreadable tree or an unreadable policy all give false.
-function excludedPathsAccountedAtBase(mirror,assignment) {
+export function excludedPathsAccountedAtBase(mirror,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   const policy=sensitivePolicyPaths();
   if(policy.error) return false;
@@ -443,10 +444,7 @@ function excludedPathsAccountedAtBase(mirror,assignment) {
   let excluded;
   // A malformed persisted entry is not proof; refuse instead of throwing from claim or get.
   try { excluded=new Set(assignment.scope_excluded.map(entry=>relative(entry.path))); } catch { return false; }
-  return listed.stdout.split('\0').filter(file=>file&&!excluded.has(file)).every(file=>{
-    const parts=file.split('/');
-    return parts.every((_,i)=>!isSensitiveRepoPath(parts.slice(0,i+1).join('/'),policy.paths));
-  });
+  return listed.stdout.split('\0').filter(file=>file&&!excluded.has(file)).every(file=>!withheldRepoPath(file,policy.paths));
 }
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.
 const preview=(list,shown)=>list===null?null:({preview:list.slice(0,shown),total:list.length,truncated:list.length>shown});
