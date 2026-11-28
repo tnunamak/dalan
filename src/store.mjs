@@ -2413,9 +2413,9 @@ export class Store {
     }
   }
   answerQuestion(id,questionId,text,ctx=null,ownerToken=null) {
-    return this.isProtocolJob(id)?answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx):this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text));
+    return this.isProtocolJob(id)?answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx):this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
   }
-  answerQuestionInTransaction(id,questionId,text) {
+  answerQuestionInTransaction(id,questionId,text,allowExactReplay=false) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     validateQuestion(questionId,text);
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
@@ -2424,7 +2424,12 @@ export class Store {
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) throw questionError('NO_QUESTION','question does not exist');
     const claim=this.assertQuestionGrant(id,question);
-    if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
+    if(question.answered_at!==null) {
+      // Replay the same receipt without updating the answer, lifecycle or wake queue.
+      // Keyed protocol commands keep their stricter command-ledger path.
+      if(allowExactReplay&&question.answer===text) return {request_id:id,question_id:questionId,answered:true};
+      throw questionError('ALREADY_ANSWERED','question already has an answer');
+    }
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='structured question answered'
