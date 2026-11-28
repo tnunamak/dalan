@@ -128,7 +128,7 @@ export function verdictRefusal(order) {
 }
 
 // The router's checks repeated as a backstop: the worker must be able to take work now.
-export function bridgeRefusal(status, inFlightCap, worker, priority) {
+export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
@@ -137,7 +137,7 @@ export function bridgeRefusal(status, inFlightCap, worker, priority) {
   // Omitted targets resolve to the single configured worker or the legacy default worker.
   // In a named multi-worker profile, submit still owns target validation.
   const target = workers?.[worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot')];
-  const queued = priority === 'background' ? target?.queued_background : !workers
+  const queued = callerWaiting ? (priority === 'background' ? target?.queued_waiting_background : target?.queued_waiting) : priority === 'background' ? target?.queued_background : !workers
     ? status.counts?.find(c => c.status === 'queued')?.count
     : target?.queued_normal ?? (priority === undefined && worker ? target?.queued_live : undefined);
   if (queued >= inFlightCap) return `worker queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
@@ -231,6 +231,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
   const build = isBuild(request.brief);
+  const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note)) throw new Refusal(BUILD_NEEDS_PUSHED);
@@ -238,10 +239,17 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
     if (why) throw new Refusal(why);
     // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
-    for (const p of buildScope(request.brief)) if ((await git(cwd, ['cat-file', '-t', `HEAD:${p}`])).out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+    // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
+    for (const p of buildScope(request.brief)) {
+      const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
+      if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+      // Only a path git reports as absent from HEAD is a new file; any other git failure (timeout, bad object store) refuses.
+      if (!kind.ok && !/does not exist in|exists on disk, but not in|Not a valid object name|invalid object name/i.test(kind.err)) throw new Refusal(`[dot-build] could not read ${p} at HEAD: ${kind.err.slice(0, 160)}`);
+      if (!kind.ok) newFiles.push(p);
+    }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build }), acp_brief_hash: sha256(request.brief) };
+  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
   if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
   return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
@@ -289,10 +297,26 @@ export function buildIneligible(repo, files, env = process.env) {
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do.';
 
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false }) {
+// Where a build runs its checks. The bridge applies the patch and runs the repo's named checks only on host execution
+// (run_check, and the default check it runs itself before finish); the profile default is often none, which leaves a
+// delegated build unchecked. Host checks need the operator's opt-in on the bridge, so the adapter asks for host only
+// when DALAN_ACP_BUILD_EXECUTION (legacy DOT_ACP_BUILD_EXECUTION) says so. Unset keeps the profile default.
+export function buildExecution(env = process.env) {
+  const value = env.DALAN_ACP_BUILD_EXECUTION || env.DOT_ACP_BUILD_EXECUTION || '';
+  if (!value) return null;
+  if (!['none', 'worker', 'host'].includes(value)) throw new Refusal(`DALAN_ACP_BUILD_EXECUTION must be none, worker or host, not ${value.slice(0, 40)}`);
+  return value;
+}
+
+// repoScope: on host execution the bridge's checks run only on a whole-repository scope (src/host-execution-policy.mjs#hostCheckRefusal
+// refuses a narrow one), so a host build reads and changes the repository with sensitive paths excluded at submit, as the
+// fleet's own host builds do. The [dot-build] list still names the files the change is about and stays in the brief.
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [], repoScope = false }) {
+  const created = build ? newFiles : [];
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build ? buildScope(brief) : ['.'] } : {}),
+    ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
+    ...(inputs.length && created.length ? { output_paths: created } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
