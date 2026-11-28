@@ -99,6 +99,9 @@ try {
   const eventNext = page('events','--limit','2','--cursor',eventPage.next_cursor);
   assert.ok(eventNext.events[0].id > eventPage.events.at(-1).id);
   assert.equal(page('events','--worker','absent').events.length,0);
+  for (const type of ['detach', 'withdraw_work', 'wake_held']) {
+    assert.equal(page('events', '--type', type).events.length, 0);
+  }
   assert.equal(page('jobs','--since','all').jobs.length,4);
   assert.equal(page('jobs','--worker=absent').jobs.length,0);
   for (const [verb, flag, expected] of [

@@ -3,14 +3,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
 import { parseWhen } from './inbox.mjs';
+import { lifecycleTypes } from './lifecycle.mjs';
 
 const schemaVersion = 1;
 const jobStatuses = ['queued', 'claimed', 'finished', 'cancelled'];
 const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
 const defaultKinds = ['build', 'fix-loop', 'review'];
-const eventTypes = ['queued', 'claimed', 'working', 'waiting', 'blocked', 'completed', 'consumed', 'accepted',
-  'integrated', 'abandoned', 'cancelled', 'delivery_sent', 'delivery_uncertain', 'reconciled',
-  'check_started', 'check_passed', 'check_failed', 'check_skipped'];
+const eventTypes = lifecycleTypes;
 
 function requireAllowed(flag, value, allowed) {
   if (value !== undefined && !allowed.includes(value)) {
@@ -93,8 +92,12 @@ export function readPage(file, command, options) {
     if (command === 'jobs' && options.kind !== undefined) {
       // Unlike the other vocabularies, task_kind is open submission metadata.
       const present = db.prepare('SELECT DISTINCT task_kind FROM assignments WHERE task_kind IS NOT NULL').all();
-      const kinds = [...new Set([...defaultKinds, ...present.map(row => canonicalMetaValue('task_kind', row.task_kind))])].sort();
-      requireAllowed('kind', canonicalMetaValue('task_kind', options.kind), kinds);
+      const recorded = new Set(present.map(row => canonicalMetaValue('task_kind', row.task_kind)));
+      const canonical = canonicalMetaValue('task_kind', options.kind);
+      if (!defaultKinds.includes(canonical) && !recorded.has(canonical)) {
+        const additional = [...recorded].filter(kind => !defaultKinds.includes(kind)).length;
+        throw new Error(`invalid --kind; allowed values: ${defaultKinds.join(', ')}${additional ? ` and ${additional} recorded kinds` : ''}`);
+      }
     }
     const rows = db.prepare(`${select}${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY ${order} LIMIT ?`).all(...params, options.limit + 1);
     const more = rows.length > options.limit;
