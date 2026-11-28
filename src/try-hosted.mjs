@@ -22,6 +22,11 @@ import { childRegistry, registerChild, sweepChildren } from './child-registry.mj
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
+export function isTrialRevocationAbsent(error) {
+  if (error?.code === 'no_active_connection' && (error.worker === undefined || error.worker === HOSTED_WORKER)) return true;
+  return /^(?:dalan connect revoke failed: )?(?:dalan: )?(?:worker )?(?:hosted|"hosted"|'hosted') has no active connection\.?$/i
+    .test(String(error?.message ?? '').trim());
+}
 const PUBLIC_READY_MS = 60_000;
 export const CONNECTOR_NAME = 'Dalan Trial';
 const STEPS = [
@@ -495,8 +500,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     catch (error) { if (!route?.handoffFailure?.()) throw error; }
     if (errorContext.started && !exited) {
       try { await (deps.revokeTrialWorker ?? dalan)(['connect', 'revoke', HOSTED_WORKER], { abortable: false }); }
-      // "has no active connection" means there is nothing left to revoke (the trial never paired, or the grant is gone).
-      catch (error) { if (!/has no active connection/.test(String(error?.message ?? ''))) revocationUnconfirmed = true; }
+      catch (error) { if (!isTrialRevocationAbsent(error)) revocationUnconfirmed = true; }
     } else if (approvedConnection !== null) revocationUnconfirmed = true;
     if (route) routeStopped = await route.stop().catch(error => ({ removed: false, detail: safeDiagnostic(error.message, 240) }));
     else if (dispatchedHere && routeRef && !routeNotDispatched(routeRef)) routeStopped = await closeExactRoute(gozar, routeRef);

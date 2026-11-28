@@ -157,17 +157,20 @@ async function completeLocalConnection(input, worker, replace, request, headers)
     throw new Error('Could not verify the exact loopback pairing for this authorization request.');
   }
   const result = await owner('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri });
-  const expected = new URL(pairing.redirect_uri);
-  let step = interaction;
-  for (let hop = 0; hop < 5; hop++) {
-    const target = nextUrl(await get(step), step);
-    if (sameLocalCallback(target, expected, auth, issuer)) {
-      return notifyCommittedApproval(result, () => sendLocalCallback(target, signal));
+  return notifyCommittedApproval(result, async () => {
+    const expected = new URL(pairing.redirect_uri);
+    let step = interaction;
+    for (let hop = 0; hop < 5; hop++) {
+      const target = nextUrl(await get(step), step);
+      if (sameLocalCallback(target, expected, auth, issuer)) {
+        await sendLocalCallback(target, signal);
+        return;
+      }
+      if (!target || target.origin !== issuer.origin || !target.pathname.startsWith(issuer.pathname + '/auth/')) break;
+      step = target;
     }
-    if (!target || target.origin !== issuer.origin || !target.pathname.startsWith(issuer.pathname + '/auth/')) break;
-    step = target;
-  }
-  throw new Error('The bridge did not return the approved local callback. Check the connection before retrying.');
+    throw new Error('The bridge did not return the approved local callback.');
+  });
 }
 
 export class PostApprovalCallbackError extends Error {
