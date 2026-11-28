@@ -38,40 +38,17 @@ export function authorizationServerMetadataUrl(issuer) {
 // so a matching discovery document also shows that the route reaches it and not another program.
 export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: Date.now, sleep }, timeoutMs, say = () => {}, signal }) {
   const within = ms => signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms);
-  const resource = `${origin}/${secret}/mcp`;
   const check = async () => {
-    const meta = await fetchImpl(`${origin}/.well-known/oauth-protected-resource/${secret}/mcp`, { redirect: 'manual', signal: within(10_000) });
-    if (meta.status !== 200) return `discovery returned HTTP ${meta.status}`;
-    const doc = await meta.json().catch(() => null);
-    if (doc?.resource !== resource) return 'discovery names a different resource';
-    if (!Array.isArray(doc.authorization_servers) || doc.authorization_servers.length === 0) return 'discovery names no authorization server';
-    if (!doc.authorization_servers.every(s => onOrigin(origin, String(s)))) return `discovery names an issuer outside this origin (${TRIAL_ORIGIN_RULE})`;
-    // The issuer's own metadata: the exact issuer, and https endpoints for sign-in, tokens and registration on this origin.
-    const issuer = String(doc.authorization_servers[0]);
-    let asUrl; try { asUrl = authorizationServerMetadataUrl(issuer); } catch (error) { return error.message; }
-    const asMeta = await fetchImpl(asUrl, { redirect: 'manual', signal: within(10_000) });
-    if (asMeta.status !== 200) return `authorization-server metadata returned HTTP ${asMeta.status}`;
-    const as = await asMeta.json().catch(() => null);
-    if (as?.issuer !== issuer) return 'the authorization-server issuer does not match the issuer in discovery';
-    for (const key of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint']) {
-      if (typeof as[key] !== 'string' || !onOrigin(origin, as[key])) return `the authorization server's ${key} is missing or is not an address on this origin (${TRIAL_ORIGIN_RULE})`;
-    }
-    const challenge = await fetchImpl(resource, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}', signal: within(10_000) });
-    const isChallenge = challenge.status === 401 && /^Bearer/i.test(challenge.headers.get('www-authenticate') ?? '');
-    void challenge.body?.cancel().catch(() => {});
-    if (!isChallenge) return `an unauthenticated MCP request returned HTTP ${challenge.status}, not an OAuth challenge`;
+    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl, signal, timeoutMs: 30_000, requestTimeoutMs: 10_000 });
+    signal?.throwIfAborted();
+    if (outcome.kind !== 'ready') return outcome.detail ?? 'no answer yet';
     for (const owner of ['/admin', '/connect/pending', '/connect/list']) {
       const res = await fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: within(10_000) });
       const status = res.status;
       void res.body?.cancel().catch(() => {});
       if (status === 200) return `${owner} answers on the public address`;
     }
-    return {
-      resource: doc.resource,
-      authorizationServers: doc.authorization_servers,
-      issuer,
-      authorizationServer: as,
-    };
+    return outcome.identity;
   };
   const end = clock.now() + timeoutMs;
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
@@ -132,14 +109,19 @@ function raceSignal(promise, signal, onAbort = () => {}) {
 }
 
 // One bounded identity check: one deadline covers TLS, all response bodies and every endpoint.
-export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, signal, timeoutMs = 5000 }) {
+export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, signal, timeoutMs = 5000, requestTimeoutMs }) {
   const deadline = AbortSignal.timeout(timeoutMs);
   const checkSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const request = (url, init = {}) => raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: checkSignal }), checkSignal);
+  const requestSignal = () => requestTimeoutMs === undefined ? checkSignal : AbortSignal.any([checkSignal, AbortSignal.timeout(requestTimeoutMs)]);
+  const request = (url, init = {}, requestDeadline = requestSignal()) =>
+    raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
+  const metadata = async (url, label) => {
+    const requestDeadline = requestSignal();
+    return readIdentityJson(await request(url, {}, requestDeadline), requestDeadline, label);
+  };
   const resource = `${origin}/${secret}/mcp`;
   try {
-    const meta = await request(`${origin}/.well-known/oauth-protected-resource/${secret}/mcp`);
-    const docResult = await readIdentityJson(meta, checkSignal, 'protected-resource metadata');
+    const docResult = await metadata(`${origin}/.well-known/oauth-protected-resource/${secret}/mcp`, 'protected-resource metadata');
     if (docResult.kind) return docResult;
     const doc = docResult.value;
     if (doc.resource !== resource || !Array.isArray(doc.authorization_servers) || !doc.authorization_servers.length ||
@@ -150,8 +132,7 @@ export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, s
     let asUrl;
     try { asUrl = authorizationServerMetadataUrl(issuer); }
     catch { return { kind: 'identity_changed', detail: 'authorization-server identity changed' }; }
-    const asResponse = await request(asUrl);
-    const asResult = await readIdentityJson(asResponse, checkSignal, 'authorization-server metadata');
+    const asResult = await metadata(asUrl, 'authorization-server metadata');
     if (asResult.kind) return asResult;
     const as = asResult.value;
     if (as.issuer !== issuer || !['authorization_endpoint', 'token_endpoint', 'registration_endpoint'].every(key =>
