@@ -286,7 +286,7 @@ function checkHomeScope(home, configDir, o, workers) {
   const configInfo = fs.lstatSync(configDir);
   if (configInfo.isSymbolicLink() || !configInfo.isDirectory()) fail(`${configDir} must be a real directory`);
   const receiptFile = path.join(configDir, 'service-install.json');
-  const entries = fs.readdirSync(configDir);
+  let entries = fs.readdirSync(configDir);
   if (entries.includes('limits.json')) {
     const file = path.join(configDir, 'limits.json'), info = fs.lstatSync(file);
     if (!info.isFile() || info.isSymbolicLink() || (typeof process.getuid === 'function' && info.uid !== process.getuid()) || (info.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
@@ -308,6 +308,8 @@ function checkHomeScope(home, configDir, o, workers) {
     return { receiptFile, hasReceipt };
   }
   if (rootEntries.includes('.local') || rootEntries.includes('.tmp') || rootEntries.includes('resource-url')) fail(`${home} already contains bridge data; use a fresh home or one created by dalan service migrate-workers`);
+  // A crash between staging and publishing a receipt leaves service-install.json.<hex>.tmp; it is ours and never adopted.
+  entries = entries.filter(name => !/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name));
   for (const name of entries) {
     if (POLICY_HOME_FILES.has(name) || hasReceipt && name === 'service-install.json') continue;
     fail(`${configDir}/${name} is outside a fresh or migrated policy-only home; refusing to adopt it`);

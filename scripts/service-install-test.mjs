@@ -483,6 +483,18 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const legacyResult = await legacyInstall();
   const legacyReceipt = defaultPath(legacyHome, '.config/dot-bridge', 'service-install.json');
   assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'initial service receipt is private');
+  // A first install that crashed after staging its receipt leaves only the temp; a retry still installs.
+  const strayHome = path.join(root, 'stray-receipt-temp');
+  const strayConfig = defaultPath(strayHome, '.config/dot-bridge');
+  fs.mkdirSync(strayConfig, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(strayConfig, 'service-install.json.0123456789abcdef.tmp'), '{}', { mode: 0o600 });
+  await installService({ home: strayHome, origin: 'https://stray.example.test', port: 8789,
+    target: '127.0.0.1:8789', workers: ['dot'] }, {
+    gozar: makeGozar({ log: [] }), env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', spawn: (command, args) => args.includes('service') && args.includes('add')
+      ? { status: 0, stdout: JSON.stringify({ schemaVersion: 1, route: { ...route, origin: 'https://stray.example.test', target: '127.0.0.1:8789', verification: { status: 'verified' } } }), stderr: '' }
+      : { status: 0, stdout: '', stderr: '' }, waitForSocket: async () => true,
+  });
+  assert.equal(fs.lstatSync(path.join(strayConfig, 'service-install.json')).mode & 0o777, 0o600, 'a stray receipt temp does not block a retried first install');
   const legacyFile = path.join(xdg, 'systemd/user', legacyResult.unit);
   const fresh = fs.readFileSync(legacyFile, 'utf8');
   assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
