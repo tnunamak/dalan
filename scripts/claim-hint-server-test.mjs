@@ -58,15 +58,36 @@ try {
     finally { db.close(); }
     const catalog=await rpc(null,{},'tools/list');
     assert.match(catalog.tools.find(x=>x.name==='claim').description,/next.*free_lanes/);
+    function assertBatchInstruction(reply, held, { expectsWork=true }={}) {
+      assert.equal(typeof reply.next_action, 'string');
+      const queuedAction=/^claim with next=(\d+) now$/.exec(reply.next_action);
+      if(expectsWork) {
+        assert.ok(queuedAction, reply.next_action);
+        const next=Number(queuedAction[1]);
+        assert.ok(next>0 && next<=Math.min(reply.free_lanes, reply.ready_queued, 8, 3-held), reply.next_action);
+      } else {
+        assert.equal(queuedAction,null,reply.next_action);
+      }
+      const legacyDirective=/\b(?:call claim|claim with next|claim more now|claim \S+ yourself)\b/i;
+      for(const row of [reply,...(reply.claims??[])]) {
+        const guidance=row.guidance??'';
+        assert.doesNotMatch(guidance, legacyDirective,
+          'only next_action may give an additional claim instruction: '+guidance);
+      }
+    }
     const one=parse(await rpc('claim',{request_id:occupied[0],claimant:'batch-worker'}));
     const two=parse(await rpc('claim',{request_id:occupied[1],claimant:'batch-worker'}));
     assert.equal(one.assignment.request_id,occupied[0]);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
+    assertBatchInstruction(one,1);
+    assertBatchInstruction(two,2);
     const listed=parse(await rpc('list_pending'));
-    assert.match(listed.guidance,/next/);
+    assertBatchInstruction(listed,2);
+    assert.match(listed.guidance,/next_action/);
     const finished=parse(await rpc('finish',{request_id:one.request_id,claim_id:one.claim_id,outcome:'completed',result:'done'}));
-    assert.match(finished.guidance,/next/);
+    assertBatchInstruction(finished,1);
+    assert.match(finished.guidance,/next_action/);
     assert.equal(Object.hasOwn(finished,'next_job'),false,'queued work should not be handed off');
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
@@ -76,6 +97,7 @@ try {
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
+    assertBatchInstruction(batch,4,{expectsWork:false});
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');

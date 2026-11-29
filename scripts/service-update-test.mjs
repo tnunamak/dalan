@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { probeCandidate } from '../src/service-update-runtime.mjs';
 import { updateService, serviceStatus, recoverService, replaceTree } from '../src/service-update.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
@@ -383,6 +385,53 @@ try {
     assert.equal(serviceStatus({ home: f.home }).failed_release, null);
     assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
   }
+  {
+    const f = fixture(), linkedHome = f.home + '-linked';
+    fs.symlinkSync(f.home, linkedHome, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }));
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, release.version);
+    assert.equal((await updateService({ home: linkedHome, retry: true }, f.seams)).outcome, 'updated');
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, null);
+    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+  }
+  for (const warnDurability of [false, true]) {
+    const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
+    const oldMarker = fs.readFileSync(failedMarker, 'utf8');
+    const rm = fs.rmSync, rename = fs.renameSync;
+    fs.rmSync = function (file, ...rest) {
+      if (file === failedMarker) throw Object.assign(new Error('fixture marker removal failed'), { code: 'EIO' });
+      return rm.call(fs, file, ...rest);
+    };
+    if (warnDurability) fs.renameSync = function (from, to) {
+      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed') {
+        rename.call(fs, from, to);
+        throw new Error('fixture committed journal durability check failed');
+      }
+      return rename.call(fs, from, to);
+    };
+    let result;
+    try { result = await updateService({ home: f.home, retry: true }, f.seams); }
+    finally { fs.rmSync = rm; fs.renameSync = rename; }
+    assert.equal(result.outcome, 'updated');
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the active exact release is not failed');
+    assert.match(status.last_result.cleanup_warning, /failed release marker cleanup failed/);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), path.join(f.home, 'versions', release.version, 'node_modules', '@tnunamak', 'dalan'));
+    assert.ok(fs.existsSync(failedMarker));
+    assert.match(result.cleanup_warning ?? '', /failed release marker cleanup failed/);
+    if (warnDurability) assert.match(result.cleanup_warning, /durability check failed/);
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'status leaves the marker unchanged');
+    const followUp = await updateService({ home: f.home }, f.seams);
+    assert.equal(followUp.outcome, 'up_to_date');
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'no-op update leaves the marker unchanged');
+
+    // A same-version marker with different bytes is not the active release.
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: 'sha512-other' }));
+    assert.equal(serviceStatus({ home: f.home }).failed_release, release.version);
+  }
   for (const [label, next] of [['newer version', { version: '0.8.0', dist: { integrity: 'sha512-test' } }], ['different integrity', { dist: { integrity: 'sha512-other' } }]]) {
     const f = fixture(); let armed = true;
     f.seams.controlService = async (_r, action) => { if (action === 'daemon-reload' && armed) { armed = false; throw new Error('reload failed'); } f.events.push(action); };
@@ -428,3 +477,43 @@ try {
     assert.ok(fs.existsSync(legacyRepo), 'the original package stays until a later update succeeds');
   }
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+// A candidate's elapsed startup budget must not depend on time of day.
+async function candidateClockAdjustment(phase) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-probe-clock-'));
+  const asDir=path.join(dir,'.config','dot-bridge');
+  fs.mkdirSync(asDir,{recursive:true});
+  fs.writeFileSync(path.join(asDir,'as.json'),JSON.stringify({public_url:'https://bridge.example.test'}));
+  fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({version:'0.7.0'}));
+  const realNow=Date.now;
+  let jump=0,spawns=0,calls=0;
+  const healthy={version:'0.7.0',catalogs:{dot:[]}};
+  try {
+    Date.now=()=>realNow()+jump;
+    const result=await probeCandidate(dir,{},dir,{
+      startupTimeoutMs:2000,guardTimeoutMs:2000,
+      spawn() {
+        const child=new EventEmitter();
+        Object.assign(child,{pid:1,exitCode:null,signalCode:null,stdout:new EventEmitter(),stderr:new EventEmitter()});
+        child.kill=signal=>{queueMicrotask(()=>{child.signalCode=signal;child.emit('close');});return true;};
+        if (++spawns===1) {
+          const close=()=>{child.stderr.emit('data',Buffer.from('service catalog guard mismatch'));child.exitCode=1;child.emit('close');};
+          if (phase==='guard') {
+            setImmediate(()=>{jump=3600_000;});
+            setTimeout(close,75);
+          } else queueMicrotask(close);
+        }
+        return child;
+      },
+      async probeService() {
+        if (++calls===1 && phase==='startup') {jump=3600_000;throw new Error('transient');}
+        return healthy;
+      },
+    });
+    assert.deepEqual(result,healthy);
+    assert.equal(calls,phase==='startup'?2:1);
+    assert.equal(spawns,2);
+  } finally {Date.now=realNow;fs.rmSync(dir,{recursive:true,force:true});}
+}
+await candidateClockAdjustment('startup');
+await candidateClockAdjustment('guard');

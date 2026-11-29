@@ -279,7 +279,7 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: Date.now, sleep }, beforeCommand = null, hosted = {} } = {}) {
+export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: Date.now, sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
   const interactive = hosted.interactive ?? Boolean(input.isTTY && out.isTTY);
@@ -403,7 +403,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     exited = false;
     fs.closeSync(log);
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
-    server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
       const persist = createLineMasker(text => fs.appendFileSync(logFile, text));
@@ -448,7 +448,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
       const logged = fs.readFileSync(logFile, 'utf8').trim();
       const tail = logged.split('\n').slice(-5).join('\n');
       await stop();
-      if (attempt < 3 && freshHome && !options.port && /EADDRINUSE/.test(logged)) { fs.rmSync(configDir, { recursive: true, force: true }); continue; }
+      if (attempt < 3 && freshHome && !options.port && /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(logged)) { fs.rmSync(configDir, { recursive: true, force: true }); continue; }
       const error = new Error(`the bridge did not start; last log lines:\n${tail}`);
       error.tryKind = 'startup';
       throw error;

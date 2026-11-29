@@ -272,7 +272,9 @@ export function prepareNodeModulesInChild(sourceDir, { timeoutMs = 600000, env =
   if (!input) return Promise.resolve(null);
   return prepareInChild({ root, key: `${input.identity.lock_sha256}:${input.key}`, base: preparedNodeStore({}), flags: [], timeoutMs, env });
 }
-// Shared by every kind of preparation: one in-flight child per key, own process group, stage cleanup after a timeout kill.
+// Preserve deadline settlement even when a child never reports close; normally reap its staging first.
+const STOP_CLEANUP_GRACE_MS = 100;
+// Shared by every kind of preparation: one pending attempt per key, own process group, and stage cleanup after close.
 export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env = process.env }) {
   const running = inFlight.get(key);
   if (running) return running;
@@ -281,18 +283,25 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
   const done = new Promise((resolve, reject) => {
     // Own process group: npm runs under the CLI's synchronous spawn, so killing the CLI alone would leave npm installing.
     const child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '', timedOut = false;
+    let out = '', err = '', timedOut = false, closed = false, cleanupDeadline;
+    const timeoutFailure = () => failure('dependencies_install_failed', `automatic preparation failed (timed out after ${Math.round(timeoutMs / 1000)} s)`);
     child.stdout.on('data', chunk => { if (out.length < 1 << 20) out += chunk; });
     child.stderr.on('data', chunk => { if (err.length < 1 << 16) err += chunk; });
-    const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, timeoutMs);
-    child.on('error', error => { clearTimeout(timer); reject(failure('dependencies_install_failed', `automatic preparation could not start: ${error.message}`)); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      if (!closed) cleanupDeadline = setTimeout(() => reject(timeoutFailure()), STOP_CLEANUP_GRACE_MS);
+    }, timeoutMs);
+    child.on('error', error => { if (timedOut) return; clearTimeout(timer); reject(failure('dependencies_install_failed', `automatic preparation could not start: ${error.message}`)); });
     child.on('close', code => {
+      closed = true;
       clearTimeout(timer);
-      if (timedOut) {
-        // The killed CLI cannot clean up after itself: remove the staging directories it left (named by its pid), never another preparation's.
-        for (const name of listStages(base, child.pid)) { try { thawTree(path.join(base, name)); fs.rmSync(path.join(base, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {} }
-        return reject(failure('dependencies_install_failed', `automatic preparation failed (timed out after ${Math.round(timeoutMs / 1000)} s)`));
+      clearTimeout(cleanupDeadline);
+      // A stopped child cannot still use these paths; never delete another preparation's stage.
+      if (Number.isInteger(child.pid)) for (const name of listStages(base, child.pid)) {
+        try { thawTree(path.join(base, name)); fs.rmSync(path.join(base, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
       }
+      if (timedOut) return reject(timeoutFailure());
       if (code !== 0) return reject(failure('dependencies_install_failed', `automatic preparation failed (exit ${code}): ${err.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
       try { resolve(JSON.parse(out)); } catch { reject(failure('dependencies_install_failed', 'automatic preparation printed no result')); }
     });

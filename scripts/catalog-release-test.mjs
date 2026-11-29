@@ -32,7 +32,7 @@ const node = `#!/bin/sh
 case "$1" in scripts/catalog-golden-test.mjs) exit 0;; scripts/admin-socket-probe.mjs) ;; *) exit 24;; esac
 tree=$(cat "$FAKE_DIR/tree")
 if [ "$tree" = candidate ]; then
-  case "$MODE" in not-ready) exit 1;; esac
+  case "$MODE" in not-ready) printf 'socket did not answer\\n' >&2; exit 1;; esac
 fi
 exit 0
 `;
@@ -41,13 +41,16 @@ tree=$(cat "$FAKE_DIR/tree")
 case "$2" in
  restart)
   printf 'restart:%s\\n' "$tree" >> "$FAKE_DIR/events"
+  if [ "$MODE" = not-loaded ]; then exit 1; fi
   if [ "$tree" = candidate ] && [ "$MODE" = restart-fails ]; then exit 1; fi
   printf '%s\\n' "$tree" > "$FAKE_DIR/service";;
+ show)
+  if [ "$MODE" = not-loaded ]; then printf 'not-found\\n'; else printf 'loaded\\n'; fi;;
  is-active)
   n=$(cat "$FAKE_DIR/checks"); n=$((n+1)); printf '%s\\n' "$n" > "$FAKE_DIR/checks"
   printf 'probe:%s\\n' "$tree" >> "$FAKE_DIR/events"
   if [ "$tree" = previous ]; then exit 0; fi
-  case "$MODE" in timeout) exit 1;; delayed) test "$n" -ge 4;; *) exit 0;; esac;;
+  case "$MODE" in timeout) printf 'unit still activating\\n'; exit 1;; delayed) test "$n" -ge 26;; *) exit 0;; esac;;
  *) exit 23;;
 esac
 `;
@@ -78,10 +81,24 @@ for (const mode of ['success','delayed','timeout','not-ready','restart-fails']) 
   assert.equal(tree,branch);
   assert.equal(head,'refs/heads/main');
   const candidateProbes=events.filter(x=>x==='probe:candidate').length;
-  assert.equal(candidateProbes,{success:1,delayed:4,timeout:20,'not-ready':20,'restart-fails':0}[mode]);
+  assert.equal(candidateProbes,{success:1,delayed:26,timeout:61,'not-ready':61,'restart-fails':0}[mode]);
+  if(mode==='timeout') assert.match(result.stderr,/systemctl --user is-active dot-bridge.*unit still activating/);
+  if(mode==='not-ready') assert.match(result.stderr,/node scripts\/admin-socket-probe\.mjs.*socket did not answer/);
   assert.equal(events.includes('promote:candidate'),success);
   if(success)assert.ok(events.lastIndexOf('probe:candidate')<events.indexOf('promote:candidate'));
   else assert.ok(events.includes('restart:previous')&&events.includes('probe:previous'));
+});
+
+test('catalog release refuses an unloaded legacy unit before switch or restart',t=>{
+  const {result,branch,tree,service,head,events}=release(t,'not-loaded');
+  assert.equal(result.error,undefined);
+  assert.equal(result.status,1);
+  assert.deepEqual(events.filter(Boolean),[]);
+  assert.match(result.stderr,/Legacy dot-bridge unit not loaded; use this installation's service update command\./);
+  assert.equal(branch,'previous');
+  assert.equal(tree,'previous');
+  assert.equal(service,'previous');
+  assert.equal(head,'refs/heads/main');
 });
 
 // The real probe, on both data layouts a legacy-named service can use: it must find the socket the daemon would bind.

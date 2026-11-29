@@ -52,6 +52,7 @@
   "node --test scripts/service-update-prepared-rollback.test.mjs",
   "node scripts/one-bridge-workers-e2e.mjs",
   "node scripts/test-listing-test.mjs",
+  "node --test scripts/prepared-node-modules-timeout.test.mjs",
   "node --test scripts/dalan-cli-errors-test.mjs",
   "node --test scripts/dalan-first-run-output-test.mjs",
   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
@@ -194,6 +195,7 @@
   "node scripts/host-health-test.mjs",
   "node scripts/heartbeat-e2e.mjs",
   "node scripts/question-lifecycle-test.mjs",
+  "node --test scripts/question-several-open-test.mjs",
   "node scripts/question-projection-test.mjs",
   "node scripts/question-lifecycle-http-e2e.mjs",
   "node scripts/question-purpose-e2e.mjs",
@@ -220,6 +222,7 @@
   "node scripts/objectives-test.mjs",
   "node scripts/objectives-e2e.mjs",
   "node scripts/revises-stale-guard-test.mjs",
+  "node --test scripts/successor-withdraw-store-test.mjs",
   "node scripts/revises-e2e.mjs",
   "node scripts/jsonl-test.mjs",
   "node scripts/wake-test.mjs",
@@ -441,5 +444,6 @@
   "node scripts/characterize-native-submit-e2e.mjs",
   "node scripts/characterize-native-authority-e2e.mjs",
   "node --test src/kx_bh_*.test.mjs",
-  "node scripts/acp-crash-points-e2e.mjs"
+  "node scripts/acp-crash-points-e2e.mjs",
+  "node scripts/read-verbs-test.mjs"
 ]

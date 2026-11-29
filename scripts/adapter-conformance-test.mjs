@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,13 +21,18 @@ const home = await mkdtemp(join(homedir(), '.tmp', 'dalan-acp-conformance-'));
 const work = await mkdtemp(join(homedir(), '.tmp', 'dalan-acp-conf-cwd-'));
 const socket = join(home, '.local/share/dalan/admin.sock');
 const cleanEnv = Object.fromEntries(Object.keys(process.env).filter(k => /^(DOT_|OAUTH_)/.test(k)).map(k => [k, '']));
-const env = { ...process.env, ...cleanEnv, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state'), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
+const env = { ...gitEnv({ ...process.env, ...cleanEnv }), HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state'), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_GITHUB_URL_ACME_PACKER: join(work, 'origin.git'), PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+// startAdapter merges process.env; an undefined override removes an inherited key.
+const adapterGitEnv = () => ({
+  ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
+  ...gitEnv({}),
+});
 const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 let service; const adapters = [], servers = [];
-const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
+const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterGitEnv(), ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
 process.once('exit', () => { service?.kill('SIGKILL'); for (const a of adapters) a.kill('SIGKILL'); });
 const watchdog = setTimeout(() => { console.error('FAIL adapter conformance exceeded 120 seconds'); process.exit(1); }, 120000);
 
@@ -48,7 +54,7 @@ try {
   const row = rid => { const d = db(); try { return d.prepare('SELECT request_id,status,payload,cancelled_reason,valid_until,valid_until_source FROM assignments WHERE request_id=?').get(rid); } finally { d.close(); } };
   const count = like => { const d = db(); try { return d.prepare('SELECT count(*) n FROM assignments WHERE request_id LIKE ?').get(like).n; } finally { d.close(); } };
   const cli = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
-  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', join(work, 'w'), ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', join(work, 'w'), ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   // Five selected-worker/read-only observations recommend a window longer than the old 30-minute ACP default.
   {
     let sampleNow=Date.now();const now=sampleNow,store=new Store(join(home,'.local/share/dalan/bridge.db'),{now:()=>sampleNow});
@@ -64,7 +70,7 @@ try {
     const first=store.defaultValidUntil('dot','read-only'),other=store.defaultValidUntil('lark','read-only');
     assert.equal(first.source,'queue_p90');assert.ok(Date.parse(first.valid_until)-now>30*60_000);assert.equal(other.source,'insufficient_history');store.db.close();
   }
-  spawnSync('git', ['init', '-q', '--bare', join(work, 'origin.git')]); spawnSync('git', ['init', '-q', '-b', 'main', join(work, 'w')]);
+  spawnSync('git', ['init', '-q', '--bare', join(work, 'origin.git')], { env: gitEnv() }); spawnSync('git', ['init', '-q', '-b', 'main', join(work, 'w')], { env: gitEnv() });
   await writeFile(join(work, 'w', 'a.txt'), 'one\n'); await writeFile(join(work, 'w', '.env.base'), 'SENSITIVE\n');
   git('add', '.'); git('commit', '-qm', 'one'); git('remote', 'add', 'origin', join(work, 'origin.git')); git('push', '-q', '-u', 'origin', 'main');
   const head = git('rev-parse', 'HEAD'); git('remote', 'set-url', 'origin', 'https://github.com/acme/packer.git');

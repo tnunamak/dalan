@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -28,7 +30,7 @@ const step = async (label, fn) => {
   catch (e) { failures.push(label); console.log(`FAIL fixture: ${label}\n  ${String(e.message).split('\n').slice(0, 3).join('\n  ')}`); }
 };
 const bare = join(root, 'origin.git'), work = join(root, 'work');
-const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', work, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', work, ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const write = (file, text) => { fs.mkdirSync(join(work, file, '..'), { recursive: true }); fs.writeFileSync(join(work, file), text); };
 const options = { repoOf: () => 'example-org/example-repo' };
 const prep = brief => prepareAssignment({ cwd: work, requestId: 'fixture_test_1', brief, validUntil: '2099-01-01T00:00:00Z' }, options);
@@ -37,8 +39,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 20000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 
 try {
-  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare]).status, 0);
-  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work]).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
   write('a.py', 'x = 1\n'); git('add', '.'); git('commit', '-qm', 'base'); git('remote', 'add', 'origin', bare); git('push', '-qu', 'origin', 'main');
   const head = git('rev-parse', 'HEAD');
 
@@ -101,12 +103,78 @@ try {
 
   await step('a checkout with no commit still sends a text-only job', async () => {
     // text-only jobs are never refused for the state of the checkout
-    const empty = join(root, 'empty'); fs.mkdirSync(empty); spawnSync('git', ['init', '-q', empty]); fs.writeFileSync(join(empty, 'u.txt'), 'x');
+    const empty = join(root, 'empty'); fs.mkdirSync(empty); spawnSync('git', ['init', '-q', empty], { env: gitEnv() }); fs.writeFileSync(join(empty, 'u.txt'), 'x');
     const noCommit = await prepareAssignment({ cwd: empty, requestId: 'fixture_test_2', brief: 'Just answer.', validUntil: '2099-01-01T00:00:00Z' }, options);
     assert.deepEqual(noCommit.inputs, []); assert.ok(noCommit.brief.startsWith(NO_REPO_NOTE));
     assert.deepEqual((await repoInputs(join(root, 'does-not-exist'))).inputs, []);
   });
   git('clean', '-fdq');
+
+  await step('resident cap reclaims idle discovery sessions but protects active prompts', async () => {
+    const sock = join(root, 'capacity.sock');
+    const capHome = join(root, 'capacity-home');
+    fs.mkdirSync(capHome, { recursive: true });
+    const active = new Set();
+    const bridge = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://fixture');
+      if (url.pathname === '/get') { active.add(url.searchParams.get('id')); return; }
+      res.writeHead(500); res.end('unexpected fixture call');
+    });
+    await new Promise(resolve => bridge.listen(sock, resolve));
+    const child = spawn(process.execPath, ['bin/dot-acp-agent.mjs'], {
+      cwd: resolve(new URL('..', import.meta.url).pathname),
+      // Own HOME: prompts write adapter state, which would switch later fixtures to the new folder layout.
+      env: { ...process.env, HOME: capHome, DOT_ACP_SOCKET: sock, DOT_ACP_HTTP_TIMEOUT_MS: '20000', DOT_ACP_MODEL: 'dot' },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const replies = lines[Symbol.asyncIterator]();
+    let id = 0;
+    const call = async (method, params) => {
+      const sentId = ++id;
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: sentId, method, params }) + '\n');
+      const timeout = AbortSignal.timeout(3000);
+      const { value, done } = await Promise.race([replies.next(), new Promise((_, reject) => timeout.addEventListener('abort', () => reject(new Error('ACP fixture reply timed out')), { once: true }))]);
+      assert.equal(done, false, 'agent closed stdout');
+      const reply = JSON.parse(value);
+      assert.equal(reply.id, sentId);
+      return reply;
+    };
+    try {
+      assert.ok((await call('initialize', { protocolVersion: 1, clientCapabilities: {} })).result);
+      const ids = new Set();
+      for (let i = 0; i < 300; i++) {
+        const reply = await call('session/new', { cwd: work, mcpServers: [] });
+        assert.ok(reply.result?.sessionId, JSON.stringify(reply));
+        ids.add(reply.result.sessionId);
+      }
+      assert.equal(ids.size, 300);
+      const first = ids.values().next().value;
+      const evicted = await call('session/set_config_option', { sessionId: first, configId: 'model', value: 'default' });
+      assert.match(evicted.error?.message ?? '', /unknown session/);
+      const loaded = await call('session/load', { sessionId: first, cwd: work, mcpServers: [] });
+      assert.ok(loaded.result, JSON.stringify(loaded));
+
+      // 255 newest discovery sessions plus the reloaded oldest now fill the table.
+      const busy = [...Array.from(ids).slice(-255), first];
+      for (const [index, sessionId] of busy.entries()) {
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'session/prompt',
+          params: { sessionId, prompt: [{ type: 'text', text: '[dot-decision:fixture_busy_' + index + ']\nwait' }] },
+        }) + '\n');
+      }
+      await waitFor(() => active.size === 256, 'all 256 prompts waiting at fixture bridge', 15_000);
+      const overflow = await call('session/new', { cwd: work, mcpServers: [] });
+      assert.match(overflow.error?.message ?? '', /session capacity reached/);
+      const loadOverflow = await call('session/load', { sessionId: randomUUID(), cwd: work, mcpServers: [] });
+      assert.match(loadOverflow.error?.message ?? '', /session capacity reached/);
+    } finally {
+      lines.close();
+      child.stdin.end();
+      child.kill();
+      bridge.closeAllConnections();
+      await new Promise(resolve => bridge.close(resolve));
+    }
+  });
 
   // ---- F4: submit deadline
   const home = process.env.HOME, repo = resolve(new URL('..', import.meta.url).pathname);
@@ -125,12 +193,22 @@ try {
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
   let fixtureBreak = false;
+  let ownerStatesFailure = null;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
       if (fixtureBreak && req.url.startsWith('/wait?')) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ status: 'worker_break', until: '2099-01-01T00:00:00Z' }));
+        return;
+      }
+      if (req.url === '/owner-states' && ownerStatesFailure === 'http') {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'fixture status unavailable' }));
+        return;
+      }
+      if (req.url === '/owner-states' && ownerStatesFailure === 'connection') {
+        req.socket.destroy();
         return;
       }
       const submit = req.url === '/submit'; /* the adapter's dedicated preview is not a submit */ if (submit) submits++;
@@ -278,6 +356,26 @@ try {
       adapter.kill('SIGKILL');
     }
   });
+  for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
+    await step(`a heartbeat distinguishes ${mode} failure`, async () => {
+      delays.holdRequest = delays.holdReply = 0;
+      ownerStatesFailure = mode;
+      const rid = `fixture_owner_states_${mode}`;
+      adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
+      try {
+        await adapter.init();
+        const sid = (await adapter.newSession(work)).sessionId;
+        const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for status`);
+        turn.catch(() => {});
+        await waitFor(() => adapter.text('agent_thought_chunk').includes(expected), expected, 5000);
+        await finishJob(rid);
+        assert.equal((await turn).result?.stopReason, 'end_turn');
+      } finally {
+        ownerStatesFailure = null;
+        adapter.kill('SIGKILL');
+      }
+    });
+  }
   if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
 } finally {
   adapter?.child.kill('SIGKILL'); proxy?.close();
