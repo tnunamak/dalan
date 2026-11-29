@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { Store } from '../src/store.mjs';
 
 test('real CLI follows only an owned finished request and preserves the new brief',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -62,6 +63,31 @@ test('real CLI follows only an owned finished request and preserves the new brie
   } finally {
     if(server.exitCode===null)server.kill('SIGTERM');
     await closed;
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+});
+
+test('a database already at schema 74 gains the follow-link table on open',async()=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-follows-upgrade-'));
+  const file=path.join(home,'bridge.db');
+  let store;
+  try {
+    // A database as the shipped schema-74 code leaves it: jobs exist, but there is no follow-link table.
+    store=new Store(file);
+    store.submit({schema_version:1,request_id:'req_upgrade_first',brief:'first job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
+    store.db.exec('DROP TABLE job_follows; PRAGMA user_version=74;');
+    assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get(),undefined);
+    store.db.close();store=null;
+    // Opening it again must create the follow-link table and advance the schema, then submit and read must work.
+    store=new Store(file);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,75);
+    assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get());
+    store.submit({schema_version:1,request_id:'req_upgrade_second',brief:'second job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
+    assert.equal(store.get('req_upgrade_second').request_id,'req_upgrade_second');
+    assert.equal(store.get('req_upgrade_first').request_id,'req_upgrade_first');
+    assert.equal(store.get('req_upgrade_first').assignment.brief,'first job');
+  } finally {
+    store?.db.close();
     fs.rmSync(home,{recursive:true,force:true});
   }
 });

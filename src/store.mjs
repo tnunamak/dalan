@@ -68,7 +68,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 74;
+const SUPPORTED_SCHEMA_VERSION = 75;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
   if(process.platform!=='linux') return null;
@@ -1074,11 +1074,12 @@ export class Store {
         // when its address is a valid T3 thread id (destinations/index.mjs validT3ThreadId), so the tuple never names a bad thread.
         this.db.exec("UPDATE assignments SET delivery_adapter=CASE WHEN delivery='none' THEN 'none' ELSE 't3' END, delivery_address=CASE WHEN delivery='none' THEN NULL ELSE substr(delivery,4) END, delivery_adapter_version='1' WHERE delivery_adapter IS NULL AND (delivery='none' OR (substr(delivery,1,3)='t3:' AND length(substr(delivery,4)) BETWEEN 8 AND 1024 AND substr(delivery,4) NOT GLOB '*[^A-Za-z0-9._:%-]*')); PRAGMA user_version=73;");
       }
-      if(version<74) this.db.exec(`CREATE TABLE IF NOT EXISTS job_follows(
+      // Schema 74 already shipped with a different change, so the follow-link table takes the next number.
+      if(version<75) this.db.exec(`CREATE TABLE IF NOT EXISTS job_follows(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
-      ); PRAGMA user_version=74;`);
+      ); PRAGMA user_version=75;`);
       // Which spelling of the fix-loop source this database stores. Schemas created before the rename list the earlier
       // spelling in the CHECK constraint on assignments.source; newer schemas list only the neutral one.
       this.legacyFixNames=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments' AND instr(sql,?)>0").get(`'${legacyFixLoopName}'`);
