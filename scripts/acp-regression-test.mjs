@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startAdapter } from './acp-client.mjs';
 import { delegatePrompt, t3Instructions, t3TrailingBlocks } from './acp-t3-fixtures.mjs';
+import { acquireLock } from '../integrations/t3/acp-kit/src/lock.mjs';
+import { sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import * as bridge from '../src/acp-bridge.mjs';
 const { prepareAssignment, repoInputs, promptText, parsePrompt, withoutNote, sizeRefusal, NO_REPO_NOTE, UNTRACKED_NOTE, Refusal, adminRequest, ownerToken, readOrCreateSecret } = bridge;
 import { submissionLimits } from '../src/submission-policy.mjs';
@@ -206,7 +208,7 @@ try {
       adapter.kill('SIGKILL');
     }
   });
-  await step('cancelling a paused turn withdraws its queued work', async () => {
+  await step('cancelling a paused turn with a busy session withdraws its queued work', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureBreak = true;
     adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
@@ -216,8 +218,17 @@ try {
       const paused = await adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
       assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
-      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+      const lockFile = `${sessionPath(bridge.paths().stateDir, sid)}.lock`;
+      const rival = await acquireLock(lockFile);
+      try {
+        adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+        await sleep(350);
+        assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      } finally { rival.release(); }
       await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'cancelled'), 'paused request withdrawal', 5000);
+      const continued = await adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+      assert.ok(continued.result || continued.error, JSON.stringify(continued));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'cancelled');
       assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
     } finally {
       fixtureBreak = false;

@@ -61,9 +61,17 @@ const readSession = id => readJsonPrivate(sessionFile(id));
 
 // Hold the session's lock file for the whole turn (portable O_EXCL lock; a crashed owner is detected by pid and start
 // time). Every writer/deleter runs while the session has one owner.
-async function lockSession(id) {
-  try { return await acquireLock(`${sessionFile(id)}.lock`); }
-  catch (e) { if (e instanceof LockBusyError) throw refuse(`session ${id} is active in another adapter`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'}); throw e; }
+async function lockSession(id, retryMs = 0) {
+  const deadline = performance.now() + retryMs;
+  for (;;) {
+    try { return await acquireLock(`${sessionFile(id)}.lock`); }
+    catch (e) {
+      if (!(e instanceof LockBusyError)) throw e;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw refuse(`session ${id} is active in another adapter`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
+      await sleep(Math.min(50, remaining));
+    }
+  }
 }
 
 const configOptions = current => [{
@@ -508,6 +516,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.builds = saved?.builds ?? s.builds ?? [];
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
+      if (ctl.pending?.cancel_requested || (ctl.pending && s.cancelPendingRid === ctl.pending.rid)) {
+        await withdrawSavedCancellation(s, ctl);
+        return { stopReason: 'cancelled' };
+      }
+      s.cancelPendingRid = null;
       const replay = s.completed.findLast(item => text.includes(item.work_id)) ?? (s.loaded && text.trim() === CONTINUE_PROMPT ? s.completed.at(-1) : null);
       s.loaded = false;
       if (!ctl.pending && replay) {
@@ -577,21 +590,32 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
 
 async function cancelYieldedSession(s) {
   const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
+  // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
   let lock;
   try {
-    lock = await lockSession(s.id);
+    const rid = s.pending?.rid ?? readSession(s.id)?.pending?.rid;
+    if (!rid) return;
+    s.cancelPendingRid = rid;
+    lock = await lockSession(s.id, CANCEL_BUDGET_MS);
     const saved = readSession(s.id);
-    if (!saved?.pending) return;
+    if (saved?.pending?.rid !== rid) return;
     ctl.pending = s.pending = saved.pending;
     s.completed = saved.completed ?? [];
     s.builds = saved.builds ?? [];
-    await cancelPending(s, ctl);
+    await withdrawSavedCancellation(s, ctl);
   } catch (error) {
-    log(`could not withdraw paused work: ${error.message}`);
+    log(`ERROR: could not withdraw paused work; will retry before continuing: ${error.message}`);
   } finally {
     if (currentTurn(s, ctl)) s.ctl = null;
     lock?.release();
   }
+}
+
+async function withdrawSavedCancellation(s, ctl) {
+  ctl.pending.cancel_requested = true;
+  publishPending(s, ctl);
+  s.cancelPendingRid = null;
+  await cancelPending(s, ctl);
 }
 
 async function cancelPending(s, ctl) {
