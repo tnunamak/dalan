@@ -166,6 +166,26 @@ try {
     s.db.close();log('F3b expiry requeue restarts the claimable window');
   }
 
+  // F3c. Heartbeats can prove a claim is live, not suppress queue skip detection forever.
+  {
+    const s=fresh('busy-window');seed(s,1);
+    const id='waiting_behind_heartbeat', active=s.get('seed_0').claim.claim_id;
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    const row=()=>s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+    const listed=()=>s.recordListed(s.listPending('dot'),5);
+    listed();
+    for(let i=0;i<6;i++) {
+      now+=10*MIN;s.progress('seed_0',active,'still working');
+      if(i<5) { listed(); assert(row().eligible_since===null&&row().skipped_at===null,'F3c: a normally busy worker must not skip'); }
+    }
+    listed();
+    assert(row().eligible_since===iso(now)&&row().skipped_at===null,'F3c: a live heartbeat must not indefinitely suppress eligibility');
+    now+=10*MIN;s.progress('seed_0',active,'still working');listed();
+    assert(row().skipped_at!==null,'F3c: waiting job never marked skipped');
+    assert(s.liveWorkerClaims('dot')===1,'F3c: skip accounting must not revoke a live claim');
+    s.db.close();log('F3c heartbeat-only live claim cannot stall skip accounting indefinitely');
+  }
+
   // F6. Requeue preserves pending notifications and legacy armed watches; final cancel suppresses them.
   {
     const s=fresh('delivery');seed(s,5);

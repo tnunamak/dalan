@@ -2720,7 +2720,10 @@ export class Store {
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
     for(const item of assignments) seen.run(at,item.request_id);
     if(freeLanes<=0) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
-    const busy=this.liveWorkerClaims(worker)>0;
+    // A live claim earns one original lease of queue-skip grace. Heartbeats extend
+    // authority, not that grace: an indefinitely renewed claim cannot hide open lanes.
+    const busy=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker)
+      .some(claim=>!this.leaseExpired(claim)&&now<Date.parse(claim.claimed_at)+this.claimLeaseMs(claim));
     if(busy) {
       const reset=this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=? AND status='queued'");
       for(const item of assignments) reset.run(item.request_id);
