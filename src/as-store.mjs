@@ -494,7 +494,9 @@ export class AsStore {
     const existing = this.connectionByGrant(grantId);
     if (existing) return existing;
     return this.#resource(this.db.prepare(`SELECT p.*,NULL AS revoked_at FROM pending_replacements p
-      JOIN connections c ON c.grant_id=p.replaces_grant_id AND c.revoked_at IS NULL WHERE p.grant_id=? AND p.expires_at>?`).get(grantId, this.now()));
+      WHERE p.grant_id=? AND p.expires_at>? AND NOT EXISTS (
+        SELECT 1 FROM connections c WHERE c.worker=p.worker AND c.revoked_at IS NULL
+          AND c.grant_id<>p.replaces_grant_id)`).get(grantId, this.now()));
   }
   activateIssuedConnection(grantId, clientId) {
     const result = this.tx(() => {
@@ -508,15 +510,15 @@ export class AsStore {
         return { active: !!live && live.client_id === clientId };
       }
       const old = this.db.prepare('SELECT grant_id FROM connections WHERE worker=? AND revoked_at IS NULL').get(pending.worker);
-      if (pending.client_id !== clientId || old?.grant_id !== pending.replaces_grant_id) {
+      if (pending.client_id !== clientId || (old && old.grant_id !== pending.replaces_grant_id)) {
         this.#revokeGrantRows(grantId, 'replacement_no_longer_current', now);
         return { active: false };
       }
-      this.#revokeGrantRows(old.grant_id, 'replaced', now);
+      if (old) this.#revokeGrantRows(old.grant_id, 'replaced', now);
       this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
         .run(pending.connection_id, pending.worker, pending.grant_id, pending.client_id, pending.redirect_uri, pending.resource, pending.scopes, pending.created_at);
       this.db.prepare('DELETE FROM pending_replacements WHERE grant_id=?').run(grantId);
-      return { active: true, replaced: old.grant_id };
+      return { active: true, replaced: old?.grant_id };
     });
     if (result.replaced) this.onGrantRevoked(result.replaced, 'replaced');
     return result.active;

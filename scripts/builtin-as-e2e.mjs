@@ -1053,6 +1053,27 @@ try {
     } finally { await bridge.stop(); }
   });
 
+  await check('11c', 'an approved replacement works after the previous connection ends', async () => {
+    const bridge = await new Bridge('replacement-vacancy').init();
+    try {
+      assert.equal(await bridge.start(), true);
+      assert.equal(bridge.cli(['connect', 'allow-callback', CALLBACK, '--json']).code, 0);
+      bridge.start_window('lark');
+      const first = new Vendor(bridge), second = new Vendor(bridge);
+      assert.equal((await first.register()).status, 201);
+      assert.equal((await second.register()).status, 201);
+      const original = await first.connect('lark');
+      const next = await second.begin();
+      assert.equal(bridge.approve(next.code, 'lark', true).code, 0);
+      const callback = await second.finish(next); assert.equal(callback.stage, 'callback');
+      // Model a connection-scoped end without removing the separately approved pairing.
+      bridge.sql("UPDATE connections SET revoked_at=?, revoked_reason='fixture_closed' WHERE connection_id=?", Date.now(), original.approval.connection_id);
+      const result = await second.exchange(callback.code,next.pkce.verifier);
+      assert.equal(result.status, 200, 'the approved replacement can fill the vacant connection');
+      assert.equal((await bridge.rpc(result.body.access_token,'tools/list')).status, 200);
+    } finally { await bridge.stop(); }
+  });
+
   // ---- 12. approval attacks --------------------------------------------------------------------------------------------------
   await check('12a', 'a lookalike or wrong worker name is refused', async () => {
     main.start_window('lark');
