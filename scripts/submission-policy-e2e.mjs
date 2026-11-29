@@ -62,6 +62,13 @@ try {
         if(JSON.stringify(raw)===JSON.stringify(canonical))
           assert.equal(JSON.stringify(accepted),before,'already-normal payload stays byte-identical');
       }
+      const submittedEmpty = assignment({scope_paths:''});
+      const acceptedEmpty = validateSubmission(submittedEmpty,{scanInput});
+      db.submit(acceptedEmpty,{mode:'none'},null,'policy-test-owner');
+      assert.deepEqual(db.get(submittedEmpty.request_id).assignment.scope_paths,[]);
+      assert.equal(submittedEmpty.scope_paths,'','validation must not mutate the submitted job');
+      const noScope = assignment();
+      assert.equal(validateSubmission(noScope,{scanInput}),noScope,'missing scope retains input identity');
       for(const extra of [{},{scope_paths:[]}]) {
         const input=assignment(extra);
         assert.equal(JSON.stringify(validateSubmission(input,{scanInput})),JSON.stringify(input),
