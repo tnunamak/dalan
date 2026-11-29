@@ -358,6 +358,7 @@ async function waitLoop(s, ctl, say, client) {
     }
     if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
     if (isBreak) {
+      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
       await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
       continue;
     }
