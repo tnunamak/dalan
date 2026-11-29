@@ -615,7 +615,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
   // Persist exactly the normalized scope used above, including the no-growth path.
-  const normalized=scope.length?{...rendered,scope_paths:[...scope]}:rendered;
+  const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
+  const normalized=scope.length&&!same?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are outside scope_paths; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
