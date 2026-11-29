@@ -26,7 +26,7 @@ import { withoutBridgeSuffix } from '../src/acp-context.mjs';
     Buffer, sha256() { hashes += 1; return 'fixture'; },
   });
   res.statusCode = 200; res.headers = { 'x-artifact-sha256': 'fixture' };
-  const pending = read('/fixture', 'art_fixture', 'fixture', 25);
+  const pending = read('/fixture', 'art_fixture', 'fixture', 5000, 25);
   res.emit('data', Buffer.from('a'));
   res.emit('data', Buffer.from('b'));
   assert.equal(deadline?.ms, 25, 'artifact read has a fixed wall deadline');
