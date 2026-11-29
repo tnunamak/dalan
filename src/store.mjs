@@ -2859,7 +2859,7 @@ export class Store {
     this.setClaimDeadlineInTransaction(id,leaseMs);
     if(a.status==='queued') this.recordPassedOver(id,worker);
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
-    this.resetQueuedEligibility(worker,id);
+    if(a.status==='queued') this.resetQueuedEligibility(worker,id); // a takeover takes nothing from the queue
     this.markBatchGrant(id,acquisitionId);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
