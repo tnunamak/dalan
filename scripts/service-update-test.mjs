@@ -383,6 +383,68 @@ try {
     assert.equal(serviceStatus({ home: f.home }).failed_release, null);
     assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
   }
+  {
+    const f = fixture(), linkedHome = f.home + '-linked';
+    fs.symlinkSync(f.home, linkedHome, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }));
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, release.version);
+    assert.equal((await updateService({ home: linkedHome, retry: true }, f.seams)).outcome, 'updated');
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, null);
+    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+  }
+  {
+    const f = fixture();
+    assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+    const versions = path.join(f.home, 'versions'), moved = path.join(f.home, 'versions-real');
+    fs.renameSync(versions, moved);
+    fs.symlinkSync(moved, versions, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({
+      version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back',
+    }));
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the linked path is the same active build');
+    assert.ok(fs.existsSync(marker), 'a status query does not rewrite marker state');
+  }
+  for (const warnDurability of [false, true]) {
+    const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
+    const oldMarker = fs.readFileSync(failedMarker, 'utf8');
+    const rm = fs.rmSync, rename = fs.renameSync;
+    fs.rmSync = function (file, ...rest) {
+      if (file === failedMarker) throw Object.assign(new Error('fixture marker removal failed'), { code: 'EIO' });
+      return rm.call(fs, file, ...rest);
+    };
+    if (warnDurability) fs.renameSync = function (from, to) {
+      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed') {
+        rename.call(fs, from, to);
+        throw new Error('fixture committed journal durability check failed');
+      }
+      return rename.call(fs, from, to);
+    };
+    let result;
+    try { result = await updateService({ home: f.home, retry: true }, f.seams); }
+    finally { fs.rmSync = rm; fs.renameSync = rename; }
+    assert.equal(result.outcome, 'updated');
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the active exact release is not failed');
+    assert.match(status.last_result.cleanup_warning, /failed release marker cleanup failed/);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), path.join(f.home, 'versions', release.version, 'node_modules', '@tnunamak', 'dalan'));
+    assert.ok(fs.existsSync(failedMarker));
+    assert.match(result.cleanup_warning ?? '', /failed release marker cleanup failed/);
+    if (warnDurability) assert.match(result.cleanup_warning, /durability check failed/);
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'status leaves the marker unchanged');
+    const followUp = await updateService({ home: f.home }, f.seams);
+    assert.equal(followUp.outcome, 'up_to_date');
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'no-op update leaves the marker unchanged');
+
+    // A same-version marker with different bytes is not the active release.
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: 'sha512-other' }));
+    assert.equal(serviceStatus({ home: f.home }).failed_release, release.version);
+  }
   for (const [label, next] of [['newer version', { version: '0.8.0', dist: { integrity: 'sha512-test' } }], ['different integrity', { dist: { integrity: 'sha512-other' } }]]) {
     const f = fixture(); let armed = true;
     f.seams.controlService = async (_r, action) => { if (action === 'daemon-reload' && armed) { armed = false; throw new Error('reload failed'); } f.events.push(action); };
