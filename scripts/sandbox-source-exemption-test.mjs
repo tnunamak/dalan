@@ -92,6 +92,15 @@ import { fileURLToPath } from 'node:url';
     assert.match(guard.stdout,/SKIP host executor journey/);
     assert.doesNotMatch(guard.stderr,/sensitive_policy_unavailable/);
     fs.rmSync(policyPath(owner));
+    // No service policy plus a broken legacy location must refuse, not fall back to the empty default.
+    fs.rmSync(path.join(owner,'.config'),{recursive:true,force:true});
+    fs.symlinkSync(path.join(owner,'.config'),path.join(owner,'.config'));
+    const brokenLegacy=examine(owner);
+    assert.deepEqual(brokenLegacy.paths,[],'a broken legacy location with no service policy must refuse');
+    assert.match(brokenLegacy.error,/^policy_unreadable:/);
+    assert.ok(!brokenLegacy.error.includes(root));
+    fs.rmSync(path.join(owner,'.config'));
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
     assert.deepEqual(examine(owner),{paths:[],sourceExemptions:[],error:null});
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 }
