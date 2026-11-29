@@ -233,8 +233,8 @@ async function requireCatalogGuard(repo, env, receipt, options) {
   child.stdout?.on('data', chunk => { if (stdout.length < 8192) stdout += chunk.toString().slice(0, 8192 - stdout.length); });
   child.stderr?.on('data', chunk => { if (stderr.length < 8192) stderr += chunk.toString().slice(0, 8192 - stderr.length); });
   try {
-    const deadline = Date.now() + (options.guardTimeoutMs ?? 10_000);
-    while (Date.now() < deadline) {
+    const deadline = performance.now() + (options.guardTimeoutMs ?? 10_000);
+    while (performance.now() < deadline) {
       if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
       if (/MCP listening|admin socket/.test(stdout)) fail('candidate started despite mismatched service catalog pin');
       if (closed) break;
@@ -277,10 +277,10 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     let spawnError = null, closed = false;
     child.on('error', error => { spawnError = error; });
     child.once('close', () => { closed = true; });
-    const deadline = Date.now() + (options.startupTimeoutMs ?? 20_000);
+    const deadline = performance.now() + (options.startupTimeoutMs ?? 20_000);
     let result, lastSafeProbeFailure;
     const probe = options.probeService ?? probeService;
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
       if (closed) fail('candidate service exited before self-check');
       if (child.exitCode !== null || child.signalCode !== null) fail('candidate service exited before self-check');

@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -690,13 +690,13 @@ async function handOffNextJob(args) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,onlyWhenEmpty=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,lease,onlyWhenEmpty=false,signal}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
     const held=store.db.prepare('SELECT claimant FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!held) return {};
-    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=Math.min(idleLeaseMs,store.limits.leaseMs);
+    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=lease==='working'?store.handoffWorkingLeaseMs(worker):Math.min(idleLeaseMs,store.limits.leaseMs);
     const acquisitionFor=n=>n===0?base:`${base}-n${n}`;
     const claim=async(next,acquisition_id)=>{
       try {
@@ -717,7 +717,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
-    const pick=free=>(store.nextQueued(HANDOFF_PICK_WINDOW+tried.size,null,worker,{applyHint:false}).next_queued??[]).filter(x=>!tried.has(x.request_id)&&!store.handoffLapsed(x.request_id,worker)).slice(0,free);
+    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
     for(;;) {
       if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
       const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -755,9 +755,16 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
 async function finishReply(reply,{principal,requestId,claimId,signal}) {
+  const pausedReply = () => {
+    if (!store.paused() && !quiescing) return null;
+    const {next_queued,next_action,...rest}=reply;
+    return {...rest,guidance:quiescing?restartQuiesceText:pausedClaimMessage};
+  };
+  const paused=pausedReply();
+  if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
-    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
+    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     if(job) {
@@ -766,11 +773,23 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
       if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
       return {...rest,next_job:job,guidance};
     }
+    const pausedAfterWait=pausedReply();
+    if(pausedAfterWait) return pausedAfterWait;
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
-  if(batchClaimProfile&&reply.next_queued?.length&&!store.paused()) return {...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):hintMoreGuidance(hint)};
-  return reply.next_queued?.length&&!store.paused()?{...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):`Claim ${reply.next_queued[0].request_id} yourself before you end this run. ${hintMoreGuidance(hint)} After any claim error such as assignment_expired, call list_pending and claim from that list.`}:reply;
+  if (!reply.receipt_id || store.paused()) return reply;
+  const { free_lanes } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
+  if (free_lanes<=0 || hintRoom===0) {
+    const {next_queued,next_action,...rest}=reply;
+    const guidance='Finish one in-flight assignment before claiming more.';
+    return {...rest,next_action:guidance,guidance};
+  }
+  if (!reply.next_queued?.length) return reply;
+  const oldest=reply.next_queued[0].request_id;
+  if (batchClaimProfile) return {...reply,guidance:batchGuidance};
+  return {...reply,guidance:`Claim the oldest listed assignment you can start now (${oldest}). After a claim error, call list_pending before trying again.`};
 }
 // The finish is committed and its receipt exists: the report, patch and check evidence are already artifacts, and
 // no reader touches the tree afterwards (Workspace.result refuses a finished assignment; owner /get, /wait and

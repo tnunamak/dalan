@@ -9,6 +9,11 @@ if [[ $# -ne 1 || -z "$1" ]]; then
 fi
 cd "$(dirname "$0")/.."
 branch=$1
+ready_timeout=${DALAN_CATALOG_READY_TIMEOUT_SECONDS:-60}
+if [[ ! "$ready_timeout" =~ ^[1-9][0-9]{0,5}$ ]]; then
+  echo 'DALAN_CATALOG_READY_TIMEOUT_SECONDS must be a positive number of seconds (1–999999).' >&2
+  exit 2
+fi
 [ -z "$(git status --porcelain)" ] || { echo "working tree is dirty; commit or stash first" >&2; exit 1; }
 current_ref=$(git symbolic-ref -q HEAD) || { echo "release requires a checked-out branch" >&2; exit 1; }
 previous=$(git rev-parse --verify HEAD)
@@ -24,11 +29,16 @@ fi
 # Active is not ready: the unit can be active while the bridge has not opened (or has lost) its admin socket.
 admin_socket_listening() { node scripts/admin-socket-probe.mjs; }
 wait_active() {
-  local attempt
-  for ((attempt=1; attempt<=20; attempt++)); do
-    systemctl --user is-active --quiet "$unit" && admin_socket_listening && return 0
-    if ((attempt < 20)); then sleep 1; fi
+  local attempt answer probe
+  for ((attempt=0; attempt<=ready_timeout; attempt++)); do
+    probe="systemctl --user is-active $unit"
+    if answer=$(systemctl --user is-active "$unit" 2>&1); then
+      probe="node scripts/admin-socket-probe.mjs"
+      if answer=$(admin_socket_listening 2>&1); then return 0; fi
+    fi
+    if ((attempt < ready_timeout)); then sleep 1; fi
   done
+  printf 'Readiness probe failed: %s; last answer: %s\n' "$probe" "${answer:-no output}" >&2
   return 1
 }
 switched=0

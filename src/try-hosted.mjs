@@ -123,7 +123,12 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
   // A bridge or ssh that an earlier trial left behind (its process was killed without cleanup) is ended first; only a recorded, matching process is touched.
   const registry = childRegistry(env);
-  const leftovers = await sweepChildren({ registry }).catch(() => []);
+  let leftovers = [];
+  try { leftovers = await (deps.sweepChildren ?? sweepChildren)({ registry }); }
+  catch (error) {
+    const detail = safeDiagnostic(error?.message ?? String(error), 160);
+    out.write(`Could not check for leftovers from earlier trials (${detail}). Run gozar route list to check for old routes.\n`);
+  }
   if (leftovers.length) out.write(`Ended ${leftovers.length} process${leftovers.length === 1 ? '' : 'es'} left by an earlier trial.\n`);
   // A home that already has a bridge or another trial's profile is never reused silently.
   const adminSock = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
