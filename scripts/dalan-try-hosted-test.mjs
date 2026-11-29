@@ -459,6 +459,21 @@ test('a route that is lost stops the trial, with the route closed and the restar
   } finally { await run.close(); }
 });
 
+test('a trial that loses its route reports cleanup debt with the trial failure as cause', async () => {
+  const run = await hostedRun('lost-route-cleanup-debt', {
+    gozarFor: base => ({ ...base, closeRoute: async () => { throw new Error('fixture-only close failure'); } }),
+  });
+  try {
+    await run.handoff();
+    run.route.die();
+    const { error } = await run.finished;
+    assert.equal(error?.code, 'cleanup_debt');
+    assert.match(error.message, /route removal/);
+    assert.equal(error.cause?.tryKind, 'route_lost');
+    assert.match(run.out, /public-route cleanup is unconfirmed/);
+  } finally { await run.close(); }
+});
+
 test('a pending reproof withdraws the handoff and resumes the same hosted trial', async () => {
   const run = await hostedRun('reproof');
   try {

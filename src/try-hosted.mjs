@@ -203,7 +203,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
   let gozar, route = null, routeStopped = null, cleaned = true;
   const earlyStop = Symbol('hosted trial stopped');
-  let cleanupError, cleanupStep, handoffAnnounced = false;
+  let cleanupError, cleanupStep, trialError, trialFailed = false, handoffAnnounced = false;
   const stopResult = { workerAccessRevocationWarning: null };
   const referenceFile = path.join(home, '.route-reference.json');
   let routeRef, dispatchedHere = false;
@@ -487,8 +487,11 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (trialOver() && !stopRequested()) { const error = new Error(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`); error.tryKind = 'route'; throw error; }
     if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
   } catch (error) {
-    if (error === earlyStop || signal?.aborted) { /* a normal stop */ }
-    else throw error;
+    if (error !== earlyStop && !signal?.aborted) {
+      trialFailed = true;
+      trialError = error;
+    }
+
   } finally {
 
     const cleanup = async (step, run) => {
@@ -548,6 +551,15 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       stopResult.cleanupWarning = cleanupError.message;
       out.write(`dalan: ${cleanupError.message}\n`);
     }
+  }
+  if (trialFailed) {
+    // Cleanup that threw, or a started route whose removal was not confirmed, is reported with the trial failure as its
+    // cause. A route that never started keeps the trial's own error.
+    if (cleanupError || (route && !cleaned)) {
+      const debt = new RouteError('cleanup_debt', cleanupError?.message ?? 'Gozar could not confirm route removal.');
+      throw Object.assign(debt, { cause: trialError });
+    }
+    throw trialError;
   }
   if (!cleaned && (!cleanupError || cleanupStep === 'route cleanup')) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
   if (stopResult.cleanupWarning) {
