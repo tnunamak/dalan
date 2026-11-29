@@ -86,3 +86,40 @@ for (const active of [true, false, 'absent', null]) {
 }
 clearInterval(keepAlive);
 console.log('worker-break-wait-test: PASS (8 held-break and cancel scenarios)');
+
+
+// Run the production cancellation functions in isolation using saved session state.
+{
+  const a=source.indexOf('\nasync function cancelYieldedSession('),b=source.indexOf('\n}',source.indexOf('\nasync function cancelPending(',a));
+  assert(a>=0&&b>a);
+  const replayAt=source.indexOf('\nfunction completedReplay(');
+  const sourceSlice=source.slice(replayAt>=0?replayAt:a,b+2);
+  for (const stale of [false,true]) {
+  const saved={pending:{rid:'live',work_id:'live',notes:[]},completed:[],builds:[]};
+  const state={id:'test',pending:{rid:stale?'stale':'live'},generation:0};
+  let marker=null,backendCancels=0,logs=[];
+  const run=new Function('seams',`
+    const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+      currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep}=seams;
+    const CANCEL_BUDGET_MS=20, CONTINUE_PROMPT='Continue';
+    ${sourceSlice}
+    return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
+  `)({
+    readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
+    writeJsonPrivate:(_file,value)=>{marker=value;},readJsonPrivate:()=>marker,
+    currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
+    publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
+    readRowOrThrow:async rid=>{assert.equal(rid,'live');return {status:'finished',report:{receipt_id:'finished-row'}};},
+    resultText:async ()=>'completed before the stop',trackBuild(){},
+    call:async()=>{backendCancels++;throw new Error('do not cancel a terminal job');},sleep:()=>new Promise(()=>{}),
+  });
+  await run.cancelYieldedSession(state);
+  assert.equal(saved.pending,null,'Stop addresses the durable current job, not the stale memory job');
+  assert.equal(saved.cancelledRid,null,'a completed job is not marked cancelled');
+  assert.equal(saved.completed.at(-1)?.terminal?.text,'completed before the stop');
+  assert.equal(backendCancels,0);
+  assert.equal(marker,null);
+  assert.equal(run.replay(state,'Continue')?.rid,'live','a bare Continue can replay the preserved result without starting work');
+  assert.equal(run.replay(state,'different request'),null);
+  }
+}

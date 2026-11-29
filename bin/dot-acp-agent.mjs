@@ -522,7 +522,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.cancelledRid = saved?.cancelledRid ?? null;
       const intent = readJsonPrivate(cancellationFile(s.id));
       if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
-        await withdrawSavedCancellation(s, ctl);
+        const completed = await withdrawSavedCancellation(s, ctl);
+        if (completed?.terminal) {
+          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+          return { stopReason: 'end_turn' };
+        }
         await say('agent_message_chunk', s.cancelledRid
           ? `Wait for work ${s.cancelledRid} was cancelled.\n`
           : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
@@ -536,7 +540,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         s.cancelledRid = null;
         saveSession(s);
       }
-      const replay = s.completed.findLast(item => text.includes(item.work_id)) ?? (s.loaded && text.trim() === CONTINUE_PROMPT ? s.completed.at(-1) : null);
+      const replay = completedReplay(s, text);
       s.loaded = false;
       if (!ctl.pending && replay) {
         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
@@ -603,17 +607,26 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     ctl.abort.abort();
   });
 
+function completedReplay(s, text) {
+  const last = s.completed.at(-1);
+  return s.completed.findLast(item => text.includes(item.work_id)) ??
+    (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
+}
 async function cancelYieldedSession(s) {
   const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
   // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
   let lock;
   try {
-    const rid = s.pending?.rid ?? readSession(s.id)?.pending?.rid;
+    const rid = readSession(s.id)?.pending?.rid;
     if (!rid) return;
     writeJsonPrivate(cancellationFile(s.id), { rid });
     lock = await lockSession(s.id, CANCEL_BUDGET_MS);
     const saved = readSession(s.id);
-    if (saved?.pending?.rid !== rid) return;
+    if (saved?.pending?.rid !== rid) {
+      if (readJsonPrivate(cancellationFile(s.id))?.rid === rid) fs.rmSync(cancellationFile(s.id), { force: true });
+      log('Stop target changed before lock acquisition; later work was not cancelled.');
+      return;
+    }
     ctl.pending = s.pending = saved.pending;
     s.completed = saved.completed ?? [];
     s.builds = saved.builds ?? [];
@@ -630,10 +643,11 @@ async function withdrawSavedCancellation(s, ctl) {
   ctl.pending.cancel_requested = true;
   publishPending(s, ctl);
   const rid = ctl.pending.rid;
-  await cancelPending(s, ctl);
-  if (!ctl.pending && s.cancelledRid === rid && readJsonPrivate(cancellationFile(s.id))?.rid === rid) {
+  const completed = await cancelPending(s, ctl);
+  if (!ctl.pending && (s.cancelledRid === rid || completed?.rid === rid) && readJsonPrivate(cancellationFile(s.id))?.rid === rid) {
     fs.rmSync(cancellationFile(s.id), { force: true });
   }
+  return completed;
 }
 
 async function cancelPending(s, ctl) {
@@ -643,7 +657,20 @@ async function cancelPending(s, ctl) {
     ctl.cancelledWorkId = pending.rid;
     const row = await readRowOrThrow(pending.rid);
     // A worker may have already finished. Cancel the wait, not its result.
-    if (pending.cancel_requested && ['finished', 'cancelled'].includes(row.status)) {
+    if (row.status === 'finished') {
+      const text = pending.terminal?.text ?? await resultText(row, s);
+      if (ctl.pending !== pending) return;
+      trackBuild(s, row);
+      const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
+      const completed = {...pending,work_id:pending.work_id ?? pending.rid,preserved_on_cancel:true,
+        terminal_event_id:terminal?.id ?? row.report?.receipt_id ?? null,
+        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null}};
+      s.completed ??= [];
+      if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);
+      s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
+      return completed;
+    }
+    if (pending.cancel_requested && row.status === 'cancelled') {
       s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl);
       return;
     }
