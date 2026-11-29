@@ -554,10 +554,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
           return { stopReason: 'end_turn' };
         }
-        await say('agent_message_chunk', s.cancelledRid
-          ? `Wait for work ${s.cancelledRid} was cancelled.\n`
-          : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
-        return { stopReason: 'cancelled' };
+        if (!ctl.pending || ctl.pending.cancel_requested) {
+          await say('agent_message_chunk', s.cancelledRid
+            ? `Wait for work ${s.cancelledRid} was cancelled.\n`
+            : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
+          return { stopReason: 'cancelled' };
+        }
       }
       if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
         await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
@@ -710,6 +712,11 @@ async function cancelPending(s, ctl) {
       s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
       clearIntent();
       return completed;
+    }
+    // The bridge expired it unclaimed: nobody cancelled the work, so the next prompt resubmits it.
+    if (pending.cancel_requested && row.status === 'cancelled' && row.cancelled_reason === 'expired') {
+      delete pending.cancel_requested; publishPending(s, ctl); clearIntent();
+      return;
     }
     if (pending.cancel_requested && row.status === 'cancelled') {
       s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl);
