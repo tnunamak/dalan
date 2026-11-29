@@ -378,7 +378,18 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   runFixtureGit(['init', '-q', '--bare', bare]); runFixtureGit(['init', '-q', '-b', 'main', work]);
   await writeFile(join(work, 'a.txt'), 'one\n'); git(work, 'add', '.'); git(work, 'commit', '-qm', 'one');
   git(work, 'remote', 'add', 'origin', bare); git(work, 'push', '-q', '-u', 'origin', 'main');
-  const ig = adapter(); await ig.init();
+  // Start the same real adapter used by the packing assertions below. The
+  // caller's value points to a nonexistent path confined to this fixture.
+  let ig;
+  const launchGitDir = process.env.GIT_DIR;
+  try {
+    process.env.GIT_DIR = join(workDirs, 'caller-no-repository.git');
+    ig = adapter();
+  } finally {
+    if (launchGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = launchGitDir;
+  }
+  await ig.init();
   const sg = (await ig.newSession(work)).sessionId;
   await writeFile(join(work, 'a.txt'), 'dirty\n');
   const pd = ig.prompt(sg, '[dot-decision:dec_dirty_1]\nreview my local edit');
@@ -413,7 +424,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const packedTurn = ig.prompt(sg, packedBrief);
   await waitFor(() => status('dec_packed_1') === 'queued', 'packed submit');
   const packedRow = JSON.parse(rows('dec_packed_1')[0].payload);
-  assert.deepEqual(packedRow.inputs, [{ github_repo: 'acme/packer', base_sha: pushedBase, head_sha: pushedBase }]);
+  assert.deepEqual(packedRow.inputs, [{ github_repo: 'acme/packer', base_sha: pushedBase, head_sha: pushedBase }], 'the launched adapter resolves its own checkout under inherited GIT_DIR');
   assert.match(packedRow.brief, /```diff\n/); assert.match(packedRow.brief, /\+packed local state/); assert.match(packedRow.brief, /\+packed untracked state/);
   assert.match(packedRow.brief, /Bridge scope note: 1 sensitive file/);
   // the narrowed scope also gets the allow-list; re-attach strips both bridge suffixes
