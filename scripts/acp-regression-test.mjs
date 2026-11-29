@@ -123,9 +123,19 @@ try {
   // Forwards to the bridge. `holdRequest` delays the submit before the bridge sees it; `holdReply` delays the answer after the
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
+  let ownerStatesFailure = null;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
+      if (req.url === '/owner-states' && ownerStatesFailure === 'http') {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'fixture status unavailable' }));
+        return;
+      }
+      if (req.url === '/owner-states' && ownerStatesFailure === 'connection') {
+        req.socket.destroy();
+        return;
+      }
       const submit = req.url === '/submit'; /* the adapter's dedicated preview is not a submit */ if (submit) submits++;
       const first = submit && submits === 1;
       if (first) await sleep(delays.holdRequest);
@@ -171,6 +181,26 @@ try {
     const a = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined }), b = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined });
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
   });
+  for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
+    await step(`a heartbeat distinguishes ${mode} failure`, async () => {
+      delays.holdRequest = delays.holdReply = 0;
+      ownerStatesFailure = mode;
+      const rid = `fixture_owner_states_${mode}`;
+      adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
+      try {
+        await adapter.init();
+        const sid = (await adapter.newSession(work)).sessionId;
+        const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for status`);
+        turn.catch(() => {});
+        await waitFor(() => adapter.text('agent_thought_chunk').includes(expected), expected, 5000);
+        await finishJob(rid);
+        assert.equal((await turn).result?.stopReason, 'end_turn');
+      } finally {
+        ownerStatesFailure = null;
+        adapter.kill('SIGKILL');
+      }
+    });
+  }
   if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
 } finally {
   adapter?.child.kill('SIGKILL'); proxy?.close();
