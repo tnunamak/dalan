@@ -171,8 +171,9 @@ try {
   // ---- bridge up
   await mkdir(join(home, '.config', 'dot-bridge'), { recursive: true }); await mkdir(join(home, 'bin'), { recursive: true });
   await writeFile(join(home, '.config', 'dot-bridge', 'limits.json'), JSON.stringify({ main_thread_ids: [threadId] }), { mode: 0o600 });
-  // ACP builds in this fixture return patches without host checks. The legacy
-  // host default now refuses implementation jobs while the executor is disabled.
+  // Host admission is enabled only in this local fixture; host rows are cancelled
+  // while queued, so the fixture does not launch a host build.
+  env.DALAN_HOST_CHECKS = '1';
   await writeFile(join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
     dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
   } }), { mode: 0o600 });
@@ -490,6 +491,39 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const accepted = operator('accept', 'dec_build_1');
   assert.equal(accepted.status, 0, accepted.stderr);
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }
+  // Real adapter submission on the same pinned checkout and named repository, with host-mode hints.
+  const hi = adapter({ DALAN_ACP_BUILD_EXECUTION: 'host' }); await hi.init();
+  const hints = 'a.txt more-1.txt more-2.txt more-3.txt more-4.txt more-5.txt more-6.txt';
+  for (const [id, line, body] of [
+    ['dec_host_bare', '[dot-build]', 'Review the build files and return a narrow patch.'],
+    ['dec_host_many', `[dot-build] ${hints}`, 'Review a.txt and sub/x.txt.'],
+  ]) {
+    const hs = (await hi.newSession(work)).sessionId;
+    const pending = hi.prompt(hs, `[dot-decision:${id}]\n${line}\n${body}`);
+    await Promise.race([waitFor(() => status(id) === 'queued', id), pending.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
+    const row = JSON.parse(rows(id)[0].payload);
+    assert.deepEqual(row.scope_paths, ['.']);
+    assert.equal(row.execution_scope, 'implementation');
+    assert.deepEqual(row.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+    if (id === 'dec_host_many') assert.deepEqual(row.output_paths, hints.split(' ').slice(1));
+    hi.cancel(hs); await pending;
+  }
+  await writeFile(join(work, 'local-only.txt'), 'fixture only\n');
+  for (const [id, file, reason] of [
+    ['dec_host_absolute', join(work, 'a.txt'), /must be repository-relative/],
+    ['dec_host_parent', 'sub/../a.txt', /must be repository-relative/],
+    ['dec_host_untracked', 'local-only.txt', /is not committed; commit and push it/],
+    ['dec_host_protected', 'auth-fixture.txt', /matches a credential path term/],
+  ]) {
+    const hs = (await hi.newSession(work)).sessionId;
+    const refused = await hi.prompt(hs, `[dot-decision:${id}]\n[dot-build] ${file}\nReturn a patch.`);
+    assert.match(refused.error?.message ?? '', reason);
+    assert.equal(rows(id).length, 0, 'a refused build inserts no row');
+  }
+  await rm(join(work, 'local-only.txt'));
+  const legacyMany = await ig.prompt(bs, `[dot-decision:dec_legacy_many]\n[dot-build] ${hints}\nReturn a patch.`);
+  assert.match(legacyMany.error?.message ?? '', /at most 5/);
+  assert.equal(rows('dec_legacy_many').length, 0);
   console.log('PASS [dot-build] refuses a dirty checkout, submits implementation scope with task_kind build, returns verdict commands; dalan accept works on an ACP row');
 
   // ---- 8b. a cancel that lands while acquire is still submitting (slow git) is answered in time and still cancels the job
