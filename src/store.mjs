@@ -171,7 +171,7 @@ const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_
 ))`;
 export const expiredError=(validUntil,{cancelled=false,requeue=false}={})=>`assignment_expired: its prepared inputs were valid until ${validUntil}; ${cancelled?'the bridge cancelled it and will not requeue it':requeue?'the bridge has not cancelled it; the expiry sweep will evaluate whether it can requeue it':'the bridge has not cancelled it yet and will not requeue it'}. Call list_pending, then claim another listed assignment.`;
 const denialPattern=/auto-?review|guardian|denied|not approved|paused out of precaution/i;
-export const workerGuidance='If auto-review or Guardian denies an action, stop that line of work, report BLOCKED: with the denied action, and never retry or rephrase to get around it. A denial or error about one assignment does not affect another: an error naming a different request_id (for example a finished assignment) is not a revocation of this one. An assignment with a new request_id that the owner submitted is a separate, fresh owner request, made after the owner saw the earlier outcome; it is not a retry of a denied action, so judge it on its own merits. If finish answers assignment_cancelled, the owner withdrew that request: this is not a denial and nothing to work around or retry; stop work on it and move on. Read the response to see whether bounded audit evidence was retained; output after the lease deadline is dropped. Check owner_notes on this assignment with get before finishing. Reading UI source that renders or validates a credential input field is ordinary UI work; the restriction is on revealing, copying, changing or transmitting actual secret values.';
+export const workerGuidance='If auto-review or Guardian denies an action, stop that line of work, report BLOCKED: with the denied action, and never retry or rephrase to get around it. A denial or error about one assignment does not affect another: an error naming a different request_id (for example a finished assignment) is not a revocation of this one. An assignment with a new request_id that the owner submitted is a separate, fresh owner request, made after the owner saw the earlier outcome; it is not a retry of a denied action, so judge it on its own merits. If finish answers assignment_cancelled, the owner withdrew that request: this is not a denial and nothing to work around or retry; stop work on it and move on. Read the response to see whether bounded audit evidence was retained; output after the lease deadline is dropped. Reading UI source that renders or validates a credential input field is ordinary UI work; the restriction is on revealing, copying, changing or transmitting actual secret values.';
 export const matchesDenial=text=>denialPattern.test(text);
 // Evidence that the worker cannot take work: its note says the reviewer denied a claim. The worker never retries a denied line, so
 // re-waking that request is noise; a capacity-overrun denial means the worker is full, so no re-wake helps until a slot frees.
@@ -3140,6 +3140,14 @@ export class Store {
     this.assertProtocolAvailable(id);
     return claim;
   }
+  finishOwnerNotes(id,claim,subject,worker,{expectedRevision}={}) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    if(expectedRevision!==undefined&&this.protocolRevision(id)!==expectedRevision)protocolError('revision_conflict');
+    const notes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence').all(id,claim.last_seen_note_seq);
+    if(!notes.length) return null;
+    // A refused finish is not an acknowledgement; the holder's scoped get advances the cursor.
+    return {code:'unseen_owner_notes',request_id:id,status:'claimed',terminal:false,owner_notes:notes,guidance:'Call get for this request with your claim_id, reconcile the owner notes, then call finish again.'};
+  }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
@@ -3156,6 +3164,8 @@ export class Store {
       }
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full)};
     }
+    const notice=this.finishOwnerNotes(id,claim,subject,worker);
+    if(notice) return notice;
     this.assertQuestionsResolved(id,claimId,outcome);
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);

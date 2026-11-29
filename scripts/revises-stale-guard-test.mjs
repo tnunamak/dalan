@@ -94,6 +94,7 @@ if(process.argv[2]==='--decide-child') {
     restart();                                                                  // (d) a restart between the correction and the finish
     assert.equal(s.get('job_a_old_0001').revised_by.request_id,'job_a_new_0001','the link survives a restart');
     assert.equal(s.get('job_a_old_0001').owner_notes.length,1);
+    s.markNotesSeen('job_a_old_0001','local-principal'); // the worker reads the revision note; finish holds back unseen notes
     const finished=s.finish('job_a_old_0001',oldGrant.claim_id,'completed','old summary','old result');
     assert.equal(finished.duplicate,false); assert.equal(finished.result_authority,true);
     assert.equal(s.get('job_a_old_0001').status,'finished');
@@ -160,9 +161,11 @@ if(process.argv[2]==='--decide-child') {
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'the open question row is unchanged by the correction');
     restart();
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'and by a restart');
+    s.markNotesSeen('job_c_old_0001','local-principal');
     assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
     s.answerQuestion('job_c_old_0001','Q1','src/a.mjs');
     s.consumeAnswer('job_c_old_0001',cGrant.claim_id,'Q1');
+    s.markNotesSeen('job_c_old_0001','local-principal');
     s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r');
     stale(()=>s.decide('job_c_old_0001','accepted'));
     pass('(c)/(d) an open question survives a correction and a restart, is answered and consumed, and the finished result is then stale');
@@ -172,6 +175,7 @@ if(process.argv[2]==='--decide-child') {
     const xGrant=claim('job_x_old_0001');
     submit(s,'job_x_new_0001','nx',{m:meta('r2','ctx:x'),revises:revises('job_x_old_0001','ox')});
     s.cancel('job_x_new_0001','withdrawn');
+    s.markNotesSeen('job_x_old_0001','local-principal');
     s.finish('job_x_old_0001',xGrant.claim_id,'completed','s','r');
     assert.equal(s.decide('job_x_old_0001','accepted').decision,'accepted','a withdrawn correction supersedes nothing');
     pass('a cancelled correction does not make the old result stale');
