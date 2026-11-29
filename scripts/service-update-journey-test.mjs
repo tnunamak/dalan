@@ -149,5 +149,24 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, '0.9.0');
     assert.equal(serviceStatus({ home }).version, '0.9.0');
     assert.equal(cli(['get', requestId]).status, 'queued', 'rollback retains queued work and its owner receipt');
+    // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
+    fs.mkdirSync(obstructedResult);
+    try {
+      const checked = await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') });
+      assert.equal(checked.outcome, 'update_available');
+      assert.equal(checked.latest_version, '0.9.1');
+      assert.match(checked.warnings?.[0] ?? '', /update-result\.json/);
+      const current = await updateService({ home }, { ...seams, latestRelease: async () => release('0.9.0') });
+      assert.equal(current.outcome, 'up_to_date');
+      assert.match(current.warnings?.[0] ?? '', /update-result\.json/);
+    } finally { fs.rmdirSync(obstructedResult); }
+    assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') })).warnings, undefined);
+    // A check that throws records exactly one failure result in place of the stale one, and status shows it.
+    assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'update_available');
+    await assert.rejects(updateService({ home, check: true }, { ...seams, latestRelease: async () => { throw new Error('registry unreachable'); } }), /registry unreachable/);
+    const failedCheck = JSON.parse(fs.readFileSync(obstructedResult, 'utf8'));
+    assert.equal(failedCheck.outcome, 'failed');
+    assert.equal(failedCheck.error, 'registry unreachable');
+    assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
   } finally { await stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });

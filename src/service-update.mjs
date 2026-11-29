@@ -277,6 +277,15 @@ function actualWorkers(home) {
   if (!workers.length) fail('configured worker set is empty');
   return workers;
 }
+// update-result.json is an optional record. If it cannot be written the outcome stands; the failure is reported as a warning.
+function recordResult(file, result) {
+  try { atomic(file, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
+  catch {
+    const warning = 'could not write the optional update-result.json record';
+    console.error(`dalan: ${warning}`);
+    (result.warnings ??= []).push(warning);
+  }
+}
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
@@ -286,13 +295,21 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
-    const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
-    if (!active) fail('current service repository is missing');
-    const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
-    const r = await latest(receipt); const forward = releaseVersion(r, current);
-    const result = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
-    if (!forward) result.outcome = 'up_to_date';
-    atomic(path.join(home, 'update-result.json'), JSON.stringify({ ...result, timestamp: new Date().toISOString() })); return result;
+    const checkFile = path.join(home, 'update-result.json');
+    let checked;
+    try {
+      const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
+      if (!active) fail('current service repository is missing');
+      const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
+      const r = await latest(receipt); const forward = releaseVersion(r, current);
+      checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
+      return checked;
+    } catch (error) {
+      checked = { outcome: error.updateOutcome ?? 'failed', error: error.message };
+      throw error;
+    } finally {
+      if (checked) recordResult(checkFile, checked);
+    }
   }
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
@@ -411,8 +428,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     throw error;
   } finally {
-    try { if (result) atomic(resultFile, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
-    catch { console.error('dalan: could not write the optional update-result.json record'); }
+    try { if (result) recordResult(resultFile, result); }
     finally { releaseLock(); }
   }
 }
