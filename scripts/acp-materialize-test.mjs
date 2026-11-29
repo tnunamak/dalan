@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+// Offline owner publication: all git traffic is rewritten to a local bare remote.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as bridge from '../src/acp-bridge.mjs';
+const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
+const saved={...process.env};
+const work=path.join(root,'work'), bare=path.join(root,'remote.git');
+const remote='https://github.com/example-owner/example-repo.git';
+function git(dir,...args) {
+  const r=spawnSync('git',['-C',dir,...args],{encoding:'utf8'});
+  assert.equal(r.status,0,r.stderr); return r.stdout.trim();
+}
+const executable=(file,body)=>fs.writeFileSync(file,'#!'+process.execPath+'\n'+body,{mode:0o700});
+try {
+  process.env.HOME=path.join(root,'home'); fs.mkdirSync(process.env.HOME);
+  git(root,'init','--bare',bare); git(root,'init','-b','main',work);
+  git(work,'config','user.name','Fixture'); git(work,'config','user.email','fixture@example.invalid');
+  fs.writeFileSync(path.join(work,'a.txt'),'before\n'); git(work,'add','.'); git(work,'commit','-m','base');
+  git(work,'remote','add','origin',bare); git(work,'push','origin','main');
+  const oldBase=git(work,'rev-parse','HEAD');
+  // A second clone lacks the next commit, which is the build's pinned base.
+  const behind=path.join(root,'behind'); git(root,'clone',bare,behind);
+  git(behind,'config','user.name','Fixture'); git(behind,'config','user.email','fixture@example.invalid');
+  git(behind,'checkout','main');
+  fs.writeFileSync(path.join(work,'b.txt'),'base addition\n'); git(work,'add','.'); git(work,'commit','-m','next base'); git(work,'push','origin','main');
+  const base=git(work,'rev-parse','HEAD');
+  fs.writeFileSync(path.join(work,'a.txt'),'after\n');
+  const patch=Buffer.from(git(work,'diff')+'\n'); git(work,'checkout','--','a.txt');
+  git(work,'remote','set-url','origin',remote); git(behind,'remote','set-url','origin',remote);
+  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh');
+  process.env.DALAN_GIT=path.join(root,'git-stub'); process.env.DALAN_GH=path.join(root,'gh-stub');
+  executable(process.env.DALAN_GIT,`const fs=require('node:fs'),{spawnSync}=require('node:child_process');
+    const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+  executable(process.env.DALAN_GH,`const fs=require('node:fs');const a=process.argv.slice(2);
+    if(a[0]==='repo') console.log('main');
+    else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
+    else if(a[1]==='create') {
+      const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
+      if(fs.existsSync(marker)) process.exit(1);
+      fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else process.exit(1);`);
+  const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
+  const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
+  const row={request_id:'materialize_acp_1',status:'finished',assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
+    report:{outcome:'completed',summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+  const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
+    ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{cwd,getCurrent:async()=>r})
+    : bridge.buildResultText(r,'Changed a.txt',patch);
+  setGrant();
+  const published=await answer();
+  assert.ok(published.includes('Branch: dalan/materialize_acp_1'),'standing grant must add Branch line to the build answer');
+  assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
+  const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
+  const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
+  const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
+  assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
+  fs.unlinkSync(grant);
+  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.ok(noGrant.includes('```diff\n'+patch));
+  assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
+  setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
+  setGrant(); fs.writeFileSync(fail,'fail');
+  const failed=await answer({...row,request_id:'materialize_acp_fail'}); assert.ok(failed.includes('Not published:')); assert.ok(failed.includes('```diff\n'+patch));
+  fs.unlinkSync(fail);
+  assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
+  const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
+  assert.ok(fetched.includes('Branch: dalan/materialize_acp_fetch'),fetched);
+  assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
+  assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
+  assert.ok((await answer(row,root)).includes('Not published: materialize: verify checkout failed'));
+  const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{getCurrent:async()=>row});
+  assert.ok(noDirectory.includes('Not published: materialize requires a checkout directory'));
+  // Ambiguous push remotes and stale publication authority must fail without losing evidence.
+  git(work,'remote','add','duplicate',remote);
+  assert.ok((await answer()).includes('Not published: materialize requires one matching GitHub push URL'));
+  git(work,'remote','remove','duplicate');
+  const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
+  assert.ok(stale.includes('Not published: materialize result changed before publication')); assert.ok(stale.includes('```diff\n'+patch));
+  console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
+} finally {
+  for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];
+  Object.assign(process.env,saved); fs.rmSync(root,{recursive:true,force:true});
+}

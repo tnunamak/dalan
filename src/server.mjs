@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -106,10 +106,11 @@ if(oauthMetadata) oauthMetadata.OAUTH_RESOURCE_METADATA=new URL(`/.well-known/oa
 const claimCapacity=loadCapacity();
 const backgroundMaxInFlight=loadBackgroundMaxInFlight();
 const catalogProfile=readEnv('DALAN_CATALOG_PROFILE')||'stable';
+const batchClaimProfile=catalogProfile==='batch-claim-v1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
 if(!['0','1'].includes(t3ToolsSetting))throw new Error('DALAN_ENABLE_T3_TOOLS must be 0 or 1');
 const t3ToolsEnabled=t3ToolsSetting==='1';
-if(!['stable','questions-v1','protocol-v0','legacy-v46'].includes(catalogProfile)) throw new Error('DALAN_CATALOG_PROFILE must be stable, questions-v1 or protocol-v0; legacy-v46 is also supported');
+if(!['stable','questions-v1','protocol-v0','legacy-v46','batch-claim-v1'].includes(catalogProfile)) throw new Error('DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1');
 if(protocolServiceAdapters&&catalogProfile!=='protocol-v0')throw new Error('protocol dependencies require protocol-v0 profile');
 const port=Number(readEnv('DALAN_PORT')||8787);
 if(!Number.isInteger(port)||port<0||port>65535) { const error=new RangeError(`options.port should be >= 0 and < 65536. Received ${port}`); error.code='ERR_SOCKET_BAD_PORT'; throw error; }
@@ -383,7 +384,18 @@ const tools = [
   { name:'list_tools',description:'Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.',inputSchema:schema({}) },
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
-].filter(tool=>(catalogProfile!=='stable'||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
+].filter(tool=>((catalogProfile!=='stable'&&!batchClaimProfile)||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
+if(batchClaimProfile) {
+  const claim=tools.find(item=>item.name==='claim');
+  claim.description+=' Use next (1 through 8) instead of request_id to claim several queued assignments with one acquisition_id. The reply contains claims and free_lanes.';
+  claim.inputSchema.properties.next={type:'integer',minimum:1,maximum:8};
+  claim.inputSchema.required=['claimant'];
+  // No top-level oneOf: several MCP hosts reject combinators at the schema root. validate() enforces exactly one of request_id or next.
+  // The stable catalog stays frozen: claim_id on get (heartbeat for that exact claim) is served only in this profile.
+  const get=tools.find(item=>item.name==='get');
+  get.description='Read assignment, available_checks, cancellation, progress, report and delivery facts; optional claim_id scopes heartbeat guidance.';
+  get.inputSchema.properties.claim_id=string;
+}
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
 if(catalogProfile==='legacy-v46') {
   const names=new Set(['list_pending','claim','get','ack_message','progress','finish',
@@ -505,6 +517,10 @@ function validate(name,args) {
   const s=definition.inputSchema;
   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) throw new Error(name==='run_check'?`unknown field ${field}: ${argumentFixes.run_check.check_id}`:`unknown field ${field}`);
   for(const field of s.required) if(!Object.hasOwn(args,field)) throw refuse('missing',field);
+  if(name==='claim'&&batchClaimProfile) {
+    if(Object.hasOwn(args,'next')===Object.hasOwn(args,'request_id')) throw new Error('supply exactly one of request_id or next');
+    if(Object.hasOwn(args,'next')&&!Object.hasOwn(args,'acquisition_id')) throw refuse('missing','acquisition_id');
+  }
   // The schema no longer requires summary, but one must exist by now: repairArguments could not derive it when the result is blank.
   if(name==='finish'&&(args.summary===undefined||typeof args.summary==='string'&&!args.summary.trim())) throw refuse('missing','summary');
   for(const [field,value] of Object.entries(args)) {
@@ -624,14 +640,31 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   waiters.set(requestId,waiter);
   notifyAttachedWaiter(requestId);
 }
+// Put the next acquisition before job detail, including after progress and finish.
+// Derive it after the call (and any finish handoff) so it describes remaining capacity.
+function batchCapacityReply(name,reply,principal) {
+  if(!batchClaimProfile||!['list_pending','claim','progress','finish'].includes(name)) return reply;
+  const {worker,subject}=principal;
+  const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const ready_queued=store.listPending(worker,{batch:true}).filter(item=>!item.blocked).length;
+  const hint=store.claimHint(worker);
+  const hintFree=hint===null?Infinity:Math.max(0,hint-store.recentClaimCount(worker));
+  const next=Math.min(free_lanes,ready_queued,8,hintFree);
+  const next_action=quiescing?restartQuiesceText:store.paused()?'Claims are paused; call list_pending again later.':
+    next>0?`claim with next=${next} now`:
+    free_lanes===0||hintFree===0?'Continue held work and finish one before claiming more.':'No ready queued work; call list_pending again later.';
+  const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
+  return {next_action,free_lanes,ready_queued,...rest};
+}
 // Result guidance only; tool descriptions stay fixed.
-const listGuidance='Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
-const claimMoreGuidance='If free_lanes > 0 and work is queued, claim more now.';
+const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
+const listGuidance=batchClaimProfile?batchGuidance:'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
+const claimMoreGuidance=batchClaimProfile?batchGuidance:'If free_lanes > 0 and work is queued, claim more now.';
 // A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
-const hintMoreGuidance=n=>`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
+const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
+const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
-const finishNextGuidance=next=>`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
+const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
 // The claim is the worker's own `claim` call, run by the bridge: same policy, preflight, scope, pause, capacity and
 // connection checks, one claim per job. The claim carries acquisition_id handoff-<finished claim_id>, so a repeated
@@ -684,7 +717,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
-    const pick=free=>(store.nextQueued(HANDOFF_PICK_WINDOW+tried.size,null,worker,{applyHint:false}).next_queued??[]).filter(x=>!tried.has(x.request_id)&&!store.handoffLapsed(x.request_id,worker)).slice(0,free);
+    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
     for(;;) {
       if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
       const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -722,6 +755,13 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
 async function finishReply(reply,{principal,requestId,claimId,signal}) {
+  const pausedReply = () => {
+    if (!store.paused() && !quiescing) return null;
+    const {next_queued,next_action,...rest}=reply;
+    return {...rest,guidance:quiescing?restartQuiesceText:pausedClaimMessage};
+  };
+  const paused=pausedReply();
+  if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
     const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
@@ -729,14 +769,27 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     const {next_queued,next_action,...rest}=reply;
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
-      const guidance=`Already claimed for you: ${offers}. Do not call claim again. Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
+      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
       if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
       return {...rest,next_job:job,guidance};
     }
-    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
+    const pausedAfterWait=pausedReply();
+    if(pausedAfterWait) return pausedAfterWait;
+    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
-  return reply.next_queued?.length&&!store.paused()?{...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):`Claim ${reply.next_queued[0].request_id} yourself before you end this run. ${hintMoreGuidance(hint)} After any claim error such as assignment_expired, call list_pending and claim from that list.`}:reply;
+  if (!reply.receipt_id || store.paused()) return reply;
+  const { free_lanes } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
+  if (free_lanes<=0 || hintRoom===0) {
+    const {next_queued,next_action,...rest}=reply;
+    const guidance='Finish one in-flight assignment before claiming more.';
+    return {...rest,next_action:guidance,guidance};
+  }
+  if (!reply.next_queued?.length) return reply;
+  const oldest=reply.next_queued[0].request_id;
+  if (batchClaimProfile) return {...reply,guidance:batchGuidance};
+  return {...reply,guidance:`Claim the oldest listed assignment you can start now (${oldest}). After a claim error, call list_pending before trying again.`};
 }
 // The finish is committed and its receipt exists: the report, patch and check evidence are already artifacts, and
 // no reader touches the tree afterwards (Workspace.result refuses a finished assignment; owner /get, /wait and
@@ -793,7 +846,7 @@ const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWo
 async function submitPolicy(body,req,dryRun) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
   if(body.background!==undefined&&typeof body.background!=='boolean'||body.review!==undefined&&typeof body.review!=='boolean'||body.allow_main!==undefined&&typeof body.allow_main!=='boolean')throw new Error('invalid policy submit flags');
-  if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
+  if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.caller_waiting!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
   if(body.assignment.schema_version!==1||typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
@@ -861,7 +914,7 @@ function quiesceStatus() {
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
-async function tool(name,a,principal,notifyMeta,signal) {
+async function tool(name,a,principal,notifyMeta,signal,batchMode=null) {
   if(!toolNames.has(name)) throw new Error('unknown tool');
   if(quiescing&&toolAnnotations[name]?.readOnlyHint!==true) throw new Error(restartQuiesceText);
   admittedInFlight++;
@@ -871,7 +924,7 @@ async function tool(name,a,principal,notifyMeta,signal) {
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
       assertRepoAllowed(principal.worker,store.get(a.request_id).assignment);
     }
-    const result=await dispatchTool(name,a,principal,notifyMeta,signal);
+    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode);
     if(typeof result?.error==='string') error=redactNote(result.error);
     return result;
   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
@@ -884,7 +937,7 @@ async function tool(name,a,principal,notifyMeta,signal) {
     } finally { admittedInFlight--; }
   }
 }
-async function dispatchTool(name,a,principal,notifyMeta,signal) {
+async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
   store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
@@ -1013,6 +1066,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal) {
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
+      if(Object.hasOwn(a,'next')) {
+        const claimant=str(a.claimant,'claimant',128);
+        const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+        const {claims,retry}=await store.claimBatch({next:a.next,available:lanes(),worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
+          (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms})},principal,undefined,signal,mode));
+        return {claims,...(retry?{retry:true}:{}),free_lanes:lanes()};
+      }
       const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128),ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
       if(!retry)assertRepoAllowed(worker,row.assignment);
       const needsWorkspace=workspaceEnabled&&(row.assignment.execution_scope==='implementation'||row.assignment.output_paths?.length);
@@ -1037,7 +1097,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal) {
       // claimant's own connection is still live. The token was verified before
       // the awaited preflight/quiesce above, so a revoke in between must not
       // admit the claim. External-OAuth principals pass null and are unchanged.
-      const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,a.lease_ms,ctx,principal.builtin?(principal.connection_id??''):null);
+      const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,a.lease_ms,ctx,principal.builtin?(principal.connection_id??''):null,batchMode);
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
       const {free_lanes,queued}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -1047,7 +1107,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal) {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
       return store.renewClaim(id(a.request_id),id(a.claim_id,'claim_id'),a.lease_ms,commandContext('renew',{leaseMs:a.lease_ms}),subject,worker,connectionId);
     }
-    case 'get': { const requestId=id(a.request_id); if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)}; store.markNotesSeenByHolder(requestId,subject,worker,connectionId); return {...publicWorkerGet(withAvailableChecks(store.get(requestId),true,worker,subject)),guidance:store.guidanceFor(worker)}; }
+    case 'get': {
+      const requestId=id(a.request_id);
+      if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
+      store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
+      const row=store.get(requestId);
+      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),guidance:store.guidanceFor(worker)};
+    }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
       const requestId=id(a.request_id),note=str(a.note,'note',4096),claimId=id(a.claim_id,'claim_id');
@@ -1166,7 +1232,7 @@ async function dispatch(message,principal,signal) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):tools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1284,6 +1350,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       assertRepoAllowed(storedTarget??target??'dot',payload);
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
+      if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
       if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
       if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
@@ -1308,7 +1375,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const kind=meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown');
         return store.admissionAnswer(storedTarget??target??'dot',kind,priority,
           // The job a supersede replaces leaves the queue when this one is stored, so it is not ahead.
-          {excludeIds:[payload.request_id,supersedes?.target_id??null],createdBefore:existingRequest?.created_at??null});
+          {excludeIds:[payload.request_id,supersedes?.target_id??null],createdBefore:existingRequest?.created_at??null,callerWaiting:body.caller_waiting===true});
       };
       // A retry of an older row is not judged again; only a new submission has to prove the source it claims.
       if(!store.hasAssignment(payload.request_id)) {const refused=unprovenSource({request_id:payload.request_id,payload,meta},body.background===true?'background':'normal'); if(refused) throw new Error(refused);}
@@ -1324,7 +1391,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises);
+      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,body.caller_waiting);
       let order=null;
       if(isNew) {
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
@@ -1345,7 +1412,7 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           preflight:p=>preflightPR(p),
           // Advisory only, like Store.submit: a supersede target leaves the queued count unchanged. Store.submit rechecks it in its transaction.
-          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:(r.target==='dot'?store.holdingBreak():null),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
+          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:(r.target==='dot'?store.holdingBreak():null),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
           defaultValidity:(kind,r)=>store.defaultValidUntil(r.target,kind),
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
@@ -1357,7 +1424,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
-      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises);
+      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,body.caller_waiting);
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
@@ -1372,7 +1439,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises);
+      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);

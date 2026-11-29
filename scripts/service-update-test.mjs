@@ -90,6 +90,30 @@ function testReplaceTree() {
 try {
   testReplaceTree();
   {
+    const f = fixture(), file = path.join(f.home, 'update-result.json');
+    const status = () => serviceStatus({ home: f.home }).last_result;
+    assert.equal(status(), null, 'only an absent result means no update attempt');
+    for (const text of ['fixture-non-json', '7', 'null', '[]', '{"outcome":7}']) {
+      fs.writeFileSync(file, text);
+      assert.deepEqual(status(), { status: 'unavailable', reason: 'malformed' });
+    }
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    assert.deepEqual(status(), { status: 'unavailable', reason: 'unreadable' });
+    fs.rmdirSync(file);
+    const result = { outcome: 'updated', timestamp: '2026-11-28T00:00:00.000Z' };
+    fs.writeFileSync(file, JSON.stringify(result));
+    assert.deepEqual(status(), result);
+    const retained = {
+      outcome: 'updated', version: '0.7.0', previous_version: '0.6.0', cleanup_warning: 'fixture cleanup warning',
+      adopted_legacy_server: true, connector_refresh_required: false, current_version: '0.7.0', latest_version: '0.8.0',
+      candidate_version: '0.8.0', failed_version: '0.9.0', message: 'fixture message', error: 'fixture error',
+      timestamp: '2026-11-28T00:00:00.000Z',
+    };
+    fs.writeFileSync(file, JSON.stringify({ ...retained, note: 'not a public result field', status: 'foreign' }));
+    assert.deepEqual(status(), retained, 'service status retains all known fields and drops unknown keys');
+  }
+  {
     const f = fixture(); const r = await updateService({ home: f.home, check: true }, f.seams);
     assert.equal(r.outcome, 'update_available'); assert.deepEqual(f.events, []);
   }
@@ -264,6 +288,9 @@ try {
       controlService: async (_receipt, action) => { f.events.push(action); if (action === 'restart' && f.events.filter(x => x === 'restart').length === 1) throw new Error('candidate restart failed'); },
     });
     await assert.rejects(updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 100 }), /rollback failed: service health check timed out.*old service unhealthy/);
+    const failed = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
+    assert.equal(failed.outcome, 'rollback_failed');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-failed.json'), 'utf8')).outcome, 'rollback_failed');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
   }
   {
@@ -330,6 +357,11 @@ try {
       } };
       await assert.rejects(updateService({ home: f.home }, seams), /commit state is uncertain/);
     } finally { fs.renameSync = rename; }
+    const uncertain = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
+    assert.equal(uncertain.outcome, 'commit_uncertain');
+    assert.match(uncertain.error, /commit state is uncertain; candidate and recovery data were preserved/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-failed.json'), 'utf8')).outcome, 'commit_uncertain');
+    assert.equal(f.events.filter(action => action === 'stop').length, 1, 'no rollback stop was attempted');
     assert.equal(fs.readFileSync(marker, 'utf8'), 'candidate mutation');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan')));
     assert.ok(fs.existsSync(path.join(f.home, 'update-backup', 'snapshot', '.snapshot-complete.json')));
@@ -350,6 +382,53 @@ try {
     assert.equal(retried.outcome, 'updated'); assert.ok(f.events.includes('install'));
     assert.equal(serviceStatus({ home: f.home }).failed_release, null);
     assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
+  }
+  {
+    const f = fixture(), linkedHome = f.home + '-linked';
+    fs.symlinkSync(f.home, linkedHome, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }));
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, release.version);
+    assert.equal((await updateService({ home: linkedHome, retry: true }, f.seams)).outcome, 'updated');
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, null);
+    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+  }
+  for (const warnDurability of [false, true]) {
+    const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
+    const oldMarker = fs.readFileSync(failedMarker, 'utf8');
+    const rm = fs.rmSync, rename = fs.renameSync;
+    fs.rmSync = function (file, ...rest) {
+      if (file === failedMarker) throw Object.assign(new Error('fixture marker removal failed'), { code: 'EIO' });
+      return rm.call(fs, file, ...rest);
+    };
+    if (warnDurability) fs.renameSync = function (from, to) {
+      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed') {
+        rename.call(fs, from, to);
+        throw new Error('fixture committed journal durability check failed');
+      }
+      return rename.call(fs, from, to);
+    };
+    let result;
+    try { result = await updateService({ home: f.home, retry: true }, f.seams); }
+    finally { fs.rmSync = rm; fs.renameSync = rename; }
+    assert.equal(result.outcome, 'updated');
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the active exact release is not failed');
+    assert.match(status.last_result.cleanup_warning, /failed release marker cleanup failed/);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), path.join(f.home, 'versions', release.version, 'node_modules', '@tnunamak', 'dalan'));
+    assert.ok(fs.existsSync(failedMarker));
+    assert.match(result.cleanup_warning ?? '', /failed release marker cleanup failed/);
+    if (warnDurability) assert.match(result.cleanup_warning, /durability check failed/);
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'status leaves the marker unchanged');
+    const followUp = await updateService({ home: f.home }, f.seams);
+    assert.equal(followUp.outcome, 'up_to_date');
+    assert.equal(fs.readFileSync(failedMarker, 'utf8'), oldMarker, 'no-op update leaves the marker unchanged');
+
+    // A same-version marker with different bytes is not the active release.
+    fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: 'sha512-other' }));
+    assert.equal(serviceStatus({ home: f.home }).failed_release, release.version);
   }
   for (const [label, next] of [['newer version', { version: '0.8.0', dist: { integrity: 'sha512-test' } }], ['different integrity', { dist: { integrity: 'sha512-other' } }]]) {
     const f = fixture(); let armed = true;

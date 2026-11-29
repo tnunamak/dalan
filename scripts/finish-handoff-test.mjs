@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
-import { HANDOFF_ACQUISITION_PREFIX, Store } from '../src/store.mjs';
+import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -76,6 +76,27 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     const actual=lease();
     assert.equal(actual.lease_ms,expected);
     assert.equal(Date.parse(actual.lease_deadline_at)-now,expected);
+  } finally { store.db.close(); }
+}
+
+// Public list stays at 50, but a finish must still find fresh work behind the whole page.
+{
+  const now = Date.parse('2026-11-27T00:00:00.000Z');
+  const store = new Store(':memory:', { now: () => now });
+  try {
+    const excluded = new Set(), lapsed = new Set();
+    for (let n = 0; n < 64; n++) {
+      const id = `req_skip_${String(n).padStart(3, '0')}`;
+      store.submit(assignment(id), { mode: 'none' }, null, 'owner');
+      (n % 2 ? excluded : lapsed).add(id);
+    }
+    store.handoffLapsed = id => lapsed.has(id);
+    const tail = 'req_tail_eligible';
+    store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
+    assert.equal(store.listPending('dot').length, 50);
+    assert.equal(store.listPending('dot').some(row => row.request_id === tail), false);
+    const picked = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: excluded });
+    assert.equal(picked.next_queued?.[0]?.request_id, tail);
   } finally { store.db.close(); }
 }
 
@@ -231,6 +252,10 @@ try {
     await b.submit('req_handoff_paused_q');
     started = Date.now();
     const queued = await b.finish(two);
+    assert.ok(queued.receipt_id, 'finish receipt is preserved');
+    assert.equal(queued.next_queued, undefined);
+    assert.equal(queued.next_action, undefined);
+    assert.equal(queued.guidance, pausedClaimMessage);
     assert.equal(queued.next_job, undefined, JSON.stringify(queued));
     assert.ok(Date.now() - started < 1000, 'no wait while paused with queued work');
     assert.equal((await b.admin('/resume', {}, b.operator)).status, 200);
@@ -261,7 +286,7 @@ try {
     const done = await off.finish(job);
     assert.equal(done.next_job, undefined);
     assert.equal(done.next_queued?.[0]?.request_id, 'req_off_q1', JSON.stringify(done));
-    assert.match(done.guidance, /Claim req_off_q1/);
+    assert.match(done.guidance, /Claim the oldest listed assignment you can start now \(req_off_q1\)/);
     assert.deepEqual(await off.queuedIds(), ['req_off_q1'], 'the job is still queued');
     pass('without finish_handoff the reply is the old hint and nothing is claimed');
   }
@@ -401,6 +426,25 @@ try {
     const last = await e.finish(handed.next_job);
     assert.equal(last.queue_empty, true, JSON.stringify(last));
     pass('only_when_empty: queued work is listed, not handed, and not waited for; an empty queue hands the job that arrives in the wait');
+  }
+
+  // At the hint after a finish: don't ask a worker to take more work.
+  // Below it after the next finish: point to the oldest queued job.
+  {
+    const b=await start('finish-guidance', { finish_handoff: { wait_ms: 0, only_when_empty: true } },
+      { max_claimed_outer_assignments: 4, worker_claim_hint: { dot: 1 } });
+    const first=await b.claimNew('req_guidance_first');
+    const second=await b.claimNew('req_guidance_second');
+    await b.submit('req_guidance_oldest');
+    await b.submit('req_guidance_next');
+    const capped=await b.finish(first);
+    assert.ok(capped.receipt_id);
+    assert.match(capped.guidance,/finish one in-flight assignment before claiming more/i);
+    assert.equal(capped.next_queued,undefined);
+    const ready=await b.finish(second);
+    assert.equal(ready.next_queued?.[0]?.request_id,'req_guidance_oldest');
+    assert.match(ready.guidance,/claim the oldest listed assignment you can start now/i);
+    assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,
