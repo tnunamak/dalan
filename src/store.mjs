@@ -2720,10 +2720,15 @@ export class Store {
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
     for(const item of assignments) seen.run(at,item.request_id);
     if(freeLanes<=0) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
-    // A live claim earns one original lease of queue-skip grace. Heartbeats extend
-    // authority, not that grace: an indefinitely renewed claim cannot hide open lanes.
-    const busy=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker)
-      .some(claim=>!this.leaseExpired(claim)&&now<Date.parse(claim.claimed_at)+this.claimLeaseMs(claim));
+    // A claim engaged in workspace work remains busy while live. A heartbeat by
+    // itself earns only one lease after acquisition or a recorded resume.
+    const busy=this.db.prepare(`SELECT c.*,(SELECT e.at FROM lifecycle_events e
+      WHERE e.request_id=c.request_id AND e.claim_id=c.claim_id AND e.type='claimed' AND e.reason='resume'
+      ORDER BY e.rowid DESC LIMIT 1) AS resumed_at
+      FROM claims c JOIN assignments a USING(request_id)
+      WHERE a.status='claimed' AND c.state='active' AND c.worker=?`).all(worker)
+      .some(claim=>!this.leaseExpired(claim)&&(claim.first_workspace_tool_at!=null||
+        now<Date.parse(claim.resumed_at??claim.claimed_at)+this.claimLeaseMs(claim)));
     if(busy) {
       const reset=this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=? AND status='queued'");
       for(const item of assignments) reset.run(item.request_id);
