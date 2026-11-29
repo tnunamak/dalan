@@ -47,6 +47,8 @@ try {
   const beforeNote=events();
   store.owner(job,owner);store.note(job,'Ordinary owner note, not a structured answer.');
   assert.deepEqual(events(),beforeNote,'ordinary note must not be invented as answer lifecycle');
+  // Finish is held back while the worker has unseen owner notes; this test is about waiters, so the worker reads the note first.
+  store.markNotesSeen(job,subject,'dot');
   store.transaction(()=>waiters.materialize(answer));
   assert.deepEqual(waiters.inbox(answer),[]);
   store.owner(job,owner);store.answerQuestion(job,'q1','Fixture A');

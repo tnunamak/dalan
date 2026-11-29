@@ -32,6 +32,7 @@ if(process.argv[2]==='--answer-racer') {
     const before=snapshot();assert.equal(ask('durable',grant).duplicate,true);assert.equal(snapshot(),before);
     refused('KEY_CONFLICT',()=>ask('durable',grant,'different'));
     store.note('durable','a generic note is not an answer');
+    store.markNotesSeen('durable','subject-1'); // finish holds back unseen notes first; this case is about the open question
     refused('NO_ANSWER',()=>store.consumeAnswer('durable',grant.claim_id,'Q','subject-1'));
     refused('QUESTION_OPEN',()=>store.finish('durable',grant.claim_id,'completed','done','result','subject-1'));
     store.answerQuestion('durable','Q','use supplied fixture');
