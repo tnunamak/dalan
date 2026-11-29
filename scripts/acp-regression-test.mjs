@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -106,6 +107,72 @@ try {
     assert.deepEqual((await repoInputs(join(root, 'does-not-exist'))).inputs, []);
   });
   git('clean', '-fdq');
+
+  await step('resident cap reclaims idle discovery sessions but protects active prompts', async () => {
+    const sock = join(root, 'capacity.sock');
+    const capHome = join(root, 'capacity-home');
+    fs.mkdirSync(capHome, { recursive: true });
+    const active = new Set();
+    const bridge = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://fixture');
+      if (url.pathname === '/get') { active.add(url.searchParams.get('id')); return; }
+      res.writeHead(500); res.end('unexpected fixture call');
+    });
+    await new Promise(resolve => bridge.listen(sock, resolve));
+    const child = spawn(process.execPath, ['bin/dot-acp-agent.mjs'], {
+      cwd: resolve(new URL('..', import.meta.url).pathname),
+      // Own HOME: prompts write adapter state, which would switch later fixtures to the new folder layout.
+      env: { ...process.env, HOME: capHome, DOT_ACP_SOCKET: sock, DOT_ACP_HTTP_TIMEOUT_MS: '20000', DOT_ACP_MODEL: 'dot' },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const replies = lines[Symbol.asyncIterator]();
+    let id = 0;
+    const call = async (method, params) => {
+      const sentId = ++id;
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: sentId, method, params }) + '\n');
+      const timeout = AbortSignal.timeout(3000);
+      const { value, done } = await Promise.race([replies.next(), new Promise((_, reject) => timeout.addEventListener('abort', () => reject(new Error('ACP fixture reply timed out')), { once: true }))]);
+      assert.equal(done, false, 'agent closed stdout');
+      const reply = JSON.parse(value);
+      assert.equal(reply.id, sentId);
+      return reply;
+    };
+    try {
+      assert.ok((await call('initialize', { protocolVersion: 1, clientCapabilities: {} })).result);
+      const ids = new Set();
+      for (let i = 0; i < 300; i++) {
+        const reply = await call('session/new', { cwd: work, mcpServers: [] });
+        assert.ok(reply.result?.sessionId, JSON.stringify(reply));
+        ids.add(reply.result.sessionId);
+      }
+      assert.equal(ids.size, 300);
+      const first = ids.values().next().value;
+      const evicted = await call('session/set_config_option', { sessionId: first, configId: 'model', value: 'default' });
+      assert.match(evicted.error?.message ?? '', /unknown session/);
+      const loaded = await call('session/load', { sessionId: first, cwd: work, mcpServers: [] });
+      assert.ok(loaded.result, JSON.stringify(loaded));
+
+      // 255 newest discovery sessions plus the reloaded oldest now fill the table.
+      const busy = [...Array.from(ids).slice(-255), first];
+      for (const [index, sessionId] of busy.entries()) {
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'session/prompt',
+          params: { sessionId, prompt: [{ type: 'text', text: '[dot-decision:fixture_busy_' + index + ']\nwait' }] },
+        }) + '\n');
+      }
+      await waitFor(() => active.size === 256, 'all 256 prompts waiting at fixture bridge', 15_000);
+      const overflow = await call('session/new', { cwd: work, mcpServers: [] });
+      assert.match(overflow.error?.message ?? '', /session capacity reached/);
+      const loadOverflow = await call('session/load', { sessionId: randomUUID(), cwd: work, mcpServers: [] });
+      assert.match(loadOverflow.error?.message ?? '', /session capacity reached/);
+    } finally {
+      lines.close();
+      child.stdin.end();
+      child.kill();
+      bridge.closeAllConnections();
+      await new Promise(resolve => bridge.close(resolve));
+    }
+  });
 
   // ---- F4: submit deadline
   const home = process.env.HOME, repo = resolve(new URL('..', import.meta.url).pathname);
