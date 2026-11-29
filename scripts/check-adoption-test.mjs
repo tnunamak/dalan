@@ -8,13 +8,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'check-adoption-'));
 process.env.HOME = home;
 const { checkSummary } = await import('../src/projects.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
-const { resolvePreparedNodeModules, prepareNodeModulesInChild } = await import('../src/prepared-node-modules.mjs');
+const { resolvePreparedNodeModules, prepareNodeModulesInChild, prepareInChild } = await import('../src/prepared-node-modules.mjs');
 
 try {
   // What a check runs, in one line.
@@ -82,6 +84,31 @@ try {
   assert.equal(fs.readFileSync(path.join(bytes, 'package.json'), 'utf8'), fffd.toString('utf8'), 'the two files decode to the same text');
   await Workspace.prototype.prepareDependencies.call({}, bytes, bytesBase);
   assert.throws(() => resolvePreparedNodeModules(bytes), { code: 'dependencies_unprepared' }, 'different bytes are never prepared');
+
+  // A timeout normally waits for the killed child's close, and cleans before rejecting.
+  {
+    const staging=fs.mkdtempSync(path.join(home,'deadline-race-'));
+    const fake=Object.assign(new EventEmitter(),{pid:11773,stdout:new EventEmitter(),stderr:new EventEmitter()});
+    const own=path.join(staging,'.stage-11773-fixture'),other=path.join(staging,'.stage-11774-fixture');
+    fs.mkdirSync(own);fs.mkdirSync(other);
+    const realSpawn=childProcess.spawn,realKill=process.kill;
+    childProcess.spawn=()=>fake;
+    process.kill=(pid,signal)=>{
+      assert.equal(pid,-fake.pid);assert.equal(signal,'SIGKILL');
+      setImmediate(()=>fake.emit('close',null));return true;
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(prepareInChild({root:staging,base:staging,key:'fixture-staging',flags:[],timeoutMs:5,env:{}}),
+        {code:'dependencies_install_failed',message:/timed out/});
+      assert.equal(fs.existsSync(own),false,'the stopped install stage is gone before the timeout is reported');
+      assert.equal(fs.existsSync(other),true,'another install stage is not touched');
+    } finally {
+      childProcess.spawn=realSpawn;process.kill=realKill;syncBuiltinESMExports();
+      await new Promise(resolve=>setImmediate(resolve));
+      fs.rmSync(staging,{recursive:true,force:true});
+    }
+  }
 
   // A stalled install is killed with its whole process tree and leaves no staging directory; a retry works.
   const stalled = http.createServer(() => {});
