@@ -37,6 +37,28 @@ import { fileURLToPath } from 'node:url';
     assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
       'a legacy loop cannot alias the valid service policy');
     fs.rmSync(policyPath(owner));
+    fs.rmSync(path.join(owner,'.config'),{recursive:true,force:true});
+    fs.symlinkSync(path.join(owner,'.config'),path.join(owner,'.config'));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a loop above the legacy path cannot refuse the valid service policy');
+    fs.rmSync(path.join(owner,'.config'));
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
+    fs.writeFileSync(path.join(owner,'not-a-dir'),'x');
+    fs.symlinkSync(path.join(owner,'not-a-dir','submission-policy.json'),policyPath(owner));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a legacy link through a non-directory cannot refuse the valid service policy');
+    fs.rmSync(policyPath(owner));
+    fs.rmSync(path.join(owner,'not-a-dir'));
+    // A service policy path linked to a valid policy outside the service home is refused, not read.
+    const elsewhere=path.join(root,'elsewhere');
+    install(elsewhere,['outside-fixture']);
+    fs.rmSync(policyPath(service));
+    fs.symlinkSync(policyPath(elsewhere),policyPath(service));
+    const outside=examine(owner);
+    assert.deepEqual(outside.paths,[],'a service policy linked from outside the service home is not read');
+    assert.match(outside.error,/^policy_unreadable:/);
+    fs.rmSync(policyPath(service));
+    install(service,['private-fixture']);
     fs.rmSync(policyPath(service));
     install(owner,['legacy-fixture']);
     const legacy=examine(owner);

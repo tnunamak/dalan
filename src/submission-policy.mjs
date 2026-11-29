@@ -108,7 +108,7 @@ function loadPolicy() {
   const serviceHome=serviceHomeFor(process.env);
   const file=defaultPath(serviceHome,policyName);
   const ownerHome=os.homedir();
-  const legacy=defaultPath(ownerHome,policyName);
+  let legacy;
   let differentHomes=path.resolve(serviceHome)!==path.resolve(ownerHome);
   if(differentHomes) {
     try { differentHomes=fs.realpathSync(serviceHome)!==fs.realpathSync(ownerHome); }
@@ -119,14 +119,19 @@ function loadPolicy() {
   let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
   try {
     entry=fs.lstatSync(file,{throwIfNoEntry:false});
-    legacyEntry=differentHomes&&fs.lstatSync(legacy,{throwIfNoEntry:false});
+    if(differentHomes) {
+      try { legacy=defaultPath(ownerHome,policyName);legacyEntry=fs.lstatSync(legacy,{throwIfNoEntry:false}); }
+      // A legacy location that cannot be listed (a loop or a non-directory above it) holds no policy, so it cannot
+      // refuse a valid service policy. With no service policy, stay fail-closed.
+      catch(error) { if(!entry) throw error; }
+    }
     if(entry) {
       resolved=fs.realpathSync(file);
       canonicalHome=fs.realpathSync(serviceHome);
       stat=fs.statSync(resolved);
       if(legacyEntry) {
         try { resolvedLegacy=fs.realpathSync(legacy); }
-        catch(error) { if(!['ENOENT','ELOOP'].includes(error.code)) throw error; }
+        catch(error) { if(!['ENOENT','ELOOP','ENOTDIR'].includes(error.code)) throw error; }
       }
     }
   } catch { throw unreadable(); }
