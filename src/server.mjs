@@ -786,7 +786,9 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
   const oldest=reply.next_queued[0].request_id;
   if (batchClaimProfile) return {...reply,guidance:batchGuidance};
   return {...reply,...(Object.hasOwn(reply,'free_lanes')?{}:{free_lanes}),...(Object.hasOwn(reply,'queued_after_finish')?{}:{queued_after_finish:queued}),
-    guidance:`Claim the oldest listed assignment you can start now (${oldest}), then keep claiming until free_lanes is 0 or no job is waiting: ${free_lanes} lanes are free and ${queued} jobs are waiting. After a claim error, call list_pending before trying again.`};
+    guidance:hint!==null
+      ? `Claim the oldest listed assignment you can start now (${oldest}). ${hintGuidance(hint)} ${free_lanes} lanes are free and ${queued} jobs are waiting. After a claim error, call list_pending before trying again.`
+      : `Claim the oldest listed assignment you can start now (${oldest}), then keep claiming until free_lanes is 0 or no job is waiting: ${free_lanes} lanes are free and ${queued} jobs are waiting. After a claim error, call list_pending before trying again.`};
 }
 // The finish is committed and its receipt exists: the report, patch and check evidence are already artifacts, and
 // no reader touches the tree afterwards (Workspace.result refuses a finished assignment; owner /get, /wait and

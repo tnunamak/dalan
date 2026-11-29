@@ -2571,7 +2571,7 @@ export class Store {
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
-    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? ORDER BY c.last_claim_activity_at").all(worker).filter(c=>this.isIdleClaim(c));
+    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())} ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c));
   }
   workerClaimGapMs(worker) {
     const gaps=this.limits.workerClaimMinGapMs??{};

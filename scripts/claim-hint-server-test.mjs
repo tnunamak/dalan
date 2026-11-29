@@ -149,6 +149,11 @@ try {
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
   assert.ok(second.claim_id,'the hint refuses nothing');
+  await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'});
+  const done=parse(await rpc('finish',{request_id:second.request_id,claim_id:second.claim_id,outcome:'completed',result:'done'}));
+  assert.equal(done.next_queued.length,1);
+  assert.match(done.guidance,/Hold at most 1 claims at once/);
+  assert.doesNotMatch(done.guidance,/keep claiming until free_lanes/);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
 } finally {
@@ -192,5 +197,19 @@ if(!batchFixture&&!plainFixture) {
     store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
     await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
     console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+  } finally {store.db.close();}
+}
+
+if(!batchFixture&&!plainFixture) {
+  let now=Date.parse('2026-11-27T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,resumeIdleMs:1000});
+  try {
+    const id='req_hint_expired_idle', queued='req_hint_still_queued';
+    store.submit({...assignment(id),valid_until:new Date(now+2000).toISOString()},{mode:'none'},null,'owner');
+    store.claim(id,'fixture-worker','local-principal',4,null,'dot','expiring-hint',1000);
+    store.submit(assignment(queued),{mode:'none'},null,'owner');
+    now+=2000;
+    assert.equal(store.laneState('local-principal','dot').queued,1,'waiting count excludes an idle claim after its requester deadline');
+    assert.equal(store.listPending('dot').some(row=>row.request_id===id),false);
   } finally {store.db.close();}
 }
