@@ -21,7 +21,7 @@ const home = await mkdtemp(join(homedir(), '.tmp', 'dalan-acp-conformance-'));
 const work = await mkdtemp(join(homedir(), '.tmp', 'dalan-acp-conf-cwd-'));
 const socket = join(home, '.local/share/dalan/admin.sock');
 const cleanEnv = Object.fromEntries(Object.keys(process.env).filter(k => /^(DOT_|OAUTH_)/.test(k)).map(k => [k, '']));
-const env = { ...process.env, ...cleanEnv, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state'), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
+const env = { ...gitEnv({ ...process.env, ...cleanEnv }), HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state'), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_GITHUB_URL_ACME_PACKER: join(work, 'origin.git'), PATH: `${join(home, 'bin')}:${process.env.PATH}` };
 const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
