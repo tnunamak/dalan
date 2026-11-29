@@ -3145,8 +3145,8 @@ export class Store {
     if(expectedRevision!==undefined&&this.protocolRevision(id)!==expectedRevision)protocolError('revision_conflict');
     const notes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence').all(id,claim.last_seen_note_seq);
     if(!notes.length) return null;
-    this.markNotesSeen(id,subject,worker);
-    return {code:'unseen_owner_notes',request_id:id,status:'claimed',terminal:false,owner_notes:notes,guidance:'Read these scoped owner notes, reconcile your work, then call finish again.'};
+    // A refused finish is not an acknowledgement; the holder's scoped get advances the cursor.
+    return {code:'unseen_owner_notes',request_id:id,status:'claimed',terminal:false,owner_notes:notes,guidance:'Call get for this request with your claim_id, reconcile the owner notes, then call finish again.'};
   }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);

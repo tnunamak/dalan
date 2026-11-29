@@ -26,6 +26,22 @@ if(process.argv[2]==='--answer-racer') {
   const snapshot=()=>JSON.stringify(['assignments','claims','job_questions','question_answer_wakes','progress','owner_notes','lifecycle_events','notifications'].map(table=>store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
   const refused=(code,fn)=>{const before=snapshot();assert.throws(fn,error=>error.code===code);assert.equal(snapshot(),before,`${code} changed durable state`);};
   try {
+    {
+      const id='unseen_finish_note', gr=job(id), note=store.note(id,'Reconcile this note before finishing.');
+      const finish=()=>store.finish(id,gr.claim_id,'completed','done','result','subject-1');
+      for(let retry=0;retry<2;retry++) {
+        const refusal=finish();
+        assert.equal(refusal.code,'unseen_owner_notes');
+        assert.equal(refusal.owner_notes[0].id,note.id);
+        assert.equal(store.get(id).report,null);
+        assert.equal(store.attention('subject-1').find(row=>row.request_id===id)?.note_count,1);
+        assert.match(refusal.guidance,/get/);
+      }
+      assert.equal(store.markNotesSeenByHolder(id,'subject-1'),true); // the same cursor used by the worker's scoped get
+      assert.equal(store.attention('subject-1').some(row=>row.request_id===id),false);
+      assert(finish().receipt_id);
+    }
+
     const grant=job('durable');ask('durable',grant);
     const questionNotice=store.db.prepare("SELECT * FROM notifications WHERE request_id='durable' AND body IS NOT NULL").get();
     assert.match(messageFor({...questionNotice,kind:'blocker'},store.get('durable')),/Reply with dalan answer durable Q/);
