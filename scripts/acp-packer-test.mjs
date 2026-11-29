@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareAssignment, withoutNote, NO_REPO_NOTE, repoInputs, sha256 } from '../src/acp-bridge.mjs';
@@ -16,7 +17,7 @@ process.env.DALAN_HOME = process.env.HOME;
 fs.mkdirSync(process.env.HOME);
 const bare = join(root, 'origin.git'), work = join(root, 'work');
 const git = (...args) => {
-  const r = spawnSync('git', ['-c', 'user.email=test@example.invalid', '-c', 'user.name=test', '-C', work, ...args], { encoding: 'utf8' });
+  const r = spawnSync('git', ['-c', 'user.email=test@example.invalid', '-c', 'user.name=test', '-C', work, ...args], { encoding: 'utf8', env: gitEnv() });
   assert.equal(r.status, 0, r.stderr);return r.stdout.trim();
 };
 const write = (file, text) => { fs.mkdirSync(join(work, file, '..'), { recursive: true });fs.writeFileSync(join(work, file), text); };
@@ -34,8 +35,8 @@ const admitted = assignment => validateSubmission(assignment, { excludeSensitive
 function pass(label) { console.log(`PASS packer: ${label}`); }
 
 try {
-  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare]).status, 0);
-  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work]).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
   write('a.txt', 'base\n');write('remove.txt', 'delete me\n');
   git('add', '.');git('commit', '-qm', 'base');git('remote', 'add', 'origin', bare);git('push', '-qu', 'origin', 'main');
   const base = git('rev-parse', 'HEAD');
@@ -45,6 +46,17 @@ try {
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
+  const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
+  await assert.rejects(pack(build), /push this branch first: git push origin HEAD:refs\/heads\/main,/);
+  git('switch', '--detach', 'HEAD');
+  const branchShort = git('rev-parse', '--short=12', 'HEAD');
+  await assert.rejects(pack(build), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ',')
+    && /HEAD is detached.*push it as a new branch first/.test(error.message) && !/push this branch first/.test(error.message));
+  git('switch', 'main');
+  write('a.txt', 'worktree change\n');
+  await assert.rejects(pack(build), /commit your changes first/);
+  git('restore', 'a.txt');
+  pass('build checkout refusal distinguishes tracked changes, branch and detached HEAD');
   write('a.txt', 'staged\n');git('add', 'a.txt');write('a.txt', 'final worktree\n');
   write('new.txt', 'untracked text\n```\n');fs.unlinkSync(join(work, 'remove.txt'));
   const indexBefore = git('diff', '--cached');
@@ -54,12 +66,12 @@ try {
   assert.match(packed.brief, /checkout is at pushed base/);assert.match(packed.brief, /````diff/);
   assert.equal(git('diff', '--cached'), indexBefore, 'index was not changed');
   assert.equal(withoutNote(packed.brief), request.brief);admitted(packed);
-  const check = spawnSync('git', ['-C', bare, 'apply', '--numstat', '-'], { input: diff, encoding: 'utf8' });
+  const check = spawnSync('git', ['-C', bare, 'apply', '--numstat', '-'], { input: diff, encoding: 'utf8', env: gitEnv() });
   assert.equal(check.status, 0, check.stderr);pass('committed, staged, unstaged, deleted and untracked text form a complete diff without index mutation');
 
   // Recreate the requester's final text state from the pushed base with the actual patch, rather than trusting strings.
   const checkout = join(root, 'apply');git('worktree', 'add', '--detach', checkout, base);
-  const apply = spawnSync('git', ['-C', checkout, 'apply', '-'], { input: diff, encoding: 'utf8' });
+  const apply = spawnSync('git', ['-C', checkout, 'apply', '-'], { input: diff, encoding: 'utf8', env: gitEnv() });
   assert.equal(apply.status, 0, apply.stderr);
   for (const file of ['a.txt', 'new.txt']) assert.deepEqual(fs.readFileSync(join(checkout, file)), fs.readFileSync(join(work, file)));
   assert.ok(!fs.existsSync(join(checkout, 'remove.txt')));git('worktree', 'remove', '--force', checkout);
@@ -133,7 +145,7 @@ try {
   git('rm', 'a.txt');write('a.txt', 'recreated as untracked\n');
   const recreated = await pack(), recreatedDiff = extractDiff(recreated.brief);
   const recreatedCheckout = join(root, 'recreated');git('worktree', 'add', '--detach', recreatedCheckout, 'HEAD');
-  const recreatedApply = spawnSync('git', ['-C', recreatedCheckout, 'apply', '-'], { input: recreatedDiff, encoding: 'utf8' });
+  const recreatedApply = spawnSync('git', ['-C', recreatedCheckout, 'apply', '-'], { input: recreatedDiff, encoding: 'utf8', env: gitEnv() });
   assert.equal(recreatedApply.status, 0, recreatedApply.stderr);
   assert.deepEqual(fs.readFileSync(join(recreatedCheckout, 'a.txt')), fs.readFileSync(join(work, 'a.txt')));
   git('worktree', 'remove', '--force', recreatedCheckout);git('reset', '--hard', 'HEAD');

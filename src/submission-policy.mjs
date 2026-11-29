@@ -202,7 +202,7 @@ export { secretContent } from './redaction.mjs';
 const authority=/\b(?:we|you|dot)\s+(?:have|has|can use)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:free|available|live|idle|worker)\s+)*(?:slots?|lanes?|workers?)\b|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:free|available|live|idle)\s+(?:slots?|lanes?|workers?)\b|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:free|available|live|idle|worker|dot)\s+)*(?:slots?|lanes?|workers?)\s+(?:are\s+)?(?:free|available|idle|remaining|open)\b|\b(?:keep|fill|maintain)\s+(?:all\s+)?(?:\d+\s+)?(?:slots?|lanes?)\s+(?:full|busy)/i;
 // Role words only. A regex cannot tell a named person from a role or a product, so named-person claims are a documented residual.
 const grantedAuthority=/\b(?:the\s+)?(?:owner|user|operator|admin(?:istrator)?|maintainer|requester)\s+(?:has\s+)?(?:grants?|granted|approves?|approved|authorizes?|authorized)\s+(?:new|additional|expanded)\s+(?:authority|access|permissions?)\b/i;
-function within(p,scope) { return !/^(?:\/|~\/|\$HOME\/)/.test(p)&&!p.split('/').includes('..')&&scope.some(s=>s==='.'||p===s||p.startsWith(`${s}/`)); }
+export function within(p,scope) { return !/^(?:\/|~\/|\$HOME\/)/.test(p)&&!p.split('/').includes('..')&&scope.some(s=>s==='.'||p===s||p.startsWith(`${s}/`)); }
 const sourceExtension=/\.(?:mjs|cjs|jsx|ts|tsx|py|rs|go|md|txt|html|css|scss|sh|json|yaml|yml|toml|ini|conf|sql|vue|svelte|xml|pem|key|asc|jks|keystore|ppk|tfstate(?:\.backup)?)$/i;
 const pathToken=new RegExp(`(?<![A-Za-z0-9_.@-])((?:(?:~|\\$HOME)?\\/|\\.?\\.?\\/)?${firstSegment}(?:\\/${laterSegment})*\\/?)(?![A-Za-z0-9_@-])`,'gm');
 const plainToken=/(?<![A-Za-z0-9_.@-])((?:(?:~|\$HOME)?\/|\.?\.?\/)?[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*\/?)(?![A-Za-z0-9_@-])/g;
@@ -353,8 +353,21 @@ function withOutputPaths(result) {
 // scope paths; the check sandbox uses them to mask the same files (src/workspace.mjs). Exceptions are per-submission and do not unmask.
 // A refusal caused by one sensitive path carries that path as `sensitive_path`, apart from its display text.
 const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensitive_path:file});
+const hardSensitiveRepoPath=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
 export function isSensitiveRepoPath(file,policyPaths=[]) {
-  return hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')))||softName(file)||policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
+  return hardSensitiveRepoPath(file)||softName(file)||ownerSensitiveRepoPath(file,policyPaths);
+}
+// Soft ancestors describe a code topic, not a credential store. Keep the
+// established source exception, but never for a hard or owner-denied ancestor.
+export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
+  if(directory) return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
+  if(isSensitiveRepoPath(file,policyPaths)) return true;
+  const parts=file.split('/');
+  return parts.slice(1).some((_,i)=>{
+    const ancestor=parts.slice(0,i+1).join('/');
+    return hardSensitiveRepoPath(ancestor)||(!codeFile.test(file)&&softName(ancestor));
+  });
 }
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
@@ -598,8 +611,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // implementations retain refusal because their source tree is not stripped of exclusions.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
-      if(repositoryImplementation&&isSensitiveRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:sensitiveReason(file)});continue;
+      if(repositoryImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
+        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
       }
       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
         dropped.push({path:file,reason:'soft sensitive name (dropped, not refused)'});continue;
@@ -641,7 +654,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     }
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
-  if(!dropped.length) {const done=withOutputPaths(withAllowList(rendered,warn));checkInstructionSize(done);return done;}
+  // Persist exactly the normalized scope used above, including the no-growth path.
+  const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
+  const normalized=!same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
+  if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are outside scope_paths; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;

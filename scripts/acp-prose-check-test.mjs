@@ -26,6 +26,48 @@ assert.equal(seen.status, 'PASS', JSON.stringify(seen));
 const childEnv = seen.findings[0].text;
 for (const value of Object.values(secrets)) assert.ok(!childEnv.includes(value), `checker saw secret ${value}`);
 for (const name of Object.keys(secrets)) assert.ok(!childEnv.includes(name), `checker saw variable ${name}`);
+// Signal delivery and process reaping can lag under concurrent test load.
+async function assertStopped(pid, message, deadlineMs = 5000, {
+  now = () => performance.now(),
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  kill = (...args) => process.kill(...args),
+} = {}) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 0, 'fixture must record a child pid');
+  const deadline = now() + deadlineMs;
+  for (;;) {
+    try { kill(pid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    if (process.platform === 'linux') {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        // A zombie is already dead; its parent just has not reaped it yet.
+        if (stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z') return;
+      } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ESRCH') return;
+        throw error;
+      }
+    }
+    if (now() >= deadline) break;
+    await wait(50);
+  }
+  try { kill(pid, 'SIGKILL'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+  assert.fail(message);
+}
+
+// Simulate a process disappearing during the last sleep. No process is signalled.
+{
+  let clock = 0, probes = 0;
+  await assertStopped(process.pid, 'fixture process was already gone', 50, {
+    now: () => clock,
+    wait: async ms => { clock += ms; },
+    kill: (_pid, signal) => {
+      assert.equal(signal, 0, 'a final probe must precede forced cleanup');
+      if (++probes === 2) throw Object.assign(new Error('fixture gone'), { code: 'ESRCH' });
+    },
+  });
+  assert.equal(probes, 2);
+}
 
 // (1b) timeout kills the whole process group, including a sleeping grandchild.
 const pidFile = path.join(root, 'grandchild.pid');
@@ -34,11 +76,7 @@ const g=spawn('sleep',['300'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringif
 const timedOut = await runBuildProseCheck('acme/x', patch, { ...baseEnv, DALAN_ACP_PROSE_CHECK: hang }, { refusal: allow, timeoutMs: 1500 });
 assert.deepEqual(timedOut, { status: 'ERROR', detail: 'timed out' });
 const gpid = Number(fs.readFileSync(pidFile, 'utf8'));
-await new Promise(r => setTimeout(r, 300));
-let alive = true;
-try { process.kill(gpid, 0); } catch { alive = false; }
-if (alive) process.kill(gpid, 'SIGKILL');
-assert.equal(alive, false, 'grandchild survived the timeout');
+await assertStopped(gpid, 'grandchild survived the timeout');
 
 // (1c) host-check policy refusal skips the checker and says so.
 const marker = path.join(root, 'ran');
@@ -125,10 +163,6 @@ const g=spawn('sleep',['300'],{detached:true,stdio:'ignore'});fs.writeFileSync($
 const dt = await runBuildProseCheck('acme/x', patch, { ...baseEnv, DALAN_ACP_PROSE_CHECK: detached }, { refusal: allow, timeoutMs: 1500 });
 assert.deepEqual(dt, { status: 'ERROR', detail: 'timed out' });
 const dp = Number(fs.readFileSync(dPid, 'utf8'));
-await new Promise(r => setTimeout(r, 300));
-let dAlive = true;
-try { process.kill(dp, 0); } catch { dAlive = false; }
-if (dAlive) process.kill(dp, 'SIGKILL');
-assert.equal(dAlive, false, 'detached grandchild with a live parent survived the timeout');
+await assertStopped(dp, 'detached grandchild with a live parent survived the timeout');
 assert.deepEqual(await runBuildProseCheck('acme/x', patch, { DALAN_ACP_PROSE_CHECK_OWNERS: 'bad owner', DALAN_ACP_PROSE_CHECK: spy }, { refusal: allow }), { status: 'ERROR', detail: 'invalid DALAN_ACP_PROSE_CHECK_OWNERS' });
 console.log('acp-prose-check-test: ok');

@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -657,13 +657,19 @@ function batchCapacityReply(name,reply,principal) {
   return {next_action,free_lanes,ready_queued,...rest};
 }
 // Result guidance only; tool descriptions stay fixed.
-const listGuidance=batchClaimProfile?'Call claim once with next set to free_lanes (at most 8), to take the ready assignments you can start now. Use a fresh acquisition_id per batch; use request_id for an explicit resume or previously skipped job.':'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
-const claimMoreGuidance=batchClaimProfile?'If work is queued, call claim once with next set to free_lanes (at most 8).':'If free_lanes > 0 and work is queued, claim more now.';
+const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
+const listGuidance=batchClaimProfile?batchGuidance:'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
+const claimMoreGuidance=batchClaimProfile?batchGuidance:'If free_lanes > 0 and work is queued, claim more now.';
+function plainClaimGuidance(free, waiting) {
+  if(free===0) return 'All your lanes are busy. Finish a job before you claim another.';
+  if(waiting>0) return `${free} of your lanes are free and ${waiting} jobs are waiting. Claim again now, and keep claiming until free_lanes is 0 or no job is waiting. Start every job you claim in this turn.`;
+  return claimMoreGuidance;
+}
 // A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>batchClaimProfile?`Hold at most ${n} claims at once: call claim once with next set to the smaller of free_lanes, 8, and ${n} minus the claims you hold. If that number is zero, finish one first. Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
-const hintMoreGuidance=n=>batchClaimProfile?`If work is queued and you hold fewer than ${n}, call claim once with next set to the smaller of free_lanes, 8, and ${n} minus the claims you hold. At ${n}, finish one first.`:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
+const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
+const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
-const finishNextGuidance=next=>batchClaimProfile?'Call claim once with next set to free_lanes (at most 8) before ending this run. After a partial batch, call list_pending again.':`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
+const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
 // The claim is the worker's own `claim` call, run by the bridge: same policy, preflight, scope, pause, capacity and
 // connection checks, one claim per job. The claim carries acquisition_id handoff-<finished claim_id>, so a repeated
@@ -689,13 +695,13 @@ async function handOffNextJob(args) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,onlyWhenEmpty=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,lease,onlyWhenEmpty=false,signal}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
     const held=store.db.prepare('SELECT claimant FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!held) return {};
-    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=Math.min(idleLeaseMs,store.limits.leaseMs);
+    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=lease==='working'?store.handoffWorkingLeaseMs(worker):Math.min(idleLeaseMs,store.limits.leaseMs);
     const acquisitionFor=n=>n===0?base:`${base}-n${n}`;
     const claim=async(next,acquisition_id)=>{
       try {
@@ -716,7 +722,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
-    const pick=free=>(store.nextQueued(HANDOFF_PICK_WINDOW+tried.size,null,worker,{applyHint:false}).next_queued??[]).filter(x=>!tried.has(x.request_id)&&!store.handoffLapsed(x.request_id,worker)).slice(0,free);
+    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
     for(;;) {
       if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
       const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -754,22 +760,44 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
 async function finishReply(reply,{principal,requestId,claimId,signal}) {
+  const pausedReply = () => {
+    if (!store.paused() && !quiescing) return null;
+    const {next_queued,next_action,...rest}=reply;
+    return {...rest,guidance:quiescing?restartQuiesceText:pausedClaimMessage};
+  };
+  const paused=pausedReply();
+  if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
-    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
+    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
-      const guidance=`Already claimed for you: ${offers}. Do not call claim again. Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
+      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
       if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
       return {...rest,next_job:job,guidance};
     }
-    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
+    const pausedAfterWait=pausedReply();
+    if(pausedAfterWait) return pausedAfterWait;
+    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
-  if(batchClaimProfile&&reply.next_queued?.length&&!store.paused()) return {...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):hintMoreGuidance(hint)};
-  return reply.next_queued?.length&&!store.paused()?{...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):`Claim ${reply.next_queued[0].request_id} yourself before you end this run. ${hintMoreGuidance(hint)} After any claim error such as assignment_expired, call list_pending and claim from that list.`}:reply;
+  if (!reply.receipt_id || store.paused()) return reply;
+  const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
+  if (free_lanes<=0 || hintRoom===0) {
+    const {next_queued,next_action,...rest}=reply;
+    const guidance='Finish one in-flight assignment before claiming more.';
+    return {...rest,next_action:guidance,guidance};
+  }
+  if (!reply.next_queued?.length) return reply;
+  const oldest=reply.next_queued[0].request_id;
+  if (batchClaimProfile) return {...reply,guidance:batchGuidance};
+  return {...reply,...(Object.hasOwn(reply,'free_lanes')?{}:{free_lanes}),...(Object.hasOwn(reply,'queued_after_finish')?{}:{queued_after_finish:queued}),
+    guidance:hint!==null
+      ? `Claim the oldest listed assignment you can start now (${oldest}). ${hintGuidance(hint)} ${free_lanes} lanes are free and ${queued} jobs are waiting. After a claim error, call list_pending before trying again.`
+      : `Claim the oldest listed assignment you can start now (${oldest}), then keep claiming until free_lanes is 0 or no job is waiting: ${free_lanes} lanes are free and ${queued} jobs are waiting. After a claim error, call list_pending before trying again.`};
 }
 // The finish is committed and its receipt exists: the report, patch and check evidence are already artifacts, and
 // no reader touches the tree afterwards (Workspace.result refuses a finished assignment; owner /get, /wait and
@@ -826,7 +854,7 @@ const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWo
 async function submitPolicy(body,req,dryRun) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
   if(body.background!==undefined&&typeof body.background!=='boolean'||body.review!==undefined&&typeof body.review!=='boolean'||body.allow_main!==undefined&&typeof body.allow_main!=='boolean')throw new Error('invalid policy submit flags');
-  if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.caller_waiting!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
+  if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.follows!==undefined||body.caller_waiting!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
   if(body.assignment.schema_version!==1||typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
@@ -1081,7 +1109,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
       const {free_lanes,queued}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?claimMoreGuidance:hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1302,6 +1330,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const supersedes=body.supersedes===undefined?null:body.supersedes;
       // {prior_id, prior_token}: this job corrects that one. Shape and authority are checked by the Store, in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
+      const follows=body.follows===undefined?null:body.follows;
       const destinationRevision=body.destination_revision??null;
       if(body.destination_revision!==undefined&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
@@ -1371,7 +1400,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,body.caller_waiting);
+      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       let order=null;
       if(isNew) {
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
@@ -1404,7 +1433,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
-      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,body.caller_waiting);
+      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
@@ -1419,7 +1448,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,body.caller_waiting);
+      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);

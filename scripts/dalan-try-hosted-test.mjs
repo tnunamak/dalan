@@ -125,17 +125,29 @@ async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, r
   return run;
 }
 // The same run with the terminal answers and the raw output a few tests read directly.
-async function directRun(name, { argv = [], env = {} } = {}) {
+async function directRun(name, { argv = [], env = {}, hosted = {} } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   const input = new PassThrough(), controller = new AbortController();
   const state = { out: '' };
   const finished = withTrialPort(home, port => runTry({ argv: ['--public', '--home', home, '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), ...env },
     out: { write: t => { state.out += t; if (/Use this route\? \[y\/N\]/.test(t)) setImmediate(() => input.write('y\n')); } }, input, signal: controller.signal, errorContext: {},
-    hosted: { interactive: true, gozar: route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' } } })).catch(error => error).finally(() => route.closeAll());
+    hosted: { interactive: true, gozar: route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, ...hosted } })).catch(error => error).finally(() => route.closeAll());
   for (let i = 0; i < 400 && !URL_LINE.test(state.out); i++) await sleepMs(50);
   return { home, route, input, controller, state, finished, url: URL_LINE.exec(state.out)?.[1] };
 }
+test('a failed leftover scan warns once and does not stop the hosted trial', async () => {
+  const run = await directRun('leftover-scan-warning', {
+    hosted: { sweepChildren: async () => { throw new Error('synthetic scan unavailable'); } },
+  });
+  try {
+    assert.ok(run.url, 'the trial still publishes its connection instructions');
+    const warning = 'Could not check for leftovers from earlier trials (synthetic scan unavailable).';
+    assert.equal(run.state.out.split(warning).length - 1, 1);
+    assert.match(run.state.out, /gozar route list/);
+  } finally { run.controller.abort(); await run.finished; }
+});
+
 const approveAs = async (run, { callback = CHATGPT_CALLBACK, answer = 'y\n' } = {}) => {
   const { url } = await run.handoff();
   const pairing = await beginPairing(url, { redirect: callback, clientName: 'ChatGPT' });

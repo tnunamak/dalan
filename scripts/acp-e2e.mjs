@@ -3,6 +3,7 @@
 // temp HOME. A fake worker claims and finishes assignments through the MCP tools, as scripts/wait-e2e.mjs does.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { statSync, readFileSync, existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,16 +19,64 @@ const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdt
 let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
-const env = { ...process.env, HOME: home, DALAN_HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+// startAdapter merges process.env; an undefined override removes an inherited key.
+const adapterGitEnv = () => ({
+  ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
+  ...gitEnv({}),
+});
 const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));
+const fixtureGitEnv = (base = process.env) => {
+  const child = gitEnv(base);
+  assert.equal(Object.hasOwn(child, 'GIT_DIR'), false, 'fixture git must not inherit GIT_DIR');
+  return child;
+};
+const runFixtureGit = (args, options = {}, base = process.env) => spawnSync('git', args, { ...options, env: fixtureGitEnv(base) });
+function assertFixtureGitIsolation() {
+  const protectedCheckout = join(workDirs, 'git-env-protected');
+  const bareFixture = join(workDirs, 'git-env-bare');
+  const clean = gitEnv();
+  const init = spawnSync('git', ['init', '-q', protectedCheckout], { env: clean, encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const isolated = runFixtureGit(['init', '-q', '--bare', bareFixture], { encoding: 'utf8' },
+    { ...clean, GIT_COMMON_DIR: join(protectedCheckout, '.git') });
+  assert.equal(isolated.status, 0, isolated.stderr);
+  const state = spawnSync('git', ['-C', protectedCheckout, 'rev-parse', '--is-bare-repository'],
+    { env: clean, encoding: 'utf8' });
+  assert.equal(state.status, 0, state.stderr);
+  assert.equal(state.stdout.trim(), 'false', 'bare fixture must not change a separate checkout');
+
+  // Assert the process environment first, so if it regresses no git command is
+  // sent with a foreign checkout selected. The string is never opened.
+  const injected = { ...clean, GIT_DIR: join(workDirs, 'must-not-be-used.git') };
+  assert.equal(Object.hasOwn(fixtureGitEnv(injected), 'GIT_DIR'), false);
+  const local = runFixtureGit(['-C', protectedCheckout, 'rev-parse', '--absolute-git-dir'],
+    { encoding: 'utf8' }, injected);
+  assert.equal(local.status, 0, local.stderr);
+  assert.equal(local.stdout.trim(), join(protectedCheckout, '.git'));
+}
+
 env.DOT_BRIDGE_GITHUB_URL_ACME_PACKER = join(workDirs, 'origin.git');
 let service; const adapters = [];
-const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
+const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterGitEnv(), ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
 
 try {
+  assertFixtureGitIsolation();
+  const inherited = process.env.GIT_DIR;
+  try {
+    // Inert value: verify the launcher environment without selecting another checkout.
+    process.env.GIT_DIR = join(workDirs, 'fixture-must-not-be-used.git');
+    const merged = { ...process.env, ...adapterGitEnv(), ...adapterEnv };
+    const child = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.GIT_DIR))'], { env: merged, encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, 'undefined', 'adapter launch removes caller Git directory');
+  } finally {
+    if (inherited === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = inherited;
+  }
   // ---- pure helpers
   assert.equal(githubRepoOf('https://github.com/acme/widget.git'), 'acme/widget');
   assert.equal(githubRepoOf('git@github.com:acme/widget.git'), 'acme/widget');
@@ -62,6 +111,9 @@ try {
   }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
+  const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
+  assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
+  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
   assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
   assert.match(ev, /dalan artifact art_x1234567 --output/);
@@ -324,12 +376,23 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // drain queued rows so later cases start clean
   for (const r of rows('%').filter(r => r.status === 'queued')) { const t = ownerToken(readOrCreateSecret(secretFile), r.request_id); await adminRequest(socket, '/cancel', { method: 'POST', payload: { id: r.request_id }, token: t }); }
 
-  const git = (cwd, ...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  const git = (cwd, ...args) => { const r = runFixtureGit(['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
   const bare = join(workDirs, 'origin.git'), work = join(workDirs, 'work');
-  spawnSync('git', ['init', '-q', '--bare', bare]); spawnSync('git', ['init', '-q', '-b', 'main', work]);
+  runFixtureGit(['init', '-q', '--bare', bare]); runFixtureGit(['init', '-q', '-b', 'main', work]);
   await writeFile(join(work, 'a.txt'), 'one\n'); git(work, 'add', '.'); git(work, 'commit', '-qm', 'one');
   git(work, 'remote', 'add', 'origin', bare); git(work, 'push', '-q', '-u', 'origin', 'main');
-  const ig = adapter(); await ig.init();
+  // Start the same real adapter used by the packing assertions below. The
+  // caller's value points to a nonexistent path confined to this fixture.
+  let ig;
+  const launchGitDir = process.env.GIT_DIR;
+  try {
+    process.env.GIT_DIR = join(workDirs, 'caller-no-repository.git');
+    ig = adapter();
+  } finally {
+    if (launchGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = launchGitDir;
+  }
+  await ig.init();
   const sg = (await ig.newSession(work)).sessionId;
   await writeFile(join(work, 'a.txt'), 'dirty\n');
   const pd = ig.prompt(sg, '[dot-decision:dec_dirty_1]\nreview my local edit');
@@ -364,7 +427,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const packedTurn = ig.prompt(sg, packedBrief);
   await waitFor(() => status('dec_packed_1') === 'queued', 'packed submit');
   const packedRow = JSON.parse(rows('dec_packed_1')[0].payload);
-  assert.deepEqual(packedRow.inputs, [{ github_repo: 'acme/packer', base_sha: pushedBase, head_sha: pushedBase }]);
+  assert.deepEqual(packedRow.inputs, [{ github_repo: 'acme/packer', base_sha: pushedBase, head_sha: pushedBase }], 'the launched adapter resolves its own checkout under inherited GIT_DIR');
   assert.match(packedRow.brief, /```diff\n/); assert.match(packedRow.brief, /\+packed local state/); assert.match(packedRow.brief, /\+packed untracked state/);
   assert.match(packedRow.brief, /Bridge scope note: 1 sensitive file/);
   // the narrowed scope also gets the allow-list; re-attach strips both bridge suffixes
@@ -401,7 +464,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const noScope = await ig.prompt(bs, '[dot-decision:dec_build_noscope]\n[dot-build]\nfix a.txt');
   assert.match(noScope.error?.message ?? '', /must name the files/, JSON.stringify(noScope));
   const dirtyBuild = await ig.prompt(bs, '[dot-decision:dec_build_dirty]\n[dot-build] a.txt\nfix a.txt');
-  assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout whose HEAD is pushed/, JSON.stringify(dirtyBuild));
+  assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout; commit your changes first/, JSON.stringify(dirtyBuild));
   assert.equal(rows('dec_build_dirty%').length, 0, 'a refused build submits nothing');
   git(work, 'checkout', '-q', '--', '.'); git(work, 'clean', '-fdq');
   await mkdir(join(work, 'sub'), { recursive: true }); await writeFile(join(work, 'sub', 'x.txt'), 'x\n');
