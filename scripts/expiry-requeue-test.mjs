@@ -147,6 +147,8 @@ try {
   // and it lists ahead of a newer job. Before, the old eligible_since survived the requeue and re-marked it at once.
   {
     const s=fresh('window');seed(s,5);
+    // This case is about a worker that refuses idle: the seed claims only teach queue timing, so end them. A busy worker keeps waiting jobs unskipped.
+    s.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id LIKE 'seed_%'").run();s.db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id LIKE 'seed_%'").run();
     s.submit(payload('window_job',iso(now+HOUR)),{mode:'none'},'','owner');asLearned(s,'window_job');
     s.recordListed(s.listPending('dot'),6);
     now+=11*MIN; s.recordListed(s.listPending('dot'),6);
