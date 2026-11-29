@@ -23,6 +23,7 @@ const IN_FLIGHT_CAP = num('DOT_ACP_INFLIGHT_CAP', 10);
 const VALID_MS = num('DOT_ACP_VALID_MINUTES', 30) * 60_000;
 const OUTAGE_MS = num('DOT_ACP_OUTAGE_MS', 600_000);
 const CANCEL_BUDGET_MS = cancelBudgetMs(process.env.DOT_ACP_CANCEL_BUDGET_MS); // T3 allows 10 s for the prompt to return after session/cancel
+const BREAK_WAIT_MS = num('DALAN_ACP_BREAK_WAIT_MS', 30 * 60_000);
 // Submit does server-side work that reads never do (it reads the pinned repository to scan the scope, checks pull request
 // state and, for builds, runs the check-readiness probes), so it gets its own deadline; every other call keeps the 5 s
 // DOT_ACP_HTTP_TIMEOUT_MS. A submit that times out is retried by request id, which the bridge treats as the same job.
@@ -74,16 +75,26 @@ const sessionFile = id => {
 };
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
-  if (!s.pending && !s.completed?.length && !s.builds?.length) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, builds: s.builds ?? [], completed: s.completed ?? [] });
+  if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
 const readSession = id => readJsonPrivate(sessionFile(id));
+// Independent of the session lock: never overwrite another process's live session record.
+const cancellationFile = id => `${sessionFile(id)}.cancel`;
 
 // Hold the session's lock file for the whole turn (portable O_EXCL lock; a crashed owner is detected by pid and start
 // time). Every writer/deleter runs while the session has one owner.
-async function lockSession(id) {
-  try { return await acquireLock(`${sessionFile(id)}.lock`); }
-  catch (e) { if (e instanceof LockBusyError) throw refuse(`session ${id} is active in another adapter`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'}); throw e; }
+async function lockSession(id, retryMs = 0) {
+  const deadline = performance.now() + retryMs;
+  for (;;) {
+    try { return await acquireLock(`${sessionFile(id)}.lock`); }
+    catch (e) {
+      if (!(e instanceof LockBusyError)) throw e;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw refuse(`session ${id} is active in another adapter`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
+      await sleep(Math.min(50, remaining));
+    }
+  }
 }
 
 const configOptions = current => [{
@@ -323,6 +334,7 @@ async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
   let reportedWaiterConflict = false;
+  let stalledSince = null;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -360,9 +372,28 @@ async function waitLoop(s, ctl, say, client) {
     if (ctl.cancelled) return { cancelled: true };
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
     await relayProgress(s, ctl, say, row);
+    if (ctl.cancelled) return { cancelled: true };
+    const isBreak = r.status === 'worker_break';
+    const queued = row.status === 'queued';
+    const isStalled = (r.status === 'timeout' && queued) ||
+      (isBreak && (queued || row.status === 'claimed'));
+    if (isStalled) {
+      stalledSince ??= Date.now();
+      if (Date.now() - stalledSince >= BREAK_WAIT_MS) {
+        const rid = ctl.pending.rid;
+        const until = r.until ?? r.expected_end;
+        const reason = isBreak
+          ? (until ? `The worker is on a break until ${until}.` : 'The worker is on a break; its end time is unknown.')
+          : 'The worker has not picked up this request yet.';
+        return { resumable: true, text: `${reason} Request ${rid} stays ${queued ? 'queued' : 'open'}. Continue this conversation to check again.` };
+      }
+    } else {
+      stalledSince = null;
+    }
     if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
-    if (r.status === 'worker_break') {
+    if (isBreak) {
       await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
+      await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
       continue;
     }
     if (r.status === 'question' || r.status === 'blocker') {
@@ -515,7 +546,30 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.builds = saved?.builds ?? s.builds ?? [];
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
-      const replay = s.completed.findLast(item => text.includes(item.work_id)) ?? (s.loaded && text.trim() === CONTINUE_PROMPT ? s.completed.at(-1) : null);
+      s.cancelledRid = saved?.cancelledRid ?? null;
+      const intent = readJsonPrivate(cancellationFile(s.id));
+      if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
+        const completed = await withdrawSavedCancellation(s, ctl);
+        if (completed?.terminal) {
+          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+          return { stopReason: 'end_turn' };
+        }
+        if (!ctl.pending || ctl.pending.cancel_requested) {
+          await say('agent_message_chunk', s.cancelledRid
+            ? `Wait for work ${s.cancelledRid} was cancelled.\n`
+            : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
+          return { stopReason: 'cancelled' };
+        }
+      }
+      if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
+        await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
+        return { stopReason: 'cancelled' };
+      }
+      if (!ctl.pending && s.cancelledRid) {
+        s.cancelledRid = null;
+        saveSession(s);
+      }
+      const replay = completedReplay(s, text);
       s.loaded = false;
       if (!ctl.pending && replay) {
         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
@@ -551,6 +605,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
       if (outcome.cancelled) { await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]); await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}\n`); return { stopReason: 'cancelled' }; }
+      if (outcome.resumable) {
+        // A yielded wait is not a terminal receipt. Keep the request attached for a later prompt.
+        publishPending(s, ctl);
+        await say('agent_message_chunk', outcome.text);
+        return { stopReason: 'end_turn' };
+      }
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
       // Record completion before sending: a crash between the two then replays the saved result once on
       // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.
@@ -571,21 +631,106 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
     const s = sessions.get(params.sessionId);
     const ctl = s?.ctl;
-    if (!ctl || ctl.cancelled) return;
+    if (!s) return;
+    if (!ctl) { void cancelYieldedSession(s); return; }
+    if (ctl.cancelled) return;
     ctl.cancelled = true;
     ctl.cancelDone = cancelPending(s, ctl);
     ctl.abort.abort();
   });
 
+function completedReplay(s, text) {
+  const last = s.completed.at(-1);
+  return s.completed.findLast(item => text.includes(item.work_id)) ??
+    (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
+}
+async function cancelYieldedSession(s) {
+  const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
+  // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
+  let lock;
+  try {
+    const rid = readSession(s.id)?.pending?.rid;
+    if (!rid) return;
+    writeJsonPrivate(cancellationFile(s.id), { rid });
+    lock = await lockSession(s.id, CANCEL_BUDGET_MS);
+    const saved = readSession(s.id);
+    if (saved?.pending?.rid !== rid) {
+      if (readJsonPrivate(cancellationFile(s.id))?.rid === rid) fs.rmSync(cancellationFile(s.id), { force: true });
+      log('Stop target changed before lock acquisition; later work was not cancelled.');
+      return;
+    }
+    ctl.pending = s.pending = saved.pending;
+    s.completed = saved.completed ?? [];
+    s.builds = saved.builds ?? [];
+    await withdrawSavedCancellation(s, ctl);
+  } catch (error) {
+    log(`ERROR: could not withdraw paused work; will retry before continuing: ${error.message}`);
+  } finally {
+    if (currentTurn(s, ctl)) s.ctl = null;
+    lock?.release();
+  }
+}
+
+async function withdrawSavedCancellation(s, ctl) {
+  ctl.pending.cancel_requested = true;
+  publishPending(s, ctl);
+  const rid = ctl.pending.rid;
+  const completed = await cancelPending(s, ctl);
+  if (!ctl.pending && (s.cancelledRid === rid || completed?.rid === rid) && readJsonPrivate(cancellationFile(s.id))?.rid === rid) {
+    fs.rmSync(cancellationFile(s.id), { force: true });
+  }
+  return completed;
+}
+
 async function cancelPending(s, ctl) {
   const pending = ctl.pending;
   if (!pending) return;
   try {
+    if (currentTurn(s, ctl)) {
+      pending.cancel_requested = true;
+      publishPending(s, ctl);
+      writeJsonPrivate(cancellationFile(s.id), { rid: pending.rid });
+    }
+    const clearIntent = () => {
+      if (currentTurn(s, ctl) && readJsonPrivate(cancellationFile(s.id))?.rid === pending.rid) {
+        fs.rmSync(cancellationFile(s.id), { force: true });
+      }
+    };
     ctl.cancelledWorkId = pending.rid;
     const row = await readRowOrThrow(pending.rid);
+    // A worker may have already finished. Cancel the wait, not its result.
+    if (row.status === 'finished') {
+      const text = pending.terminal?.text ?? await resultText(row, s);
+      if (ctl.pending !== pending) return;
+      trackBuild(s, row);
+      const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
+      const completed = {...pending,work_id:pending.work_id ?? pending.rid,preserved_on_cancel:true,
+        terminal_event_id:terminal?.id ?? row.report?.receipt_id ?? null,
+        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null}};
+      s.completed ??= [];
+      if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);
+      s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
+      clearIntent();
+      return completed;
+    }
+    // The bridge expired it unclaimed: nobody cancelled the work, so the next prompt resubmits it.
+    if (pending.cancel_requested && row.status === 'cancelled' && row.cancelled_reason === 'expired') {
+      delete pending.cancel_requested; publishPending(s, ctl); clearIntent();
+      return;
+    }
+    if (pending.cancel_requested && row.status === 'cancelled') {
+      s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl);
+      clearIntent();
+      return;
+    }
     const r = await Promise.race([call('/cancel', pending.rid, { method: 'POST', payload: { id: pending.rid, command_key: `acp-cancel:${pending.rid}`, ...(Number.isSafeInteger(row.protocol_revision) ? {expected_revision:row.protocol_revision} : {}) } }), sleep(CANCEL_BUDGET_MS).then(() => null)]);
     ctl.workerState = !r ? 'still_running' : (r.scope?.not_controlled === 'nothing was running, so there was no worker compute to stop' || !r.scope && row.status === 'queued') ? 'withdrawn' : r.compute_stopped === true ? 'withdrawn' : 'stop_requested';
-    if (r?.status === 'cancelled' && ctl.pending === pending) { ctl.pending = null; publishPending(s, ctl); }
+    if (r?.status === 'cancelled' && ctl.pending === pending) {
+      s.cancelledRid = pending.rid;
+      ctl.pending = null;
+      publishPending(s, ctl);
+      clearIntent();
+    }
   } catch (e) { ctl.workerState = 'still_running'; log(`cancel failed for ${pending.rid}: ${e.message}`); }
 }
 
