@@ -2110,11 +2110,15 @@ export class Store {
     else this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
       .run(at,leaseMs,iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
   }
+  handoffWorkingLeaseMs(worker) {
+    const cap=this.workerClaimLeaseCap(worker);
+    return Math.min(this.limits.leaseMs,Number.isFinite(cap)?cap:HANDOFF_WORK_LEASE_MS);
+  }
   // The working lease for a handoff claim that is still on its idle lease, else null (every other claim keeps its own lease_ms).
   handoffWorkLeaseMs(claim) {
     if(!claim?.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)) return null;
-    const cap=this.workerClaimLeaseCap(claim.worker);
-    const working=Math.min(this.limits.leaseMs,Number.isFinite(cap)?cap:HANDOFF_WORK_LEASE_MS);
+    const working=this.handoffWorkingLeaseMs(claim.worker);
+    // Claims that began on the working lease do not need promotion.
     return claim.lease_ms<working?working:null;
   }
   // The active, unexpired claim this worker holds under claimId, or null. A missing or expired claim is left to the caller's own error.
