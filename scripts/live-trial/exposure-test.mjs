@@ -33,8 +33,12 @@ test('teardown closes exactly the recorded handle and reads it back', async () =
   assert.deepEqual(await closeAndVerifyRoute(record, '/trial', { gozar }), { state: 'released' });
   assert.equal(gozar.fake.state.effects.filter(e => e.type === 'close').length, 1);
   assert.equal((await closeAndVerifyRoute(record, '/trial', { gozar })).state, 'released', 'a second teardown is safe');
+  // A route Gozar no longer has, closed by its recorded handle, is already removed.
   const missing = { ...gozar, closeRoute: async () => { throw Object.assign(new Error('x'), { code: 'route_not_found' }); } };
-  await assert.rejects(closeAndVerifyRoute(record, '/trial', { gozar: missing }), /shutdown was not verified/);
+  assert.deepEqual(await closeAndVerifyRoute(record, '/trial', { gozar: missing }), { state: 'released' });
+  // Any other refusal still stops teardown.
+  const conflict = { ...gozar, closeRoute: async () => { throw Object.assign(new Error('x'), { code: 'route_conflict' }); } };
+  await assert.rejects(closeAndVerifyRoute(record, '/trial', { gozar: conflict }), /shutdown was not verified/);
 });
 
 test('unconfirmed removal stops teardown with instructions that name no provider command', async () => {
