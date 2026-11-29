@@ -5,7 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
 import {spawn} from 'node:child_process';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
+import {runInNewContext} from 'node:vm';
 import http from 'node:http';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
@@ -151,4 +152,46 @@ try {
   } finally {child.kill('SIGKILL');await exited;rmSync(home,{recursive:true,force:true});}
 }
 
+// Exercise the actual server wait handlers with controlled storage and a deferred destination.
+{
+  const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const begin=src.indexOf('const terminalWaiters=new Map();');
+  const end=src.indexOf('// Put the next acquisition',begin);
+  assert.ok(begin>=0&&end>begin);
+  const handlers=src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
+  const replies=[], timers=[];
+  const waiters=new Map();
+  let status='claimed', failRecord=false;
+  let enteredDestination=false, resumeDestination;
+  const destination=new Promise(resolve=>{resumeDestination=resolve;});
+  const store={
+    get:()=>({status,delivery_mode:'none'}),
+    recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
+    recordConsumed(){},
+  };
+  const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
+    store,waiters,performance:{now:()=>0},queuedRepositoryBlocker:()=>null,
+    destinations:{for(){enteredDestination=true;return destination;}},
+    json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),
+    waitSummary:()=>({status,report_summary:'one final summary'}),
+    setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
+  });
+  const req=new EventEmitter(), res=new EventEmitter();
+  attachTerminalWaiter(req,res,'storage-fault',1000,true);
+  assert.equal(timers.length,1);
+  status='finished';failRecord=true;
+  timers.shift()();
+  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  assert.equal(req.listenerCount('aborted'),0);
+
+  status='claimed';failRecord=false;
+  const waiting=attachWaiter(new EventEmitter(),new EventEmitter(),'pending-destination',1000,true);
+  assert.equal(enteredDestination,true);
+  status='finished';
+  resumeDestination({});
+  await waiting;
+  assert.deepEqual(replies.shift(),[200,'finished','one final summary']);
+  assert.equal(waiters.size,0);
+  assert.equal(timers.length,0);
+}
 await import('./protocol-delivery-driver-test.mjs');

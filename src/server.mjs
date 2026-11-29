@@ -626,8 +626,12 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     let terminal=false;
     try { terminal=['finished','cancelled'].includes(store.get(requestId).status); } catch { /* retry until our own deadline */ }
     if(terminal) {
-      detach();store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-      return json(res,200,waitSummary(requestId));
+      detach();
+      try {
+        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+        return json(res,200,waitSummary(requestId));
+      } catch { /* the finished row may no longer be readable */ }
+      return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
     }
     const left=deadline-performance.now();
     if(left<=0) {
