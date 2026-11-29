@@ -382,6 +382,17 @@ Record references below as fields of a **new per-route** compatibility record (C
 
 **Expect it to work because:** the packet already selected the standard boundaries and assigned authoritative owners. Dalan has native claims, keyed questions/receipts and sealed artifacts to map, rather than replace. The likeliest-wrong assumption is that the selected extensions and native host features work on the actual `dot`/Muse caller/worker routes. The empty compatibility template and unchanged ledger settle that they were not qualified by the packet. Pin dependencies and exercise deterministic failure cuts before the authorized hosted walk. Confidence is high in the packet mapping, conditional in proposed application schemas and low in unprobed hosted steering/context retention. No live probes were run here.
 
+### Departures from a local subagent seen in B7
+
+The B7 walks of 2026-11-28 showed where a delegated build still differs from a local subagent. Each row says whether the difference stays by design or is a gap to close.
+
+| # | Difference | Kind | Caller's part |
+|---|---|---|---|
+| P1 | A build names every file it reads or changes on its `[dot-build]` line, at most `BUILD_MAX_FILES` (`src/acp-bridge.mjs#BUILD_MAX_FILES`). A brief that mentions a file outside that list is refused with `undeclared instruction path` and the corrected list (`src/work-order.mjs#undeclared_path`). A local subagent needs no declared paths. | Stays by design: the declared list bounds what a remote worker reads and changes, which section 7 relies on. | A good caller acts on the refusal: it resubmits once with the corrected list it was given. Repeated refusals are a caller failure, not a route failure. |
+| P2 | A listed file that does not exist at the caller's HEAD is a new file the worker creates (`src/acp-bridge.mjs#buildAssignment`, `output_paths`). Before this, such a build was refused. | Gap, closed by the new-file change. | None. |
+| P3 | Builds run only for repository owners on the operator's list (`src/acp-bridge.mjs#buildIneligible`). An unset list refuses every build. | Stays by design (operator authority); a setup without the list must say so when the adapter starts. | None; an operator setting. |
+| P4 | A caller's job was refused when backlog that nobody waited on filled the queue cap (`src/acp-bridge.mjs#bridgeRefusal`). | Gap: a waiting caller must be admitted and claimed ahead of backlog. | None. |
+
 ### Where v2 disagrees with the packet
 
 This comparison covers §§1–14, not just the added interaction mechanisms. It distinguishes contradictions from narrower release choices and packet-silent additions; it does not claim that every addition violates the packet. Each row is one distinct departure. Packet semantics win where stated; release/product decisions remain the owner's call.

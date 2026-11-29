@@ -87,8 +87,8 @@ try {
   writeCheck('console.log("AUTO_CHECK_RAN")');
   fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'},{repo:'example-owner/fixture',check_id:'slow'}]}),{mode:0o600});
   const patch=name=>`diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+hello\n`;
-  const submit=execution=>{
-    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation'};
+  const submit=(execution,extra={})=>{
+    const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation',...extra};
     const store=new Store(dbPath);
     try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.db.close();}
     return id;
@@ -146,12 +146,56 @@ try {
   writeCheck('console.log("AUTO_CHECK_RAN")');
   const e=submit('host'),eClaim=await claimJob(e);
   await finish(e,eClaim);
-  assert.deepEqual(events(e),[],'no patch, no check');
   const f=submit('worker'),fClaim=await claimJob(f);
   await call('apply_patch',{request_id:f,claim_id:fClaim,patch:patch('hello.txt')});
   await finish(f,fClaim);
-  assert.deepEqual(events(f),[],'a job without host execution is never checked by the bridge');
+  const evidence=id=>{const db=new Store(dbPath);try{return db.get(id).report.workspace_evidence;}finally{db.db.close();}};
+  assert.equal(evidence(f).checks.length,0);
+  const narrow=submit('host',{scope_paths:['a.txt']}),narrowClaim=await claimJob(narrow);
+  await call('apply_patch',{request_id:narrow,claim_id:narrowClaim,patch:patch('a.txt')});
+  await finish(narrow,narrowClaim);
+  assert.equal(evidence(narrow).checks.length,0);
+  assert.deepEqual([e,f,narrow].map(id=>evidence(id).checks_skipped?.at(-1)?.reason?.split(':')[0]),['no_changes','execution_not_host','scope_paths_read_isolation_unavailable']);
+  assert.deepEqual(events(narrow).map(e=>e.type),['check_skipped']);
+  console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
+
+  // A worker's refused attempt is already the evidence that the check did not run.
+  const refused=submit('worker'),refusedClaim=await claimJob(refused);
+  await call('apply_patch',{request_id:refused,claim_id:refusedClaim,patch:patch('hello.txt')});
+  const attempt=await call('run_check',{request_id:refused,claim_id:refusedClaim,check_id:'default'});
+  assert.equal(attempt.status,'capability_not_available');
+  assert.match(attempt.reason,/execution=worker/);
+  await finish(refused,refusedClaim);
+  assert.deepEqual(events(refused).map(e=>e.type),['check_skipped']);
+  assert.match(events(refused)[0].reason,/^check_id=default;/);
+  const reportStore=new Store(dbPath);
+  try {
+    const report=reportStore.get(refused).report;
+    assert.equal(report.workspace_evidence.checks_skipped.length,1);
+    const { buildResultText } = await import('../src/acp-bridge.mjs');
+    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/check not run/i);
+  } finally { reportStore.db.close(); }
+  console.log('PASS a refused check is counted once and remains in the build result');
+
+  // 5b. A skip caused by an error stores a stable code, never the raw error: a scope violation's JSON body or a path.
+  const { checkSkipReason } = await import('../src/workspace.mjs');
+  assert.equal(checkSkipReason(new Error(JSON.stringify({error:'scope_violation',message:'outside.txt is outside /home/x/work'}))),'scope_violation');
+  assert.equal(checkSkipReason(new Error('ENOENT: no such file or directory, open \'/home/x/work/a\'')),'check_before_finish_error');
+  assert.equal(checkSkipReason(new Error('host_check_not_allowlisted: owner allowlist does not permit this pair')),'host_check_not_allowlisted');
+  assert.equal(checkSkipReason(new Error('')),'check_before_finish_error');
+  const v=submit('host',{scope_paths:['a.txt']}),vClaim=await claimJob(v);
+  await call('apply_patch',{request_id:v,claim_id:vClaim,patch:patch('a.txt')});
+  const vDir=rows('SELECT path FROM workspaces WHERE request_id=?',v)[0]?.path;
+  assert(vDir,'workspace path recorded');
+  fs.writeFileSync(path.join(vDir,'outside.txt'),'planted\n');
+  const vResult=await finishRaw(v,vClaim);
+  assert(vResult.isError,'a scope violation still fails finish');
+  assert.equal(events(v)[0]?.reason,'scope_violation',JSON.stringify(events(v)));
+  // Release the claim so later sections have a free lane: remove the planted file and finish normally.
+  fs.unlinkSync(path.join(vDir,'outside.txt'));
+  await finish(v,vClaim);
+  console.log('PASS an out-of-scope diff stores scope_violation, not the raw error');
 
   // 6. A check that is still running when the wait ends stops this finish with a retryable error; the next finish takes the result.
   // check() answers 'running' after 20 s; the wait budget (24 s here, 330 s by default) covers that time, so the wait ends 4 s later.

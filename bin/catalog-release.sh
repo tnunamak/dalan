@@ -17,6 +17,10 @@ git merge-base --is-ancestor "$previous" "$candidate" || { echo "candidate is no
 
 # This targets existing legacy deployments; new installations use their generated unit name.
 unit=dot-bridge
+if ! load_state=$(systemctl --user show "$unit" --property=LoadState --value) || [[ "$load_state" != loaded ]]; then
+  echo "Legacy dot-bridge unit not loaded; use this installation's service update command." >&2
+  exit 1
+fi
 # Active is not ready: the unit can be active while the bridge has not opened (or has lost) its admin socket.
 admin_socket_listening() { node scripts/admin-socket-probe.mjs; }
 wait_active() {

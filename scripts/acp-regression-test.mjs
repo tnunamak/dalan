@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -27,7 +28,7 @@ const step = async (label, fn) => {
   catch (e) { failures.push(label); console.log(`FAIL fixture: ${label}\n  ${String(e.message).split('\n').slice(0, 3).join('\n  ')}`); }
 };
 const bare = join(root, 'origin.git'), work = join(root, 'work');
-const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', work, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', work, ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const write = (file, text) => { fs.mkdirSync(join(work, file, '..'), { recursive: true }); fs.writeFileSync(join(work, file), text); };
 const options = { repoOf: () => 'example-org/example-repo' };
 const prep = brief => prepareAssignment({ cwd: work, requestId: 'fixture_test_1', brief, validUntil: '2099-01-01T00:00:00Z' }, options);
@@ -36,8 +37,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 20000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 
 try {
-  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare]).status, 0);
-  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work]).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
   write('a.py', 'x = 1\n'); git('add', '.'); git('commit', '-qm', 'base'); git('remote', 'add', 'origin', bare); git('push', '-qu', 'origin', 'main');
   const head = git('rev-parse', 'HEAD');
 
@@ -100,7 +101,7 @@ try {
 
   await step('a checkout with no commit still sends a text-only job', async () => {
     // text-only jobs are never refused for the state of the checkout
-    const empty = join(root, 'empty'); fs.mkdirSync(empty); spawnSync('git', ['init', '-q', empty]); fs.writeFileSync(join(empty, 'u.txt'), 'x');
+    const empty = join(root, 'empty'); fs.mkdirSync(empty); spawnSync('git', ['init', '-q', empty], { env: gitEnv() }); fs.writeFileSync(join(empty, 'u.txt'), 'x');
     const noCommit = await prepareAssignment({ cwd: empty, requestId: 'fixture_test_2', brief: 'Just answer.', validUntil: '2099-01-01T00:00:00Z' }, options);
     assert.deepEqual(noCommit.inputs, []); assert.ok(noCommit.brief.startsWith(NO_REPO_NOTE));
     assert.deepEqual((await repoInputs(join(root, 'does-not-exist'))).inputs, []);

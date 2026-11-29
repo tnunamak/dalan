@@ -10,10 +10,57 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
+import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+// A misspelled classification must not let this source tree run or expose the data fixture.
+{
+  const checkRoot = fs.mkdtempSync(join(tmpdir(), 'dalan-scope-proof-'));
+  const code = 'connect/static-secret/page.tsx';
+  const fixture = 'connect/static-secret/fixture.json';
+  const hardCode = 'diagnostics/.ssh/notes.ts';
+  const extra = 'connect/static-secret/other.json';
+  const fixtureFiles = [code, fixture, hardCode];
+  const gitFixture = (...args) => {
+    const result = spawnSync('git', ['-C', checkRoot, ...args], {encoding:'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const put = file => {
+    fs.mkdirSync(join(checkRoot, file, '..'), {recursive:true});
+    fs.writeFileSync(join(checkRoot, file), 'inert fixture\n');
+  };
+  try {
+    for (const file of fixtureFiles) put(file);
+    gitFixture('init');
+    gitFixture('add', '-f', '--', ...fixtureFiles);
+    gitFixture('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'synthetic scope fixture');
+    const assignment = validateSubmission(task(['.'], {
+      execution_scope:'implementation',
+      brief:'Update the implementation.',
+      inputs:[{github_repo:'test/fixture',base_sha:gitFixture('rev-parse','HEAD')}],
+    }), {scanInput:()=>({files:fixtureFiles,diffFiles:[],diff:'',symlinks:[]})});
+    assert.deepEqual(assignment.scope_paths, ['.']);
+    assert.deepEqual(assignment.scope_excluded.map(entry=>entry.path).sort(), [fixture,hardCode].sort());
+    assert.equal(excludedPathsAccountedAtBase(checkRoot, assignment), true, 'pinned tree admits code without admitting data');
+    // Other refusals depend on this host's check switch; the proof must only remove the read-isolation refusal.
+    assert.doesNotMatch(String(hostCheckRefusal(assignment,null,null,null,excludedPathsAccountedAtBase(checkRoot,assignment))), /scope_paths_read_isolation_unavailable/);
+    assert.match(String(hostCheckRefusal(assignment,null,null,null,false)), /scope_paths_read_isolation_unavailable/);
+    const incomplete = {...assignment,scope_excluded:assignment.scope_excluded.filter(entry=>entry.path!==fixture)};
+    assert.equal(excludedPathsAccountedAtBase(checkRoot, incomplete), false, 'undeclared withheld file invalidates the pinned proof');
+    assert.equal(excludedPathsAbsent(checkRoot, assignment), false, 'listed files must actually be absent');
+    fs.rmSync(join(checkRoot,fixture));
+    fs.rmSync(join(checkRoot,'diagnostics'),{recursive:true});
+    assert.equal(fs.existsSync(join(checkRoot,code)),true);
+    assert.equal(excludedPathsAbsent(checkRoot, assignment), true, 'benign soft-name directory may hold the surviving source');
+    put(extra);
+    assert.equal(excludedPathsAbsent(checkRoot, assignment), false, 'unlisted withheld data invalidates the live proof');
+  } finally { fs.rmSync(checkRoot,{recursive:true,force:true}); }
+}
 
 // Overflow is a plain client error, through the same git helper used by scanInput.
 for (const operation of ['diff', 'ls-tree']) {
