@@ -264,6 +264,7 @@ async function dispatchRouteOperation(query, recovery, remember, dispatch) {
 const sameRouteHandle = (left, right) => left?.kind === right.kind && left?.id === right.id && left?.generation === right.generation;
 
 export async function closeExactRoute(gozar, { home, operationId, handle }) {
+  const recordedHandle = handle;
   try {
     if (!handle) {
       const observed = await observeRetainedRoute(gozar, { home, operationId });
@@ -281,6 +282,23 @@ export async function closeExactRoute(gozar, { home, operationId, handle }) {
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
   } catch (error) {
+    if (recordedHandle && error?.code === 'route_not_found') {
+      try {
+        const { routes } = await gozar.listRoutes({ home, owner: OWNER });
+        if (!Array.isArray(routes) || routes.some(view => !view?.handle))
+          return { removed: false, detail: 'Gozar did not return a usable route list for the retained home.' };
+        const matches = routes.filter(view =>
+          (view.handle.id === recordedHandle.id && view.handle.kind === recordedHandle.kind) ||
+          (operationId && view.operationId === operationId));
+        if (!matches.length) return { removed: true };
+        if (matches.length === 1 && sameRouteHandle(matches[0].handle, recordedHandle) &&
+            matches[0].state === 'released' && matches[0].published === null && matches[0].cleanup?.state === 'confirmed')
+          return { removed: true };
+        return { removed: false, detail: 'Gozar still lists the retained route or a conflicting generation.' };
+      } catch {
+        return { removed: false, detail: 'Gozar could not verify route absence at the retained home.' };
+      }
+    }
     return { removed: false, detail: explainRouteError(error).line };
   }
 }
