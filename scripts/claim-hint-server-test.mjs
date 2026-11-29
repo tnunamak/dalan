@@ -65,8 +65,13 @@ try {
     assert.ok(two.claim_id);
     const listed=parse(await rpc('list_pending'));
     assert.match(listed.guidance,/next/);
+    assert.match(listed.guidance,/3 claims touched in the last 3 minutes/);
+    assert.match(listed.guidance,/minus your claims touched in the last 3 minutes/);
+    assert.doesNotMatch(listed.guidance,/minus the claims you hold/);
     const finished=parse(await rpc('finish',{request_id:one.request_id,claim_id:one.claim_id,outcome:'completed',result:'done'}));
     assert.match(finished.guidance,/next/);
+    assert.match(finished.guidance,/minus your claims touched in the last 3 minutes/);
+    assert.doesNotMatch(finished.guidance,/minus the claims you hold/);
     assert.equal(Object.hasOwn(finished,'next_job'),false,'queued work should not be handed off');
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
@@ -96,7 +101,7 @@ try {
   // worker_claim_hint {dot:1}: three jobs queued and several lanes free, yet the bridge suggests one claim and says so.
   const listed=parse(await rpc('list_pending'));
   assert.ok(listed.free_lanes>1,'free_lanes stays the bridge limit: '+listed.free_lanes);
-  assert.match(listed.guidance,/Hold at most 1 claims at once/);
+  assert.match(listed.guidance,/Hold at most 1 claims touched in the last 3 minutes/);
   assert.match(listed.guidance,/touched in the last 3 minutes/);
   assert.match(listed.guidance,/older/);
   assert.match(listed.guidance,/progress at least every 3 minutes/);
@@ -105,7 +110,9 @@ try {
   assert.equal(listed.next_queued[0].request_id,ids[0]);
   // the claim itself is never refused by the hint, and its guidance changes
   const first=parse(await rpc('claim',{request_id:ids[0],claimant:'fixture-worker'}));
+  assert.match(first.guidance,/fewer than 1 claims touched in the last 3 minutes/);
   assert.match(first.guidance,/at 1, finish one first/);
+  assert.doesNotMatch(first.guidance,/fewer than 1 claims and/);
   assert.doesNotMatch(first.guidance,/claim more now\.$/);
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
