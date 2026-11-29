@@ -3342,7 +3342,9 @@ export class Store {
     return this.db.prepare("UPDATE notifications SET state='pending',next_at=?,last_error=?,uncertain_reason=NULL WHERE id=? AND state IN ('pending','failed')").run(this.nowMs()+delayMs,String(reason).slice(0,500),id).changes===1;
   }
   paused() { return this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get().paused_at !== null; }
-  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); return {paused:!!reason,reason:reason||null}; }); }
+  // Claims reopening restarts the skip clock: time claims were refused is not time the worker passed a job over.
+  restartSkipClock() { this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE status='queued'").run(); }
+  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
   suppressStaleQuestion(row) {
     if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return false;
     let body;try{body=JSON.parse(row.body);}catch{return false;}

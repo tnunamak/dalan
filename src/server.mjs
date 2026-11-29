@@ -1615,6 +1615,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
+        if(!body.on&&quiescing) store.restartSkipClock();
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());

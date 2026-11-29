@@ -75,6 +75,25 @@ try {
   assert(state().skipped_at===iso(now),'normal skip interval did not resume');
   log('paused and quiescing listings do not age the skip clock; the normal interval resumes');
 
+  // A pause with no listing in it must not leave the pre-pause clock running.
+  const q=new Store(join(home,'q.db'),{now:()=>now,capacity:6});
+  q.submit(payload('sk_quiet'),{mode:'none'},'','owner');
+  const qlist=()=>q.recordListed(q.listPending('dot'),1,'dot');
+  const qstate=()=>q.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get('sk_quiet');
+  qlist();
+  q.setPause('maintenance');
+  now+=11*MIN;
+  q.setPause(null);
+  qlist();
+  assert(qstate().skipped_at===null&&qstate().eligible_since===iso(now),'a pause with no listing let the old clock skip the job on resume');
+  now+=9*MIN;
+  qlist();
+  assert(qstate().skipped_at===null,'wait did not restart after an unlisted pause');
+  now+=MIN;
+  qlist();
+  assert(qstate().skipped_at===iso(now),'normal skip interval did not resume after an unlisted pause');
+  log('a pause with no listing in it restarts the skip clock on resume');
+
   // configurable threshold
   const u=new Store(join(home,'u.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:4,skipExpireMs:HOUR});
   u.submit(payload('sk_short'),{mode:'none'},'','owner');
