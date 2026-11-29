@@ -79,6 +79,27 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally { store.db.close(); }
 }
 
+// Public list stays at 50, but a finish must still find fresh work behind the whole page.
+{
+  const now = Date.parse('2026-11-27T00:00:00.000Z');
+  const store = new Store(':memory:', { now: () => now });
+  try {
+    const excluded = new Set(), lapsed = new Set();
+    for (let n = 0; n < 64; n++) {
+      const id = `req_skip_${String(n).padStart(3, '0')}`;
+      store.submit(assignment(id), { mode: 'none' }, null, 'owner');
+      (n % 2 ? excluded : lapsed).add(id);
+    }
+    store.handoffLapsed = id => lapsed.has(id);
+    const tail = 'req_tail_eligible';
+    store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
+    assert.equal(store.listPending('dot').length, 50);
+    assert.equal(store.listPending('dot').some(row => row.request_id === tail), false);
+    const picked = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: excluded });
+    assert.equal(picked.next_queued?.[0]?.request_id, tail);
+  } finally { store.db.close(); }
+}
+
 // Config: finish_handoff is off unless set, and rejects anything that is not true, false or {wait_ms: 0..45000}.
 {
   const parse = finish_handoff => parseWorkers({ workers: { dot: { connections: [{ issuer: 'i', subject: 's', client_id: 'c' }], ...(finish_handoff === undefined ? {} : { finish_handoff }) } } }).workers.get('dot').finishHandoff;
