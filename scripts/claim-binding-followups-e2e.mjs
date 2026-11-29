@@ -348,6 +348,7 @@ test('two conversations sharing one approved connector do not share claim custod
   const explicit = await f.rpc(approved, 'claim', f.claimArgs(id, {acquisition_id:b1}));
   assert.match(explicit.error ?? '', /busy|already claimed/i);
   assert.ok(!Object.hasOwn(explicit, 'claim_id'), 'busy does not return a grant');
+  assert.doesNotMatch(JSON.stringify(explicit), new RegExp(grantA.claim_id), 'busy does not echo A\u2019s claim_id');
 
   const metadata = await f.rpc(approved, 'get', {request_id:id});
   assert.equal(metadata.status, 'claimed');
