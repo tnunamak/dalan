@@ -487,7 +487,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   .onRequest(acp.methods.agent.session.load, ({ params }) => {
     sessionFile(params.sessionId); // validates the id
     const resident = touchSession(params.sessionId);
-    if (resident) return { configOptions: configOptions(resident.model) }; // Keep any active or unpersisted state.
+    if (resident) {
+      resident.loaded = true;
+      if (!resident.ctl) resident.cwd = params.cwd ?? resident.cwd;
+      return { configOptions: configOptions(resident.model) };
+    }
     requireResidentSessionCapacity();
     const saved = readSession(params.sessionId); // a session without an assignment has no file: it restores empty
     sessions.set(params.sessionId, { id: params.sessionId, cwd: params.cwd ?? saved?.cwd, model: MODEL, pending: saved?.pending ?? null, builds: saved?.builds ?? [], completed: saved?.completed ?? [], loaded: true, ctl: null });

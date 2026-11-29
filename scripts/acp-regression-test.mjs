@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { runInNewContext } from 'node:vm';
 import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -172,6 +173,39 @@ try {
       bridge.closeAllConnections();
       await new Promise(resolve => bridge.close(resolve));
     }
+  });
+
+  await step('a resident session load replays its completed turn without new work', async () => {
+    const source = fs.readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
+    const start = source.indexOf('  .onRequest(acp.methods.agent.session.load,');
+    const end = source.indexOf('  // Interrupt the requester', start);
+    assert.ok(start >= 0 && end > start);
+    const finished = { work_id: 'fixture-completed', terminal: { text: 'saved answer' },
+      later_host_task_ids: [], later_prompt_request_ids: [] };
+    const state = { id: 'resident', cwd: work, model: 'fixture', ctl: null, loaded: false, completed: [finished] };
+    const handlers = new Map(), messages = [];
+    let newTurns = 0, saves = 0;
+    const agent = { onRequest(name, fn) { handlers.set(name, fn); return this; } };
+    const acp = { methods: { agent: { session: {load:'load',setConfigOption:'config',prompt:'prompt'} },
+      client: {session:{update:'update'}} } };
+    const continuation = bridge.CONTINUE_PROMPT;
+    assert.ok(continuation);
+    runInNewContext('agent' + source.slice(start,end), {
+      agent, acp, AbortController, CONTINUE_PROMPT: continuation, sessionFile:()=>{},
+      touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
+      currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
+      promptText:value=>value, saveSession:()=>{saves++;},
+      reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
+      publishPending:()=>{},
+    });
+    handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
+    const reply = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'second',
+      client:{notify:async(_,{update})=>{messages.push(update.content.text);}}});
+    assert.equal(reply.stopReason,'end_turn');
+    assert.equal(newTurns,0,'continue must not create a new turn');
+    assert.deepEqual(messages,['saved answer']);
+    assert.equal(saves,1);
+    assert.equal(state.cwd,join(work,'new-location'));
   });
 
   // ---- F4: submit deadline
