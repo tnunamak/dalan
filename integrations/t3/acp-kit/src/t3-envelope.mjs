@@ -51,6 +51,10 @@ export function promptText(blocks) {
 // T3's delegate_task puts this before the task for every role except general (and none).
 const rolePreamble = /^Act as the (?:implementation|research|review|design|test) sub-agent for this task\.\n\n/;
 export const stripRolePreamble = text => text.replace(rolePreamble, '');
+// When an agent (not the user) sends the task, T3 first adds one attribution line naming the sending thread.
+// Only a leading copy is removed; the same words later in a brief are the requester's own text.
+const agentAttribution = /^\[T3 Code: the agent in T3 thread "[^"\n]{1,300}" sent this message, not the user\.\][ \t]*\r?\n(?:[ \t]*\r?\n)*/;
+export const stripAgentAttribution = text => text.replace(agentAttribution, '');
 
 // Identity from a first line `[<prefix>:<id>]`. `prefix` is the adapter's tag (`dot-decision`, `example-request`); `idPattern`
 // decides which ids are valid (an invalid id gives id null; the token line is still removed from `brief`).
@@ -58,7 +62,7 @@ export const stripRolePreamble = text => text.replace(rolePreamble, '');
 // no token); `brief` is `text` without the token line, trimmed.
 export function parseIdentity(input, { prefix, idPattern = /^[-\w]{8,128}$/ }) {
   if (!/^[\w-]+$/.test(prefix)) throw new Error('prefix must be word characters and hyphens');
-  const text = stripRolePreamble(input.replace(/^\s*\n/, ''));
+  const text = stripRolePreamble(stripAgentAttribution(input.replace(/^\s*\n/, '')));
   const m = new RegExp(`^\\[${prefix}:([^\\]\\s]+)\\][ \\t]*(?:\\r?\\n|$)`).exec(text);
   return { id: m && idPattern.test(m[1]) ? m[1] : null, text, brief: (m ? text.slice(m[0].length) : text).trim() };
 }

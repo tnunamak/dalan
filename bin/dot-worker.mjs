@@ -36,7 +36,7 @@ import { workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
-import { applyPatch, listPatchFiles, materializeDecision, materializePatch, readMaterializeGrant, patchMatchesWorktree, worktreeRoot } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -115,7 +115,40 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
   });
 }
 
-function download(id,output,ownerHeaders) { return new Promise((resolve,reject)=>{ const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError); if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID')); const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{if(res.statusCode!==200){let body='';res.on('data',b=>body+=b);res.on('end',()=>reject(new Error(JSON.parse(body).error)));return;}const bytes=[];res.on('data',b=>bytes.push(b));res.on('end',()=>{const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');if(digest!==res.headers['x-artifact-sha256']) return reject(new Error('artifact digest mismatch'));fs.writeFileSync(output,data,{flag:'wx',mode:0o600});resolve({artifact_id:id,output,bytes:data.length,sha256:digest});});});req.on('error',reject);req.end();}); }
+function download(id,output,ownerHeaders) {
+  return new Promise((resolve,reject)=>{
+    const socketPathError=adminSocketPathError(socket);
+    if(socketPathError) return reject(socketPathError);
+    if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
+    const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+      if(res.statusCode!==200){
+        let body='', tooLarge=false;
+        res.on('data',chunk=>{
+          if(tooLarge) return;
+          body+=chunk;
+          if(body.length>8192){ body=''; tooLarge=true; }
+        });
+        res.on('end',()=>{
+          let error;
+          try { error=JSON.parse(body)?.error; } catch { /* status fallback */ }
+          reject(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
+        });
+        return;
+      }
+      const bytes=[];
+      res.on('data',b=>bytes.push(b));
+      res.on('end',()=>{
+        const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
+        if(digest!==res.headers['x-artifact-sha256']) return reject(new Error('artifact digest mismatch'));
+        try { fs.writeFileSync(output,data,{flag:'wx',mode:0o600}); }
+        catch (error) { return reject(error); }
+        resolve({artifact_id:id,output,bytes:data.length,sha256:digest});
+      });
+    });
+    req.on('error',reject);
+    req.end();
+  });
+}
 const artifactIdPattern=/^art_[-\w]{8,128}$/;
 function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
 function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
@@ -296,8 +329,10 @@ async function waitDrained() {
     if(!Number.isInteger(v)||v<0||v>100) throw new Error(`${flag} must be an integer from 0 to 100`);
     limits[key]=v;
   }
-  const intervalMs=Number(process.env.DOT_DRAINED_INTERVAL_MS||15000);
-  const unreachableMs=Number(process.env.DOT_DRAINED_UNREACHABLE_MS||600000);
+  const intervalMs=Number(process.env.DOT_DRAINED_INTERVAL_MS ?? 15000);
+  if(!Number.isSafeInteger(intervalMs)||intervalMs<1||intervalMs>2147483647) throw new Error('DOT_DRAINED_INTERVAL_MS must be a positive integer no greater than 2147483647');
+  const unreachableMs=Number(process.env.DOT_DRAINED_UNREACHABLE_MS ?? 600000);
+  if(!Number.isSafeInteger(unreachableMs)||unreachableMs<1||unreachableMs>2147483647) throw new Error('DOT_DRAINED_UNREACHABLE_MS must be a positive integer no greater than 2147483647');
   // One waiter per producer: a second one exits at once, so the hook and a forgetful agent cannot stack them.
   fs.mkdirSync(drainedDir,{recursive:true,mode:0o700});
   const file=drainedPidfile(producer), mine={pid:process.pid,token:randomBytes(8).toString('hex'),producer,started_at:new Date().toISOString()};
@@ -647,46 +682,22 @@ async function main() {
         parsed.set(flag,value);
       }
       if(!/^[-\w]{8,128}$/.test(id??'') || parsed.has('--dry-run') && parsed.has('--approve')) throw new Error(usage);
-      const grant=readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
+      readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
       const headers={'x-owner-capability':receipt(id).token};
-      const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
-      if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
-      const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
-      if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
-        throw new Error('materialize needs one repository and a sealed patch');
+      result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
+        dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
+        recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
+        download:async art=>{
+          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
+          try { await download(art.artifact_id,file,headers); return fs.readFileSync(file); }
+          finally { fs.rmSync(temp,{recursive:true,force:true}); }
+        }});
+      delete result.published; if(!result.pr_url) delete result.branch; delete result.reason;
+      if(!json) {
+        const message=result.pr_url ? 'Draft pull request: '+result.pr_url : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+result.decision.reason+'; branch '+result.decision.branch;
+        result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
+        plainOutput=true;
       }
-      const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
-      if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
-      const decision=materializeDecision(grant,repo,id);
-      const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')), file=path.join(temp,'patch.diff');
-      try {
-        const downloaded=await download(art.artifact_id,file,headers);
-        if(downloaded.sha256!==art.sha256||downloaded.bytes!==art.size) throw new Error('materialize patch does not match the report');
-        const body=fs.readFileSync(file);
-        const files=listPatchFiles(temp,body);
-        const dryRun=parsed.has('--dry-run');
-        result={request_id:id,repo,base_sha,files,decision};
-        if(!dryRun && (decision.push || decision.needs_approval && parsed.has('--approve'))) {
-          const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
-          const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
-          Object.assign(result,await materializePatch({dir:path.resolve(parsed.get('--dir')||process.cwd()),temp,body,
-            sha256:art.sha256,baseSha:base_sha,repo,branch:decision.branch,title,summary,recheck:async()=>{
-              const current=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
-              if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
-                throw new Error('materialize result changed before publication; nothing pushed');
-              }
-              const currentDecision=materializeDecision(readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json')),repo,id);
-              if(!currentDecision.push && !(currentDecision.needs_approval && parsed.has('--approve'))) {
-                throw new Error('materialize grant changed before publication; nothing pushed');
-              }
-            }}));
-        }
-        if(!json) {
-          const message=result.pr_url ? 'Draft pull request: '+result.pr_url : (dryRun?'Dry run only: ':'Not published: ')+decision.reason+'; branch '+decision.branch;
-          result=[repo+' at '+base_sha, message, ...files.map(file=>'  '+file)].join('\n');
-          plainOutput=true;
-        }
-      } finally { fs.rmSync(temp,{recursive:true,force:true}); }
       break;
     }
     case 'apply': {

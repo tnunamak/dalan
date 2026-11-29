@@ -1,3 +1,4 @@
+import { materialize } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
 // request-id rules, submit eligibility and the payload builder. Nothing here speaks ACP.
@@ -127,7 +128,7 @@ export function verdictRefusal(order) {
 }
 
 // The router's checks repeated as a backstop: the worker must be able to take work now.
-export function bridgeRefusal(status, inFlightCap, worker, priority) {
+export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
@@ -136,7 +137,7 @@ export function bridgeRefusal(status, inFlightCap, worker, priority) {
   // Omitted targets resolve to the single configured worker or the legacy default worker.
   // In a named multi-worker profile, submit still owns target validation.
   const target = workers?.[worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot')];
-  const queued = priority === 'background' ? target?.queued_background : !workers
+  const queued = callerWaiting ? (priority === 'background' ? target?.queued_waiting_background : target?.queued_waiting) : priority === 'background' ? target?.queued_background : !workers
     ? status.counts?.find(c => c.status === 'queued')?.count
     : target?.queued_normal ?? (priority === undefined && worker ? target?.queued_live : undefined);
   if (queued >= inFlightCap) return `worker queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
@@ -230,6 +231,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
   const build = isBuild(request.brief);
+  const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note)) throw new Refusal(BUILD_NEEDS_PUSHED);
@@ -237,10 +239,17 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
     if (why) throw new Refusal(why);
     // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
-    for (const p of buildScope(request.brief)) if ((await git(cwd, ['cat-file', '-t', `HEAD:${p}`])).out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+    // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
+    for (const p of buildScope(request.brief)) {
+      const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
+      if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
+      // Only a path git reports as absent from HEAD is a new file; any other git failure (timeout, bad object store) refuses.
+      if (!kind.ok && !/does not exist in|exists on disk, but not in|Not a valid object name|invalid object name/i.test(kind.err)) throw new Refusal(`[dot-build] could not read ${p} at HEAD: ${kind.err.slice(0, 160)}`);
+      if (!kind.ok) newFiles.push(p);
+    }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build }), acp_brief_hash: sha256(request.brief) };
+  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
   if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
   return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
@@ -288,10 +297,26 @@ export function buildIneligible(repo, files, env = process.env) {
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do.';
 
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false }) {
+// Where a build runs its checks. The bridge applies the patch and runs the repo's named checks only on host execution
+// (run_check, and the default check it runs itself before finish); the profile default is often none, which leaves a
+// delegated build unchecked. Host checks need the operator's opt-in on the bridge, so the adapter asks for host only
+// when DALAN_ACP_BUILD_EXECUTION (legacy DOT_ACP_BUILD_EXECUTION) says so. Unset keeps the profile default.
+export function buildExecution(env = process.env) {
+  const value = env.DALAN_ACP_BUILD_EXECUTION || env.DOT_ACP_BUILD_EXECUTION || '';
+  if (!value) return null;
+  if (!['none', 'worker', 'host'].includes(value)) throw new Refusal(`DALAN_ACP_BUILD_EXECUTION must be none, worker or host, not ${value.slice(0, 40)}`);
+  return value;
+}
+
+// repoScope: on host execution the bridge's checks run only on a whole-repository scope (src/host-execution-policy.mjs#hostCheckRefusal
+// refuses a narrow one), so a host build reads and changes the repository with sensitive paths excluded at submit, as the
+// fleet's own host builds do. The [dot-build] list still names the files the change is about and stays in the brief.
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [], repoScope = false }) {
+  const created = build ? newFiles : [];
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build ? buildScope(brief) : ['.'] } : {}),
+    ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
+    ...(inputs.length && created.length ? { output_paths: created } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
@@ -413,14 +438,30 @@ function diffstat(patch) {
 }
 // One line that asks the requester for the one word that records what the result was worth.
 export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|useful_no_change|useful_negative|not_useful`;
-// The text a build task returns to its T3 parent: the worker's own result, then what to apply and how to record the verdict.
+// A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
-export function buildResultText(row, text, patch, proseCheck = null) {
+// Publication is best effort: keep all build evidence and the patch on every failure.
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent}) {
+  let publication;
+  try {
+    const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
+      grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
+      download:async()=>patch, standingOnly:true, fetchBase:true});
+    publication=result.published ? `Branch: ${result.branch}\nDraft PR: ${result.pr_url}` : `Not published: ${result.reason}`;
+  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+  return buildResultText(row,text,patch,proseCheck,publication);
+}
+
+export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
-  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}`);
+  const skippedReason=ev.checks_skipped?.at(-1)?.reason;
+  // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
+  const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
+  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
+  if (publication) lines.push(publication);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');

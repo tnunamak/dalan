@@ -35,5 +35,20 @@ try {
   assert.match(loser.body.error,/supersede_target_not_queued/);
   assert.equal(queued(),1);
   h.inspect(s=>assert.equal(s.get(R.id).status,'cancelled'));
+  // Waiting callers bypass backlog in preview and atomic admission, but cap one another.
+  const waiting=h.fixture(),over=h.fixture();
+  const waitingBody={delivery:'none',owner_token:waiting.owner,assignment:waiting.assignment,max_queued:1,caller_waiting:true};
+  const waitingPreview=await h.admin('/submit-preview',waitingBody);
+  assert.equal(waitingPreview.body.verdict,'admissible',JSON.stringify(waitingPreview.body));
+  assert.equal(waitingPreview.body.admission.ahead.count,0);
+  assert.equal((await submit(waiting,{caller_waiting:true,refuse_defer:true})).status,200);
+  h.inspect(s=>assert.equal(s.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(waiting.id).caller_waiting,1));
+  const waitingFull=await submit(over,{caller_waiting:true,refuse_defer:true});
+  assert.equal(waitingFull.status,409);assert.match(waitingFull.body.error,/queue is full \(1 queued/);
+  for(const caller_waiting of ['true',1,null,{}]) {
+    const invalid=await submit(over,{caller_waiting});
+    assert.match(invalid.body.error,/invalid caller_waiting/);
+  }
+  console.log('PASS waiting caller HTTP preview, admission, cap and boolean validation');
   console.log('PASS H2 at-cap replacement over HTTP (refuse_defer, preview, defer_queued), forged target token, plain at-cap refusal, two concurrent replacements');
 } finally { await h.close(); }

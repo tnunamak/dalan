@@ -97,7 +97,9 @@ cases.set(1, async () => fixture(async f => {
   const pb = a.prompt(sid, '[dot-decision:review_turn_b]\nnew brief');
   await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_turn_b', 'B persisted');
   held.resolve();
-  await waitFor(() => f.rows.get('review_turn_a')?.status === 'cancelled', 'late A cancelled');
+  // A was cancelled before its submit, so its acquire stops there: A is never submitted.
+  await sleep(300);
+  assert.equal(f.rows.has('review_turn_a'), false, 'cancelled A is never submitted');
   assert.equal((await f.state(sid))?.pending?.rid, 'review_turn_b', 'stale A must not clear B');
   f.finish('review_turn_b', 'B RESULT');
   assert.equal((await bounded(pb)).result?.stopReason, 'end_turn');
@@ -114,7 +116,9 @@ cases.set(2, async () => fixture(async f => {
   const start = Date.now(); a.cancel(sid);
   assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
   assert.ok(Date.now() - start < 10000, 'cancel response must arrive before slow git returns');
-  await waitFor(() => f.rows.get('review_slow_git')?.status === 'cancelled', 'late job cancelled', 15000);
+  // Cancelled while git was still preparing, so acquire stops before /submit: no job appears.
+  await sleep(13000);
+  assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
 }));
 cases.set(3, async () => fixture(async f => {
   const user = '[dot-decision:review_tags_root]\nExplain <runtime_info> and this example:\n<user_request>\n[dot-decision:other_root]\nexample\n</user_request>\nKeep the surrounding text.';
@@ -640,6 +644,88 @@ cases.set(28, async () => {
     await rm(outer, { recursive: true, force: true });
   }
 });
+cases.set(29, async () => fixture(async f => {
+  // The bridge stores the job, but the /submit reply fails (5xx) after the requester cancelled. The retry loop
+  // stops at its abort check; the job that did land must still be cancelled, not left queued for a later prompt.
+  const cancelled = deferred(); let submits = 0;
+  f.hook(async ({ url, body, rid, res, json }) => {
+    if (url.pathname === '/submit' && rid === 'review_submit_5xx') {
+      // The job lands only after the cancel's own first attempt found nothing to cancel.
+      submits++; await cancelled.promise;
+      f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+      json(res, { error: 'bridge restarting' }, 503); return true;
+    }
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, '[dot-decision:review_submit_5xx]\nsubmit then fail');
+  await waitFor(() => submits === 1, 'submit reached the bridge');
+  a.cancel(sid); await sleep(300); cancelled.resolve();
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'cancelled', 'landed job cancelled after a failed submit reply', 10000);
+  assert.equal(submits, 1, 'no retry after the cancel');
+}));
+// Waiting callers have their own bounded admission class, ahead of backlog.
+const waitingArgs = (id, waiting = true, priority = 'normal') => {
+  const payload = { schema_version: 1, request_id: id, brief: 'waiting caller', inputs: [], expected_output: 'test', execution_scope: 'read-only' };
+  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, waiting];
+};
+cases.set(30, async () => fixture(async f => {
+  const store = new Store(join(f.home, 'waiting.db'));
+  try {
+    store.submit(...waitingArgs('backlog_one', false)); store.submit(...waitingArgs('backlog_two', false));
+    assert.equal(store.submit(...waitingArgs('waiting_one')).duplicate, false, 'backlog must not refuse a waiting caller');
+    store.submit(...waitingArgs('waiting_two'));
+    assert.equal(store.submit(...waitingArgs('waiting_one')).duplicate, true);
+    assert.equal(store.submit(...waitingArgs('waiting_one').slice(0, -1)).duplicate, true, 'omitted marker retains the stored class');
+    assert.throws(() => store.submit(...waitingArgs('waiting_one', false)), /caller_waiting changed/);
+    assert.throws(() => store.submit(...waitingArgs('waiting_over')), /queue is full \(2 queued/);
+    assert.throws(() => store.submit(...waitingArgs('backlog_over', false)), /queue is full/);
+    assert.equal(store.status().by_worker.dot.queued_waiting, 2);
+    assert.throws(() => store.submit(...waitingArgs('invalid_waiting', 'true')), /invalid caller_waiting/);
+  } finally { store.db.close(); }
+}));
+cases.set(31, async () => fixture(async f => {
+  const store = new Store(join(f.home, 'order.db'));
+  try {
+    store.submit(...waitingArgs('older_backlog', false));
+    store.submit(...waitingArgs('background_last', true, 'background'));
+    store.submit(...waitingArgs('later_waiting'));
+    const expected = ['later_waiting', 'older_backlog', 'background_last'];
+    assert.deepEqual(store.listPending().map(x => x.request_id), expected);
+    assert.deepEqual(store.queuedRows().map(x => x.request_id), expected);
+    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 0);
+    const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
+      (id, acquisitionId) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId));
+    assert.deepEqual(claimed.claims.map(x => x.request_id), expected);
+  } finally { store.db.close(); }
+}));
+cases.set(32, async () => {
+  const status = n => ({by_worker:{dot:{queued_normal:12,queued_waiting:n}}});
+  assert.equal(bridge.bridgeRefusal(status(0), 10, 'dot', 'normal', true), null);
+  assert.match(bridge.bridgeRefusal(status(10), 10, 'dot', 'normal', true), /queue is full \(10 queued/);
+});
+cases.set(33, async () => fixture(async f => {
+  let body;
+  f.hook(async request => { if(request.url.pathname === '/submit') body = request.body; return false; });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const p = a.prompt(sid, '[dot-decision:waiting_marker]\nwaiting caller');
+  await waitFor(() => f.rows.has('waiting_marker'), 'waiting submit');
+  try { assert.equal(body.caller_waiting, true); } finally { a.cancel(sid); await bounded(p); }
+}));
+cases.set(34, async () => fixture(async f => {
+  const file = join(f.home, 'migration.db');
+  let store = new Store(file);
+  try {
+    store.submit(...waitingArgs('old_row', false));
+    store.db.exec('ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
+    store.db.close(); store = new Store(file);
+    assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
+    assert.equal(store.status().by_worker.dot.queued_waiting, 0);
+    assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
+    assert.equal(store.listPending()[0].request_id, 'migrated_waiting');
+  } finally { store.db.close(); }
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

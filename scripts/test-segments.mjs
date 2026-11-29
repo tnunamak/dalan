@@ -208,12 +208,26 @@ async function runSegment(command) {
   const report = path.join(dir, 'skips.jsonl');
   try {
     const result = await runCommand(command, { env: { ...process.env, DALAN_TEST_SKIP_REPORT: report } });
-    const text = await readFile(report, 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
+    let text;
+    try { text = await readFile(report, 'utf8'); }
+    catch (error) {
+      if (error.code === 'ENOENT') text = '';
+      else {
+        const status = exitStatus(result);
+        return { ...result, code: status === 0 || status === 77 ? 1 : status,
+          error: new Error('unreadable skip report'), skippedChecks: [] };
+      }
+    }
     const skippedChecks = [], malformedLines = [];
     for (const [offset, line] of text.split('\n').entries()) {
       if (!line) continue;
-      try { skippedChecks.push(JSON.parse(line)); }
-      catch { malformedLines.push(offset + 1); }
+      try {
+        const check = JSON.parse(line);
+        if (!check || typeof check.name !== 'string' || typeof check.reason !== 'string' ||
+            (check.count !== undefined && (!Number.isSafeInteger(check.count) || check.count < 1))) {
+          malformedLines.push(offset + 1);
+        } else skippedChecks.push(check);
+      } catch { malformedLines.push(offset + 1); }
     }
     if (malformedLines.length) {
       const status = exitStatus(result);

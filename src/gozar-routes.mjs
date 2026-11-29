@@ -16,7 +16,7 @@ export const FROZEN_CODES = Object.freeze(['invalid_input', 'requirements_unsati
   'configuration_stale', 'configuration_in_use', 'secret_in_use', 'secret_backend_locked', 'secret_backend_unavailable',
   'host_policy_denied', 'artifact_integrity_failed', 'configuration_migration_required', 'proof_refresh_unsupported', 'operation_conflict']);
 // Check the public exports before starting an install or trial.
-export const REQUIRED_EXPORTS = Object.freeze(['catalogRoutes', 'ensureRoute', 'adoptRoute', 'expose', 'routeStatus', 'closeRoute', 'watchRoutes', 'inspectLegacyRoute', 'runSetupAction', 'readSetupOperation', 'cancelSetupOperation', 'createGozar', 'listRoutes']);
+export const REQUIRED_EXPORTS = Object.freeze(['catalogRoutes', 'ensureRoute', 'adoptRoute', 'expose', 'routeStatus', 'closeRoute', 'watchRoutes', 'inspectLegacyRoute', 'runSetupAction', 'readSetupOperation', 'cancelSetupOperation', 'createGozar', 'listRoutes', 'releaseRoute', 'confirmHandBack']);
 
 export class RouteError extends Error {
   constructor(code, message, { nextAction = null, cause } = {}) { super(message, cause ? { cause } : undefined); this.name = 'RouteError'; this.code = code; this.nextAction = nextAction; }
@@ -417,11 +417,29 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = phase => writeJournal({ phase, generation, origin, routeId }, env);
   // A halt lifts the fence (a no-op when nothing moved) and leaves the old ingress and the old sign-in state exactly as found.
-  const halt = async (reason, extra = {}) => { await unfence().catch(() => {}); removeJournal(env); return { migrated: false, reason, ...extra }; };
+  const halt = async (reason, extra = {}) => {
+    try { await unfence(); }
+    catch (cause) {
+      // An incomplete unwind is not a clean refusal. Keep the journal for the next attempt.
+      throw Object.assign(new Error('Route migration rollback failed; recovery journal retained.', { cause }),
+        { code: 'migration_rollback_failed' });
+    }
+    removeJournal(env);
+    return { migrated: false, reason, ...extra };
+  };
 
   const existing = readJournal(env);
   if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
-  journal('prepared'); crash('after-prepared');
+  if (existing && (existing.routeId !== routeId || existing.origin !== origin)) {
+    throw new Error('A different route migration has a recovery journal; finish that recovery first.');
+  }
+  if (existing?.transfer) {
+    await unfence();
+    await gozar.confirmHandBack({ routeId, transfer: existing.transfer, home: gozarHome });
+    removeJournal(env);
+    return { migrated: false, reason: 'the existing sign-in did not work through the new route; the old route was handed back' };
+  }
+  if (!existing) { journal('prepared'); crash('after-prepared'); }
 
   // Already adopted by an earlier, interrupted run? An ensure without approval returns an existing pin and can never create one.
   let adopted = null;
@@ -432,6 +450,7 @@ export async function migrateLegacyRoute({
   if (!adopted) {
     // Gozar reads the old state where it was written: lift an earlier fence, inspect, then fence again.
     await unfence();
+    if (existing) { journal('prepared'); crash('after-prepared'); }
     const inspected = await gozar.inspectLegacyRoute({ home: gozarHome, owner: OWNER, source: { stateFiles: stateFiles() }, origin, target });
     if (inspected.state !== 'adoptable') return halt(inspected.reasonCode ?? inspected.state, { nextAction: inspected.nextAction ?? null });
     try { await fence(); } catch (error) { return halt(`the old exposure could not be fenced (${safeDiagnostic(error.message, 160)})`); }

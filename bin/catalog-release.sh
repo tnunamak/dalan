@@ -3,8 +3,12 @@
 # conversation only after the candidate service is active, answering on its admin socket, and the branch is advanced.
 # Usage: bin/catalog-release.sh <branch>
 set -euo pipefail
+if [[ $# -ne 1 || -z "$1" ]]; then
+  echo 'usage: catalog-release.sh <branch>' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
-branch=${1:?usage: catalog-release.sh <branch>}
+branch=$1
 [ -z "$(git status --porcelain)" ] || { echo "working tree is dirty; commit or stash first" >&2; exit 1; }
 current_ref=$(git symbolic-ref -q HEAD) || { echo "release requires a checked-out branch" >&2; exit 1; }
 previous=$(git rev-parse --verify HEAD)
@@ -13,6 +17,10 @@ git merge-base --is-ancestor "$previous" "$candidate" || { echo "candidate is no
 
 # This targets existing legacy deployments; new installations use their generated unit name.
 unit=dot-bridge
+if ! load_state=$(systemctl --user show "$unit" --property=LoadState --value) || [[ "$load_state" != loaded ]]; then
+  echo "Legacy dot-bridge unit not loaded; use this installation's service update command." >&2
+  exit 1
+fi
 # Active is not ready: the unit can be active while the bridge has not opened (or has lost) its admin socket.
 admin_socket_listening() { node scripts/admin-socket-probe.mjs; }
 wait_active() {
