@@ -9,6 +9,18 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 
+// Admission must use one preparation-liveness predicate before rotating a grant.
+{
+  const {claimInTransaction, resume, assertLivePreparationForRegrant} = Store.prototype;
+  const before = (fn, left, right) => {
+    const text = String(fn);
+    assert.ok(text.indexOf(left) >= 0 && text.indexOf(left) < text.indexOf(right));
+  };
+  assert.match(String(assertLivePreparationForRegrant), /expired\(this\.nowMs\(\)\)/);
+  before(claimInTransaction,'this.assertLivePreparationForRegrant(a)','this.rotateIdleClaim(');
+  before(resume,'this.assertLivePreparationForRegrant(a)','this.rebindClaim(');
+}
+
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
 const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));

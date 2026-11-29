@@ -2831,7 +2831,10 @@ export class Store {
       this.touchHeldClaim(id,old.claim_id,subject,worker); this.markNotesSeen(id,subject,worker);
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker),...this.destinationClaimFields(id)};
     }
-    if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
+    if(old && (old.state!=='active' || this.leaseExpired(old))) {
+      this.assertRegrantReady(old);
+      if(a.status==='claimed') this.assertLivePreparationForRegrant(a);
+    }
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
       return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId);
@@ -2864,6 +2867,10 @@ export class Store {
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
     return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
   }
+  assertLivePreparationForRegrant(a) {
+    if(this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(a.request_id))
+      throw new Error(expiredError(a.valid_until));
+  }
   // Resume wake: the same worker and subject claims its own idle claim. The claim moves to a new claim_id and the next epoch in one
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
   // uploads move with it (rebindClaim). Lifecycle: a 'claimed' event with reason 'resume' (not counted as a new admission; the
@@ -2894,6 +2901,7 @@ export class Store {
     if(!old||old.subject!==subject||a.status!=='claimed') throw new Error('no active claim for this subject');
     this.assertLiveConnection(id,old.worker,connectionId);
     this.assertRegrantReady(old);
+    this.assertLivePreparationForRegrant(a);
     this.assertWorkerClaimSlot(old.worker,id);
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
