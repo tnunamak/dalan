@@ -264,7 +264,6 @@ async function dispatchRouteOperation(query, recovery, remember, dispatch) {
 const sameRouteHandle = (left, right) => left?.kind === right.kind && left?.id === right.id && left?.generation === right.generation;
 
 export async function closeExactRoute(gozar, { home, operationId, handle }) {
-  const recordedHandle = handle;
   try {
     if (!handle) {
       const observed = await observeRetainedRoute(gozar, { home, operationId });
@@ -282,7 +281,9 @@ export async function closeExactRoute(gozar, { home, operationId, handle }) {
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
   } catch (error) {
-    if (recordedHandle && error?.code === 'route_not_found') return { removed: true };
+    // Gozar has no route for this exact handle (given, or observed from the operation): nothing is left to remove.
+    // Callers keep their receipt while removed is false, so reporting it as unremoved would never let a retry finish.
+    if (handle && error?.code === 'route_not_found') return { removed: true, detail: 'Gozar no longer has this route; nothing was left to remove.' };
     return { removed: false, detail: explainRouteError(error).line };
   }
 }

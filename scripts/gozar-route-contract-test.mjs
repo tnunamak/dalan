@@ -89,10 +89,25 @@ test('exact route already absent counts as removed, but other errors do not', as
     assert.equal(args.handle, handle);
     throw Object.assign(new Error('synthetic absent'), { code: 'route_not_found' });
   };
-  assert.deepEqual(await closeExactRoute(gozar, ref), { removed: true });
+  assert.equal((await closeExactRoute(gozar, ref)).removed, true);
   gozar.closeRoute = async () => { throw Object.assign(new Error('synthetic conflict'), { code: 'route_conflict' }); };
   assert.match((await closeExactRoute(gozar, ref)).detail, /replaced|conflict/i);
   assert.equal((await closeExactRoute(gozar, ref)).removed, false);
+});
+
+test('a route observed from its operation but already gone when closed counts as removed', async () => {
+  const gozar = createFakeGozar();
+  const handle = { id: 'fixture-route', owner: 'dalan', generation: 1 };
+  const ref = { home: '/fixture-home', operationId: 'fixture-operation' };
+  gozar.listRoutes = async () => ({ routes: [{ operationId: 'fixture-operation', handle, state: 'published', published: 'https://fixture.invalid', cleanup: { state: 'none' } }] });
+  gozar.closeRoute = async args => {
+    assert.equal(args.handle, handle, 'the observed handle is the one closed');
+    throw Object.assign(new Error('synthetic absent'), { code: 'route_not_found' });
+  };
+  assert.equal((await closeExactRoute(gozar, ref)).removed, true);
+  gozar.listRoutes = async () => ({ routes: [] });
+  const unseen = await closeExactRoute(gozar, ref);
+  assert.equal(unseen.removed, false, 'an operation Gozar never recorded is not proof of removal');
 });
 
 test('the name reaches Gozar unchanged and an unknown name is Gozar\'s route_not_found, not a local refusal', async () => {
