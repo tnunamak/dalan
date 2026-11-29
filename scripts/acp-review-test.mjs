@@ -668,7 +668,7 @@ cases.set(29, async () => fixture(async f => {
 // Waiting callers have their own bounded admission class, ahead of backlog.
 const waitingArgs = (id, waiting = true, priority = 'normal') => {
   const payload = { schema_version: 1, request_id: id, brief: 'waiting caller', inputs: [], expected_output: 'test', execution_scope: 'read-only' };
-  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, waiting];
+  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, null, waiting];
 };
 cases.set(30, async () => fixture(async f => {
   const store = new Store(join(f.home, 'waiting.db'));

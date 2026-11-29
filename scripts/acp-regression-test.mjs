@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { runInNewContext } from 'node:vm';
 import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -15,6 +16,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startAdapter } from './acp-client.mjs';
 import { delegatePrompt, t3Instructions, t3TrailingBlocks } from './acp-t3-fixtures.mjs';
+import { acquireLock } from '../integrations/t3/acp-kit/src/lock.mjs';
+import { sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import * as bridge from '../src/acp-bridge.mjs';
 const { prepareAssignment, repoInputs, promptText, parsePrompt, withoutNote, sizeRefusal, NO_REPO_NOTE, UNTRACKED_NOTE, Refusal, adminRequest, ownerToken, readOrCreateSecret } = bridge;
 import { submissionLimits } from '../src/submission-policy.mjs';
@@ -174,6 +177,42 @@ try {
     }
   });
 
+  await step('a resident session load replays its completed turn without new work', async () => {
+    const source = fs.readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
+    const start = source.indexOf('  .onRequest(acp.methods.agent.session.load,');
+    const end = source.indexOf('  // Interrupt the requester', start);
+    assert.ok(start >= 0 && end > start);
+    const finished = { work_id: 'fixture-completed', terminal: { text: 'saved answer' },
+      later_host_task_ids: [], later_prompt_request_ids: [] };
+    const state = { id: 'resident', cwd: work, model: 'fixture', ctl: null, loaded: false, completed: [finished] };
+    const handlers = new Map(), messages = [];
+    let newTurns = 0, saves = 0;
+    const agent = { onRequest(name, fn) { handlers.set(name, fn); return this; } };
+    const acp = { methods: { agent: { session: {load:'load',setConfigOption:'config',prompt:'prompt'} },
+      client: {session:{update:'update'}} } };
+    const continuation = bridge.CONTINUE_PROMPT;
+    assert.ok(continuation);
+    const replayAt = source.indexOf('function completedReplay'), replayEnd = source.indexOf('\nasync function cancelYieldedSession', replayAt);
+    // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
+    const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
+    runInNewContext('agent' + source.slice(start,end) + replaySource, {
+      agent, acp, AbortController, CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+      touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
+      currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
+      promptText:value=>value, saveSession:()=>{saves++;},
+      reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
+      publishPending:()=>{},
+    });
+    handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
+    const reply = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'second',
+      client:{notify:async(_,{update})=>{messages.push(update.content.text);}}});
+    assert.equal(reply.stopReason,'end_turn');
+    assert.equal(newTurns,0,'continue must not create a new turn');
+    assert.deepEqual(messages,['saved answer']);
+    assert.equal(saves,1);
+    assert.equal(state.cwd,join(work,'new-location'));
+  });
+
   // ---- F4: submit deadline
   const home = process.env.HOME, repo = resolve(new URL('..', import.meta.url).pathname);
   let port=null;
@@ -190,10 +229,16 @@ try {
   // Forwards to the bridge. `holdRequest` delays the submit before the bridge sees it; `holdReply` delays the answer after the
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
+  let fixtureBreak = false;
   let ownerStatesFailure = null;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
+      if (fixtureBreak && req.url.startsWith('/wait?')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'worker_break', until: '2099-01-01T00:00:00Z' }));
+        return;
+      }
       if (req.url === '/owner-states' && ownerStatesFailure === 'http') {
         res.writeHead(503, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: 'fixture status unavailable' }));
@@ -247,6 +292,106 @@ try {
     const body = { delivery: 'none', owner_token: token, meta: { source: 'agent' }, assignment: { schema_version: 1, request_id: 'fixture_idem_1', brief: 'idempotent', inputs: [], expected_output: 'text', execution_scope: 'read-only', valid_until: new Date(Date.now() + 3600e3).toISOString() } };
     const a = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined }), b = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined });
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
+  });
+
+  await step('a long worker break yields a resumable turn without cancelling work', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const rid = 'fixture_worker_break_1';
+      let result;
+      const prompt = adapter.prompt(sid, '[dot-decision:fixture_worker_break_1]\nwait for the worker');
+      prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
+      await waitFor(() => result, 'resumable break turn', 4000);
+      assert.equal(result.result?.stopReason, 'end_turn', JSON.stringify(result));
+      const breakNotice = adapter.text('agent_message_chunk');
+      assert.match(breakNotice, /worker is on a break until 2099-01-01T00:00:00Z/);
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      fixtureBreak = false;
+      const resumed = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+      await finishJob(rid);
+      const final = await resumed;
+      assert.equal(final.result?.stopReason, 'end_turn', JSON.stringify(final));
+      // The text accumulates across turns: the break notice stays, and the continuation adds exactly the result.
+      assert.equal(adapter.text('agent_message_chunk'), breakNotice + 'RESULT ' + rid);
+      assert.equal(rows().filter(row => row.request_id.startsWith(rid)).length, 1);
+    } finally {
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
+  });
+  await step('cancelling a paused turn with a busy session withdraws its queued work', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId, rid = 'fixture_worker_break_cancel';
+      const paused = await adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
+      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      const lockFile = `${sessionPath(bridge.paths().stateDir, sid)}.lock`;
+      const rival = await acquireLock(lockFile);
+      try {
+        adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+        await sleep(350);
+        assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      } finally { rival.release(); }
+      await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'cancelled'), 'paused request withdrawal', 5000);
+      const continued = await adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+      assert.ok(continued.result || continued.error, JSON.stringify(continued));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'cancelled');
+      assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
+    } finally {
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
+  });
+  await step('a cancellation blocked by the session lock survives a fresh adapter', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    const env = { DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_CANCEL_BUDGET_MS: '500' };
+    adapter = startAgent(env);
+    const rid = 'fixture_restart_withdrawal';
+    let rival;
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const paused = await adapter.prompt(sid, '[dot-decision:fixture_restart_withdrawal]\nwait for the worker');
+      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      const submitted = submits;
+      rival = await acquireLock(`${sessionPath(bridge.paths().stateDir, sid)}.lock`);
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+      await sleep(850);
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      const old = adapter.child;
+      const exited = new Promise(resolve => old.once('exit', resolve));
+      adapter.kill('SIGKILL');
+      await exited;
+      rival.release();
+      rival = null;
+
+      adapter = startAgent(env);
+      await adapter.init();
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 'fixture-load', method: 'session/load',
+        params: { sessionId: sid, cwd: work, mcpServers: [] } }) + '\n');
+      for (let i = 0; i < 2; i++) {
+        const continued = await adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+        assert.equal(continued.result?.stopReason, 'cancelled', JSON.stringify(continued));
+      }
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'cancelled');
+      assert.equal(submits, submitted, 'bare continue never submits another job');
+      assert.match(adapter.text('agent_message_chunk'), /cancelled/);
+      assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
+    } finally {
+      rival?.release();
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
     await step(`a heartbeat distinguishes ${mode} failure`, async () => {

@@ -16,12 +16,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // `steps` entries: a status string, {status, after: ms to wait first}, or 'hang' (pending until its signal aborts).
 // `breakActive` is what the bridge's owner-states reply reports in refill.break_active: true, false, or 'absent' (an older
 // bridge without the field) or null (no reply).
-function scenario(steps, breakActive = false, confirmMs = 20) {
+function scenario(steps, breakActive = false, confirmMs = 20, {breakWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
   let index = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, RECOVERY_CHECK_MS: 500,
+    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, BREAK_WAIT_MS: breakWaitMs, RECOVERY_CHECK_MS: 500,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
@@ -41,9 +41,13 @@ function scenario(steps, breakActive = false, confirmMs = 20) {
       return { status };
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
-    readRowOrThrow: async () => ({}), resultText: async () => 'synthetic result', trackBuild: () => {},
+    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
   });
-  return { completion: run({}, ctl, async (channel, text) => seen.push([channel, text])), seen, ctl };
+  const say=async (channel,text)=>{
+    seen.push([channel,text]);
+    if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
+  };
+  return { completion: run({},ctl,say),seen,ctl };
 }
 
 // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
@@ -65,5 +69,91 @@ for (const active of [true, false, 'absent', null]) {
   s.ctl.cancelled=true;s.ctl.abort.abort();
   assert.equal((await s.completion).cancelled,true);
 }
+// Crossing the bound while the job is still queued returns an honest resumable result.
+{
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:()=>({status:'queued',progress:[]})});
+  const result=await s.completion;
+  assert.equal(result.resumable,true);
+  assert.match(result.text,/Request fixture stays queued/);
+}
+// Cancel inside the awaited progress relay on the iteration that would otherwise yield.
+{
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
+  const result=await s.completion;
+  assert.equal(result.cancelled,true);
+  assert.equal(result.text,undefined);
+  assert(s.seen.some(([,text])=>/last update/.test(text)));
+}
 clearInterval(keepAlive);
-console.log('worker-break-wait-test: PASS (6 held-break and cancel scenarios)');
+console.log('worker-break-wait-test: PASS (8 held-break and cancel scenarios)');
+
+
+// Run the production cancellation functions in isolation using saved session state.
+{
+  const a=source.indexOf('\nasync function cancelYieldedSession('),b=source.indexOf('\n}',source.indexOf('\nasync function cancelPending(',a));
+  assert(a>=0&&b>a);
+  const replayAt=source.indexOf('\nfunction completedReplay(');
+  const sourceSlice=source.slice(replayAt>=0?replayAt:a,b+2);
+  for (const stale of [false,true]) {
+  const saved={pending:{rid:'live',work_id:'live',notes:[]},completed:[],builds:[]};
+  const state={id:'test',pending:{rid:stale?'stale':'live'},generation:0};
+  let marker=null,backendCancels=0,logs=[];
+  const run=new Function('seams',`
+    const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+      currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep}=seams;
+    const CANCEL_BUDGET_MS=20, CONTINUE_PROMPT='Continue';
+    ${sourceSlice}
+    return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
+  `)({
+    readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
+    writeJsonPrivate:(_file,value)=>{marker=value;},readJsonPrivate:()=>marker,
+    currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
+    publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
+    readRowOrThrow:async rid=>{assert.equal(rid,'live');return {status:'finished',report:{receipt_id:'finished-row'}};},
+    resultText:async ()=>'completed before the stop',trackBuild(){},
+    call:async()=>{backendCancels++;throw new Error('do not cancel a terminal job');},sleep:()=>new Promise(()=>{}),
+  });
+  await run.cancelYieldedSession(state);
+  assert.equal(saved.pending,null,'Stop addresses the durable current job, not the stale memory job');
+  assert.equal(saved.cancelledRid,null,'a completed job is not marked cancelled');
+  assert.equal(saved.completed.at(-1)?.terminal?.text,'completed before the stop');
+  assert.equal(backendCancels,0);
+  assert.equal(marker,null);
+  assert.equal(run.replay(state,'Continue')?.rid,'live','a bare Continue can replay the preserved result without starting work');
+  assert.equal(run.replay(state,'different request'),null);
+  }
+}
+
+// Stopping a running turn must survive Continue and a temporary cancel failure.
+for (const failFirst of [false, true]) {
+  const start=source.indexOf('\nasync function withdrawSavedCancellation(');
+  const end=source.indexOf('\n}', source.indexOf('\nasync function cancelPending(',start));
+  assert(start>=0 && end>start);
+  const saved={pending:{rid:'running'},cancelledRid:null};
+  const ctl={pending:saved.pending};
+  const session={id:'test',ctl,cancelledRid:null};
+  let intent=null, requests=0;
+  const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
+    currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
+    cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
+    readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
+    readRowOrThrow:async()=>({status:'claimed'}), sleep:()=>new Promise(()=>{}),
+    CANCEL_BUDGET_MS:20, log(){},
+    async call(_path,rid) {
+      assert.equal(rid,'running');
+      if(failFirst && ++requests===1) throw new Error('temporary service failure');
+      if(!failFirst) requests++;
+      return {status:'cancelled',compute_stopped:true};
+    },
+  });
+  await run.cancelPending(session,ctl);
+  if (failFirst) {
+    assert.equal(saved.pending?.cancel_requested,true,'Continue sees the durable stop instead of waiting again');
+    assert.equal(intent?.rid,'running');
+    await run.withdrawSavedCancellation(session,ctl);
+  }
+  assert.equal(saved.pending,null);
+  assert.equal(saved.cancelledRid,'running','Continue reports the stop instead of submitting work');
+  assert.equal(intent,null);
+  assert.equal(requests,failFirst?2:1);
+}

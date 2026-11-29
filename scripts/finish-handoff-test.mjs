@@ -79,6 +79,24 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally { store.db.close(); }
 }
 
+// The same duration the finish handler requests survives a three-minute gap without a touch.
+{
+  let now=Date.parse('2026-11-27T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:900000,workerClaimLeaseMs:{dot:480000}}});
+  try {
+    const id='req_fixture_working_handoff';
+    store.submit(assignment(id),{mode:'none'},null,'owner');
+    const duration=store.handoffWorkingLeaseMs('dot');
+    assert.equal(duration,480000);
+    const grant=store.claim(id,'fixture-holder','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'working',duration);
+    now+=180000;
+    assert.deepEqual(store.sweepStaleLeases(),[]);
+    assert.equal(store.get(id).status,'claimed');
+    assert.equal(store.get(id).claim.claim_id,grant.claim_id);
+    assert(store.progress(id,grant.claim_id,'started next turn'));
+  } finally {store.db.close();}
+}
+
 // Public list stays at 50, but a finish must still find fresh work behind the whole page.
 {
   const now = Date.parse('2026-11-27T00:00:00.000Z');
@@ -115,6 +133,10 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000 });
+  assert.deepEqual(parse({ lease: 'idle' }), parse({}));
+  assert.deepEqual(parse({ lease: 'working' }), { waitMs: 20000, maxJobs: 1, lease: 'working' });
+  assert.throws(() => parse({lease:'working',idle_lease_ms:1000}), /idle_lease_ms cannot be used/);
+  assert.throws(() => parse({lease:'other'}), /lease must be/);
   for (const bad of ['yes', 1, null, [], { wait_ms: -1 }, { wait_ms: 45001 }, { wait_ms: 1.5 }, { wait_ms: null }, { wait_ms: '20' }, { extra: 1 }, { only_when_empty: 'yes' }, { only_when_empty: 1 }, { only_when_empty: null }, { max_jobs: 0 }, { max_jobs: 9 }, { max_jobs: 1.5 }, { max_jobs: '3' }, { max_jobs: null }, { idle_lease_ms: -1 }, { idle_lease_ms: 999 }, { idle_lease_ms: 120001 }, { idle_lease_ms: 1.5 }, { idle_lease_ms: '60000' }, { idle_lease_ms: null }])
     assert.throws(() => parse(bad), /finish_handoff|expected object|wait_ms|max_jobs|idle_lease_ms/, `rejects ${JSON.stringify(bad)}`);
   pass('finish_handoff config: off by default; true, {} and {wait_ms 0..45000} accepted; everything else refused');
@@ -290,6 +312,18 @@ try {
     assert.deepEqual(await off.queuedIds(), ['req_off_q1'], 'the job is still queued');
     pass('without finish_handoff the reply is the old hint and nothing is claimed');
   }
+  {
+    const b=await start('working-lease',{finish_handoff:{wait_ms:WAIT_MS,lease:'working'}},{worker_claim_lease_ms:{dot:480000}});
+    const first=await b.claimNew('req_working_first');
+    await b.submit('req_working_next');
+    const handed=(await b.finish(first)).next_job;
+    assert.equal(handed.request_id,'req_working_next');
+    const left=Date.parse(handed.lease_expires_at)-Date.now();
+    assert(left>470000&&left<=480500,'working lease starts before first holder call: '+left);
+    await b.ok('progress',{request_id:handed.request_id,claim_id:handed.claim_id,note:'first call on working lease'});
+    await b.finish(handed);
+  }
+
   // 9. A handed job nobody touches goes back to the queue after a short idle lease; the first sign of life from the holder
   // (any call on it, `get` included) moves it to the working lease, so a started job is not requeued mid-run.
   {

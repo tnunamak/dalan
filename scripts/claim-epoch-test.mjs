@@ -40,7 +40,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -54,7 +54,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'progress inside the lease extends it');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -127,6 +127,7 @@ try {
     const r=s.resume('req_resume','subject_a');
     assert.notEqual(r.claim_id,c1.claim_id);assert.equal(r.epoch,2);assert.equal(r.previous_epoch,1);
     assert.equal(row(s,'req_resume').epoch,2);assert.equal(row(s,'req_resume').claimed_at,new Date(now).toISOString(),'a resumed claim starts a new epoch at the resume time');
+    assert.equal(row(s,'req_resume').claimant,before.claimant);assert.equal(row(s,'req_resume').subject,before.subject);
     assert.throws(()=>s.progress('req_resume',c1.claim_id,'stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.finish('req_resume',c1.claim_id,'completed','stale','stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.assertClaim('req_resume',c1.claim_id,'subject_a'),/claim_superseded/);
