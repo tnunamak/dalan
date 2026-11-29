@@ -54,10 +54,12 @@ const sessionFile = id => {
 };
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
-  if (!s.pending && !s.completed?.length && !s.builds?.length) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, builds: s.builds ?? [], completed: s.completed ?? [] });
+  if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
 const readSession = id => readJsonPrivate(sessionFile(id));
+// Independent of the session lock: never overwrite another process's live session record.
+const cancellationFile = id => `${sessionFile(id)}.cancel`;
 
 // Hold the session's lock file for the whole turn (portable O_EXCL lock; a crashed owner is detected by pid and start
 // time). Every writer/deleter runs while the session has one owner.
@@ -516,11 +518,23 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.builds = saved?.builds ?? s.builds ?? [];
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
-      if (ctl.pending?.cancel_requested || (ctl.pending && s.cancelPendingRid === ctl.pending.rid)) {
+      s.cancelledRid = saved?.cancelledRid ?? null;
+      const intent = readJsonPrivate(cancellationFile(s.id));
+      if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
         await withdrawSavedCancellation(s, ctl);
+        await say('agent_message_chunk', s.cancelledRid
+          ? `Wait for work ${s.cancelledRid} was cancelled.\n`
+          : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
         return { stopReason: 'cancelled' };
       }
-      s.cancelPendingRid = null;
+      if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
+        await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
+        return { stopReason: 'cancelled' };
+      }
+      if (!ctl.pending && s.cancelledRid) {
+        s.cancelledRid = null;
+        saveSession(s);
+      }
       const replay = s.completed.findLast(item => text.includes(item.work_id)) ?? (s.loaded && text.trim() === CONTINUE_PROMPT ? s.completed.at(-1) : null);
       s.loaded = false;
       if (!ctl.pending && replay) {
@@ -595,7 +609,7 @@ async function cancelYieldedSession(s) {
   try {
     const rid = s.pending?.rid ?? readSession(s.id)?.pending?.rid;
     if (!rid) return;
-    s.cancelPendingRid = rid;
+    writeJsonPrivate(cancellationFile(s.id), { rid });
     lock = await lockSession(s.id, CANCEL_BUDGET_MS);
     const saved = readSession(s.id);
     if (saved?.pending?.rid !== rid) return;
@@ -614,8 +628,11 @@ async function cancelYieldedSession(s) {
 async function withdrawSavedCancellation(s, ctl) {
   ctl.pending.cancel_requested = true;
   publishPending(s, ctl);
-  s.cancelPendingRid = null;
+  const rid = ctl.pending.rid;
   await cancelPending(s, ctl);
+  if (!ctl.pending && s.cancelledRid === rid && readJsonPrivate(cancellationFile(s.id))?.rid === rid) {
+    fs.rmSync(cancellationFile(s.id), { force: true });
+  }
 }
 
 async function cancelPending(s, ctl) {
@@ -624,9 +641,18 @@ async function cancelPending(s, ctl) {
   try {
     ctl.cancelledWorkId = pending.rid;
     const row = await readRowOrThrow(pending.rid);
+    // A worker may have already finished. Cancel the wait, not its result.
+    if (pending.cancel_requested && ['finished', 'cancelled'].includes(row.status)) {
+      s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl);
+      return;
+    }
     const r = await Promise.race([call('/cancel', pending.rid, { method: 'POST', payload: { id: pending.rid, command_key: `acp-cancel:${pending.rid}`, ...(Number.isSafeInteger(row.protocol_revision) ? {expected_revision:row.protocol_revision} : {}) } }), sleep(CANCEL_BUDGET_MS).then(() => null)]);
     ctl.workerState = !r ? 'still_running' : (r.scope?.not_controlled === 'nothing was running, so there was no worker compute to stop' || !r.scope && row.status === 'queued') ? 'withdrawn' : r.compute_stopped === true ? 'withdrawn' : 'stop_requested';
-    if (r?.status === 'cancelled' && ctl.pending === pending) { ctl.pending = null; publishPending(s, ctl); }
+    if (r?.status === 'cancelled' && ctl.pending === pending) {
+      if (pending.cancel_requested) s.cancelledRid = pending.rid;
+      ctl.pending = null;
+      publishPending(s, ctl);
+    }
   } catch (e) { ctl.workerState = 'still_running'; log(`cancel failed for ${pending.rid}: ${e.message}`); }
 }
 

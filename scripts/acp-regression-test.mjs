@@ -235,6 +235,49 @@ try {
       adapter.kill('SIGKILL');
     }
   });
+  await step('a cancellation blocked by the session lock survives a fresh adapter', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    const env = { DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_CANCEL_BUDGET_MS: '500' };
+    adapter = startAgent(env);
+    const rid = 'fixture_restart_withdrawal';
+    let rival;
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const paused = await adapter.prompt(sid, '[dot-decision:fixture_restart_withdrawal]\nwait for the worker');
+      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      const submitted = submits;
+      rival = await acquireLock(`${sessionPath(bridge.paths().stateDir, sid)}.lock`);
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+      await sleep(850);
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      const old = adapter.child;
+      const exited = new Promise(resolve => old.once('exit', resolve));
+      adapter.kill('SIGKILL');
+      await exited;
+      rival.release();
+      rival = null;
+
+      adapter = startAgent(env);
+      await adapter.init();
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 'fixture-load', method: 'session/load',
+        params: { sessionId: sid, cwd: work, mcpServers: [] } }) + '\n');
+      for (let i = 0; i < 2; i++) {
+        const continued = await adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+        assert.equal(continued.result?.stopReason, 'cancelled', JSON.stringify(continued));
+      }
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'cancelled');
+      assert.equal(submits, submitted, 'bare continue never submits another job');
+      assert.match(adapter.text('agent_message_chunk'), /cancelled/);
+      assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
+    } finally {
+      rival?.release();
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
+  });
   if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
 } finally {
   adapter?.child.kill('SIGKILL'); proxy?.close();
