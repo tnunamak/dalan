@@ -665,6 +665,67 @@ cases.set(29, async () => fixture(async f => {
   await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'cancelled', 'landed job cancelled after a failed submit reply', 10000);
   assert.equal(submits, 1, 'no retry after the cancel');
 }));
+// Waiting callers have their own bounded admission class, ahead of backlog.
+const waitingArgs = (id, waiting = true, priority = 'normal') => {
+  const payload = { schema_version: 1, request_id: id, brief: 'waiting caller', inputs: [], expected_output: 'test', execution_scope: 'read-only' };
+  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, null, waiting];
+};
+cases.set(30, async () => fixture(async f => {
+  const store = new Store(join(f.home, 'waiting.db'));
+  try {
+    store.submit(...waitingArgs('backlog_one', false)); store.submit(...waitingArgs('backlog_two', false));
+    assert.equal(store.submit(...waitingArgs('waiting_one')).duplicate, false, 'backlog must not refuse a waiting caller');
+    store.submit(...waitingArgs('waiting_two'));
+    assert.equal(store.submit(...waitingArgs('waiting_one')).duplicate, true);
+    assert.equal(store.submit(...waitingArgs('waiting_one').slice(0, -1)).duplicate, true, 'omitted marker retains the stored class');
+    assert.throws(() => store.submit(...waitingArgs('waiting_one', false)), /caller_waiting changed/);
+    assert.throws(() => store.submit(...waitingArgs('waiting_over')), /queue is full \(2 queued/);
+    assert.throws(() => store.submit(...waitingArgs('backlog_over', false)), /queue is full/);
+    assert.equal(store.status().by_worker.dot.queued_waiting, 2);
+    assert.throws(() => store.submit(...waitingArgs('invalid_waiting', 'true')), /invalid caller_waiting/);
+  } finally { store.db.close(); }
+}));
+cases.set(31, async () => fixture(async f => {
+  const store = new Store(join(f.home, 'order.db'));
+  try {
+    store.submit(...waitingArgs('older_backlog', false));
+    store.submit(...waitingArgs('background_last', true, 'background'));
+    store.submit(...waitingArgs('later_waiting'));
+    const expected = ['later_waiting', 'older_backlog', 'background_last'];
+    assert.deepEqual(store.listPending().map(x => x.request_id), expected);
+    assert.deepEqual(store.queuedRows().map(x => x.request_id), expected);
+    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 0);
+    const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
+      (id, acquisitionId) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId));
+    assert.deepEqual(claimed.claims.map(x => x.request_id), expected);
+  } finally { store.db.close(); }
+}));
+cases.set(32, async () => {
+  const status = n => ({by_worker:{dot:{queued_normal:12,queued_waiting:n}}});
+  assert.equal(bridge.bridgeRefusal(status(0), 10, 'dot', 'normal', true), null);
+  assert.match(bridge.bridgeRefusal(status(10), 10, 'dot', 'normal', true), /queue is full \(10 queued/);
+});
+cases.set(33, async () => fixture(async f => {
+  let body;
+  f.hook(async request => { if(request.url.pathname === '/submit') body = request.body; return false; });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const p = a.prompt(sid, '[dot-decision:waiting_marker]\nwaiting caller');
+  await waitFor(() => f.rows.has('waiting_marker'), 'waiting submit');
+  try { assert.equal(body.caller_waiting, true); } finally { a.cancel(sid); await bounded(p); }
+}));
+cases.set(34, async () => fixture(async f => {
+  const file = join(f.home, 'migration.db');
+  let store = new Store(file);
+  try {
+    store.submit(...waitingArgs('old_row', false));
+    store.db.exec('ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
+    store.db.close(); store = new Store(file);
+    assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
+    assert.equal(store.status().by_worker.dot.queued_waiting, 0);
+    assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
+    assert.equal(store.listPending()[0].request_id, 'migrated_waiting');
+  } finally { store.db.close(); }
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

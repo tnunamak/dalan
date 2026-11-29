@@ -13,7 +13,7 @@ import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
-  paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
+  buildExecution, paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
   prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact,
 } from '../src/acp-bridge.mjs';
 
@@ -47,6 +47,27 @@ const sleep = (ms, signal) => new Promise(resolve => {
 // ---------------------------------------------------------------- durable session state
 // One file per session (several adapter processes share the directory). Written atomically, mode 0600.
 const sessions = new Map();
+const MAX_RESIDENT_SESSIONS = 256;
+function requireResidentSessionCapacity() {
+  if (sessions.size < MAX_RESIDENT_SESSIONS) return;
+  // Insertion order is LRU order. A live controller means a prompt (including
+  // its wait/cleanup) owns this object; only a quiescent entry may be removed.
+  for (const [id, session] of sessions) {
+    if (session.ctl === null) {
+      sessions.delete(id);
+      return;
+    }
+  }
+  throw acp.RequestError.invalidRequest(null, 'session capacity reached');
+}
+function touchSession(id) {
+  const session = sessions.get(id);
+  if (session) {
+    sessions.delete(id);
+    sessions.set(id, session);
+  }
+  return session;
+}
 const sessionFile = id => {
   try { return sessionPath(P.stateDir, id); }
   catch (e) { if (e.code === 'invalid_session_id') throw acp.RequestError.invalidParams(null, 'invalid session id'); throw e; }
@@ -108,14 +129,14 @@ async function acquire(s, parsed, ctl) {
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     const status = await call('/status', null);
-    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority);
+    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
       const assignment = await prepareAssignment({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
-      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
-      // max_queued makes admission atomic; the bridge counts only this worker's queued work of the same priority.
+      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
+      // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil}; preparedByAttempt.set(rid,prepared);
     }
     const {body,validUntil}=prepared;
@@ -289,7 +310,9 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   try {
     reply = await call('/owner-states', null, { method: 'POST', payload: { items: [{ id: ctl.pending.rid, capability: tokenFor(ctl.pending.rid) }] }, signal });
     state = reply.states?.[0]?.status ?? 'unknown';
-  } catch { state = 'bridge unreachable'; }
+  } catch (e) {
+    state = Number.isInteger(e.http_status) ? `status unavailable (HTTP ${e.http_status})` : 'bridge unreachable';
+  }
   const age = Math.round((Date.now() - ctl.pending.startedAt) / 1000);
   await say('agent_thought_chunk', `worker ${state}, ${age < 120 ? `${age} s` : `${Math.round(age / 60)} min`}${note}\n`);
   return reply;
@@ -456,25 +479,29 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   }))
   // Free and instant: T3's discovery probe calls this every refresh. Never touches the bridge; params.mcpServers is ignored.
   .onRequest(acp.methods.agent.session.new, ({ params }) => {
+    requireResidentSessionCapacity();
     const s = { id: randomUUID(), cwd: params.cwd, model: MODEL, pending: null, ctl: null };
     sessions.set(s.id, s);
     return { sessionId: s.id, configOptions: configOptions(s.model) };
   })
   .onRequest(acp.methods.agent.session.load, ({ params }) => {
     sessionFile(params.sessionId); // validates the id
+    const resident = touchSession(params.sessionId);
+    if (resident) return { configOptions: configOptions(resident.model) }; // Keep any active or unpersisted state.
+    requireResidentSessionCapacity();
     const saved = readSession(params.sessionId); // a session without an assignment has no file: it restores empty
     sessions.set(params.sessionId, { id: params.sessionId, cwd: params.cwd ?? saved?.cwd, model: MODEL, pending: saved?.pending ?? null, builds: saved?.builds ?? [], completed: saved?.completed ?? [], loaded: true, ctl: null });
     return { configOptions: configOptions(MODEL) };
   })
   .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
-    const s = sessions.get(params.sessionId);
+    const s = touchSession(params.sessionId);
     if (!s) throw acp.RequestError.invalidParams(null, 'unknown session');
     // T3 lists a `default` slug beside the advertised model, so accept it as the same single model.
     if (params.configId !== 'model' || ![MODEL, 'default'].includes(params.value)) throw acp.RequestError.invalidParams(null, `only model "${MODEL}" exists`);
     return { configOptions: configOptions(MODEL) };
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client, requestId }) => {
-    const s = sessions.get(params.sessionId);
+    const s = touchSession(params.sessionId);
     if (!s) throw acp.RequestError.invalidParams(null, `unknown session ${params.sessionId}`);
     if (s.ctl) throw acp.RequestError.invalidRequest(null, 'prompt already active');
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
@@ -533,7 +560,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       await say('agent_message_chunk', outcome.text + notes);
       return { stopReason: 'end_turn' };
     } finally {
-      if (currentTurn(s, ctl)) s.ctl = null;
+      if (currentTurn(s, ctl)) {
+        s.ctl = null;
+        touchSession(s.id);
+      }
       lock?.release();
     }
   })
@@ -564,4 +594,11 @@ async function cancelPending(s, ctl) {
 process.stdin.on('end', () => process.exit(0));
 process.stdin.on('close', () => process.exit(0));
 agent.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+const buildExecutionSetting = process.env.DALAN_ACP_BUILD_EXECUTION || process.env.DOT_ACP_BUILD_EXECUTION || '';
+// The adapter can request host execution without knowing whether the bridge can run this build's checks.
+if (buildExecutionSetting === 'host') {
+  log('builds: host mode is configured; bridge check availability is determined per build. A build can still be refused or left unchecked.');
+} else {
+  log(`builds: DALAN_ACP_BUILD_EXECUTION is ${buildExecutionSetting ? `${JSON.stringify(buildExecutionSetting.slice(0, 20))}, not host` : 'unset'}, so delegated builds may run without the bridge's checks; set it to host where the bridge runs host checks (docs/t3-integration.md)`);
+}
 log('ready');

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
-import { HANDOFF_ACQUISITION_PREFIX, Store } from '../src/store.mjs';
+import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -79,6 +79,45 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally { store.db.close(); }
 }
 
+// The same duration the finish handler requests survives a three-minute gap without a touch.
+{
+  let now=Date.parse('2026-11-27T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:900000,workerClaimLeaseMs:{dot:480000}}});
+  try {
+    const id='req_fixture_working_handoff';
+    store.submit(assignment(id),{mode:'none'},null,'owner');
+    const duration=store.handoffWorkingLeaseMs('dot');
+    assert.equal(duration,480000);
+    const grant=store.claim(id,'fixture-holder','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'working',duration);
+    now+=180000;
+    assert.deepEqual(store.sweepStaleLeases(),[]);
+    assert.equal(store.get(id).status,'claimed');
+    assert.equal(store.get(id).claim.claim_id,grant.claim_id);
+    assert(store.progress(id,grant.claim_id,'started next turn'));
+  } finally {store.db.close();}
+}
+
+// Public list stays at 50, but a finish must still find fresh work behind the whole page.
+{
+  const now = Date.parse('2026-11-27T00:00:00.000Z');
+  const store = new Store(':memory:', { now: () => now });
+  try {
+    const excluded = new Set(), lapsed = new Set();
+    for (let n = 0; n < 64; n++) {
+      const id = `req_skip_${String(n).padStart(3, '0')}`;
+      store.submit(assignment(id), { mode: 'none' }, null, 'owner');
+      (n % 2 ? excluded : lapsed).add(id);
+    }
+    store.handoffLapsed = id => lapsed.has(id);
+    const tail = 'req_tail_eligible';
+    store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
+    assert.equal(store.listPending('dot').length, 50);
+    assert.equal(store.listPending('dot').some(row => row.request_id === tail), false);
+    const picked = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: excluded });
+    assert.equal(picked.next_queued?.[0]?.request_id, tail);
+  } finally { store.db.close(); }
+}
+
 // Config: finish_handoff is off unless set, and rejects anything that is not true, false or {wait_ms: 0..45000}.
 {
   const parse = finish_handoff => parseWorkers({ workers: { dot: { connections: [{ issuer: 'i', subject: 's', client_id: 'c' }], ...(finish_handoff === undefined ? {} : { finish_handoff }) } } }).workers.get('dot').finishHandoff;
@@ -94,6 +133,10 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000 });
+  assert.deepEqual(parse({ lease: 'idle' }), parse({}));
+  assert.deepEqual(parse({ lease: 'working' }), { waitMs: 20000, maxJobs: 1, lease: 'working' });
+  assert.throws(() => parse({lease:'working',idle_lease_ms:1000}), /idle_lease_ms cannot be used/);
+  assert.throws(() => parse({lease:'other'}), /lease must be/);
   for (const bad of ['yes', 1, null, [], { wait_ms: -1 }, { wait_ms: 45001 }, { wait_ms: 1.5 }, { wait_ms: null }, { wait_ms: '20' }, { extra: 1 }, { only_when_empty: 'yes' }, { only_when_empty: 1 }, { only_when_empty: null }, { max_jobs: 0 }, { max_jobs: 9 }, { max_jobs: 1.5 }, { max_jobs: '3' }, { max_jobs: null }, { idle_lease_ms: -1 }, { idle_lease_ms: 999 }, { idle_lease_ms: 120001 }, { idle_lease_ms: 1.5 }, { idle_lease_ms: '60000' }, { idle_lease_ms: null }])
     assert.throws(() => parse(bad), /finish_handoff|expected object|wait_ms|max_jobs|idle_lease_ms/, `rejects ${JSON.stringify(bad)}`);
   pass('finish_handoff config: off by default; true, {} and {wait_ms 0..45000} accepted; everything else refused');
@@ -231,6 +274,10 @@ try {
     await b.submit('req_handoff_paused_q');
     started = Date.now();
     const queued = await b.finish(two);
+    assert.ok(queued.receipt_id, 'finish receipt is preserved');
+    assert.equal(queued.next_queued, undefined);
+    assert.equal(queued.next_action, undefined);
+    assert.equal(queued.guidance, pausedClaimMessage);
     assert.equal(queued.next_job, undefined, JSON.stringify(queued));
     assert.ok(Date.now() - started < 1000, 'no wait while paused with queued work');
     assert.equal((await b.admin('/resume', {}, b.operator)).status, 200);
@@ -261,10 +308,22 @@ try {
     const done = await off.finish(job);
     assert.equal(done.next_job, undefined);
     assert.equal(done.next_queued?.[0]?.request_id, 'req_off_q1', JSON.stringify(done));
-    assert.match(done.guidance, /Claim req_off_q1/);
+    assert.match(done.guidance, /Claim the oldest listed assignment you can start now \(req_off_q1\)/);
     assert.deepEqual(await off.queuedIds(), ['req_off_q1'], 'the job is still queued');
     pass('without finish_handoff the reply is the old hint and nothing is claimed');
   }
+  {
+    const b=await start('working-lease',{finish_handoff:{wait_ms:WAIT_MS,lease:'working'}},{worker_claim_lease_ms:{dot:480000}});
+    const first=await b.claimNew('req_working_first');
+    await b.submit('req_working_next');
+    const handed=(await b.finish(first)).next_job;
+    assert.equal(handed.request_id,'req_working_next');
+    const left=Date.parse(handed.lease_expires_at)-Date.now();
+    assert(left>470000&&left<=480500,'working lease starts before first holder call: '+left);
+    await b.ok('progress',{request_id:handed.request_id,claim_id:handed.claim_id,note:'first call on working lease'});
+    await b.finish(handed);
+  }
+
   // 9. A handed job nobody touches goes back to the queue after a short idle lease; the first sign of life from the holder
   // (any call on it, `get` included) moves it to the working lease, so a started job is not requeued mid-run.
   {
@@ -401,6 +460,25 @@ try {
     const last = await e.finish(handed.next_job);
     assert.equal(last.queue_empty, true, JSON.stringify(last));
     pass('only_when_empty: queued work is listed, not handed, and not waited for; an empty queue hands the job that arrives in the wait');
+  }
+
+  // At the hint after a finish: don't ask a worker to take more work.
+  // Below it after the next finish: point to the oldest queued job.
+  {
+    const b=await start('finish-guidance', { finish_handoff: { wait_ms: 0, only_when_empty: true } },
+      { max_claimed_outer_assignments: 4, worker_claim_hint: { dot: 1 } });
+    const first=await b.claimNew('req_guidance_first');
+    const second=await b.claimNew('req_guidance_second');
+    await b.submit('req_guidance_oldest');
+    await b.submit('req_guidance_next');
+    const capped=await b.finish(first);
+    assert.ok(capped.receipt_id);
+    assert.match(capped.guidance,/finish one in-flight assignment before claiming more/i);
+    assert.equal(capped.next_queued,undefined);
+    const ready=await b.finish(second);
+    assert.equal(ready.next_queued?.[0]?.request_id,'req_guidance_oldest');
+    assert.match(ready.guidance,/claim the oldest listed assignment you can start now/i);
+    assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,

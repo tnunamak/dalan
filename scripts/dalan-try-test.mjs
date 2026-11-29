@@ -431,6 +431,18 @@ test('a port that is in use stops try with a clear message', async () => {
   }
 });
 
+test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_000 }, async () => {
+  const picks = [];
+  const ports = [await reservedPort(), await reservedPort(), await reservedPort()];
+  const home = path.join(tmp, 'diagnostic-not-a-bind-error');
+  await assert.rejects(runTry({
+    argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
+    pickPort: async () => { const port = ports[picks.length]; picks.push(port); return port; },
+    spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('previous diagnostic mentioned EADDRINUSE'); process.exitCode = 1;"], options),
+  }), error => error.tryKind === 'startup' && error.message.includes('previous diagnostic mentioned EADDRINUSE'));
+  assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
+});
+
 test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
   const [lost, free] = [await reservedPort(), await reservedPort()];
   const blocker = await listenOn(lost);

@@ -65,7 +65,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: { request_id: requestId } },
     annotations: { title: 'Read a job result', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_questions', title: 'Read job questions',
-    description: 'Read identified questions with the local owner receipt. After exit 3 or a waiting question, call dalan_questions, then dalan_answer, then dalan_wait again. Human-only questions still require operator action.',
+    description: 'Read identified questions with the local owner receipt. Several can be open at once; answer each by its question_id, then wait again. Human-only questions still require operator action.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: requestId } },
     annotations: { title: 'Read job questions', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_answer', title: 'Answer a job question',
