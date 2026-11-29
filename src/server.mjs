@@ -1157,6 +1157,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
           }
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        if(receipt.code==='unseen_owner_notes') return receipt; // No report, cleanup, waiter delivery or finish handoff.
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});

@@ -108,6 +108,24 @@ try {
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
   assert.ok(second.claim_id,'the hint refuses nothing');
+  assert.doesNotMatch(first.guidance,/Check owner_notes.*with get before finishing/);
+  const noteText='synthetic note arriving after claim';
+  assert.equal((await admin('/note',{id:first.request_id,text:noteText},{'x-owner-capability':'synthetic-owner-capability'})).status,200);
+  const finishArgs={request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'};
+  const notice=parse(await rpc('finish',finishArgs));
+  assert.equal(notice.code,'unseen_owner_notes');
+  assert.equal(notice.status,'claimed');
+  assert.equal(notice.terminal,false);
+  assert.equal(notice.owner_notes.length,1);
+  assert.equal(notice.owner_notes[0].text,noteText);
+  assert.equal(notice.receipt_id,undefined);
+  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:5000});
+  try {
+    assert.equal(db.prepare('SELECT status FROM assignments WHERE request_id=?').get(first.request_id).status,'claimed');
+    assert.equal(db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(first.request_id),undefined);
+  } finally { db.close(); }
+  assert.ok(parse(await rpc('finish',finishArgs)).receipt_id);
+  assert.ok(parse(await rpc('finish',{...finishArgs,request_id:second.request_id,claim_id:second.claim_id})).receipt_id);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
 } finally {
