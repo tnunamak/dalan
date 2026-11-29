@@ -21,7 +21,7 @@ function scenario(steps, breakActive = false, confirmMs = 20) {
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, RECOVERY_CHECK_MS: 500,
+    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, BREAK_WAIT_MS: 60_000, RECOVERY_CHECK_MS: 500,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
