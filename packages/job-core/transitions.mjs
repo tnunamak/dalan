@@ -15,7 +15,8 @@ export function decide(snapshot, command, context) {
   let leaseUntil;
   if (operation === 'renew') {
     if (!natural(context?.maxLeaseMs) || context.maxLeaseMs < 1 || !natural(context.now) ||
-        !args || Object.keys(args).some(key => key !== 'leaseMs') ||
+        !args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'leaseMs') ||
+        Object.keys(args).some(key => key !== 'leaseMs') ||
         !natural(args.leaseMs) || args.leaseMs < 1 || args.leaseMs > context.maxLeaseMs) fail('invalid_lease');
     leaseUntil = context.now + args.leaseMs;
     if (!natural(leaseUntil)) fail('invalid_lease');
