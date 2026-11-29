@@ -393,6 +393,21 @@ try {
     assert.equal(serviceStatus({ home: linkedHome }).failed_release, null);
     assert.equal(serviceStatus({ home: f.home }).version, release.version);
   }
+  {
+    const f = fixture();
+    assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+    const versions = path.join(f.home, 'versions'), moved = path.join(f.home, 'versions-real');
+    fs.renameSync(versions, moved);
+    fs.symlinkSync(moved, versions, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({
+      version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back',
+    }));
+    const status = serviceStatus({ home: f.home });
+    assert.equal(status.version, release.version);
+    assert.equal(status.failed_release, null, 'the linked path is the same active build');
+    assert.ok(fs.existsSync(marker), 'a status query does not rewrite marker state');
+  }
   for (const warnDurability of [false, true]) {
     const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
     fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
