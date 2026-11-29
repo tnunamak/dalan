@@ -3,6 +3,7 @@
 // temp HOME. A fake worker claims and finishes assignments through the MCP tools, as scripts/wait-e2e.mjs does.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { statSync, readFileSync, existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -23,11 +24,28 @@ const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MIN
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));
+const runFixtureGit = (args, options = {}, base = process.env) => spawnSync('git', args, { ...options, env: gitEnv(base) });
+function assertFixtureGitIsolation() {
+  const protectedCheckout = join(workDirs, 'git-env-protected');
+  const bareFixture = join(workDirs, 'git-env-bare');
+  const clean = gitEnv();
+  const init = spawnSync('git', ['init', '-q', protectedCheckout], { env: clean, encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const isolated = runFixtureGit(['init', '-q', '--bare', bareFixture], { encoding: 'utf8' },
+    { ...clean, GIT_COMMON_DIR: join(protectedCheckout, '.git') });
+  assert.equal(isolated.status, 0, isolated.stderr);
+  const state = spawnSync('git', ['-C', protectedCheckout, 'rev-parse', '--is-bare-repository'],
+    { env: clean, encoding: 'utf8' });
+  assert.equal(state.status, 0, state.stderr);
+  assert.equal(state.stdout.trim(), 'false', 'bare fixture must not change a separate checkout');
+}
+
 env.DOT_BRIDGE_GITHUB_URL_ACME_PACKER = join(workDirs, 'origin.git');
 let service; const adapters = [];
 const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
 
 try {
+  assertFixtureGitIsolation();
   // ---- pure helpers
   assert.equal(githubRepoOf('https://github.com/acme/widget.git'), 'acme/widget');
   assert.equal(githubRepoOf('git@github.com:acme/widget.git'), 'acme/widget');
@@ -62,6 +80,9 @@ try {
   }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
+  const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
+  assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
+  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
   assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
   assert.match(ev, /dalan artifact art_x1234567 --output/);
@@ -324,9 +345,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // drain queued rows so later cases start clean
   for (const r of rows('%').filter(r => r.status === 'queued')) { const t = ownerToken(readOrCreateSecret(secretFile), r.request_id); await adminRequest(socket, '/cancel', { method: 'POST', payload: { id: r.request_id }, token: t }); }
 
-  const git = (cwd, ...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  const git = (cwd, ...args) => { const r = runFixtureGit(['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
   const bare = join(workDirs, 'origin.git'), work = join(workDirs, 'work');
-  spawnSync('git', ['init', '-q', '--bare', bare]); spawnSync('git', ['init', '-q', '-b', 'main', work]);
+  runFixtureGit(['init', '-q', '--bare', bare]); runFixtureGit(['init', '-q', '-b', 'main', work]);
   await writeFile(join(work, 'a.txt'), 'one\n'); git(work, 'add', '.'); git(work, 'commit', '-qm', 'one');
   git(work, 'remote', 'add', 'origin', bare); git(work, 'push', '-q', '-u', 'origin', 'main');
   const ig = adapter(); await ig.init();
