@@ -282,13 +282,21 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
-    const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
-    if (!active) fail('current service repository is missing');
-    const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
-    const r = await latest(receipt); const forward = releaseVersion(r, current);
-    const result = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
-    if (!forward) result.outcome = 'up_to_date';
-    recordResult(path.join(home, 'update-result.json'), result); return result;
+    const checkFile = path.join(home, 'update-result.json');
+    let checked;
+    try {
+      const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
+      if (!active) fail('current service repository is missing');
+      const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
+      const r = await latest(receipt); const forward = releaseVersion(r, current);
+      checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
+      return checked;
+    } catch (error) {
+      checked = { outcome: error.updateOutcome ?? 'failed', error: error.message };
+      throw error;
+    } finally {
+      if (checked) recordResult(checkFile, checked);
+    }
   }
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);

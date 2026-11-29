@@ -161,5 +161,12 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       assert.match(current.warnings?.[0] ?? '', /update-result\.json/);
     } finally { fs.rmdirSync(obstructedResult); }
     assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') })).warnings, undefined);
+    // A check that throws records exactly one failure result in place of the stale one, and status shows it.
+    assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'update_available');
+    await assert.rejects(updateService({ home, check: true }, { ...seams, latestRelease: async () => { throw new Error('registry unreachable'); } }), /registry unreachable/);
+    const failedCheck = JSON.parse(fs.readFileSync(obstructedResult, 'utf8'));
+    assert.equal(failedCheck.outcome, 'failed');
+    assert.equal(failedCheck.error, 'registry unreachable');
+    assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
   } finally { await stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
