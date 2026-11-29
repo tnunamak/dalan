@@ -39,7 +39,7 @@ function migrateExistingCopy() {
   chmodSync(`${copy}.secrets`,0o700);
   chmodSync(`${copy}.secrets/storage.key`,0o600);
   const migrated=new Store(copy);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,73,'migration version');
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,74,'migration version');
   assert.equal(migrated.get(oldId).delivery_mode,'t3:mcp:12345678-1234-1234-1234-123456789abc','legacy delivery');
   migrated.db.close();
 }
@@ -158,7 +158,7 @@ try {
   assert.equal(serviceExit,null,'bad persisted delivery stopped the server');
   const [badDrain,goodDrain]=await Promise.all([get(badDeliveryId),get(goodDeliveryId)]);
   const quarantined=badDrain.delivery.find(item=>item.kind==='blocker');
-  assert.equal(quarantined.state,'suppressed');assert.match(quarantined.last_error,/invalid delivery mode: smtp:other/);
+  assert.equal(quarantined.state,'suppressed');assert.match(quarantined.last_error,/invalid delivery mode/);
   assert.equal(goodDrain.delivery.find(item=>item.kind==='blocker')?.state,'delivered','valid row did not deliver after malformed row');
   const requestLog=readFileSync(join(home,'.local','state','dot-bridge','requests.jsonl'),'utf8');
   assert.match(requestLog,/delivery_quarantined/,'quarantine error was not logged');

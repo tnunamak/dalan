@@ -13,8 +13,8 @@ import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
-  paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, buildResultText, decideHint, runBuildProseCheck, adminArtifact,
+  buildExecution, paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
+  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -93,11 +93,12 @@ async function readRow(rid, signal) {
 //   row with another brief     -> refuse (one root token must not serve two briefs)
 //   row cancelled or expired   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
-async function acquire(s, parsed) {
+async function acquire(s, parsed, ctl) {
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
   const preparedByAttempt=new Map();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid);
     if (row) {
@@ -107,14 +108,14 @@ async function acquire(s, parsed) {
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     const status = await call('/status', null);
-    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority);
+    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
       const assignment = await prepareAssignment({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
-      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
-      // max_queued makes admission atomic; the bridge counts only this worker's queued work of the same priority.
+      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
+      // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil}; preparedByAttempt.set(rid,prepared);
     }
     const {body,validUntil}=prepared;
@@ -132,11 +133,29 @@ async function acquire(s, parsed) {
       if(transient(e)&&submitRetries++<SUBMIT_RETRIES) { attempt--; continue; }
       throw e;
     }
+    // Persist only the deterministic work identity, not the request body or capability.
+    // A late response may arrive after bounded cancel has released the session lock.
+    ctl.abort.signal.throwIfAborted();
+    if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
+    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil,
+      priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
+      work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
+      later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
+    ctl.pending = intent;
+    publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
     catch (e) {
       if (e.message === 'request_id conflict') { attempt--; continue; } // lost a race: re-read the row
-      if(e.verdict) throw verdictRefusal(e);
+      if(e.verdict) {
+        // A first explicit admission refusal did not create work. After an ambiguous
+        // send, even a later refusal cannot prove the original submit did not land.
+        if (submitRetries === 0 && currentTurn(s, ctl) && ctl.pending === intent) {
+          ctl.pending = null;
+          publishPending(s, ctl);
+        }
+        throw verdictRefusal(e);
+      }
       // The bridge may have stored the job before the deadline; the same id and brief make the retry attach to it.
       if (transient(e) && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
       if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
@@ -149,7 +168,7 @@ async function acquire(s, parsed) {
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
 
-async function resultText(row) {
+async function resultText(row, s) {
   const r = row.report;
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
@@ -157,7 +176,8 @@ async function resultText(row) {
   const art = r?.workspace_evidence?.patch_artifact;
   const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
-  return buildResultText(row, text, patch, proseCheck);
+  return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
+    getCurrent:()=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id)});
 }
 
 // ---------------------------------------------------------------- patch observations
@@ -193,7 +213,24 @@ async function runTurn(s, ctl, text, say, client) {
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
-    const row = await readRowOrThrow(ctl.pending.rid);
+    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid) : await readRowOrThrow(ctl.pending.rid);
+    if (!row) {
+      const { rid, validUntil } = ctl.pending;
+      if (Date.parse(validUntil ?? '') <= Date.now()) {
+        // The authoritative lookup still found no row after its admission window.
+        // Clear the stale intent, but never reinterpret a continuation as new work.
+        ctl.pending = null;
+        publishPending(s, ctl);
+        throw new Refusal(`submission ${rid} did not appear before its admission window ended; no new work was submitted`);
+      }
+      throw new Refusal(`submission ${rid} is not yet confirmed; retained its identity and did not submit again`);
+    }
+    if (ctl.pending.submission_pending) {
+      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
+      if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
+      ctl.pending.admission = { status: row.status, execution: row.execution };
+      delete ctl.pending.submission_pending;
+    }
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
   }
   for (let expiries = 0; ; expiries++) {
@@ -203,8 +240,14 @@ async function runTurn(s, ctl, text, say, client) {
       const steerText = text.trim();
       if (steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
-      ctl.pending = await acquire(s, parsed);
+      // A submit that failed after a cancel may still have landed: cancel what the recorded intent names.
+      try { ctl.pending = await acquire(s, parsed, ctl); }
+      catch (e) { if (ctl.cancelled && ctl.pending) await cancelPending(s, ctl); throw e; }
       ctl.pending.notes = notes;
+      if (ctl.cancelled) {
+        ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+        return { cancelled: true };
+      }
     }
     ctl.pending.priority ??= parsed.priority;
     ctl.pending.requirements ??= parsed.requirements;
@@ -256,6 +299,7 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
 async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
+  let reportedWaiterConflict = false;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -269,9 +313,19 @@ async function waitLoop(s, ctl, say, client) {
       }
       // A successful /wait alone is not recovery if its follow-up read still fails.
       outageSince = null;
+      reportedWaiterConflict = false;
     } catch (e) {
       if (ctl.cancelled) return { cancelled: true };
-      if (waiting && e.http_status === 409) { await sleep(1000, signal); continue; } // our previous process's waiter has not detached yet
+      if (waiting && e.http_status === 409) {
+        outageSince ??= Date.now();
+        if (Date.now() - outageSince > OUTAGE_MS) throw refuse('worker bridge unreachable: previous waiter still attached',{failure_type:'transport_error',failure_type_source:'dot_acp_transport'});
+        if (!reportedWaiterConflict) {
+          reportedWaiterConflict = true;
+          await say('agent_thought_chunk', 'previous waiter still attached; retrying\n');
+        }
+        await sleep(1000, signal);
+        continue;
+      }
       if (e instanceof acp.RequestError || e instanceof Refusal) throw e;
       if (!transient(e)) throw refuse(`worker bridge error: ${e.message}`,{failure_type:'adapter_error',failure_type_source:'dot_acp_bridge_response'});
       outageSince ??= Date.now();
@@ -303,7 +357,7 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'finished') {
-      const text = await resultText(row);
+      const text = await resultText(row, s);
       if (ctl.cancelled) return { cancelled: true };
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
@@ -440,7 +494,8 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
         if (requestId !== replay.original_prompt_request_id && !replay.later_prompt_request_ids.includes(requestId)) replay.later_prompt_request_ids.push(requestId);
         saveSession(s);
-        await say('agent_message_chunk', replay.terminal.text);
+        // Replay what the first delivery sent, notes included.
+        await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
@@ -470,10 +525,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
       if (outcome.cancelled) { await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]); await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}\n`); return { stopReason: 'cancelled' }; }
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
-      await say('agent_message_chunk', outcome.text + notes);
+      // Record completion before sending: a crash between the two then replays the saved result once on
+      // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.
       s.completed.push(ctl.pending);
       ctl.pending = null;
       publishPending(s, ctl);
+      await say('agent_message_chunk', outcome.text + notes);
       return { stopReason: 'end_turn' };
     } finally {
       if (currentTurn(s, ctl)) s.ctl = null;
@@ -507,4 +564,11 @@ async function cancelPending(s, ctl) {
 process.stdin.on('end', () => process.exit(0));
 process.stdin.on('close', () => process.exit(0));
 agent.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+const buildExecutionSetting = process.env.DALAN_ACP_BUILD_EXECUTION || process.env.DOT_ACP_BUILD_EXECUTION || '';
+// The adapter can request host execution without knowing whether the bridge can run this build's checks.
+if (buildExecutionSetting === 'host') {
+  log('builds: host mode is configured; bridge check availability is determined per build. A build can still be refused or left unchecked.');
+} else {
+  log(`builds: DALAN_ACP_BUILD_EXECUTION is ${buildExecutionSetting ? `${JSON.stringify(buildExecutionSetting.slice(0, 20))}, not host` : 'unset'}, so delegated builds may run without the bridge's checks; set it to host where the bridge runs host checks (docs/t3-integration.md)`);
+}
 log('ready');

@@ -8,7 +8,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
-import { secretContent, isSensitiveRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
+import { secretContent, isSensitiveRepoPath, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
@@ -95,6 +95,17 @@ const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts
 // Scoped, calm errors for a workspace that is closed to this claim. Each names the request and says only that request is affected.
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
 const coded=(error,message)=>new Error(JSON.stringify({error,message}));
+// A skip reason stored as evidence and shown to the caller is a stable code, never a raw error: git and fs errors carry absolute
+// paths, and coded errors carry a JSON body. Short plain messages without path or JSON characters pass through.
+export const checkSkipReason=error=>{
+  const message=String(error?.message??'');
+  if(!message) return 'check_before_finish_error';
+  try { const parsed=JSON.parse(message); if(typeof parsed?.error==='string'&&/^[a-z][a-z0-9_]*$/.test(parsed.error)) return parsed.error; } catch {}
+  const prefix=/^([a-z][a-z0-9_]+):/.exec(message);
+  if(prefix) return prefix[1];
+  if(message.length<=200&&!/[/{}\\]/.test(message)) return message;
+  return 'check_before_finish_error';
+};
 function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='finished') return coded('assignment_finished',`assignment ${requestId} is finished; its workspace closed when it finished. This affects only ${requestId}; your other assignments are unchanged.`);
   if(a.cancelled_at||a.status==='cancelled') return coded('assignment_cancelled',`assignment ${requestId} was cancelled${a.cancelled_reason?` (cancelled_reason: ${a.cancelled_reason})`:''}; its workspace is closed. This affects only ${requestId}; your other assignments are unchanged.`);
@@ -411,7 +422,7 @@ function withholdExcludedPaths(dir,assignment) {
   const omitted=excluded.filter(file=>tracked.has(file));
   if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','--',...omitted]);
 }
-function excludedPathsAbsent(dir,assignment) {
+export function excludedPathsAbsent(dir,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   if(!dir) return false;
   const policy=sensitivePolicyPaths();
@@ -426,15 +437,16 @@ function excludedPathsAbsent(dir,assignment) {
   const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
     if(entry.name==='.git') return true;
     const file=base?`${base}/${entry.name}`:entry.name;
-    if(isSensitiveRepoPath(file,policy.paths)) return false;
-    return !entry.isDirectory()||walk(file);
+    const directory=entry.isDirectory();
+    if(withheldRepoPath(file,policy.paths,{directory})) return false;
+    return !directory||walk(file);
   });
   return walk('');
 }
 // The same proof as excludedPathsAbsent, made from the pinned tree for callers with no checkout. Withholding removes exactly the paths in
-// scope_excluded, so the proof holds when no other path in the tree (or any directory above it) is sensitive under the current policy.
+// scope_excluded, so the proof holds when no other file in the pinned tree is withheld under the current policy.
 // A sensitive file the record does not list, a malformed record, an unreadable tree or an unreadable policy all give false.
-function excludedPathsAccountedAtBase(mirror,assignment) {
+export function excludedPathsAccountedAtBase(mirror,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   const policy=sensitivePolicyPaths();
   if(policy.error) return false;
@@ -443,10 +455,7 @@ function excludedPathsAccountedAtBase(mirror,assignment) {
   let excluded;
   // A malformed persisted entry is not proof; refuse instead of throwing from claim or get.
   try { excluded=new Set(assignment.scope_excluded.map(entry=>relative(entry.path))); } catch { return false; }
-  return listed.stdout.split('\0').filter(file=>file&&!excluded.has(file)).every(file=>{
-    const parts=file.split('/');
-    return parts.every((_,i)=>!isSensitiveRepoPath(parts.slice(0,i+1).join('/'),policy.paths));
-  });
+  return listed.stdout.split('\0').filter(file=>file&&!excluded.has(file)).every(file=>!withheldRepoPath(file,policy.paths));
 }
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.
 const preview=(list,shown)=>list===null?null:({preview:list.slice(0,shown),total:list.length,truncated:list.length>shown});
@@ -1120,12 +1129,27 @@ export class Workspace {
   // A patch must not reach finish unchecked. When the worker finishes an implementation job on a host repository with a diff and
   // no check has run on that exact diff, the bridge runs the owner's `default` check itself and waits for it, so a check_passed or
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
-  // worker's report as it was (check() already records check_skipped with the reason). Only a check still running after the wait stops
+  // worker's report as it was, with a claim-bound reason when no check ran. Only a check still running after the wait stops
   // this finish, with a retryable error: the snapshot cannot be taken while a check runs, and the next finish picks the check up.
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS}={}) {
+    const a=this.store.get(requestId);
+    if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
+    let diffSha=null;
+    const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
+    const skipped=reason=>{
+      this.store.transaction(()=>{
+        this.store.assertClaim(requestId,claimId,subject,worker);
+        const detail=redactOutput(String(reason)).slice(0,200);
+        // A worker refusal already describes a skipped check unless a later check actually started.
+        const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        if(recent?.type==='check_skipped') return;
+        // A retried finish with a different reason must still be recorded.
+        const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
+      });
+      return null;
+    };
     try {
-      const a=this.store.get(requestId);
-      if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
       // waitMs bounds the whole step. A check still running when it ends would make the finish snapshot throw 'check still running'
       // with no hint what to do, so say so plainly: the check keeps going and the next finish picks it up, so nothing is lost.
       const began=Date.now();
@@ -1139,23 +1163,29 @@ export class Workspace {
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
       await settle();
-      if(this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId)?.execution!=='host') return null;
+      // Only host jobs get a bridge check; say so before materializing a worktree whose errors would hide this reason.
+      if(a.execution!=='host') return skipped('execution_not_host');
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
       const diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));
-      if(!diff.paths.length) return null;
-      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return null;
       // Covered means a check ran to its check phase on this diff: a job that ended in the install phase, or never completed, shows no test result.
-      const covered=this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diff.sha256);
-      if(covered) return null;
+      diffSha=diff.sha256;
+      if(covered()) return null;
+      if(!diff.paths.length) return skipped('no_changes');
+      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
-      if(this.autoChecked.has(attempt)) return null;
+      if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
       this.autoChecked.add(attempt);
       const started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
       await settle();
       return {check_id:CHECK_BEFORE_FINISH,started:started?.check_run_id??null};
-    } catch(error) { if(error instanceof FinishCheckPending) throw error; return null; }
+    } catch(error) {
+      if(error instanceof FinishCheckPending) throw error;
+      // Cleanup may throw after check() has already persisted a completed result.
+      if(covered()) return null;
+      return skipped(checkSkipReason(error));
+    }
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
@@ -1225,6 +1255,7 @@ export class Workspace {
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(check=>({...check,id:check.check_run_id,applies_to_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256,matches_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256}));
+    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
     let display=redactSecrets(diff.patch).text;
     if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';
     if(diff.patch) {
@@ -1235,7 +1266,7 @@ export class Workspace {
         if(privateKeyHeader.test(full)) display='[redacted secret: diff contains private key material; owner patch required]';
       } catch { display='[diff preview unavailable: complete secret scan failed]'; }
     }
-    return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,artifacts});
+    return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,checks_skipped,artifacts});
   }
   snapshot(requestId,claimId,subject,worker='dot') {
     const rollback=[];
