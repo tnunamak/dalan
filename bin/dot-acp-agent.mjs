@@ -310,7 +310,9 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   try {
     reply = await call('/owner-states', null, { method: 'POST', payload: { items: [{ id: ctl.pending.rid, capability: tokenFor(ctl.pending.rid) }] }, signal });
     state = reply.states?.[0]?.status ?? 'unknown';
-  } catch { state = 'bridge unreachable'; }
+  } catch (e) {
+    state = Number.isInteger(e.http_status) ? `status unavailable (HTTP ${e.http_status})` : 'bridge unreachable';
+  }
   const age = Math.round((Date.now() - ctl.pending.startedAt) / 1000);
   await say('agent_thought_chunk', `worker ${state}, ${age < 120 ? `${age} s` : `${Math.round(age / 60)} min`}${note}\n`);
   return reply;
