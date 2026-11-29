@@ -126,7 +126,7 @@ try {
     now+=LEASE-5*MIN; // exact lease deadline
     const r=s.resume('req_resume','subject_a');
     assert.notEqual(r.claim_id,c1.claim_id);assert.equal(r.epoch,2);assert.equal(r.previous_epoch,1);
-    assert.equal(row(s,'req_resume').epoch,2);assert.equal(row(s,'req_resume').claimed_at,before.claimed_at,'resume is the same holder');
+    assert.equal(row(s,'req_resume').epoch,2);assert.equal(row(s,'req_resume').claimed_at,new Date(now).toISOString(),'a resumed claim starts a new epoch at the resume time');
     assert.throws(()=>s.progress('req_resume',c1.claim_id,'stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.finish('req_resume',c1.claim_id,'completed','stale','stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.assertClaim('req_resume',c1.claim_id,'subject_a'),/claim_superseded/);
