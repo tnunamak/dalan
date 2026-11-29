@@ -657,13 +657,14 @@ function batchCapacityReply(name,reply,principal) {
   return {next_action,free_lanes,ready_queued,...rest};
 }
 // Result guidance only; tool descriptions stay fixed.
-const listGuidance=batchClaimProfile?'Call claim once with next set to free_lanes (at most 8), to take the ready assignments you can start now. Use a fresh acquisition_id per batch; use request_id for an explicit resume or previously skipped job.':'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
-const claimMoreGuidance=batchClaimProfile?'If work is queued, call claim once with next set to free_lanes (at most 8).':'If free_lanes > 0 and work is queued, claim more now.';
+const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
+const listGuidance=batchClaimProfile?batchGuidance:'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
+const claimMoreGuidance=batchClaimProfile?batchGuidance:'If free_lanes > 0 and work is queued, claim more now.';
 // A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>batchClaimProfile?`Hold at most ${n} claims at once: call claim once with next set to the smaller of free_lanes, 8, and ${n} minus the claims you hold. If that number is zero, finish one first. Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
-const hintMoreGuidance=n=>batchClaimProfile?`If work is queued and you hold fewer than ${n}, call claim once with next set to the smaller of free_lanes, 8, and ${n} minus the claims you hold. At ${n}, finish one first.`:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
+const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
+const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
-const finishNextGuidance=next=>batchClaimProfile?'Call claim once with next set to free_lanes (at most 8) before ending this run. After a partial batch, call list_pending again.':`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
+const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
 // The claim is the worker's own `claim` call, run by the bridge: same policy, preflight, scope, pause, capacity and
 // connection checks, one claim per job. The claim carries acquisition_id handoff-<finished claim_id>, so a repeated
@@ -761,11 +762,11 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     const {next_queued,next_action,...rest}=reply;
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
-      const guidance=`Already claimed for you: ${offers}. Do not call claim again. Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
+      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
       if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
       return {...rest,next_job:job,guidance};
     }
-    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
+    if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
   if(batchClaimProfile&&reply.next_queued?.length&&!store.paused()) return {...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):hintMoreGuidance(hint)};
