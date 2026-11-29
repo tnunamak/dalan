@@ -383,6 +383,16 @@ try {
     assert.equal(serviceStatus({ home: f.home }).failed_release, null);
     assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
   }
+  {
+    const f = fixture(), linkedHome = f.home + '-linked';
+    fs.symlinkSync(f.home, linkedHome, 'dir');
+    const marker = path.join(f.home, 'update-failed.json');
+    fs.writeFileSync(marker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }));
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, release.version);
+    assert.equal((await updateService({ home: linkedHome, retry: true }, f.seams)).outcome, 'updated');
+    assert.equal(serviceStatus({ home: linkedHome }).failed_release, null);
+    assert.equal(serviceStatus({ home: f.home }).version, release.version);
+  }
   for (const warnDurability of [false, true]) {
     const f = fixture(), failedMarker = path.join(f.home, 'update-failed.json');
     fs.writeFileSync(failedMarker, JSON.stringify({ version: release.version, integrity: release.dist.integrity, outcome: 'rolled_back' }), { mode: 0o600 });
