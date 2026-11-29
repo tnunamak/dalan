@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Skip expiry at store level with an injected clock: a queued worker assignment skipped_by_worker for >= 6 h (default) with
 // passed_over >= 3 is cancelled with cancelled_reason 'skipped_by_worker' and a lifecycle event; everything else is untouched.
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -93,6 +95,43 @@ try {
   qlist();
   assert(qstate().skipped_at===iso(now),'normal skip interval did not resume after an unlisted pause');
   log('a pause with no listing in it restarts the skip clock on resume');
+
+  // A restart while quiescing ends quiesce without an off call; the time the process was down was not claimable time.
+  {
+    const {spawn}=await import('node:child_process');
+    const {DatabaseSync}=await import('node:sqlite');
+    const fixtureEnv=(await import('../src/test-support/fixture-env.mjs')).fixtureEnv;
+    const repo=join(new URL('..',import.meta.url).pathname);
+    const h=await mkdtemp(join(tmpdir(),'dalan-skip-restart-'));
+    const env={...fixtureEnv(h),HOME:h,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+    let srv,out,port,dead,call=0;
+    const start=()=>{out='';port=undefined;dead=false;srv=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});srv.once('exit',()=>{dead=true;});srv.stdout.on('data',b=>{out+=b;const m=/^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(out);if(m)port=Number(m[1]);});srv.stderr.on('data',()=>{});};
+    const until=async what=>{const end=Date.now()+15000;while(!port&&!dead&&Date.now()<end)await new Promise(r=>setTimeout(r,20));assert(port,what);};
+    const stop=async()=>{if(srv&&!dead){try{process.kill(-srv.pid,'SIGTERM');}catch{}while(!dead)await new Promise(r=>setTimeout(r,20));}};
+    const admin=(route,method,body)=>new Promise((resolve,reject)=>{const q=http.request({socketPath:join(h,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-operator-key':readFileSync(join(h,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});q.on('error',reject);q.end(JSON.stringify(body??{}));});
+    try {
+      start();await until('server did not start');
+      const secret=readFileSync(join(h,'.config/dalan/env'),'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
+      const list=async()=>{const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'list_pending',arguments:{}}})});assert(r.status===200,'list_pending '+r.status);};
+      {const sr=await admin('/submit','POST',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:payload('sk_boot_restart')});assert(!sr.error,'submit failed '+JSON.stringify(sr));}
+      await list();
+      assert((await admin('/quiesce','POST',{on:true})).on===true,'quiesce did not close');
+      await stop();
+      // the process was down for 11 minutes: age the stamp the way real downtime would
+      const old=new Date(Date.now()-11*MIN).toISOString();
+      const d=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const had=d.prepare("UPDATE assignments SET eligible_since=? WHERE request_id='sk_boot_restart' AND eligible_since IS NOT NULL").run(old).changes;
+      d.close();
+      assert(had===1,'the first listing did not stamp eligibility');
+      start();await until('server did not restart');
+      await list();
+      const e=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const row=e.prepare("SELECT skipped_at FROM assignments WHERE request_id='sk_boot_restart'").get();
+      e.close();
+      assert(row.skipped_at===null,'a restart during quiesce marked a waiting job skipped on the first listing');
+      log('a restart while quiescing restarts the skip clock on boot');
+    } finally { await stop(); await rm(h,{recursive:true,force:true}); }
+  }
 
   // configurable threshold
   const u=new Store(join(home,'u.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:4,skipExpireMs:HOUR});

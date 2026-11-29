@@ -1831,6 +1831,8 @@ function startBackground() {
     home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !updateWindowOpen(),
   }));
   store.recoverSends();
+  // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
+  store.restartSkipClock();
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.
   if(loopbackProbeMs>0) {
     loopbackProbe=createLoopbackProbe({url:()=>{const {address,port}=publicServer.address();return `http://${['0.0.0.0','::'].includes(address)?'127.0.0.1':address.includes(':')?`[${address}]`:address}:${port}/`;},log,intervalMs:loopbackProbeMs});
