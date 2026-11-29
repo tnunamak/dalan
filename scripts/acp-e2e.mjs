@@ -464,7 +464,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const noScope = await ig.prompt(bs, '[dot-decision:dec_build_noscope]\n[dot-build]\nfix a.txt');
   assert.match(noScope.error?.message ?? '', /must name the files/, JSON.stringify(noScope));
   const dirtyBuild = await ig.prompt(bs, '[dot-decision:dec_build_dirty]\n[dot-build] a.txt\nfix a.txt');
-  assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout whose HEAD is pushed/, JSON.stringify(dirtyBuild));
+  assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout; commit your changes first/, JSON.stringify(dirtyBuild));
   assert.equal(rows('dec_build_dirty%').length, 0, 'a refused build submits nothing');
   git(work, 'checkout', '-q', '--', '.'); git(work, 'clean', '-fdq');
   await mkdir(join(work, 'sub'), { recursive: true }); await writeFile(join(work, 'sub', 'x.txt'), 'x\n');
