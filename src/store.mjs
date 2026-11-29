@@ -2713,13 +2713,13 @@ export class Store {
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
-  // peers in LIST_ORDER). Every listed assignment is stamped as seen, which claim() uses to tell a pass-over from news.
+  // peers in LIST_ORDER). Every eligible listing is stamped as seen, which claim() uses to tell a pass-over from news.
   recordListed(listed,freeLanes,worker='dot',claimsAccepted=true) { return this.transaction(() => {
     const now=this.nowMs(), at=iso(now), cutoff=iso(now-LISTED_POLL_GAP_MS), due=iso(now-SKIP_AFTER_ELIGIBLE_MS);
     const assignments=listed.filter(x=>x.kind==='assignment'&&!x.blocked);
+    if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
     for(const item of assignments) seen.run(at,item.request_id);
-    if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
     const touch=this.db.prepare("UPDATE assignments SET eligible_since=COALESCE(eligible_since,?1),listed_count=listed_count+(last_listed_at IS NULL OR last_listed_at<=?3),last_listed_at=CASE WHEN last_listed_at IS NULL OR last_listed_at<=?3 THEN ?1 ELSE last_listed_at END,skipped_at=CASE WHEN skipped_at IS NULL AND eligible_since IS NOT NULL AND eligible_since<=?4 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued'");
     for(const item of assignments.slice(0,freeLanes)) touch.run(at,item.request_id,cutoff,due);
   }); }

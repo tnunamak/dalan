@@ -77,6 +77,25 @@ try {
   assert(state().skipped_at===iso(now),'normal skip interval did not resume');
   log('paused and quiescing listings do not age the skip clock; the normal interval resumes');
 
+  // A recent listing while paused must not create a pass-over.
+  const unseen=new Store(':memory:',{now:()=>now,capacity:6});
+  try {
+    for(const id of ['sk_not_seen','sk_later']) unseen.submit(payload(id),{mode:'none'},'','owner');
+    const count=()=>unseen.db.prepare("SELECT last_seen_listed_at,passed_over FROM assignments WHERE request_id='sk_not_seen'").get();
+    const listing=unseen.listPending('dot');
+    unseen.setPause('maintenance');
+    unseen.recordListed(listing,1,'dot');
+    assert(count().last_seen_listed_at===null,'paused listing cannot count as a fresh sighting');
+    unseen.setPause(null);
+    unseen.recordPassedOver('sk_later');
+    assert(count().passed_over===0,'a later claim cannot pass over work only seen during a pause');
+    unseen.recordListed(listing,1,'dot',false);
+    assert(count().last_seen_listed_at===null,'quiescing listing cannot count either');
+    unseen.recordListed(listing,1,'dot');
+    unseen.recordPassedOver('sk_later');
+    assert(count().passed_over===1,'a genuinely available listing still counts');
+  } finally {unseen.db.close();}
+
   // A pause with no listing in it must not leave the pre-pause clock running.
   const q=new Store(join(home,'q.db'),{now:()=>now,capacity:6});
   q.submit(payload('sk_quiet'),{mode:'none'},'','owner');
