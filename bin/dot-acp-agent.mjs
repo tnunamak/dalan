@@ -566,11 +566,32 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
     const s = sessions.get(params.sessionId);
     const ctl = s?.ctl;
-    if (!ctl || ctl.cancelled) return;
+    if (!s) return;
+    if (!ctl) { void cancelYieldedSession(s); return; }
+    if (ctl.cancelled) return;
     ctl.cancelled = true;
     ctl.cancelDone = cancelPending(s, ctl);
     ctl.abort.abort();
   });
+
+async function cancelYieldedSession(s) {
+  const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
+  let lock;
+  try {
+    lock = await lockSession(s.id);
+    const saved = readSession(s.id);
+    if (!saved?.pending) return;
+    ctl.pending = s.pending = saved.pending;
+    s.completed = saved.completed ?? [];
+    s.builds = saved.builds ?? [];
+    await cancelPending(s, ctl);
+  } catch (error) {
+    log(`could not withdraw paused work: ${error.message}`);
+  } finally {
+    if (currentTurn(s, ctl)) s.ctl = null;
+    lock?.release();
+  }
+}
 
 async function cancelPending(s, ctl) {
   const pending = ctl.pending;

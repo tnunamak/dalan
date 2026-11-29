@@ -176,7 +176,7 @@ try {
     const a = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined }), b = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined });
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
   });
-  if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
+
   await step('a long worker break yields a resumable turn without cancelling work', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureBreak = true;
@@ -190,20 +190,41 @@ try {
       prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
       await waitFor(() => result, 'resumable break turn', 4000);
       assert.equal(result.result?.stopReason, 'end_turn', JSON.stringify(result));
-      assert.match(adapter.text('agent_message_chunk'), /worker is on a break until 2099-01-01T00:00:00Z/);
+      const breakNotice = adapter.text('agent_message_chunk');
+      assert.match(breakNotice, /worker is on a break until 2099-01-01T00:00:00Z/);
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       fixtureBreak = false;
       const resumed = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
       await finishJob(rid);
       const final = await resumed;
       assert.equal(final.result?.stopReason, 'end_turn', JSON.stringify(final));
-      assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid);
+      // The text accumulates across turns: the break notice stays, and the continuation adds exactly the result.
+      assert.equal(adapter.text('agent_message_chunk'), breakNotice + 'RESULT ' + rid);
       assert.equal(rows().filter(row => row.request_id.startsWith(rid)).length, 1);
     } finally {
       fixtureBreak = false;
       adapter.kill('SIGKILL');
     }
   });
+  await step('cancelling a paused turn withdraws its queued work', async () => {
+    delays.holdRequest = delays.holdReply = 0;
+    fixtureBreak = true;
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId, rid = 'fixture_worker_break_cancel';
+      const paused = await adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
+      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+      await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'cancelled'), 'paused request withdrawal', 5000);
+      assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
+    } finally {
+      fixtureBreak = false;
+      adapter.kill('SIGKILL');
+    }
+  });
+  if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
 } finally {
   adapter?.child.kill('SIGKILL'); proxy?.close();
   service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));
