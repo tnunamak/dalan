@@ -28,6 +28,7 @@ export const TOOLS = [
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: {
       ...submitProperties,
+      follows: { ...requestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
       refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
@@ -169,7 +170,7 @@ async function ownerTransition(command, id, flag, text) {
 }
 
 const handlers = {
-  dalan_submit: args => submit(args),
+  dalan_submit: args => submit(args, args.follows ? ['--follows', args.follows] : []),
   dalan_forecast: args => submit(args, [], {forecast: true}),
   dalan_correct: args => submit(args, ['--revises', args.revises]),
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
