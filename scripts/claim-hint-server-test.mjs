@@ -68,6 +68,10 @@ try {
     assert.match(listed.guidance,/3 claims touched in the last 3 minutes/);
     assert.match(listed.guidance,/minus your claims touched in the last 3 minutes/);
     assert.doesNotMatch(listed.guidance,/minus the claims you hold/);
+    // The numeric instruction stays inside the hint: held 2 of 3, so at most 1 more.
+    const queuedAction=/^claim with next=(\d+) now$/.exec(listed.next_action);
+    assert.ok(queuedAction,listed.next_action);
+    assert.ok(Number(queuedAction[1])>0&&Number(queuedAction[1])<=Math.min(listed.free_lanes,listed.ready_queued,8,3-2),listed.next_action);
     const finished=parse(await rpc('finish',{request_id:one.request_id,claim_id:one.claim_id,outcome:'completed',result:'done'}));
     assert.match(finished.guidance,/next/);
     assert.match(finished.guidance,/minus your claims touched in the last 3 minutes/);
@@ -104,7 +108,9 @@ try {
   assert.match(listed.guidance,/Hold at most 1 claims touched in the last 3 minutes/);
   assert.match(listed.guidance,/touched in the last 3 minutes/);
   assert.match(listed.guidance,/older/);
-  assert.match(listed.guidance,/progress at least every 3 minutes/);
+  // A worker that follows the stated cadence must stay inside the 3 minute touch window, or one slow gap drops every claim from the count.
+  const cadence=/progress at least every (\d+) minutes/.exec(listed.guidance);
+  assert.ok(cadence&&Number(cadence[1])<3,'progress cadence must be shorter than the 3 minute touch window: '+listed.guidance);
   assert.doesNotMatch(listed.guidance,/up to free_lanes/);
   assert.equal(listed.next_queued.length,1);
   assert.equal(listed.next_queued[0].request_id,ids[0]);
