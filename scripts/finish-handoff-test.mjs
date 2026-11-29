@@ -282,7 +282,7 @@ try {
     const done = await off.finish(job);
     assert.equal(done.next_job, undefined);
     assert.equal(done.next_queued?.[0]?.request_id, 'req_off_q1', JSON.stringify(done));
-    assert.match(done.guidance, /Claim req_off_q1/);
+    assert.match(done.guidance, /Claim the oldest listed assignment you can start now \(req_off_q1\)/);
     assert.deepEqual(await off.queuedIds(), ['req_off_q1'], 'the job is still queued');
     pass('without finish_handoff the reply is the old hint and nothing is claimed');
   }
@@ -422,6 +422,25 @@ try {
     const last = await e.finish(handed.next_job);
     assert.equal(last.queue_empty, true, JSON.stringify(last));
     pass('only_when_empty: queued work is listed, not handed, and not waited for; an empty queue hands the job that arrives in the wait');
+  }
+
+  // At the hint after a finish: don't ask a worker to take more work.
+  // Below it after the next finish: point to the oldest queued job.
+  {
+    const b=await start('finish-guidance', { finish_handoff: { wait_ms: 0, only_when_empty: true } },
+      { max_claimed_outer_assignments: 4, worker_claim_hint: { dot: 1 } });
+    const first=await b.claimNew('req_guidance_first');
+    const second=await b.claimNew('req_guidance_second');
+    await b.submit('req_guidance_oldest');
+    await b.submit('req_guidance_next');
+    const capped=await b.finish(first);
+    assert.ok(capped.receipt_id);
+    assert.match(capped.guidance,/finish one in-flight assignment before claiming more/i);
+    assert.equal(capped.next_queued,undefined);
+    const ready=await b.finish(second);
+    assert.equal(ready.next_queued?.[0]?.request_id,'req_guidance_oldest');
+    assert.match(ready.guidance,/claim the oldest listed assignment you can start now/i);
+    assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,

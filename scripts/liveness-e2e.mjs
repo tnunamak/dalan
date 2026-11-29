@@ -258,7 +258,7 @@ try {
   const third=`req_lane_3_${randomUUID()}`;side.submit(payload(third),'t','e','owner');
   const done=await tool('finish',{request_id:laneIds[0],claim_id:next.claim_id,outcome:'completed',summary:'done',result:'ok'});
   assert(done.next_queued?.[0]?.request_id===laneIds[1],'finish next_queued: '+JSON.stringify(done));
-  assert(done.guidance.includes(`Claim ${laneIds[1]} yourself before you end this run`)&&done.guidance.includes('list_pending')&&done.guidance.includes('assignment_expired'),'finish guidance: '+done.guidance);
+  assert(done.guidance.includes(laneIds[1])&&/^Claim /.test(done.guidance)&&done.guidance.includes('list_pending'),'finish guidance: '+done.guidance);
   const quiet=await tool('finish',{request_id:srvId,claim_id:claimed.claim_id,outcome:'completed',summary:'done',result:'ok'});
   assert(quiet.next_queued?.length>0&&quiet.guidance.includes('list_pending'),'second finish guidance: '+JSON.stringify(quiet));
   log('server: finish carries next_queued and claim-it-yourself guidance');
