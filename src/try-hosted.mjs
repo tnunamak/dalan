@@ -35,8 +35,8 @@ export const hostedPrompt = (requestId, requestPhrase) =>
 export const handoffText = ({ url }) => [`Connector name: ${CONNECTOR_NAME}`, 'Paste this URL into your connector (it is a secret; it stays on this terminal and in the private resource-url file):', url, '', ...STEPS.map((step, i) => `${i + 1}. ${step}`)].map(line => terminalSafe(line)).join('\n');
 // Files that hold a credential of a finished trial. The job history stays.
 // A home that a restart reuses keeps the bridge's own config (its path secret); the others lose it.
-export function removeTrialSecrets(home, configDir, { keepConfig = false } = {}) {
-  for (const file of [path.join(home, 'resource-url'), ...(keepConfig ? [] : [path.join(configDir, 'env')])]) fs.rmSync(file, { force: true });
+export function removeTrialSecrets(home, configDir, { keepConfig = false, skipHandoff = false } = {}) {
+  for (const file of [...(skipHandoff ? [] : [path.join(home, 'resource-url')]), ...(keepConfig ? [] : [path.join(configDir, 'env')])]) fs.rmSync(file, { force: true });
 }
 const REPORT = 'bridge first report';
 
@@ -202,6 +202,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
 
   let gozar, route = null, routeStopped = null, cleaned = true;
+  const earlyStop = Symbol('hosted trial stopped');
+  let cleanupError, cleanupStep, handoffAnnounced = false;
   const stopResult = { workerAccessRevocationWarning: null };
   const referenceFile = path.join(home, '.route-reference.json');
   let routeRef, dispatchedHere = false;
@@ -379,7 +381,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
       await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
     }
-    if (stopRequested()) return stopResult;
+    if (stopRequested()) throw earlyStop;
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
     if (!sdkPublished || trialOver()) throw Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' });
@@ -387,6 +389,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     writeHandoff();
     if (trialEndsAt !== null) say(`This trial has a local shutdown limit of ${timeLeft(trialEndsAt - clock.now())}; the temporary link can stop earlier or without warning. Run \`dalan setup\` to choose a stable route. Setup does not install a background service.`);
     say('');
+    handoffAnnounced = true;
     say(handoffText({ url: mcpUrl }));
     say('');
     say(`Waiting for sign-in. Ctrl-C stops the trial and attempts to remove its public route. This terminal shows the connection code. Type help here to see the steps again. The URL is also in ${urlFile}.`);
@@ -484,21 +487,31 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (trialOver() && !stopRequested()) { const error = new Error(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`); error.tryKind = 'route'; throw error; }
     if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
   } catch (error) {
-    if (signal?.aborted) { /* a normal stop */ }
+    if (error === earlyStop || signal?.aborted) { /* a normal stop */ }
     else throw error;
   } finally {
-    let cleanupError;
+
     const cleanup = async (step, run) => {
       try { await run(); }
       catch (cause) {
-        cleanupError ??= new Error(`Trial shutdown could not confirm ${step}.`, { cause });
+        if (!cleanupError) {
+          cleanupStep = step;
+          cleanupError = new Error(`Trial shutdown could not confirm ${step}.`, { cause });
+        }
       }
     };
     lines.close();
     clearTimeout(expireTimer);
     await cleanup('identity watcher cleanup', () => identityWatcher?.stop());
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
-    await cleanup('handoff cleanup', () => fs.rmSync(path.join(home, 'resource-url'), { force: true }));
+    let ignoredHandoffCleanup = false;
+    await cleanup('handoff cleanup', () => {
+      try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
+      catch (error) {
+        if (handoffAnnounced || !route?.handoffFailure?.()) throw error;
+        ignoredHandoffCleanup = true;
+      }
+    });
     if (errorContext.started) {
       if (exited) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
       else {
@@ -526,7 +539,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (routeRef && !routeStopped?.removed) errorContext.freshTrialCommand = retry(true).trim();
     await cleanup('bridge shutdown', stopServer);
     // The connector URL and the bridge's secrets are no use after the trial and stay on disk for nobody.
-    await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress }));
+    await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress, skipHandoff: ignoredHandoffCleanup }));
     await cleanup('trial home release', releaseHome);
     if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
     cleaned = routeStopped ? routeStopped.removed : true;
@@ -536,9 +549,9 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       out.write(`dalan: ${cleanupError.message}\n`);
     }
   }
-  if (!cleaned) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
+  if (!cleaned && (!cleanupError || cleanupStep === 'route cleanup')) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
   if (stopResult.cleanupWarning) {
-    throw Object.assign(new Error(stopResult.cleanupWarning), { tryKind: 'unexpected' });
+    throw Object.assign(cleanupError, { tryKind: 'unexpected' });
   }
   if (route) say(durable ? 'Bridge stopped. The saved route remains.' : 'Public route removed. Bridge stopped.');
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
