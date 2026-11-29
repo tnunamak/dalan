@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
-import { HANDOFF_ACQUISITION_PREFIX, Store } from '../src/store.mjs';
+import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -252,6 +252,10 @@ try {
     await b.submit('req_handoff_paused_q');
     started = Date.now();
     const queued = await b.finish(two);
+    assert.ok(queued.receipt_id, 'finish receipt is preserved');
+    assert.equal(queued.next_queued, undefined);
+    assert.equal(queued.next_action, undefined);
+    assert.equal(queued.guidance, pausedClaimMessage);
     assert.equal(queued.next_job, undefined, JSON.stringify(queued));
     assert.ok(Date.now() - started < 1000, 'no wait while paused with queued work');
     assert.equal((await b.admin('/resume', {}, b.operator)).status, 200);

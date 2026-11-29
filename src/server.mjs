@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -755,6 +755,13 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
 async function finishReply(reply,{principal,requestId,claimId,signal}) {
+  const pausedReply = () => {
+    if (!store.paused() && !quiescing) return null;
+    const {next_queued,next_action,...rest}=reply;
+    return {...rest,guidance:quiescing?restartQuiesceText:pausedClaimMessage};
+  };
+  const paused=pausedReply();
+  if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
     const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
@@ -766,6 +773,8 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
       if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
       return {...rest,next_job:job,guidance};
     }
+    const pausedAfterWait=pausedReply();
+    if(pausedAfterWait) return pausedAfterWait;
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
