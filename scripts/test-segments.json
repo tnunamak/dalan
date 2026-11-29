@@ -52,6 +52,7 @@
   "node --test scripts/service-update-prepared-rollback.test.mjs",
   "node scripts/one-bridge-workers-e2e.mjs",
   "node scripts/test-listing-test.mjs",
+  "node --test scripts/prepared-node-modules-timeout.test.mjs",
   "node --test scripts/dalan-cli-errors-test.mjs",
   "node --test scripts/dalan-first-run-output-test.mjs",
   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
