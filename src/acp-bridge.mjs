@@ -278,10 +278,12 @@ async function buildCheckoutRefusal(cwd, options) {
   const head = await git(cwd, ['rev-parse', '--short=12', 'HEAD']);
   if (!head.ok || !/^[a-f0-9]{12,64}$/.test(head.out)) return BUILD_NEEDS_PUSHED;
   const branch = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
-  const ref = branch.ok && branch.out.startsWith('refs/heads/') ? branch.out : `refs/heads/dalan/${head.out}`;
+  const detached = !(branch.ok && branch.out.startsWith('refs/heads/'));
+  const ref = detached ? `refs/heads/dalan/${head.out}` : branch.out;
   const refspec = 'HEAD:' + ref;
   const commandArg = /^[\w./:-]+$/.test(refspec) ? refspec : "'" + refspec.replaceAll("'", "'\\''") + "'";
-  return `a [dot-build] task needs the committed revision on origin; if approved to publish, push this branch first: git push origin ${commandArg}, then delegate again`;
+  const how = detached ? 'HEAD is detached, so if approved to publish, push it as a new branch first' : 'if approved to publish, push this branch first';
+  return `a [dot-build] task needs the committed revision on origin; ${how}: git push origin ${commandArg}, then delegate again`;
 }
 export const BUILD_NEEDS_SCOPE = 'a [dot-build] line must name the files the worker may read and change, e.g. "[dot-build] src/a.py tests/test_a.py"';
 // Who may receive a build comes from the operator's owner allowlist because a parent can send a [dot-build] task without

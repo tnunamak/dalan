@@ -49,7 +49,8 @@ try {
   await assert.rejects(pack(build), /push this branch first: git push origin HEAD:refs\/heads\/main,/);
   git('switch', '--detach', 'HEAD');
   const branchShort = git('rev-parse', '--short=12', 'HEAD');
-  await assert.rejects(pack(build), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ','));
+  await assert.rejects(pack(build), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ',')
+    && /HEAD is detached.*push it as a new branch first/.test(error.message) && !/push this branch first/.test(error.message));
   git('switch', 'main');
   write('a.txt', 'worktree change\n');
   await assert.rejects(pack(build), /commit your changes first/);
