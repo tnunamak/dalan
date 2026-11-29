@@ -20,6 +20,11 @@ let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
 const env = { ...gitEnv(), HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+// startAdapter merges process.env; an undefined override removes an inherited key.
+const adapterGitEnv = () => ({
+  ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
+  ...gitEnv({}),
+});
 const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
@@ -56,10 +61,22 @@ function assertFixtureGitIsolation() {
 
 env.DOT_BRIDGE_GITHUB_URL_ACME_PACKER = join(workDirs, 'origin.git');
 let service; const adapters = [];
-const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
+const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterGitEnv(), ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
 
 try {
   assertFixtureGitIsolation();
+  const inherited = process.env.GIT_DIR;
+  try {
+    // Inert value: verify the launcher environment without selecting another checkout.
+    process.env.GIT_DIR = join(workDirs, 'fixture-must-not-be-used.git');
+    const merged = { ...process.env, ...adapterGitEnv(), ...adapterEnv };
+    const child = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.GIT_DIR))'], { env: merged, encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, 'undefined', 'adapter launch removes caller Git directory');
+  } finally {
+    if (inherited === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = inherited;
+  }
   // ---- pure helpers
   assert.equal(githubRepoOf('https://github.com/acme/widget.git'), 'acme/widget');
   assert.equal(githubRepoOf('git@github.com:acme/widget.git'), 'acme/widget');
