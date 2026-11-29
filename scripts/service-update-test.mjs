@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { probeCandidate } from '../src/service-update-runtime.mjs';
 import { updateService, serviceStatus, recoverService, replaceTree } from '../src/service-update.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
@@ -475,3 +477,43 @@ try {
     assert.ok(fs.existsSync(legacyRepo), 'the original package stays until a later update succeeds');
   }
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+// A candidate's elapsed startup budget must not depend on time of day.
+async function candidateClockAdjustment(phase) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-probe-clock-'));
+  const asDir=path.join(dir,'.config','dot-bridge');
+  fs.mkdirSync(asDir,{recursive:true});
+  fs.writeFileSync(path.join(asDir,'as.json'),JSON.stringify({public_url:'https://bridge.example.test'}));
+  fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({version:'0.7.0'}));
+  const realNow=Date.now;
+  let jump=0,spawns=0,calls=0;
+  const healthy={version:'0.7.0',catalogs:{dot:[]}};
+  try {
+    Date.now=()=>realNow()+jump;
+    const result=await probeCandidate(dir,{},dir,{
+      startupTimeoutMs:2000,guardTimeoutMs:2000,
+      spawn() {
+        const child=new EventEmitter();
+        Object.assign(child,{pid:1,exitCode:null,signalCode:null,stdout:new EventEmitter(),stderr:new EventEmitter()});
+        child.kill=signal=>{queueMicrotask(()=>{child.signalCode=signal;child.emit('close');});return true;};
+        if (++spawns===1) {
+          const close=()=>{child.stderr.emit('data',Buffer.from('service catalog guard mismatch'));child.exitCode=1;child.emit('close');};
+          if (phase==='guard') {
+            setImmediate(()=>{jump=3600_000;});
+            setTimeout(close,75);
+          } else queueMicrotask(close);
+        }
+        return child;
+      },
+      async probeService() {
+        if (++calls===1 && phase==='startup') {jump=3600_000;throw new Error('transient');}
+        return healthy;
+      },
+    });
+    assert.deepEqual(result,healthy);
+    assert.equal(calls,phase==='startup'?2:1);
+    assert.equal(spawns,2);
+  } finally {Date.now=realNow;fs.rmSync(dir,{recursive:true,force:true});}
+}
+await candidateClockAdjustment('startup');
+await candidateClockAdjustment('guard');
