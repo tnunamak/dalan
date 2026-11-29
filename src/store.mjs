@@ -3140,6 +3140,14 @@ export class Store {
     this.assertProtocolAvailable(id);
     return claim;
   }
+  finishOwnerNotes(id,claim,subject,worker,{expectedRevision}={}) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    if(expectedRevision!==undefined&&this.protocolRevision(id)!==expectedRevision)protocolError('revision_conflict');
+    const notes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence').all(id,claim.last_seen_note_seq);
+    if(!notes.length) return null;
+    this.markNotesSeen(id,subject,worker);
+    return {code:'unseen_owner_notes',request_id:id,status:'claimed',terminal:false,owner_notes:notes,guidance:'Read these scoped owner notes, reconcile your work, then call finish again.'};
+  }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
@@ -3156,12 +3164,8 @@ export class Store {
       }
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full)};
     }
-    // This read and advance share the report transaction and the exact live claim fence.
-    const notes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence').all(id,claim.last_seen_note_seq);
-    if(notes.length) {
-      this.markNotesSeen(id,subject,worker);
-      return {code:'unseen_owner_notes',request_id:id,status:'claimed',terminal:false,owner_notes:notes,guidance:'Read these scoped owner notes, reconcile your work, then call finish again.'};
-    }
+    const notice=this.finishOwnerNotes(id,claim,subject,worker);
+    if(notice) return notice;
     this.assertQuestionsResolved(id,claimId,outcome);
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);

@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { finishProtocol } from '../src/protocol-finish.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
@@ -102,7 +103,11 @@ try {
   assert.equal(listed.next_queued.length,1);
   assert.equal(listed.next_queued[0].request_id,ids[0]);
   // the claim itself is never refused by the hint, and its guidance changes
+  const beforeClaim='synthetic note before claim';
+  assert.equal((await admin('/note',{id:ids[0],text:beforeClaim},{'x-owner-capability':'synthetic-owner-capability'})).status,200);
   const first=parse(await rpc('claim',{request_id:ids[0],claimant:'fixture-worker'}));
+  assert.deepEqual(first.owner_notes.map(note=>note.text),[beforeClaim]);
+  assert.deepEqual(parse(await rpc('get',{request_id:ids[0]})).owner_notes,first.owner_notes);
   assert.match(first.guidance,/at 1, finish one first/);
   assert.doesNotMatch(first.guidance,/claim more now\.$/);
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
@@ -124,6 +129,12 @@ try {
     assert.equal(db.prepare('SELECT status FROM assignments WHERE request_id=?').get(first.request_id).status,'claimed');
     assert.equal(db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(first.request_id),undefined);
   } finally { db.close(); }
+  const newestNote='synthetic note between refused finish and retry';
+  assert.equal((await admin('/note',{id:first.request_id,text:newestNote},{'x-owner-capability':'synthetic-owner-capability'})).status,200);
+  const repeatedNotice=parse(await rpc('finish',finishArgs));
+  assert.equal(repeatedNotice.code,'unseen_owner_notes');
+  assert.deepEqual(repeatedNotice.owner_notes.map(note=>note.text),[newestNote]);
+  assert.equal(repeatedNotice.receipt_id,undefined);
   assert.ok(parse(await rpc('finish',finishArgs)).receipt_id);
   assert.ok(parse(await rpc('finish',{...finishArgs,request_id:second.request_id,claim_id:second.claim_id})).receipt_id);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
@@ -139,6 +150,29 @@ if(!batchFixture) {
 }
 
 if(!batchFixture) {
+  // Exercise the protocol finish adapter with the actual note storage, but no
+  // artifacts or effectful binding: the note must return before that boundary.
+  const protocolStore=new Store(':memory:');
+  try {
+    const id='req_protocol_owner_note',subject='local-principal',worker='dot';
+    protocolStore.submit(assignment(id),{mode:'none'},null,'owner');
+    const claim=protocolStore.claim(id,'fixture-worker',subject,1,null,worker);
+    protocolStore.isProtocolJob=()=>true;
+    protocolStore.assertFinishClaim=()=>protocolStore.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    protocolStore.protocolRevision=()=>7;
+    protocolStore.protocolMutationInTransaction=()=>assert.fail('must not bind with unread notes');
+    const insert=protocolStore.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)');
+    const finish=()=>finishProtocol(protocolStore,id,claim.claim_id,'completed','done',
+      JSON.stringify({source:'fixture',policy:'fixture'}),subject,null,worker,{key:'test',revision:7,args:{artifact_ids:[]}});
+    for(const n of [1,2]) {
+      insert.run('fixture-note-'+n,id,new Date().toISOString(),'note '+n);
+      const notice=finish();
+      assert.equal(notice.code,'unseen_owner_notes');
+      assert.equal(notice.revision,7);
+      assert.deepEqual(notice.owner_notes.map(note=>note.text),['note '+n]);
+      assert.equal(notice.receipt_id,undefined);
+    }
+  } finally {protocolStore.db.close();}
   // Supply the stale availability observed before an async preflight; the
   // actual Store claim below still sees the occupied lane and refuses it.
   const store=new Store(':memory:');

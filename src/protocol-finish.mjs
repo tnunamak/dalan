@@ -65,6 +65,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     let parsed;try{parsed=JSON.parse(result);}catch{fail('invalid_result_json');}
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
+    // A note-only response isn't a finished command; don't bind a result or consume a revision.
+    const notice=store.finishOwnerNotes(id,claim,subject,worker,{expectedRevision:ctx.revision});
+    if(notice)return {...notice,revision:ctx.revision};
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
         const refs=ids.map(selected=>nativeArtifact(store,id,claimId,claim.epoch,selected));
