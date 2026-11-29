@@ -80,6 +80,9 @@ try {
   }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
+  const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
+  assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
+  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
   assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
   assert.match(ev, /dalan artifact art_x1234567 --output/);
