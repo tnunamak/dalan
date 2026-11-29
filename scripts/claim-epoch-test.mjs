@@ -159,8 +159,9 @@ try {
     assert.equal(c.claimed_at,at,'claimed_at');assert.equal(c.last_claim_activity_at,at,'last_claim_activity_at');
     assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.tool_calls,0,'tool_calls');
     assert.equal(c.last_tool,null,'last_tool');assert.equal(c.last_tool_at,null,'last_tool_at');assert.equal(c.last_tool_error,null,'last_tool_error');
-    assert.equal(c.first_workspace_tool_at,null,'first_workspace_tool_at');assert.equal(c.acquisition_id,null,'acquisition_id');
+    assert.equal(c.first_workspace_tool_at,null,'first_workspace_tool_at');assert.equal(c.acquisition_id,'acq_old','acquisition_id kept so the holder can retry its claim exactly');
     assert.equal(c.lease_ms,30*MIN,'resume cannot ask for a lease, so the new epoch keeps the granted length');assert.equal(Date.parse(c.lease_deadline_at),now+30*MIN,'lease deadline restarts from the resume time');
+    assert.equal(s.claim('req_fresh','dot','subject_a',6,null,'dot','acq_old').claim_id,r.claim_id,'the holder retrying with its acquisition gets the resumed claim');
     s.db.close();
   }
   pass('resume leaves no old-epoch counters, tool state, acquisition id or lease on the new epoch');
