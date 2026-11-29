@@ -10,6 +10,26 @@ import { REPO } from './common.mjs';
 import { closeAndVerifyRoute, exposureRecord, validateExposure } from './exposure.mjs';
 import { buildQuery, startSessionRoute, targetFor } from '../../src/gozar-routes.mjs';
 import { createFakeGozar } from '../../src/test-support/gozar-fake.mjs';
+import { verifyPublicReady } from '../../src/try-exposure.mjs';
+
+for (const stage of ['protected resource', 'authorization server']) {
+  test(`hosted readiness reports an HTML answer from the ${stage} discovery endpoint`, async () => {
+    const origin = 'https://trial.example.invalid';
+    const secret = 'fixture';
+    let calls = 0;
+    const html = () => new Response('<html>tunnel error</html>', { status: 200 });
+    const result = await verifyPublicReady({
+      origin, secret, timeoutMs: 0,
+      fetchImpl: async () => {
+        calls++;
+        if (stage === 'protected resource' || calls === 2) return html();
+        return Response.json({ resource: `${origin}/${secret}/mcp`, authorization_servers: [origin] });
+      },
+    });
+    assert.deepEqual(result, { ready: false, last: 'discovery answer is not JSON (status 200)' });
+    assert.equal(calls, stage === 'protected resource' ? 1 : 2);
+  });
+}
 
 const HOME = path.join(os.tmpdir(), 'unused-gozar-home-for-fake');
 const started = async gozar => {
