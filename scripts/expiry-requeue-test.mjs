@@ -225,5 +225,37 @@ try {
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);
     log('migration 59: expiry_requeues column present, fresh rows default to 0');
   }
+  // R1. resume() stamps claimed_at like the regrant path does. A claim resumed
+  // after its lease expired carries the resume time, so the claim-gap throttle
+  // (keyed on claimed_at) and the stale-lease sweep treat it as fresh until a
+  // lease later. Written first, before the store change; it fails on the base.
+  {
+    const gap=30*MIN;
+    const s=new Store(join(home,'resume.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:2,limits:{...limits,workerClaimMinGapMs:{dot:gap}}});
+    s.submit(payload('resume_job'),{mode:'none'},'','owner');
+    s.submit(payload('resume_other'),{mode:'none'},'','owner');
+    const claimed=s.claim('resume_job','dot','local-principal',6);
+    assert(s.db.prepare('SELECT claimed_at FROM claims WHERE request_id=?').get('resume_job').claimed_at===iso(now),'R1 fixture claimed_at');
+    now+=2*HOUR; // past the 1 h lease: the claim is old and expired
+    const resumed=s.resume('resume_job');
+    assert(resumed.epoch===claimed.epoch+1,'R1 epoch: '+JSON.stringify(resumed));
+    const row=s.db.prepare('SELECT claimed_at,last_claim_activity_at FROM claims WHERE request_id=?').get('resume_job');
+    assert(row.claimed_at===iso(now),'R1 claimed_at not restamped on resume: '+JSON.stringify(row));
+    assert(row.last_claim_activity_at===iso(now),'R1 activity not restamped on resume: '+JSON.stringify(row));
+    // The claim gap is keyed on claimed_at: a second claim right after the
+    // resume is throttled until the gap passes.
+    let threw=null;try{s.claim('resume_other','dot','local-principal',6);}catch(e){threw=e.message;}
+    assert(/^claim_throttled: /.test(threw),'R1 second claim was not throttled after resume: '+threw);
+    now+=gap+MIN;
+    s.claim('resume_other','dot','local-principal',6);
+    // The stale-lease sweep leaves the resumed claim alone until its new lease runs out.
+    now+=HOUR-gap-MIN-2*MIN; // 58 min after the resume
+    const sweptEarly=s.sweepStaleLeases();
+    assert(sweptEarly.length===0,'R1 resumed claim swept before its lease: '+JSON.stringify(sweptEarly));
+    now+=2*MIN+1; // past the resumed lease
+    assert(s.sweepStaleLeases().includes('resume_job'),'R1 resumed claim not swept after its lease');
+    assert(s.get('resume_job').status==='queued','R1 swept claim not requeued: '+s.get('resume_job').status);
+    s.db.close();log('R1 resume restamps claimed_at: gap throttle and stale-lease sweep treat the resumed claim as fresh until a lease later');
+  }
   console.log('PASS expiry requeue test');
 } finally { await rm(home,{recursive:true,force:true}); }

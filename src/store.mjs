@@ -2936,8 +2936,8 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
-    const claimId=`claim_${randomUUID()}`;
-    this.db.prepare('UPDATE claims SET claim_id=?,epoch=epoch+1,last_claim_activity_at=?,connection_id=COALESCE(?,connection_id) WHERE request_id=?').run(claimId,this.stamp(),connectionId??null,id);
+    const claimId=`claim_${randomUUID()}`, at=this.stamp();
+    this.db.prepare('UPDATE claims SET claim_id=?,claimed_at=?,epoch=epoch+1,last_claim_activity_at=?,connection_id=COALESCE(?,connection_id) WHERE request_id=?').run(claimId,at,at,connectionId??null,id);
     this.rebindClaim(id,claimId);
     this.setClaimDeadlineInTransaction(id,this.claimLeaseMs(old));
     this.markNotesSeen(id,subject);
