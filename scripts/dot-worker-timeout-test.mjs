@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import {createHash} from 'node:crypto';
 
 // The CLI entry point has side effects on load; evaluate only its transport
 // and long-poll helpers with a local fake request object and no socket/service.
 const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
-function fakeSocket() {
+function fakeSocket(writeFileSync=()=>{}) {
   const req=new EventEmitter();
   let respond, timer;
   req.end=()=>{};
@@ -21,12 +22,13 @@ function fakeSocket() {
     socket:'/tmp/synthetic-admin.sock',
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
-    receipt:()=>({token:'fixture-only'}), Buffer,
-    artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(){writes+=1;}},
+    receipt:()=>({token:'fixture-only'}), Buffer, createHash,
+    artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
-  return {...helpers, writes:()=>writes, timer:()=>timer, reply(body,{status=200,raw=false}={}) {
+  return {...helpers, writes:()=>writes, timer:()=>timer, reply(body,{status=200,raw=false,headers={}}={}) {
     const res=new EventEmitter();
     res.statusCode=status;
+    res.headers=headers;
     respond(res);
     if(!raw||body)res.emit('data',raw?body:JSON.stringify(body));
     res.emit('end');
@@ -70,4 +72,40 @@ test('explicit positive admin timeout is preserved',async()=>{
   assert.equal(fake.timer()?.ms,15);
   fake.timer().expire();
   await assert.rejects(pending,{code:'ETIMEDOUT',kind:'transport'});
+});
+
+test('a legacy refill poll leaves finished results untouched when non-consuming reads are unverified',async()=>{
+  const calls=[];
+  const request=async route=>{
+    calls.push(route);
+    if(route==='/owner-states') throw Object.assign(new Error('unsupported'),{http_status:404});
+    if(route==='/status') return {paused:false};
+    if(route.startsWith('/get?')) return {status:'finished'}; // Old servers may consume even with a peek query.
+    assert.fail('unexpected route '+route);
+  };
+  const excerpt=source.slice(source.indexOf('\nconst transient='),source.indexOf('\n// A peek at the owner'));
+  const poll=runInNewContext(excerpt+'\nownerStates',{request});
+  const legacy={on:false};
+  const result=await poll([{id:'fixture',token:'fixture-only'}],legacy);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.states)),[{request_id:'fixture',error:'unreadable'}]);
+  assert.deepEqual(calls,['/owner-states','/status']);
+  await poll([{id:'fixture',token:'fixture-only'}],legacy);
+  assert.deepEqual(calls,['/owner-states','/status','/status']);
+});
+
+test('download rejects an exclusive output collision without throwing from response end',async()=>{
+  const collision=Object.assign(new Error('already exists'),{code:'EEXIST'});
+  let written;
+  const fake=fakeSocket((...args)=>{written=args;throw collision;});
+  const bytes=Buffer.from('fixture bytes');
+  const pending=fake.download('art_fixture_123','existing',{});
+  const rejected=assert.rejects(pending,{code:'EEXIST'});
+  const headers={'x-artifact-sha256':createHash('sha256').update(bytes).digest('hex')};
+  assert.doesNotThrow(()=>fake.reply(bytes,{raw:true,headers}));
+  await rejected;
+  assert.equal(fake.writes(),1);
+  assert.equal(written[0],'existing');
+  assert.equal(written[1].toString(),'fixture bytes');
+  assert.equal(written[2].flag,'wx');
+  assert.equal(written[2].mode,0o600);
 });

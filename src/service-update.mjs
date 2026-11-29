@@ -11,13 +11,17 @@ const PACKAGE = '@tnunamak/dalan';
 const HEALTH_TIMEOUT_MS = 30_000;
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+// A receipt names the home it was installed for; the same directory reached through a link is still that home.
+const realHome = dir => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
+const resolveHome = home => realHome(path.resolve(home ?? fail('home is required')));
+const sameHome = (recorded, home) => typeof recorded === 'string' && (recorded === home || realHome(recorded) === realHome(home));
 function readReceipt(home) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
   let st, value;
   try { st = fs.lstatSync(file); value = JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch { fail(`service receipt is missing or invalid: ${file}`); }
   if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
-  if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+  if (!value || value.schema_version !== 1 || !sameHome(value.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
   return { file, value };
 }
 function canonical(x) {
@@ -63,10 +67,19 @@ function atomic(file, text) {
   privateDir(path.dirname(file)); writeAtomic(file, text);
 }
 const failedFile = home => path.join(home, 'update-failed.json');
-function readFailed(home) {
+function clearFailedReleaseMarker(home, warnings) {
+  try { fs.rmSync(failedFile(home), { force: true }); }
+  catch { warnings.push('failed release marker cleanup failed'); }
+}
+function readFailed(home, active) {
   try {
     const v = JSON.parse(fs.readFileSync(failedFile(home), 'utf8'));
-    return typeof v?.version === 'string' && typeof v.integrity === 'string' ? v : null;
+    if (typeof v?.version !== 'string' || typeof v.integrity !== 'string') return null;
+    // A cleanup failure may leave the marker for the very bytes now selected.
+    // Do not infer integrity from the version alone or rewrite the marker here.
+    if (active?.repo && active.receipt.repo === active.repo && active.receipt.version === active.version &&
+        v.version === active.version && v.integrity === active.receipt.release_integrity) return null;
+    return v;
   } catch { return null; }
 }
 function copyTree(src, dst) {
@@ -198,10 +211,10 @@ function readJournal(home) {
   let tx;
   try { tx = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { fail('update transaction is invalid JSON'); }
   const oldReceipt = tx?.oldReceipt;
-  if (tx.home !== home || !oldReceipt || oldReceipt.home !== home || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
+  if (!sameHome(tx.home, home) || !oldReceipt || !sameHome(oldReceipt.home, home) || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
-  if (path.resolve(tx.snapshot) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
+  if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   return { file, tx };
 }
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
@@ -226,7 +239,7 @@ function restoreFromJournal(home, tx) {
 }
 // Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
 export function recoverService({ home }) {
-  home = path.resolve(home ?? fail('home is required'));
+  home = resolveHome(home);
   if (!fs.existsSync(path.join(home, 'update-transaction.json'))) return { outcome: 'nothing_pending' };
   let release;
   try { release = acquireUpdateLock(home); }
@@ -264,22 +277,39 @@ function actualWorkers(home) {
   if (!workers.length) fail('configured worker set is empty');
   return workers;
 }
+// update-result.json is an optional record. If it cannot be written the outcome stands; the failure is reported as a warning.
+function recordResult(file, result) {
+  try { atomic(file, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
+  catch {
+    const warning = 'could not write the optional update-result.json record';
+    console.error(`dalan: ${warning}`);
+    (result.warnings ??= []).push(warning);
+  }
+}
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
   if (check && retry) fail('--retry cannot be used with --check');
-  home = path.resolve(home ?? fail('home is required'));
+  home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
-    const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
-    if (!active) fail('current service repository is missing');
-    const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
-    const r = await latest(receipt); const forward = releaseVersion(r, current);
-    const result = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
-    if (!forward) result.outcome = 'up_to_date';
-    atomic(path.join(home, 'update-result.json'), JSON.stringify({ ...result, timestamp: new Date().toISOString() })); return result;
+    const checkFile = path.join(home, 'update-result.json');
+    let checked;
+    try {
+      const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
+      if (!active) fail('current service repository is missing');
+      const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
+      const r = await latest(receipt); const forward = releaseVersion(r, current);
+      checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
+      return checked;
+    } catch (error) {
+      checked = { outcome: error.updateOutcome ?? 'failed', error: error.message };
+      throw error;
+    } finally {
+      if (checked) recordResult(checkFile, checked);
+    }
   }
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
@@ -296,9 +326,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const workers = actualWorkers(home);
     const r = await latest(receipt), forward = releaseVersion(r, oldVersion);
     if (!forward) { result = { outcome: 'up_to_date', current_version: oldVersion, latest_version: r.version }; return result; }
-    const failed = readFailed(home);
+    const failed = readFailed(home, { repo: oldRepo, version: oldVersion, receipt });
     if (!retry && failed && failed.version === r.version && failed.integrity === r.dist.integrity) {
-      result = { outcome: 'skipped_failed_release', current_version: oldVersion, latest_version: r.version, failed_version: failed.version, message: `Release ${r.version} was rolled back earlier; not retrying automatically. Run dalan service update --retry to try it again.` };
+      const reason = failed.outcome === 'commit_uncertain' ? 'has an uncertain earlier commit' : 'was rolled back earlier';
+      result = { outcome: 'skipped_failed_release', current_version: oldVersion, latest_version: r.version, failed_version: failed.version, message: `Release ${r.version} ${reason}; not retrying automatically. Run dalan service update --retry to try it again.` };
       return result;
     }
     attempted = r;
@@ -342,7 +373,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
-      receipt.repo = candidate; receipt.version = r.version;
+      receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
@@ -351,10 +382,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
         let journal;
         try { journal = JSON.parse(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8')); }
         catch { error.preserveCandidate = true; throw error; }
-        if (journal.phase === 'committed' && journal.home === home) {
+        if (journal.phase === 'committed' && sameHome(journal.home, home)) {
           tx.phase = 'committed';
-          try { fs.rmSync(failedFile(home), { force: true }); } catch { /* see above */ }
-          result = { outcome: 'updated', previous_version: oldVersion, version: r.version, cleanup_warning: `committed journal is visible but its durability check failed: ${error.message}; recovery data was preserved` };
+          const cleanupWarnings = [`committed journal is visible but its durability check failed: ${error.message}; recovery data was preserved`];
+          clearFailedReleaseMarker(home, cleanupWarnings);
+          result = { outcome: 'updated', previous_version: oldVersion, version: r.version, cleanup_warning: cleanupWarnings.join('; ') };
           return result;
         }
         if (journal.phase !== 'switched') { error.preserveCandidate = true; throw error; }
@@ -362,8 +394,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(legacy ? { adopted_legacy_server: true } : {}) };
-      try { fs.rmSync(failedFile(home), { force: true }); } catch { /* stale record only skips the same release */ }
       const cleanupWarnings = [];
+      clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch (error) { cleanupWarnings.push(`transaction marker cleanup failed: ${error.message}`); }
       try { fs.rmSync(txDir, { recursive: true, force: true }); } catch (error) { cleanupWarnings.push(`backup cleanup failed: ${error.message}`); }
       try { pruneVersions(home, r.version, oldVersion); } catch (error) { cleanupWarnings.push(`version pruning failed: ${error.message}`); }
@@ -371,14 +403,14 @@ export async function updateService({ home, check = false, yes = false, retry = 
     } catch (error) {
       if (error.preserveCandidate) {
         const uncertain = new Error(`update commit state is uncertain; candidate and recovery data were preserved: ${error.message}`);
-        uncertain.updateOutcome = 'rollback_failed';
+        uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
       let rollbackError;
       try {
         if (tx.phase === 'switched') validateSnapshot(tx);
-        await control(receipt, 'stop'); select(home, oldRepo); if (unitFile && tx.oldUnit != null) atomic(unitFile, tx.oldUnit);
-        if (tx.phase === 'switched') for (const item of ['.config', '.local']) replaceTree(path.join(txDir, 'snapshot', item), path.join(home, item));
+        await control(receipt, 'stop');
+        if (tx.phase === 'switched') restoreFiles(home, tx);
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
@@ -391,22 +423,44 @@ export async function updateService({ home, check = false, yes = false, retry = 
     return result;
   } catch (error) {
     result = { outcome: error.updateOutcome ?? 'failed', error: error.message };
-    if (attempted && (result.outcome === 'rolled_back' || result.outcome === 'rollback_failed')) {
+    if (attempted && ['rolled_back', 'rollback_failed', 'commit_uncertain'].includes(result.outcome)) {
       try { atomic(failedFile(home), JSON.stringify({ version: attempted.version, integrity: attempted.dist.integrity, outcome: result.outcome, timestamp: new Date().toISOString() })); } catch { /* best effort */ }
     }
     throw error;
   } finally {
-    try { if (result) atomic(resultFile, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
+    try { if (result) recordResult(resultFile, result); }
     finally { releaseLock(); }
   }
 }
 
+// Persisted fields written by updateService; do not publish arbitrary file keys.
+const UPDATE_RESULT_FIELDS = [
+  'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
+  'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
+  'cleanup_warning', 'error', 'message', 'timestamp',
+];
+
 export function serviceStatus({ home }) {
-  home = path.resolve(home ?? fail('home is required'));
+  home = resolveHome(home);
   const { value: receipt } = readReceipt(home), current = path.join(home, 'current');
-  let version = receipt.version;
-  if (fs.existsSync(current)) version = JSON.parse(fs.readFileSync(path.join(fs.realpathSync(current), 'package.json'), 'utf8')).version;
+  const repo = fs.existsSync(current) ? fs.realpathSync(current) : null;
+  const version = repo ? JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version : receipt.version;
   let last_result = null;
-  try { last_result = JSON.parse(fs.readFileSync(path.join(home, 'update-result.json'), 'utf8')); } catch { /* no update attempt */ }
-  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home)?.version ?? null };
+  let raw;
+  try { raw = fs.readFileSync(path.join(home, 'update-result.json'), 'utf8'); }
+  catch (error) {
+    if (error.code !== 'ENOENT') last_result = { status: 'unavailable', reason: 'unreadable' };
+  }
+  if (raw !== undefined) {
+    try {
+      const result = JSON.parse(raw);
+      last_result = result && typeof result === 'object' && !Array.isArray(result) &&
+        Object.hasOwn(result, 'outcome') && typeof result.outcome === 'string'
+        ? Object.fromEntries(UPDATE_RESULT_FIELDS.filter(key => Object.hasOwn(result, key)).map(key => [key, result[key]]))
+        : { status: 'unavailable', reason: 'malformed' };
+    } catch {
+      last_result = { status: 'unavailable', reason: 'malformed' };
+    }
+  }
+  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
 }

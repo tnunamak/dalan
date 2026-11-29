@@ -40,7 +40,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,73);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -54,7 +54,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'progress inside the lease extends it');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,73);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -83,6 +83,34 @@ try {
     s.db.close();
   }
   pass('matching retry retains its duration; a shorter rival cannot change or take the live grant');
+
+  // An ordinary holder mix-up is a typed diagnostic, not a new authority.
+  {
+    const s=open('mismatch');
+    try {
+      const target='req_new_work', previous='req_finished_work';
+      for(const id of [target,previous]) s.submit(payload(id),{mode:'none'},null,'owner');
+      const old=s.claim(previous,'fixture-holder','subject_a',6);
+      s.finish(previous,old.claim_id,'completed','done','done','subject_a');
+      const live=s.claim(target,'fixture-holder','subject_a',6);
+      const claimBefore=row(s,target);
+      const journal=()=>s.db.prepare('SELECT COUNT(*) AS n FROM lifecycle_events WHERE request_id=?').get(target).n;
+      const beforeEvents=journal();
+      now+=MIN;
+      const mismatch=e=>{
+        const body=JSON.parse(e.message);
+        return body.error==='claim_mismatch'&&body.request_id===target&&body.message.includes('call get')&&
+          !e.message.includes(live.claim_id)&&!e.message.includes(old.claim_id);
+      };
+      assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_a'),mismatch);
+      assert.throws(()=>s.finish(target,old.claim_id,'completed','done','done','subject_a'),mismatch);
+      assert.throws(()=>s.progress(target,'claim_fixture_unknown','fixture note','subject_a'),/^Error: invalid claim$/);
+      assert.equal(s.refuseClaim(target,old.claim_id,'subject_a','fixture-other').message,'invalid claim');
+      assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_b'),/^Error: invalid claim$/);
+      assert.deepEqual(row(s,target),claimBefore,'no lease, activity or holder change');
+      assert.equal(journal(),beforeEvents,'a refusal never changes the journal');
+    } finally {s.db.close();}
+  }
 
   // ---- resume: same subject, new claim_id, next epoch; the old claim_id is fenced for progress/finish/touch
   {
