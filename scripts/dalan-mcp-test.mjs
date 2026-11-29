@@ -166,7 +166,20 @@ try {
   const cliEnvelope=JSON.parse(cliForecast.stdout);
   assert.equal(cliEnvelope.verdict,forecastAnswer.verdict);
   assert.deepEqual(cliEnvelope.reasons,forecastAnswer.reasons);
-  assert.ok(cliEnvelope.admission,cliForecast.stdout);
+  // The MCP answer is the CLI envelope's forecast fields for the same input: every key it carries is a CLI key with the
+  // same value, so the check follows the envelope as it grows. The track record and the admission snapshot each carry
+  // an `at` clock time taken per call, so those two are compared without it.
+  const withoutAt = ({ at, ...record }) => {
+    assert.equal(typeof at, 'string');
+    assert.equal(new Date(at).toISOString(), at);
+    return record;
+  };
+  const comparable = (key, value) => key === 'track_record' || key === 'admission' ? withoutAt(value) : value;
+  for (const key of Object.keys(forecastAnswer)) {
+    assert.ok(Object.hasOwn(cliEnvelope, key), `MCP forecast key ${key} is missing from the CLI envelope`);
+    assert.deepEqual(comparable(key, cliEnvelope[key]), comparable(key, forecastAnswer[key]), `forecast ${key} differs between the CLI and MCP`);
+  }
+  assert.equal(Object.hasOwn(forecastAnswer, 'track_record'), Object.hasOwn(cliEnvelope, 'track_record'));
   assert.equal((await call('dalan_result', { request_id: cliId })).isError, true, 'dalan forecast did not queue the request');
   const noJob=await cli(['forecast']);
   assert.equal(noJob.code,1,noJob.stderr+noJob.stdout);
@@ -246,7 +259,9 @@ try {
     JSON.stringify({...assignment,request_id:cliReplacement}));
   assert.equal(corrected.code,0,corrected.stderr+corrected.stdout);
   assert.equal(JSON.parse(corrected.stdout).request_id,cliReplacement);
-  assert.equal(JSON.parse(await dalan(['get',cliReplacement,'--json'])).revises?.request_id,cliPrior);
+  const storedCliReplacement = JSON.parse(await dalan(['get',cliReplacement,'--json']));
+  assert.equal(storedCliReplacement.revises?.request_id, cliPrior);
+  assert.equal(storedCliReplacement.execution?.mode ?? storedCliReplacement.execution, 'none');
   const correctedResult=await call('dalan_result',{request_id:cliReplacement});
   assert.notEqual(correctedResult.isError,true,JSON.stringify(correctedResult));
   assert.equal(textOf(correctedResult).status,'queued');
