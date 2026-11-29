@@ -341,9 +341,12 @@ test('two conversations sharing one approved connector do not share claim custod
   assert.ok(grantA.claim_id, 'conversation A acquired the fixture job');
 
   // B uses the same approved token and claimant, but a different acquisition.
-  // The dot lists the queue and claims by request id; a job A holds is not offered to B.
+  // The worker lists the queue and claims by request id; a job A holds is not offered to B.
+  const other = 'req_shared_session_other';
+  await f.submit(other);
   const listed = await f.rpc(approved, 'list_pending', {});
   assert.equal(listed.error, undefined, JSON.stringify(listed));
+  assert.ok(JSON.stringify(listed).includes(other), 'list_pending offers B genuinely unclaimed work');
   assert.ok(!JSON.stringify(listed).includes(id), 'list_pending does not offer B the job A holds');
   const explicit = await f.rpc(approved, 'claim', f.claimArgs(id, {acquisition_id:b1}));
   assert.match(explicit.error ?? '', /busy|already claimed/i);
@@ -365,8 +368,8 @@ test('two conversations sharing one approved connector do not share claim custod
   assert.equal(retry.claim_id, grantA.claim_id, 'conversation A retains its exact retry grant');
 
   // Positive control: B claims genuinely unclaimed work by request id with its own acquisition.
-  const other = 'req_shared_session_other';
-  await f.submit(other);
+
+
   const picked = await f.rpc(approved, 'claim', f.claimArgs(other, {acquisition_id:'conversation-b-2'}));
   assert.ok(picked.claim_id, JSON.stringify(picked));
   assert.notEqual(picked.claim_id, grantA.claim_id);
