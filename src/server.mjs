@@ -1615,7 +1615,8 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
-        if(!body.on&&quiescing) store.restartSkipClock();
+        // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
+        if(body.on!==quiescing) store.restartSkipClock();
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());
@@ -1832,7 +1833,7 @@ function startBackground() {
   }));
   store.recoverSends();
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
-  store.restartSkipClock();
+  // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.
   if(loopbackProbeMs>0) {
     loopbackProbe=createLoopbackProbe({url:()=>{const {address,port}=publicServer.address();return `http://${['0.0.0.0','::'].includes(address)?'127.0.0.1':address.includes(':')?`[${address}]`:address}:${port}/`;},log,intervalMs:loopbackProbeMs});

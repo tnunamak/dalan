@@ -96,7 +96,8 @@ try {
   assert(qstate().skipped_at===iso(now),'normal skip interval did not resume after an unlisted pause');
   log('a pause with no listing in it restarts the skip clock on resume');
 
-  // A restart while quiescing ends quiesce without an off call; the time the process was down was not claimable time.
+  // Ordinary restart preserves eligibility. Restart ending a quiesce does not count the quiesced interval.
+  for(const quiesced of [false,true])
   {
     const {spawn}=await import('node:child_process');
     const {DatabaseSync}=await import('node:sqlite');
@@ -115,21 +116,21 @@ try {
       const list=async()=>{const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'list_pending',arguments:{}}})});assert(r.status===200,'list_pending '+r.status);};
       {const sr=await admin('/submit','POST',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:payload('sk_boot_restart')});assert(!sr.error,'submit failed '+JSON.stringify(sr));}
       await list();
-      assert((await admin('/quiesce','POST',{on:true})).on===true,'quiesce did not close');
+      if(quiesced) assert((await admin('/quiesce','POST',{on:true})).on===true,'quiesce did not close');
       await stop();
       // the process was down for 11 minutes: age the stamp the way real downtime would
       const old=new Date(Date.now()-11*MIN).toISOString();
       const d=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
       const had=d.prepare("UPDATE assignments SET eligible_since=? WHERE request_id='sk_boot_restart' AND eligible_since IS NOT NULL").run(old).changes;
       d.close();
-      assert(had===1,'the first listing did not stamp eligibility');
+      assert(had===(quiesced?0:1),quiesced?'entering quiesce did not clear eligibility':'first listing did not stamp eligibility');
       start();await until('server did not restart');
       await list();
       const e=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
       const row=e.prepare("SELECT skipped_at FROM assignments WHERE request_id='sk_boot_restart'").get();
       e.close();
-      assert(row.skipped_at===null,'a restart during quiesce marked a waiting job skipped on the first listing');
-      log('a restart while quiescing restarts the skip clock on boot');
+      assert((row.skipped_at===null)===quiesced,quiesced?'quiesced time counted toward skipping':'ordinary restart discarded accrued eligibility');
+      log(quiesced?'quiesce excludes time even when ended by restart':'ordinary restart preserves skip eligibility');
     } finally { await stop(); await rm(h,{recursive:true,force:true}); }
   }
 
