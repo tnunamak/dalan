@@ -50,6 +50,31 @@ try {
   assert(/status==='cancelled'&&row\.cancelled_reason\?\{cancelled_reason/.test(server),'waitSummary lacks cancelled_reason');
   log('get shows cancelled_reason skipped_by_worker; wait summary carries cancelled_reason for cancelled rows (exit 4)');
 
+  // A paused or quiescing listing is not an opportunity for the worker to claim.
+  const p=new Store(join(home,'p.db'),{now:()=>now,capacity:6});
+  const rid='sk_paused';
+  p.submit(payload(rid),{mode:'none'},'','owner');
+  const listing=claimsAccepted=>p.recordListed(p.listPending('dot'),1,'dot',claimsAccepted);
+  const state=()=>p.db.prepare('SELECT status,eligible_since,skipped_at FROM assignments WHERE request_id=?').get(rid);
+  p.setPause('maintenance');
+  listing();
+  now+=11*MIN;
+  listing();
+  assert(state().status==='queued'&&state().eligible_since===null&&state().skipped_at===null,'paused listing marked an unclaimable job eligible or skipped');
+  p.setPause(null);
+  listing();
+  now+=11*MIN;
+  listing(false);
+  assert(state().eligible_since===null&&state().skipped_at===null,'quiescing listing did not clear eligibility');
+  listing();
+  now+=9*MIN;
+  listing();
+  assert(state().skipped_at===null,'wait did not restart after claims resumed');
+  now+=MIN;
+  listing();
+  assert(state().skipped_at===iso(now),'normal skip interval did not resume');
+  log('paused and quiescing listings do not age the skip clock; the normal interval resumes');
+
   // configurable threshold
   const u=new Store(join(home,'u.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:4,skipExpireMs:HOUR});
   u.submit(payload('sk_short'),{mode:'none'},'','owner');
