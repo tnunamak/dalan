@@ -349,6 +349,7 @@ async function waitLoop(s, ctl, say, client) {
     if (ctl.cancelled) return { cancelled: true };
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
     await relayProgress(s, ctl, say, row);
+    if (ctl.cancelled) return { cancelled: true };
     const isBreak = r.status === 'worker_break';
     const queued = row.status === 'queued';
     const isStalled = (r.status === 'timeout' && queued) ||

@@ -16,12 +16,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // `steps` entries: a status string, {status, after: ms to wait first}, or 'hang' (pending until its signal aborts).
 // `breakActive` is what the bridge's owner-states reply reports in refill.break_active: true, false, or 'absent' (an older
 // bridge without the field) or null (no reply).
-function scenario(steps, breakActive = false, confirmMs = 20) {
+function scenario(steps, breakActive = false, confirmMs = 20, {breakWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
   let index = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, BREAK_WAIT_MS: 60_000, RECOVERY_CHECK_MS: 500,
+    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, BREAK_WAIT_MS: breakWaitMs, RECOVERY_CHECK_MS: 500,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
@@ -41,9 +41,13 @@ function scenario(steps, breakActive = false, confirmMs = 20) {
       return { status };
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
-    readRowOrThrow: async () => ({}), resultText: async () => 'synthetic result', trackBuild: () => {},
+    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
   });
-  return { completion: run({}, ctl, async (channel, text) => seen.push([channel, text])), seen, ctl };
+  const say=async (channel,text)=>{
+    seen.push([channel,text]);
+    if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
+  };
+  return { completion: run({},ctl,say),seen,ctl };
 }
 
 // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
@@ -65,5 +69,20 @@ for (const active of [true, false, 'absent', null]) {
   s.ctl.cancelled=true;s.ctl.abort.abort();
   assert.equal((await s.completion).cancelled,true);
 }
+// Crossing the bound while the job is still queued returns an honest resumable result.
+{
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:()=>({status:'queued',progress:[]})});
+  const result=await s.completion;
+  assert.equal(result.resumable,true);
+  assert.match(result.text,/Request fixture stays queued/);
+}
+// Cancel inside the awaited progress relay on the iteration that would otherwise yield.
+{
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
+  const result=await s.completion;
+  assert.equal(result.cancelled,true);
+  assert.equal(result.text,undefined);
+  assert(s.seen.some(([,text])=>/last update/.test(text)));
+}
 clearInterval(keepAlive);
-console.log('worker-break-wait-test: PASS (6 held-break and cancel scenarios)');
+console.log('worker-break-wait-test: PASS (8 held-break and cancel scenarios)');
