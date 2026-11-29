@@ -769,8 +769,18 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
   const hint=store.claimHint(principal.worker);
-  if(batchClaimProfile&&reply.next_queued?.length&&!store.paused()) return {...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):hintMoreGuidance(hint)};
-  return reply.next_queued?.length&&!store.paused()?{...reply,guidance:hint===null?finishNextGuidance(reply.next_queued):`Claim ${reply.next_queued[0].request_id} yourself before you end this run. ${hintMoreGuidance(hint)} After any claim error such as assignment_expired, call list_pending and claim from that list.`}:reply;
+  if (!reply.receipt_id || store.paused()) return reply;
+  const { free_lanes } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
+  if (free_lanes<=0 || hintRoom===0) {
+    const {next_queued,next_action,...rest}=reply;
+    const guidance='Finish one in-flight assignment before claiming more.';
+    return {...rest,next_action:guidance,guidance};
+  }
+  if (!reply.next_queued?.length) return reply;
+  const oldest=reply.next_queued[0].request_id;
+  if (batchClaimProfile) return {...reply,guidance:batchGuidance};
+  return {...reply,guidance:`Claim the oldest listed assignment you can start now (${oldest}). After a claim error, call list_pending before trying again.`};
 }
 // The finish is committed and its receipt exists: the report, patch and check evidence are already artifacts, and
 // no reader touches the tree afterwards (Workspace.result refuses a finished assignment; owner /get, /wait and
