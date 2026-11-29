@@ -587,6 +587,12 @@ try {
       assert.deepEqual(store.pendingReplacements(), []);
       assert.equal(store.revokeWorker('fixture', 'owner_revoked'), null);
       assert.deepEqual(stamp, [['active-grant', 'owner_revoked'], ['fixture-grant', 'owner_revoked'], ['pending-only-grant', 'owner_revoked']]);
+      store.upsert('AccessToken', 'fixture-late-token', { grantId: 'fixture-grant', clientId: 'client-b' }, 60);
+      assert.equal(store.activateIssuedConnection('fixture-grant', 'client-b'), false);
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM oidc WHERE grant_id=?').get('fixture-grant').n, 0);
+      addPending('expired-only');
+      store.db.prepare('UPDATE pending_replacements SET expires_at=0 WHERE worker=?').run('expired-only');
+      assert.equal(store.revokeWorker('expired-only', 'owner_revoked'), null);
     } finally { store.close(); }
   });
 

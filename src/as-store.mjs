@@ -501,7 +501,12 @@ export class AsStore {
       const now = this.now();
       this.#purgePendingReplacements(now);
       const pending = this.db.prepare('SELECT * FROM pending_replacements WHERE grant_id=?').get(grantId);
-      if (!pending) return { active: !!this.db.prepare('SELECT 1 FROM connections WHERE grant_id=? AND client_id=? AND revoked_at IS NULL').get(grantId, clientId) };
+      if (!pending) {
+        const live = this.db.prepare('SELECT client_id FROM connections WHERE grant_id=? AND revoked_at IS NULL').get(grantId);
+        // A losing issuance can complete its write after the revoke transaction. Never sweep a still-live grant.
+        if (!live) this.db.prepare('DELETE FROM oidc WHERE grant_id=?').run(grantId);
+        return { active: !!live && live.client_id === clientId };
+      }
       const old = this.db.prepare('SELECT grant_id FROM connections WHERE worker=? AND revoked_at IS NULL').get(pending.worker);
       if (pending.client_id !== clientId || old?.grant_id !== pending.replaces_grant_id) {
         this.#revokeGrantRows(grantId, 'replacement_no_longer_current', now);
@@ -526,6 +531,7 @@ export class AsStore {
   }
   revokeWorker(worker, reason) {
     const result = this.tx(() => {
+      this.#purgePendingReplacements(this.now());
       const active = this.db.prepare('SELECT connection_id,grant_id FROM connections WHERE worker=? AND revoked_at IS NULL').get(worker);
       const pending = this.db.prepare('SELECT connection_id,grant_id FROM pending_replacements WHERE worker=?').get(worker);
       if (!active && !pending) return null;
