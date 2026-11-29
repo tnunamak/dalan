@@ -125,7 +125,7 @@ try {
     await mkdir(join(home, '.config/dot-bridge'), { recursive: true });
     await writeFile(join(home, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
     await writeFile(join(home, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
-    env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0',
+    env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0',
       DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ENABLE_WORKSPACE: '0',
       DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
       DOT_BRIDGE_CRASH_AT: '', DOT_BRIDGE_CRASH_REQUEST_ID: '',

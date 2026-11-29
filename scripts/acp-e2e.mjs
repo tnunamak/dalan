@@ -18,8 +18,8 @@ const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdt
 let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
-const env = { ...process.env, HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
-const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
+const env = { ...process.env, HOME: home, DALAN_HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));

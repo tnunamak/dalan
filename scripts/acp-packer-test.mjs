@@ -12,6 +12,7 @@ assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.m
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-packer-')), originalHome = process.env.HOME;
 process.env.HOME = join(root, 'home');
+process.env.DALAN_HOME = process.env.HOME;
 fs.mkdirSync(process.env.HOME);
 const bare = join(root, 'origin.git'), work = join(root, 'work');
 const git = (...args) => {
@@ -149,6 +150,7 @@ try {
   const unavailable = await pack();assert.deepEqual(unavailable.inputs, []);assert.ok(unavailable.brief.startsWith(NO_REPO_NOTE));
   assert.deepEqual((await repoInputs(work)).inputs, []);pass('no origin ancestor and a non-GitHub origin retain the text-only fallback');
 } finally {
+  delete process.env.DALAN_HOME;
   if (originalHome === undefined) delete process.env.HOME;else process.env.HOME = originalHome;
   fs.rmSync(root, { recursive: true, force: true });
 }
