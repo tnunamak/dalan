@@ -75,6 +75,29 @@ try {
     log('different-execution reviews leave an older host build queued and unskipped');
   } finally { busy.db.close(); }
 
+  let clock=now;
+  const working=new Store(join(home,'live-listing.db'),{now:()=>clock,capacity:6,backgroundMaxInFlight:12});
+  try {
+    const build={...payload('sk_live_build'),execution_scope:'implementation'};
+    const review=payload('sk_live_review');
+    for(const [row,execution] of [[build,'host'],[review,'worker']])
+      working.submit(row,{mode:'none'},'','owner',false,null,'normal',null,row,null,'dot',execution);
+    const grant=working.claim(review.request_id,'dot','local-principal',6);
+    working.recordListed(working.listPending(),5);
+    clock+=11*MIN;
+    assert(working.liveWorkerClaims('dot')===1,'fixture lease must still be active');
+    working.recordListed(working.listPending(),5);
+    const state=()=>working.db.prepare('SELECT status,skipped_at,passed_over,eligible_since,listed_count FROM assignments WHERE request_id=?').get(build.request_id);
+    const busy=state();
+    assert(busy.status==='queued'&&busy.skipped_at===null&&busy.passed_over===0&&busy.eligible_since===null&&busy.listed_count>=2,'busy listing must not count as a refusal');
+    log('busy worker holding a live claim leaves a waiting other-class row unskipped');
+    working.finish(review.request_id,grant.claim_id,'completed','done','done');
+    working.recordListed(working.listPending(),5);
+    clock+=11*MIN;
+    working.recordListed(working.listPending(),5);
+    assert(state().skipped_at!==null,'idle worker must still mark the unclaimed job skipped');
+  } finally { working.db.close(); }
+
   // configurable threshold
   const u=new Store(join(home,'u.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:4,skipExpireMs:HOUR});
   u.submit(payload('sk_short'),{mode:'none'},'','owner');
