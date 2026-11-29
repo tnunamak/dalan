@@ -27,11 +27,15 @@ const childEnv = seen.findings[0].text;
 for (const value of Object.values(secrets)) assert.ok(!childEnv.includes(value), `checker saw secret ${value}`);
 for (const name of Object.keys(secrets)) assert.ok(!childEnv.includes(name), `checker saw variable ${name}`);
 // Signal delivery and process reaping can lag under concurrent test load.
-async function assertStopped(pid, message) {
+async function assertStopped(pid, message, deadlineMs = 5000, {
+  now = () => performance.now(),
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  kill = (...args) => process.kill(...args),
+} = {}) {
   assert.ok(Number.isSafeInteger(pid) && pid > 0, 'fixture must record a child pid');
-  const deadline = performance.now() + 5000;
-  do {
-    try { process.kill(pid, 0); }
+  const deadline = now() + deadlineMs;
+  for (;;) {
+    try { kill(pid, 0); }
     catch (error) { if (error.code === 'ESRCH') return; throw error; }
     if (process.platform === 'linux') {
       try {
@@ -43,11 +47,26 @@ async function assertStopped(pid, message) {
         throw error;
       }
     }
-    await new Promise(resolve => setTimeout(resolve, 50));
-  } while (performance.now() < deadline);
-  try { process.kill(pid, 'SIGKILL'); }
+    if (now() >= deadline) break;
+    await wait(50);
+  }
+  try { kill(pid, 'SIGKILL'); }
   catch (error) { if (error.code !== 'ESRCH') throw error; }
   assert.fail(message);
+}
+
+// Simulate a process disappearing during the last sleep. No process is signalled.
+{
+  let clock = 0, probes = 0;
+  await assertStopped(process.pid, 'fixture process was already gone', 50, {
+    now: () => clock,
+    wait: async ms => { clock += ms; },
+    kill: (_pid, signal) => {
+      assert.equal(signal, 0, 'a final probe must precede forced cleanup');
+      if (++probes === 2) throw Object.assign(new Error('fixture gone'), { code: 'ESRCH' });
+    },
+  });
+  assert.equal(probes, 2);
 }
 
 // (1b) timeout kills the whole process group, including a sleeping grandchild.
