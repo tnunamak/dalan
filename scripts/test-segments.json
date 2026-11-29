@@ -438,5 +438,6 @@
   "node scripts/characterize-native-submit-e2e.mjs",
   "node scripts/characterize-native-authority-e2e.mjs",
   "node --test src/kx_bh_*.test.mjs",
-  "node scripts/acp-crash-points-e2e.mjs"
+  "node scripts/acp-crash-points-e2e.mjs",
+  "node --test src/dot-alert-uncertain.test.mjs"
 ]
