@@ -123,3 +123,37 @@ console.log('worker-break-wait-test: PASS (8 held-break and cancel scenarios)');
   assert.equal(run.replay(state,'different request'),null);
   }
 }
+
+// Stopping a running turn must survive Continue and a temporary cancel failure.
+for (const failFirst of [false, true]) {
+  const start=source.indexOf('\nasync function withdrawSavedCancellation(');
+  const end=source.indexOf('\n}', source.indexOf('\nasync function cancelPending(',start));
+  assert(start>=0 && end>start);
+  const saved={pending:{rid:'running'},cancelledRid:null};
+  const ctl={pending:saved.pending};
+  const session={id:'test',ctl,cancelledRid:null};
+  let intent=null, requests=0;
+  const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
+    currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
+    cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
+    readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
+    readRowOrThrow:async()=>({status:'claimed'}), sleep:()=>new Promise(()=>{}),
+    CANCEL_BUDGET_MS:20, log(){},
+    async call(_path,rid) {
+      assert.equal(rid,'running');
+      if(failFirst && ++requests===1) throw new Error('temporary service failure');
+      if(!failFirst) requests++;
+      return {status:'cancelled',compute_stopped:true};
+    },
+  });
+  await run.cancelPending(session,ctl);
+  if (failFirst) {
+    assert.equal(saved.pending?.cancel_requested,true,'Continue sees the durable stop instead of waiting again');
+    assert.equal(intent?.rid,'running');
+    await run.withdrawSavedCancellation(session,ctl);
+  }
+  assert.equal(saved.pending,null);
+  assert.equal(saved.cancelledRid,'running','Continue reports the stop instead of submitting work');
+  assert.equal(intent,null);
+  assert.equal(requests,failFirst?2:1);
+}

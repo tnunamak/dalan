@@ -654,6 +654,16 @@ async function cancelPending(s, ctl) {
   const pending = ctl.pending;
   if (!pending) return;
   try {
+    if (currentTurn(s, ctl)) {
+      pending.cancel_requested = true;
+      publishPending(s, ctl);
+      writeJsonPrivate(cancellationFile(s.id), { rid: pending.rid });
+    }
+    const clearIntent = () => {
+      if (currentTurn(s, ctl) && readJsonPrivate(cancellationFile(s.id))?.rid === pending.rid) {
+        fs.rmSync(cancellationFile(s.id), { force: true });
+      }
+    };
     ctl.cancelledWorkId = pending.rid;
     const row = await readRowOrThrow(pending.rid);
     // A worker may have already finished. Cancel the wait, not its result.
@@ -668,18 +678,21 @@ async function cancelPending(s, ctl) {
       s.completed ??= [];
       if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);
       s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
+      clearIntent();
       return completed;
     }
     if (pending.cancel_requested && row.status === 'cancelled') {
       s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl);
+      clearIntent();
       return;
     }
     const r = await Promise.race([call('/cancel', pending.rid, { method: 'POST', payload: { id: pending.rid, command_key: `acp-cancel:${pending.rid}`, ...(Number.isSafeInteger(row.protocol_revision) ? {expected_revision:row.protocol_revision} : {}) } }), sleep(CANCEL_BUDGET_MS).then(() => null)]);
     ctl.workerState = !r ? 'still_running' : (r.scope?.not_controlled === 'nothing was running, so there was no worker compute to stop' || !r.scope && row.status === 'queued') ? 'withdrawn' : r.compute_stopped === true ? 'withdrawn' : 'stop_requested';
     if (r?.status === 'cancelled' && ctl.pending === pending) {
-      if (pending.cancel_requested) s.cancelledRid = pending.rid;
+      s.cancelledRid = pending.rid;
       ctl.pending = null;
       publishPending(s, ctl);
+      clearIntent();
     }
   } catch (e) { ctl.workerState = 'still_running'; log(`cancel failed for ${pending.rid}: ${e.message}`); }
 }
