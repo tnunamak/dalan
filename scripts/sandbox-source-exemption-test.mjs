@@ -18,10 +18,10 @@ import { fileURLToPath } from 'node:url';
     fs.writeFileSync(file,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
   };
   const moduleUrl=new URL('../src/submission-policy.mjs',import.meta.url).href;
-  const examine=home=>{
+  const examine=(home, serviceHome=service)=>{
     const result=spawnSync(process.execPath, ['--input-type=module','-e',
       'const {sensitivePolicyPaths}=await import(process.argv[1]); console.log(JSON.stringify(sensitivePolicyPaths()));',moduleUrl],
-      {env:{...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:service},encoding:'utf8'});
+      {env:{...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:serviceHome},encoding:'utf8'});
     assert.equal(result.status,0,result.stderr);
     return JSON.parse(result.stdout);
   };
@@ -29,6 +29,14 @@ import { fileURLToPath } from 'node:url';
     install(service,['private-fixture']);
     assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null});
     assert.deepEqual(examine(service),examine(owner),'daemon and owner read the same explicit service policy');
+    const alias=path.join(root,'service-alias');
+    fs.symlinkSync(service,alias,'dir');
+    assert.deepEqual(examine(service,alias),examine(service),'a home alias selects the identical private policy');
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
+    fs.symlinkSync(policyPath(owner),policyPath(owner));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a legacy loop cannot alias the valid service policy');
+    fs.rmSync(policyPath(owner));
     fs.rmSync(policyPath(service));
     install(owner,['legacy-fixture']);
     const legacy=examine(owner);

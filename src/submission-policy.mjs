@@ -107,8 +107,13 @@ function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
   const serviceHome=serviceHomeFor(process.env);
   const file=defaultPath(serviceHome,policyName);
-  const legacy=defaultPath(os.homedir(),policyName);
-  const differentHomes=path.resolve(file)!==path.resolve(legacy);
+  const ownerHome=os.homedir();
+  const legacy=defaultPath(ownerHome,policyName);
+  let differentHomes=path.resolve(serviceHome)!==path.resolve(ownerHome);
+  if(differentHomes) {
+    try { differentHomes=fs.realpathSync(serviceHome)!==fs.realpathSync(ownerHome); }
+    catch { /* If a home cannot be resolved, keep the conservative lexical comparison. */ }
+  }
   const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
   const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
   let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
@@ -121,7 +126,7 @@ function loadPolicy() {
       stat=fs.statSync(resolved);
       if(legacyEntry) {
         try { resolvedLegacy=fs.realpathSync(legacy); }
-        catch(error) { if(error.code!=='ENOENT') throw error; }
+        catch(error) { if(!['ENOENT','ELOOP'].includes(error.code)) throw error; }
       }
     }
   } catch { throw unreadable(); }
