@@ -10,7 +10,7 @@ const {validateSubmission,renderAssignment,submissionLimits}=await import('../sr
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {dropEmptyPost54FixtureState}=await import('../src/test-support/pre-worker-fixture.mjs');
 const {observeTransition}=await import('../src/failure-type.mjs');
-const {bridgeRefusal}=await import('../src/acp-bridge.mjs');
+const {bridgeRefusal,unnamedWorkerRefusal}=await import('../src/acp-bridge.mjs');
 const log=m=>console.log(`PASS ${m}`);
 const files=['safe.txt','src/a.ts','src/dup.txt','docs/dup.txt'];
 const scan=()=>({files,diff:'',diffFiles:[],symlinks:[]});
@@ -24,6 +24,13 @@ try {
   assert.equal(bridgeRefusal(queues,5,availableWorker,'normal'),null);
   assert.equal(bridgeRefusal(queues,5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
   assert.equal(bridgeRefusal({by_worker:{[fullWorker]:{queued_normal:5}}},5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
+  const workers={by_worker:{first:{queued_normal:0},second:{queued_normal:0}}};
+  assert.match(unnamedWorkerRefusal(workers),/first, second\. Re-file with --worker NAME\.$/);
+  assert.match(unnamedWorkerRefusal({by_worker:{...workers.by_worker,second:{paused:true}}}),/workers: first\. Re-file with --worker NAME\.$/);
+  assert.equal(unnamedWorkerRefusal({by_worker:{first:{}}}),null);
+  assert.equal(unnamedWorkerRefusal(workers,'first'),null);
+  assert.throws(()=>bridgeRefusal(workers,5),{failure_type:'worker_unavailable'});
+  assert.equal(bridgeRefusal(workers,5,'first'),null);
   let order=await compile(assignment()); assert.equal(order.verdict,'admissible'); assert.deepEqual(order.reasons,[]); assert.equal(VERDICT_EXIT.defer,4);
   order=await compile(assignment({scope_paths:['.env']})); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'sensitive_path_hard');
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);

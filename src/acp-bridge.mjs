@@ -127,8 +127,19 @@ export function verdictRefusal(order) {
   return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
 }
 
+export function unnamedWorkerRefusal(status, worker) {
+  const workers = Object.entries(status.by_worker ?? {});
+  if (worker || status.default_worker || workers.length <= 1) return null;
+  const available = workers.filter(([, state]) =>
+    !state?.paused && !(state?.worker_break?.active && state.worker_break.source === 'owner')
+  ).map(([name]) => name).sort();
+  return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
+}
+
 // The router's checks repeated as a backstop: the worker must be able to take work now.
 export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
+  const unnamed = unnamedWorkerRefusal(status, worker);
+  if (unnamed) throw new Refusal(unnamed, 'worker_unavailable');
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
