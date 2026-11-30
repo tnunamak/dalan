@@ -136,11 +136,12 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
   const names = Object.keys(workers ?? {});
   // Omitted targets resolve to the single configured worker or the legacy default worker.
   // In a named multi-worker profile, submit still owns target validation.
-  const target = workers?.[worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot')];
+  const targetWorker = worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot');
+  const target = workers?.[targetWorker];
   const queued = callerWaiting ? (priority === 'background' ? target?.queued_waiting_background : target?.queued_waiting) : priority === 'background' ? target?.queued_background : !workers
     ? status.counts?.find(c => c.status === 'queued')?.count
     : target?.queued_normal ?? (priority === undefined && worker ? target?.queued_live : undefined);
-  if (queued >= inFlightCap) return `worker queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
+  if (queued >= inFlightCap) return `worker ${targetWorker} queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
   return null;
 }
 

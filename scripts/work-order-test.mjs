@@ -10,6 +10,7 @@ const {validateSubmission,renderAssignment,submissionLimits}=await import('../sr
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {dropEmptyPost54FixtureState}=await import('../src/test-support/pre-worker-fixture.mjs');
 const {observeTransition}=await import('../src/failure-type.mjs');
+const {bridgeRefusal}=await import('../src/acp-bridge.mjs');
 const log=m=>console.log(`PASS ${m}`);
 const files=['safe.txt','src/a.ts','src/dup.txt','docs/dup.txt'];
 const scan=()=>({files,diff:'',diffFiles:[],symlinks:[]});
@@ -17,6 +18,12 @@ const assignment=(extra={})=>({schema_version:1,request_id:`req_${Math.random().
 const state=(extra={})=>({paused:false,pause_reason:null,worker_break:null,queued:0,...extra});
 const compile=(a,request={},deps={})=>compileWorkOrder({assignment:a,review:false,meta:{},target:'dot',jobExecution:'host',requiredCapabilities:null,...request},{render:renderAssignment,admitExecution:()=>{},validate:(p,{warnings})=>Promise.resolve().then(()=>validateSubmission(p,{scanInput:scan,warnings})),admitReadiness:()=>null,preflight:()=>null,state:()=>state(),kind:(r,p)=>r.meta?.task_kind??p.execution_scope,defaultValidity:()=>null,retryAfterSeconds:()=>120,...deps});
 try {
+  const fullWorker='configured-worker', availableWorker='available-worker';
+  const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};
+  assert.equal(bridgeRefusal(queues,5,fullWorker,'normal'),`worker ${fullWorker} queue is full (5 queued, in-flight cap 5)`);
+  assert.equal(bridgeRefusal(queues,5,availableWorker,'normal'),null);
+  assert.equal(bridgeRefusal(queues,5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
+  assert.equal(bridgeRefusal({by_worker:{[fullWorker]:{queued_normal:5}}},5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
   let order=await compile(assignment()); assert.equal(order.verdict,'admissible'); assert.deepEqual(order.reasons,[]); assert.equal(VERDICT_EXIT.defer,4);
   order=await compile(assignment({scope_paths:['.env']})); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'sensitive_path_hard');
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);
