@@ -237,13 +237,13 @@ async function concurrency(processCount, cap) {
     const extra = await newSession(pool[0]);
     const reply = await within(pool[0].prompt(extra, `[dot-decision:${prefix}overflow]\nAfter the burst`), 'queue refusal');
     assert.equal(reply.error?.code, -32000);
-    assert.match(reply.error.message, /worker refused: worker queue is full.*in-flight cap 10/);
+    assert.match(reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
     assert.equal(rows(prefix).length, admitted.length);
     assert.ok(!existsSync(stateFile(extra)));
   }
   for (const c of refused) {
     assert.equal(c.turn.reply.error?.code, -32000);
-    assert.match(c.turn.reply.error.message, /worker refused: worker queue is full.*in-flight cap 10/);
+    assert.match(c.turn.reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
     assert.deepEqual(messages(c.a, c.id), []);
     assert.ok(!existsSync(stateFile(c.id)));
   }
