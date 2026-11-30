@@ -219,6 +219,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_max_claims===null||typeof workerMaxClaims!=='object'||Array.isArray(workerMaxClaims)||
     Object.entries(workerMaxClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<1||n>10))
     throw new Error('invalid worker_max_claims');
+  const workerCallerReserve=value.worker_caller_reserve??{};
+  if(value.worker_caller_reserve===null||typeof workerCallerReserve!=='object'||Array.isArray(workerCallerReserve)||
+    Object.entries(workerCallerReserve).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<0||n>9))
+    throw new Error('invalid worker_caller_reserve');
   const workerClaimMinGapMs=value.worker_claim_min_gap_ms??{};
   if(value.worker_claim_min_gap_ms===null||typeof workerClaimMinGapMs!=='object'||Array.isArray(workerClaimMinGapMs)||
     Object.entries(workerClaimMinGapMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<1000||ms>600000))
@@ -254,7 +258,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(!Number.isInteger(maxResponseBytesPerHour)||maxResponseBytesPerHour<100000||maxResponseBytesPerHour>1000000000) throw new Error('invalid max_response_bytes_per_hour');
   const maxResponseBytesPer24h=value.max_response_bytes_per_24h??defaultRedeliveryLimits.maxResponseBytesPer24h;
   if(!Number.isInteger(maxResponseBytesPer24h)||maxResponseBytesPer24h<1000000||maxResponseBytesPer24h>10000000000) throw new Error('invalid max_response_bytes_per_24h');
-  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -2741,7 +2745,8 @@ export class Store {
         return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
       } catch { return true; }
     };
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
+    let filler=this.callerReserve(worker)>0?this.fillerRoom(worker):Infinity;
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
@@ -3008,6 +3013,22 @@ export class Store {
     const max=this.workerMaxClaims(worker);
     if(max!==null&&this.liveWorkerClaims(worker,id)>=max)
       throw new Error(JSON.stringify({error:'capacity_full',message:`Worker ${worker} already holds its ${max} live claims`,worker}));
+    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.callerReserve(worker)>0&&
+      this.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(id)?.caller_waiting!==1&&this.fillerRoom(worker,id)<=0)
+      throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
+  }
+  callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
+    return this.workerMaxClaims(worker,limits)??Math.min(limits.laneCapacity??6,capacity);
+  }
+  callerReserve(worker,limits=this.limits,capacity=this.capacity) {
+    const reserve=limits.workerCallerReserve??{};
+    const requested=Object.hasOwn(reserve,worker)?reserve[worker]:0;
+    return Math.min(requested,Math.max(0,this.callerCapacity(worker,limits,capacity)-1));
+  }
+  fillerRoom(worker,exceptId=null) {
+    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ? AND a.caller_waiting IS NOT 1").all(worker,exceptId)
+      .filter(claim=>!this.leaseExpired(claim)).length;
+    return this.callerCapacity(worker)-this.callerReserve(worker)-occupied;
   }
   workerMaxClaims(worker,limits=this.limits) {
     const caps=limits.workerMaxClaims??{};
@@ -3738,7 +3759,7 @@ export class Store {
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
-      return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
+      return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
     return {held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
@@ -3747,7 +3768,10 @@ export class Store {
     const byPrincipal=[...new Map(subscriptions.map(sub=>[sub.principal,sub])).values()];
     const scope=this.workers.laneScope==='worker'?'worker':'principal';
     const max=this.workerMaxClaims(worker,limits);
-    const workerCap=max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-this.liveWorkerClaims(worker))};
+    const liveClaims=this.liveWorkerClaims(worker);
+    const workerCap={caller_reserve:this.callerReserve(worker,limits,capacity),
+      free_lanes_for_callers:Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims),
+      ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};
     const unknown=reason=>({...workerCap,state:'unknown',scope,source:null,free_lanes:null,unknown_reason:reason});
     if(!byPrincipal.length) return unknown('no_active_subscription');
     const subjectKeys=this.db.prepare("SELECT DISTINCT c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND c.lane_scope='subject' AND a.status='claimed'").all(worker).map(row=>row.lane_key);
