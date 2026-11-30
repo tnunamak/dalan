@@ -25,6 +25,9 @@ try {
   assert.equal(expectedWait({...queues,median_job_minutes:undefined},chosen).minutes_estimate,null);
   assert.match(withExpectedWait('Filed',{...queues,median_job_minutes:undefined},chosen),/Expected wait: unknown/);
   assert.match(withExpectedWait('Filed',{...queues,dispatch:{by_worker:{[chosen]:{state:'paused'}}}},chosen),/Expected wait: paused/);
+  const ready = { by_worker: { [chosen]: { queued_normal: 0, free_lanes: 1, state: 'ready' } } };
+  assert.equal(withExpectedWait('Filed', ready, null), 'Filed\nExpected wait: 0 minutes.');
+  assert.equal(withExpectedWait('Filed', { ...queues, default_worker: chosen, median_job_minutes: undefined }, null), 'Filed\nExpected wait: unknown.');
   let order=await compile(assignment()); assert.equal(order.verdict,'admissible'); assert.deepEqual(order.reasons,[]); assert.equal(VERDICT_EXIT.defer,4);
   order=await compile(assignment({scope_paths:['.env']})); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'sensitive_path_hard');
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);

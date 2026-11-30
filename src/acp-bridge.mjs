@@ -146,7 +146,9 @@ export function expectedWait(status, worker) {
 }
 
 export function withExpectedWait(acknowledgement, status, worker) {
-  const wait = expectedWait(status, worker);
+  const workers = Object.keys(status?.by_worker ?? {});
+  const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
+  const wait = expectedWait(status, target);
   const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
     wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
   return `${acknowledgement}\nExpected wait: ${label}.`;

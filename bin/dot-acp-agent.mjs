@@ -14,7 +14,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact,
+  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -195,7 +195,8 @@ async function acquire(s, parsed, ctl) {
       if (size) throw new Refusal(size);
       throw e;
     }
-    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil, notes: [], startedAt: Date.now() };
+    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil,
+      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
@@ -298,7 +299,8 @@ async function runTurn(s, ctl, text, say, client) {
     const line=admission?.start==='queued'&&admission.ahead&&admission.latency?.claimed&&admission.latency?.started
       ? `queued; ${admission.ahead.count} ${admission.ahead.count===1?'job':'jobs'} ahead${admission.ahead.oldest_age_ms===null?'':` (oldest ${duration(admission.ahead.oldest_age_ms)})`}; ${distribution('claimed',admission.latency.claimed,`, ${admission.latency.window_days} days`)}; ${distribution('observed start',admission.latency.started)}; worker ${admission.worker_state.replaceAll('_',' ')}.`
       : JSON.stringify(admission ?? {status:attached?'attached':'queued'});
-    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}\n\n`);
+    const waitLine = !attached && ctl.pending.expectedWaitLine ? `\n${ctl.pending.expectedWaitLine}` : '';
+    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${waitLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
     // A cancel that arrived while acquire was submitting found nothing to cancel; cancel the job it created now.
     if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }
