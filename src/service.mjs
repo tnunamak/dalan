@@ -138,9 +138,23 @@ async function withRouteInstallLock(env, home, action) {
   try { return await action(); } finally { unlock(); }
 }
 
-function readReceipt(home) {
+function readReceipt(home, { strict = false } = {}) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  if (!strict) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  }
+  let st;
+  try { st = fs.lstatSync(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    fail(`service receipt is missing or invalid: ${file}`);
+  }
+  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { fail(`service receipt is missing or invalid: ${file}`); }
+  if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+  return value;
 }
 
 function firstFreePort(start) {
@@ -272,7 +286,7 @@ function checkHomeScope(home, configDir, o, workers) {
   const configInfo = fs.lstatSync(configDir);
   if (configInfo.isSymbolicLink() || !configInfo.isDirectory()) fail(`${configDir} must be a real directory`);
   const receiptFile = path.join(configDir, 'service-install.json');
-  const entries = fs.readdirSync(configDir);
+  let entries = fs.readdirSync(configDir);
   if (entries.includes('limits.json')) {
     const file = path.join(configDir, 'limits.json'), info = fs.lstatSync(file);
     if (!info.isFile() || info.isSymbolicLink() || (typeof process.getuid === 'function' && info.uid !== process.getuid()) || (info.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
@@ -294,6 +308,8 @@ function checkHomeScope(home, configDir, o, workers) {
     return { receiptFile, hasReceipt };
   }
   if (rootEntries.includes('.local') || rootEntries.includes('.tmp') || rootEntries.includes('resource-url')) fail(`${home} already contains bridge data; use a fresh home or one created by dalan service migrate-workers`);
+  // A crash between staging and publishing a receipt leaves service-install.json.<hex>.tmp; it is ours and never adopted.
+  entries = entries.filter(name => !/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name));
   for (const name of entries) {
     if (POLICY_HOME_FILES.has(name) || hasReceipt && name === 'service-install.json') continue;
     fail(`${configDir}/${name} is outside a fresh or migrated policy-only home; refusing to adopt it`);
@@ -311,6 +327,34 @@ function writePrivate(file, text) {
     if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600 || fs.readFileSync(file, 'utf8') !== text) {
       fail(`${file} already exists with different or unsafe contents; refusing to replace it`);
     }
+  }
+}
+
+// The strict receipt reader requires exactly 0600. Set it on the staged inode
+// before publishing, even when the inherited umask masks owner bits.
+function writeServiceReceipt(file, text, create = false) {
+  const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try {
+      fs.fchmodSync(fd, 0o600);
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (create) {
+      // Preserve first-install exclusive creation: do not replace an existing receipt.
+      try { fs.linkSync(temp, file); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        writePrivate(file, text);
+      }
+    } else {
+      fs.renameSync(temp, file);
+    }
+  } finally {
+    fs.rmSync(temp, { force: true });
   }
 }
 
@@ -350,12 +394,12 @@ function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } =
   return result.stdout ?? '';
 }
 
-function socketIsReady(socketPath, timeoutMs = 30000) {
+export function socketIsReady(socketPath, timeoutMs = 30000) {
   return new Promise(resolve => {
-    const started = Date.now();
+    const started = performance.now();
     const attempt = () => {
       const probe = net.connect(socketPath);
-      const done = ready => { probe.destroy(); if (ready) resolve(true); else if (Date.now() - started >= timeoutMs) resolve(false); else setTimeout(attempt, 200); };
+      const done = ready => { probe.destroy(); if (ready) resolve(true); else if (performance.now() - started >= timeoutMs) resolve(false); else setTimeout(attempt, 200); };
       probe.once('connect', () => done(true));
       probe.once('error', () => done(false));
       probe.setTimeout(1000, () => done(false));
@@ -525,11 +569,11 @@ async function installServiceLocked(o, seams) {
     allocated = view.handle;
   }
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  if (!homeScope.hasReceipt) writePrivate(receiptFile, `${JSON.stringify({ ...installReceipt(o.home, configDir, o, profile.workers), repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`);
+  if (!homeScope.hasReceipt) writeServiceReceipt(receiptFile, `${JSON.stringify({ ...installReceipt(o.home, configDir, o, profile.workers), repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
-    writeAtomic(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, enrollment_pending: true }, null, 2)}\n`);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, enrollment_pending: true }, null, 2)}\n`);
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -566,21 +610,25 @@ async function installServiceLocked(o, seams) {
   }
   const done = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   if (routeReply.handle && (JSON.stringify(done.route_handle) !== JSON.stringify(routeReply.handle) || done.gozar_home !== routeHome || done.route_custody !== custody)) {
-    writeAtomic(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
   }
   if (pending && readPendingInstall(pendingPath)?.operationId === pending.operationId) fs.rmSync(pendingPath, { force: true });
   if (!isPublished(routeReply)) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
-  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   if (needsEnrollmentRestart) {
     const enrolled = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
     delete enrolled.enrollment_pending;
-    writeAtomic(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
+    writeServiceReceipt(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
   }
+  // A prior interrupted install may have left a private staging copy.
+  for (const name of fs.readdirSync(configDir)) {
+    if (/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) fs.rmSync(path.join(configDir, name), { force: true });
+  }
+  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate };
@@ -596,7 +644,7 @@ export async function uninstallService({ home, confirmRouteStop }, seams = {}) {
 
 async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   const env = seams.env ?? process.env, platform = seams.platform ?? process.platform, mac = platform === 'darwin';
-  const receipt = readReceipt(home);
+  const receipt = readReceipt(home, { strict: true });
   const pendingPath = pendingInstallPath(env, home);
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
@@ -630,7 +678,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const file = path.join(defaultPath(receipt.home, '.config/dot-bridge'), 'service-install.json');
     const next = { ...receipt };
     delete next.route_handle;
-    writeAtomic(file, `${JSON.stringify(next, null, 2)}\n`);
+    writeServiceReceipt(file, `${JSON.stringify(next, null, 2)}\n`);
     if (pending?.handle && JSON.stringify(pending.handle) === JSON.stringify(receipt.route_handle)) fs.rmSync(pendingPath, { force: true });
     removed.push('public route released');
   }

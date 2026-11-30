@@ -40,7 +40,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -54,7 +54,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'progress inside the lease extends it');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,74);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -126,7 +126,8 @@ try {
     now+=LEASE-5*MIN; // exact lease deadline
     const r=s.resume('req_resume','subject_a');
     assert.notEqual(r.claim_id,c1.claim_id);assert.equal(r.epoch,2);assert.equal(r.previous_epoch,1);
-    assert.equal(row(s,'req_resume').epoch,2);assert.equal(row(s,'req_resume').claimed_at,before.claimed_at,'resume is the same holder');
+    assert.equal(row(s,'req_resume').epoch,2);assert.equal(row(s,'req_resume').claimed_at,new Date(now).toISOString(),'a resumed claim starts a new epoch at the resume time');
+    assert.equal(row(s,'req_resume').claimant,before.claimant);assert.equal(row(s,'req_resume').subject,before.subject);
     assert.throws(()=>s.progress('req_resume',c1.claim_id,'stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.finish('req_resume',c1.claim_id,'completed','stale','stale','subject_a'),/claim_superseded/);
     assert.throws(()=>s.assertClaim('req_resume',c1.claim_id,'subject_a'),/claim_superseded/);
@@ -140,6 +141,30 @@ try {
     s.db.close();
   }
   pass('resume issues a new claim_id and epoch; stale holder rejected for progress/finish/touch');
+
+  // ---- resume starts every field of the new epoch fresh, as a claim() re-grant does
+  {
+    const s=open('resume-fresh');
+    s.submit(payload('req_fresh'),{mode:'none'},null,'owner');
+    const c1=s.claim('req_fresh','dot','subject_a',6,null,'dot','acq_old',30*MIN);
+    now+=MIN;s.progress('req_fresh',c1.claim_id,'working','subject_a');
+    s.recordToolActivity('req_fresh','subject_a','dot','read_file',{workspace:true});
+    s.recordToolActivity('req_fresh','subject_a','dot','run_tests',{error:'boom'});
+    const old=row(s,'req_fresh');
+    assert.ok(old.last_progress_at&&old.tool_calls===2&&old.last_tool&&old.last_tool_at&&old.last_tool_error&&old.first_workspace_tool_at&&old.acquisition_id==='acq_old'&&old.lease_ms===30*MIN,'fixture must leave every old-epoch field set');
+    now+=30*MIN; // the 30 minute lease has expired
+    const r=s.resume('req_fresh','subject_a');
+    const at=new Date(now).toISOString(), c=row(s,'req_fresh');
+    assert.equal(r.epoch,2);assert.equal(c.epoch,2);
+    assert.equal(c.claimed_at,at,'claimed_at');assert.equal(c.last_claim_activity_at,at,'last_claim_activity_at');
+    assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.tool_calls,0,'tool_calls');
+    assert.equal(c.last_tool,null,'last_tool');assert.equal(c.last_tool_at,null,'last_tool_at');assert.equal(c.last_tool_error,null,'last_tool_error');
+    assert.equal(c.first_workspace_tool_at,null,'first_workspace_tool_at');assert.equal(c.acquisition_id,'acq_old','acquisition_id kept so the holder can retry its claim exactly');
+    assert.equal(c.lease_ms,30*MIN,'resume cannot ask for a lease, so the new epoch keeps the granted length');assert.equal(Date.parse(c.lease_deadline_at),now+30*MIN,'lease deadline restarts from the resume time');
+    assert.equal(s.claim('req_fresh','dot','subject_a',6,null,'dot','acq_old').claim_id,r.claim_id,'the holder retrying with its acquisition gets the resumed claim');
+    s.db.close();
+  }
+  pass('resume leaves no old-epoch counters, tool state, acquisition id or lease on the new epoch');
 
   // ---- touch requires the matching active claim_id; get-style note marking does not extend the lease
   {
@@ -329,6 +354,22 @@ try {
     s.db.close();
   }
   pass('workspace and uploads rebind on every new claim_id; check evidence keeps its claim_id; finish accepts rebound sealed artifacts');
+
+  // ---- the queued count in the lane hints leaves out the worker's own idle claim
+  {
+    process.env.DOT_BRIDGE_RESUME_IDLE_MS='1000';
+    const s=open('queued-count');
+    s.submit(payload('req_held'),{mode:'none'},null,'owner');
+    s.claim('req_held','dot','subject_a',6);
+    now+=2*LEASE; // the lease of the held claim has expired
+    assert.ok(s.listPending('dot').some(x=>x.request_id==='req_held'&&x.resume===true),'idle claim missing from the listing');
+    assert.equal(s.laneState('subject_a','dot').queued,0,'an idle claim the worker holds counted as queued work');
+    s.submit(payload('req_wait'),{mode:'none'},null,'owner');
+    assert.equal(s.laneState('subject_a','dot').queued,1,'queued assignment not counted');
+    s.db.close();
+    process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
+  }
+  pass('queued count excludes the worker\'s own idle claim');
 
   console.log('PASS claim epoch test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }

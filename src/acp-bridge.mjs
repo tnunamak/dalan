@@ -234,7 +234,8 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
-  if (build && (!context.inputs.length || context.packBase || context.note)) throw new Refusal(BUILD_NEEDS_PUSHED);
+  if (build && (!context.inputs.length || context.packBase || context.note))
+    throw new Refusal(env.DOT_ACP_TEXT_ONLY === '1' ? BUILD_NEEDS_PUSHED : await buildCheckoutRefusal(cwd, options));
   if (build) {
     const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
     if (why) throw new Refusal(why);
@@ -267,6 +268,23 @@ const buildLine = /^\[dot-build\]((?:[ \t]+\S+)*)[ \t]*$/;
 export const isBuild = brief => typeof brief === 'string' && buildLine.test(brief.split('\n', 1)[0].trim());
 export const buildScope = brief => (buildLine.exec(brief.split('\n', 1)[0].trim())?.[1] ?? '').trim().split(/[ \t]+/).filter(Boolean);
 export const BUILD_NEEDS_PUSHED = 'a [dot-build] task needs a clean checkout whose HEAD is pushed to a GitHub origin; push first, or use dalan submit with an explicit base_sha';
+async function buildCheckoutRefusal(cwd, options) {
+  if (!cwd || !(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return BUILD_NEEDS_PUSHED;
+  const status = await git(cwd, ['status', '--porcelain', '--untracked-files=no']);
+  if (!status.ok) return BUILD_NEEDS_PUSHED;
+  if (status.out) return 'a [dot-build] task needs a clean checkout; commit your changes first, then delegate again';
+  const origin = await git(cwd, ['remote', 'get-url', 'origin']);
+  if (!origin.ok || !(options?.repoOf ?? githubRepoOf)(origin.out)) return BUILD_NEEDS_PUSHED;
+  const head = await git(cwd, ['rev-parse', '--short=12', 'HEAD']);
+  if (!head.ok || !/^[a-f0-9]{12,64}$/.test(head.out)) return BUILD_NEEDS_PUSHED;
+  const branch = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
+  const detached = !(branch.ok && branch.out.startsWith('refs/heads/'));
+  const ref = detached ? `refs/heads/dalan/${head.out}` : branch.out;
+  const refspec = 'HEAD:' + ref;
+  const commandArg = /^[\w./:-]+$/.test(refspec) ? refspec : "'" + refspec.replaceAll("'", "'\\''") + "'";
+  const how = detached ? 'HEAD is detached, so if approved to publish, push it as a new branch first' : 'if approved to publish, push this branch first';
+  return `a [dot-build] task needs the committed revision on origin; ${how}: git push origin ${commandArg}, then delegate again`;
+}
 export const BUILD_NEEDS_SCOPE = 'a [dot-build] line must name the files the worker may read and change, e.g. "[dot-build] src/a.py tests/test_a.py"';
 // Who may receive a build comes from the operator's owner allowlist because a parent can send a [dot-build] task without
 // the delegation gate's offer. The repo exclusion config and credential path terms add further restrictions.
@@ -456,7 +474,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
-  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}`);
+  const skippedReason=ev.checks_skipped?.at(-1)?.reason;
+  // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
+  const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
+  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   if (publication) lines.push(publication);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');

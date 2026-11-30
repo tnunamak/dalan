@@ -281,6 +281,9 @@ export async function closeExactRoute(gozar, { home, operationId, handle }) {
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
   } catch (error) {
+    // Gozar has no route for this exact handle (given, or observed from the operation): nothing is left to remove.
+    // Callers keep their receipt while removed is false, so reporting it as unremoved would never let a retry finish.
+    if (handle && error?.code === 'route_not_found') return { removed: true, detail: 'Gozar no longer has this route; nothing was left to remove.' };
     return { removed: false, detail: explainRouteError(error).line };
   }
 }
@@ -417,11 +420,29 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = phase => writeJournal({ phase, generation, origin, routeId }, env);
   // A halt lifts the fence (a no-op when nothing moved) and leaves the old ingress and the old sign-in state exactly as found.
-  const halt = async (reason, extra = {}) => { await unfence().catch(() => {}); removeJournal(env); return { migrated: false, reason, ...extra }; };
+  const halt = async (reason, extra = {}) => {
+    try { await unfence(); }
+    catch (cause) {
+      // An incomplete unwind is not a clean refusal. Keep the journal for the next attempt.
+      throw Object.assign(new Error('Route migration rollback failed; recovery journal retained.', { cause }),
+        { code: 'migration_rollback_failed' });
+    }
+    removeJournal(env);
+    return { migrated: false, reason, ...extra };
+  };
 
   const existing = readJournal(env);
   if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
-  journal('prepared'); crash('after-prepared');
+  if (existing && (existing.routeId !== routeId || existing.origin !== origin)) {
+    throw new Error('A different route migration has a recovery journal; finish that recovery first.');
+  }
+  if (existing?.transfer) {
+    await unfence();
+    await gozar.confirmHandBack({ routeId, transfer: existing.transfer, home: gozarHome });
+    removeJournal(env);
+    return { migrated: false, reason: 'the existing sign-in did not work through the new route; the old route was handed back' };
+  }
+  if (!existing) { journal('prepared'); crash('after-prepared'); }
 
   // Already adopted by an earlier, interrupted run? An ensure without approval returns an existing pin and can never create one.
   let adopted = null;
@@ -432,6 +453,7 @@ export async function migrateLegacyRoute({
   if (!adopted) {
     // Gozar reads the old state where it was written: lift an earlier fence, inspect, then fence again.
     await unfence();
+    if (existing) { journal('prepared'); crash('after-prepared'); }
     const inspected = await gozar.inspectLegacyRoute({ home: gozarHome, owner: OWNER, source: { stateFiles: stateFiles() }, origin, target });
     if (inspected.state !== 'adoptable') return halt(inspected.reasonCode ?? inspected.state, { nextAction: inspected.nextAction ?? null });
     try { await fence(); } catch (error) { return halt(`the old exposure could not be fenced (${safeDiagnostic(error.message, 160)})`); }

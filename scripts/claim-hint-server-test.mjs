@@ -13,10 +13,11 @@ const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
 const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));
 const batchFixture=process.env.DALAN_BATCH_CLAIM_FIXTURE==='1';
+const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
 const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
-fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify({max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1}}),{mode:0o600});
+fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1}}),{mode:0o600});
 if(batchFixture) fs.writeFileSync(path.join(home,'.config/dalan/workers.json'),JSON.stringify({
   workers:{dot:{connections:[{issuer:'https://issuer.test',subject:'local-principal',client_id:'fixture'}],finish_handoff:{wait_ms:0,only_when_empty:true}}}
 }),{mode:0o600});
@@ -58,15 +59,36 @@ try {
     finally { db.close(); }
     const catalog=await rpc(null,{},'tools/list');
     assert.match(catalog.tools.find(x=>x.name==='claim').description,/next.*free_lanes/);
+    function assertBatchInstruction(reply, held, { expectsWork=true }={}) {
+      assert.equal(typeof reply.next_action, 'string');
+      const queuedAction=/^claim with next=(\d+) now$/.exec(reply.next_action);
+      if(expectsWork) {
+        assert.ok(queuedAction, reply.next_action);
+        const next=Number(queuedAction[1]);
+        assert.ok(next>0 && next<=Math.min(reply.free_lanes, reply.ready_queued, 8, 3-held), reply.next_action);
+      } else {
+        assert.equal(queuedAction,null,reply.next_action);
+      }
+      const legacyDirective=/\b(?:call claim|claim with next|claim more now|claim \S+ yourself)\b/i;
+      for(const row of [reply,...(reply.claims??[])]) {
+        const guidance=row.guidance??'';
+        assert.doesNotMatch(guidance, legacyDirective,
+          'only next_action may give an additional claim instruction: '+guidance);
+      }
+    }
     const one=parse(await rpc('claim',{request_id:occupied[0],claimant:'batch-worker'}));
     const two=parse(await rpc('claim',{request_id:occupied[1],claimant:'batch-worker'}));
     assert.equal(one.assignment.request_id,occupied[0]);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
+    assertBatchInstruction(one,1);
+    assertBatchInstruction(two,2);
     const listed=parse(await rpc('list_pending'));
-    assert.match(listed.guidance,/next/);
+    assertBatchInstruction(listed,2);
+    assert.match(listed.guidance,/next_action/);
     const finished=parse(await rpc('finish',{request_id:one.request_id,claim_id:one.claim_id,outcome:'completed',result:'done'}));
-    assert.match(finished.guidance,/next/);
+    assertBatchInstruction(finished,1);
+    assert.match(finished.guidance,/next_action/);
     assert.equal(Object.hasOwn(finished,'next_job'),false,'queued work should not be handed off');
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
@@ -76,6 +98,7 @@ try {
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
+    assertBatchInstruction(batch,4,{expectsWork:false});
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');
@@ -91,6 +114,24 @@ try {
     assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
     assert.equal(parse(await rpc('get',{request_id:cancelled})).status,'cancelled');
     console.log('PASS batch claim: actual MCP catalogue, guidance, capacity, order, exclusions, retries and single replies');
+  } else if(plainFixture) {
+    assert.equal(batchFixture,false);
+    const submit=async id=>assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)})).status,200);
+    const claim=async id=>parse(await rpc('claim',{request_id:id,claimant:'fixture-worker'}));
+    for(const id of ids)await submit(id);
+    const first=await claim(ids[0]);
+    assert.match(first.guidance,/7 of your lanes are free and 2 jobs are waiting\. Claim again now/);
+    const done=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
+    assert.ok(done.guidance.includes(`Claim the oldest listed assignment you can start now (${ids[1]})`));
+    assert.match(done.guidance,/8 lanes are free and 2 jobs are waiting/);
+    assert.equal(done.free_lanes,8);
+    assert.equal(done.queued_after_finish,2);
+    const extras=Array.from({length:6},(_,i)=>`req_plain_${i}`);
+    for(const id of extras)await submit(id);
+    let last;
+    for(const id of [...ids.slice(1),...extras])last=await claim(id);
+    assert.match(last.guidance,/All your lanes are busy\. Finish a job before you claim another\./);
+    console.log('PASS no claim hint: concrete free, waiting, full and finish guidance');
   } else {
   for(const id of ids)assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)})).status,200);
   // worker_claim_hint {dot:1}: three jobs queued and several lanes free, yet the bridge suggests one claim and says so.
@@ -108,19 +149,27 @@ try {
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
   assert.ok(second.claim_id,'the hint refuses nothing');
+  await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'});
+  const done=parse(await rpc('finish',{request_id:second.request_id,claim_id:second.claim_id,outcome:'completed',result:'done'}));
+  assert.equal(done.next_queued.length,1);
+  assert.match(done.guidance,/Hold at most 1 claims at once/);
+  assert.doesNotMatch(done.guidance,/keep claiming until free_lanes/);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
 } finally {
   if(!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;}
   if(process.env.KEEP_TEST_FIXTURES!=='1') fs.rmSync(home,{recursive:true,force:true});
 }
-if(!batchFixture) {
+if(!batchFixture&&!plainFixture) {
   const result=spawnSync(process.execPath,[new URL(import.meta.url).pathname],{env:{...process.env,DALAN_BATCH_CLAIM_FIXTURE:'1'},stdio:'inherit',timeout:30000});
   if(result.error) throw result.error;
   assert.equal(result.status,0,'opt-in MCP fixture failed');
+  const plain=spawnSync(process.execPath,[new URL(import.meta.url).pathname],{env:{...process.env,DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE:'1'},stdio:'inherit',timeout:30000});
+  if(plain.error) throw plain.error;
+  assert.equal(plain.status,0,'no-hint MCP fixture failed');
 }
 
-if(!batchFixture) {
+if(!batchFixture&&!plainFixture) {
   // Supply the stale availability observed before an async preflight; the
   // actual Store claim below still sees the occupied lane and refuses it.
   const store=new Store(':memory:');
@@ -148,5 +197,19 @@ if(!batchFixture) {
     store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
     await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
     console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+  } finally {store.db.close();}
+}
+
+if(!batchFixture&&!plainFixture) {
+  let now=Date.parse('2026-11-27T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,resumeIdleMs:1000});
+  try {
+    const id='req_hint_expired_idle', queued='req_hint_still_queued';
+    store.submit({...assignment(id),valid_until:new Date(now+2000).toISOString()},{mode:'none'},null,'owner');
+    store.claim(id,'fixture-worker','local-principal',4,null,'dot','expiring-hint',1000);
+    store.submit(assignment(queued),{mode:'none'},null,'owner');
+    now+=2000;
+    assert.equal(store.laneState('local-principal','dot').queued,1,'waiting count excludes an idle claim after its requester deadline');
+    assert.equal(store.listPending('dot').some(row=>row.request_id===id),false);
   } finally {store.db.close();}
 }

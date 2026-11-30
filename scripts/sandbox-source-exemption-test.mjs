@@ -1,15 +1,117 @@
 #!/usr/bin/env node
-import './require-host-checks.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-const scratchRoot=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratchRoot,{recursive:true});
-const home=fs.mkdtempSync(path.join(scratchRoot,'dalan-source-exemption-'));
+// The selected service home is authoritative even from an owner's shell.
+{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-policy-location-'));
+  const owner=path.join(root,'owner'), service=path.join(root,'service');
+  const policyPath=base=>path.join(base,'.config','dot-bridge','submission-policy.json');
+  const install=(base,paths)=>{
+    const file=policyPath(base);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
+  };
+  const moduleUrl=new URL('../src/submission-policy.mjs',import.meta.url).href;
+  const examine=(home, serviceHome=service)=>{
+    const result=spawnSync(process.execPath, ['--input-type=module','-e',
+      'const {sensitivePolicyPaths}=await import(process.argv[1]); console.log(JSON.stringify(sensitivePolicyPaths()));',moduleUrl],
+      {env:{...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:serviceHome},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    install(service,['private-fixture']);
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null});
+    assert.deepEqual(examine(service),examine(owner),'daemon and owner read the same explicit service policy');
+    const alias=path.join(root,'service-alias');
+    fs.symlinkSync(service,alias,'dir');
+    assert.deepEqual(examine(service,alias),examine(service),'a home alias selects the identical private policy');
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
+    fs.symlinkSync(policyPath(owner),policyPath(owner));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a legacy loop cannot alias the valid service policy');
+    fs.rmSync(policyPath(owner));
+    fs.rmSync(path.join(owner,'.config'),{recursive:true,force:true});
+    fs.symlinkSync(path.join(owner,'.config'),path.join(owner,'.config'));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a loop above the legacy path cannot refuse the valid service policy');
+    fs.rmSync(path.join(owner,'.config'));
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
+    fs.writeFileSync(path.join(owner,'not-a-dir'),'x');
+    fs.symlinkSync(path.join(owner,'not-a-dir','submission-policy.json'),policyPath(owner));
+    assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
+      'a legacy link through a non-directory cannot refuse the valid service policy');
+    fs.rmSync(policyPath(owner));
+    fs.rmSync(path.join(owner,'not-a-dir'));
+    // A service policy path linked to a valid policy outside the service home is refused, not read.
+    const elsewhere=path.join(root,'elsewhere');
+    install(elsewhere,['outside-fixture']);
+    fs.rmSync(policyPath(service));
+    fs.symlinkSync(policyPath(elsewhere),policyPath(service));
+    const outside=examine(owner);
+    assert.deepEqual(outside.paths,[],'a service policy linked from outside the service home is not read');
+    assert.match(outside.error,/^policy_unreadable:/);
+    fs.rmSync(policyPath(service));
+    install(service,['private-fixture']);
+    fs.rmSync(policyPath(service));
+    install(owner,['legacy-fixture']);
+    const legacy=examine(owner);
+    assert.deepEqual(legacy.paths,[],'legacy policy must not silently replace the selected policy');
+    assert.match(legacy.error,/^policy_legacy_location:/);
+    assert.ok(!legacy.error.includes(root),'errors disclose no temporary host paths');
+    assert.equal(fs.existsSync(policyPath(service)),false,'no implicit migration');
+
+    fs.symlinkSync(policyPath(owner),policyPath(service));
+    const linked=examine(owner);
+    assert.deepEqual(linked.paths,[],'a link cannot select the legacy policy');
+    assert.match(linked.error,/^policy_legacy_location:/);
+    assert.ok(!linked.error.includes(root));
+    fs.rmSync(policyPath(service));
+    fs.symlinkSync(path.join(root,'missing-policy.json'),policyPath(service));
+    const dangling=examine(owner);
+    assert.deepEqual(dangling.paths,[]);
+    assert.match(dangling.error,/^policy_unreadable:/);
+    assert.ok(!dangling.error.includes(root));
+    fs.rmSync(policyPath(service));
+
+    // Simulate an owner with a different selected service and a legacy policy.
+    // The require-host preflight is supposed to refuse only for its test
+    // sandbox limits; it must not consult either caller policy.
+    const guardUrl=new URL('./require-host-checks.mjs',import.meta.url);
+    const guard=spawnSync(process.execPath,[fileURLToPath(guardUrl)],{
+      env:{...process.env,HOME:owner,USERPROFILE:owner,DALAN_HOME:service,DALAN_HOST_CHECKS:'0',DOT_BRIDGE_HOST_CHECKS:'0'},
+      encoding:'utf8',
+    });
+    assert.equal(guard.status,77,guard.stderr||guard.stdout);
+    assert.match(guard.stdout,/SKIP host executor journey/);
+    assert.doesNotMatch(guard.stderr,/sensitive_policy_unavailable/);
+    fs.rmSync(policyPath(owner));
+    // No service policy plus a broken legacy location must refuse, not fall back to the empty default.
+    fs.rmSync(path.join(owner,'.config'),{recursive:true,force:true});
+    fs.symlinkSync(path.join(owner,'.config'),path.join(owner,'.config'));
+    const brokenLegacy=examine(owner);
+    assert.deepEqual(brokenLegacy.paths,[],'a broken legacy location with no service policy must refuse');
+    assert.match(brokenLegacy.error,/^policy_unreadable:/);
+    assert.ok(!brokenLegacy.error.includes(root));
+    fs.rmSync(path.join(owner,'.config'));
+    fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
+    assert.deepEqual(examine(owner),{paths:[],sourceExemptions:[],error:null});
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+}
+
+await import('./require-host-checks.mjs');
+
+const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-source-exemption-'));
 process.env.HOME=home;
+process.env.USERPROFILE=home;
+process.env.DALAN_HOME=home;
+process.env.XDG_CONFIG_HOME=path.join(home,'.config');
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 process.env.DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL='1';
 const {Store}=await import('../src/store.mjs');

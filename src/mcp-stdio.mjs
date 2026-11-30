@@ -28,6 +28,7 @@ export const TOOLS = [
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: {
       ...submitProperties,
+      follows: { ...requestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
       refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
@@ -64,7 +65,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: { request_id: requestId } },
     annotations: { title: 'Read a job result', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_questions', title: 'Read job questions',
-    description: 'Read identified questions with the local owner receipt. After exit 3 or a waiting question, call dalan_questions, then dalan_answer, then dalan_wait again. Human-only questions still require operator action.',
+    description: 'Read identified questions with the local owner receipt. Several can be open at once; answer each by its question_id, then wait again. Human-only questions still require operator action.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: requestId } },
     annotations: { title: 'Read job questions', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_answer', title: 'Answer a job question',
@@ -169,7 +170,7 @@ async function ownerTransition(command, id, flag, text) {
 }
 
 const handlers = {
-  dalan_submit: args => submit(args),
+  dalan_submit: args => submit(args, args.follows ? ['--follows', args.follows] : []),
   dalan_forecast: args => submit(args, [], {forecast: true}),
   dalan_correct: args => submit(args, ['--revises', args.revises]),
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),

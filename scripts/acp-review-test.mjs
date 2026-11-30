@@ -68,7 +68,7 @@ async function fixture(test) {
       server.listen(socket, () => { server.off('error', reject); resolve(); });
     });
     const adapter = async (extra = {}) => {
-      const a = startAdapter({ HOME: home, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: join(home, 'secret'), DOT_ACP_STATE_DIR: stateDir, DOT_ACP_HEARTBEAT_MS: '50', DOT_ACP_CANCEL_BUDGET_MS: '50', ...extra });
+      const a = startAdapter({ HOME: home, DALAN_HOME: home, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: join(home, 'secret'), DOT_ACP_STATE_DIR: stateDir, DOT_ACP_HEARTBEAT_MS: '50', DOT_ACP_CANCEL_BUDGET_MS: '50', ...extra });
       adapters.push(a); await a.init(); return a;
     };
     const state = async id => { try { return JSON.parse(await readFile(join(stateDir, `${id}.json`), 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
@@ -668,7 +668,7 @@ cases.set(29, async () => fixture(async f => {
 // Waiting callers have their own bounded admission class, ahead of backlog.
 const waitingArgs = (id, waiting = true, priority = 'normal') => {
   const payload = { schema_version: 1, request_id: id, brief: 'waiting caller', inputs: [], expected_output: 'test', execution_scope: 'read-only' };
-  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, waiting];
+  return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, null, waiting];
 };
 cases.set(30, async () => fixture(async f => {
   const store = new Store(join(f.home, 'waiting.db'));

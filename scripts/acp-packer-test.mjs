@@ -13,6 +13,7 @@ assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.m
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-packer-')), originalHome = process.env.HOME;
 process.env.HOME = join(root, 'home');
+process.env.DALAN_HOME = process.env.HOME;
 fs.mkdirSync(process.env.HOME);
 const bare = join(root, 'origin.git'), work = join(root, 'work');
 const git = (...args) => {
@@ -45,6 +46,17 @@ try {
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
+  const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
+  await assert.rejects(pack(build), /push this branch first: git push origin HEAD:refs\/heads\/main,/);
+  git('switch', '--detach', 'HEAD');
+  const branchShort = git('rev-parse', '--short=12', 'HEAD');
+  await assert.rejects(pack(build), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ',')
+    && /HEAD is detached.*push it as a new branch first/.test(error.message) && !/push this branch first/.test(error.message));
+  git('switch', 'main');
+  write('a.txt', 'worktree change\n');
+  await assert.rejects(pack(build), /commit your changes first/);
+  git('restore', 'a.txt');
+  pass('build checkout refusal distinguishes tracked changes, branch and detached HEAD');
   write('a.txt', 'staged\n');git('add', 'a.txt');write('a.txt', 'final worktree\n');
   write('new.txt', 'untracked text\n```\n');fs.unlinkSync(join(work, 'remove.txt'));
   const indexBefore = git('diff', '--cached');
@@ -150,6 +162,7 @@ try {
   const unavailable = await pack();assert.deepEqual(unavailable.inputs, []);assert.ok(unavailable.brief.startsWith(NO_REPO_NOTE));
   assert.deepEqual((await repoInputs(work)).inputs, []);pass('no origin ancestor and a non-GitHub origin retain the text-only fallback');
 } finally {
+  delete process.env.DALAN_HOME;
   if (originalHome === undefined) delete process.env.HOME;else process.env.HOME = originalHome;
   fs.rmSync(root, { recursive: true, force: true });
 }
