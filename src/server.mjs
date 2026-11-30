@@ -1107,7 +1107,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
     case 'list_pending': {
       const {free_lanes,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,free_lanes,worker);
+      store.recordListed(assignments,free_lanes,worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
       log({kind:'list_pending_result',subject,free_lanes,total:assignments.length,request_ids:assignments.slice(0,20).map(x=>x.request_id)});
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
@@ -1688,6 +1688,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
+        if(body.on!==quiescing) store.restartSkipClock();
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());
