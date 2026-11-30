@@ -100,5 +100,39 @@ try {
     mutateProgress(context);throw Error('rollback-progress');
   })),/rollback-progress/);
   assert.equal(snapshot(),committed,'native mutation, event, revision and receipt roll back together');
+  {
+    const build=(id)=>{
+      const p={...payload,request_id:id,execution_scope:'implementation'};
+      store.submit(p,{mode:'none'},null,'offline-owner',false,null,'normal',null,p,null,'dot','host');
+      return store.claim(id,'fixture','native-subject',20,null,'dot','patch-'+id,1000);
+    };
+    const finishBuild=(id,grant,outcome='completed',summary='Work summary')=>
+      store.finish(id,grant.claim_id,outcome,summary,'Work detail','native-subject',null,'dot');
+    const report=id=>store.db.prepare('SELECT outcome,summary FROM reports WHERE request_id=?').get(id);
+    const a=build('patch-all-rejected');
+    const attempt=(id,c,kind,reason='')=>store.recordPatchAttempt(id,c.claim_id,kind,reason,'native-subject','dot');
+    attempt('patch-all-rejected',a,'rejected','old rejection');
+    attempt('patch-all-rejected',a,'rejected','last rejection');
+    assert.throws(()=>attempt('patch-all-rejected',{claim_id:'stale'},'applied'));
+    store.db.close();store=open();
+    assert.equal(store.patchAttemptSummary('patch-all-rejected',a.claim_id).rejected,2);
+    const failed=finishBuild('patch-all-rejected',a);
+    assert.equal(report('patch-all-rejected').outcome,'failed');
+    assert.match(report('patch-all-rejected').summary,/every apply_patch was rejected; last: last rejection/);
+    assert.equal(finishBuild('patch-all-rejected',a).receipt_id,failed.receipt_id);
+    assert.throws(()=>finishBuild('patch-all-rejected',a,'completed','Different summary'),/contradictory/);
+    const mixed=build('patch-mixed');
+    attempt('patch-mixed',mixed,'rejected');attempt('patch-mixed',mixed,'applied');
+    finishBuild('patch-mixed',mixed);
+    assert.equal(report('patch-mixed').outcome,'completed');
+    const none=build('patch-none');
+    finishBuild('patch-none',none);
+    assert.equal(report('patch-none').outcome,'completed');
+    const cancelled=build('patch-cancelled');
+    attempt('patch-cancelled',cancelled,'rejected');
+    store.cancel('patch-cancelled','fixture');
+    assert.throws(()=>finishBuild('patch-cancelled',cancelled),/assignment_cancelled/);
+    assert.equal(report('patch-cancelled'),undefined);
+  }
   console.log('native claim-command integration passed');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

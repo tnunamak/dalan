@@ -16,9 +16,9 @@ const owner='offline-owner',subject='offline-subject';
 const open=()=>new Store(file,{now:()=>now});
 const body=JSON.stringify({source:'source',policy:'policy',deliverable:'offline result'});
 const context=(id,key,epoch,ids=[])=>({key,revision:store.protocolRevision(id),epoch,args:{artifact_ids:ids}});
-function submit(id) {
+function submit(id,scope='analysis') {
   const p={schema_version:1,request_id:id,brief:'Offline finish regression',inputs:[],scope_paths:[],
-    execution_scope:'analysis',expected_output:'evidence',
+    execution_scope:scope,expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+86400000}};
   store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,'dot','worker');
   return store.claim(id,'offline-claimant',subject,20,null,'dot','acquisition-'+id,1000,context(id,'claim',0));
@@ -39,6 +39,16 @@ function finish(id,c,ctx,result=body,outcome='completed',who=subject,worker='dot
 }
 try {
   store=open();
+  {
+    const id='strict-patches-rejected',claim=submit(id,'implementation'),cmd=context(id,'finish-once',claim.epoch);
+    store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
+    const got=finish(id,claim,cmd);
+    assert.equal(store.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id).outcome,'failed');
+    const after=snapshot(id);
+    assert.deepEqual(finish(id,claim,cmd),got);
+    assert.equal(snapshot(id),after);
+    assert.equal(store.protocolFacts(id).filter(x=>x.type==='finished').length,1);
+  }
   const id='finish-case',c=submit(id),ctx=context(id,'finish',c.epoch);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'wrong',policy:'policy'})),/binding_mismatch/);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'source',policy:'wrong'})),/binding_mismatch/);

@@ -84,13 +84,14 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             const row=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(job);
             return row?{status:row.status,late:false,compute_stopped:false}:null;
           }});
+        const effective=store.finishPatchOutcome(id,claimId,outcome,summary);
         const bound=bindings.bind({job:id,subject,worker,claim:claimId,epoch:claim.epoch,
-          source:parsed.source,policy:parsed.policy,outcome,summary,result,artifacts:refs},()=>{
+          source:parsed.source,policy:parsed.policy,...effective,result,artifacts:refs},()=>{
             // A newly committed report cannot already have an owner decision.
             store.assertQuestionsResolved(id,claimId,outcome);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
             const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId),acceptance:'unreviewed'};
-            store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome},claim.epoch);
+            store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);
             return native;
           });
         return bound;
