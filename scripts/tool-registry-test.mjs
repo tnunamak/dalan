@@ -433,6 +433,27 @@ test('the owner_message budget is shared by every t3_post tool', async () => {
   await assert.rejects(() => handler.run(as('third_message', 'w4')), error => error.code === 'rate_limited');
 });
 
+test('a lost send acknowledgement remains uncertain across an outbox restart', async () => {
+  const dbPath = path.join(scratch, `outbox-${counter++}.db`);
+  const key = { ...callArgs(), idempotencyKey: 'lost-send-ack' };
+  let store = new Store(dbPath), posts = 0;
+  const handler = () => createT3PostHandler({ store, post: async () => { posts++; } });
+  const registry = createToolRegistry({ store, handlers: { t3_post: handler() } });
+  registry.register({ ...postSpec(), handler: { kind: 't3_post', thread_id: key.config.thread_id } });
+  registry.grant('owner_message', key.worker);
+  store.db.exec("CREATE TRIGGER interrupted_ack BEFORE UPDATE OF sent_at ON tool_outbox BEGIN SELECT RAISE(ABORT, 'interrupted acknowledgement write'); END");
+  await assert.rejects(handler().run(key));
+  assert.equal(posts, 1);
+  store.db.exec('DROP TRIGGER interrupted_ack');
+  store.db.close();
+  store = new Store(dbPath);
+  try {
+    await handler().flushDue();
+    assert.equal(posts, 1, 'restart must not send the same message again');
+    assert.equal((await handler().run(key)).delivery_uncertain, true);
+  } finally { store.db.close(); }
+});
+
 test('concurrent calls with one idempotency key run the handler once', async () => {
   const dbPath = path.join(scratch, `bridge-${counter++}.db`);
   const store = new Store(dbPath);
