@@ -8,6 +8,28 @@ import { Deadman, createDeadmanFromEnv } from '../src/deadman.mjs';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 
+// BEGIN isolated shutdown check
+{
+  const receiver = Object.create(Deadman.prototype);
+  let closeDb = 0, closeServer = 0, finishTick;
+  receiver.tickPromise = new Promise(resolve => { finishTick = resolve; });
+  receiver.server = {close(done) { closeServer++; queueMicrotask(done); }};
+  receiver.db = {close() {
+    closeDb++;
+    if (closeDb > 1) throw Error('closed twice');
+  }};
+  const first = receiver.close(), second = receiver.close();
+  assert.equal(closeDb, 0, 'shutdown must drain the final tick');
+  finishTick();
+  assert.deepEqual(await Promise.allSettled([first,second]), [
+    {status:'fulfilled',value:undefined}, {status:'fulfilled',value:undefined}
+  ]);
+  await receiver.close();
+  assert.equal(closeDb, 1);
+  assert.equal(closeServer, 1);
+}
+// END isolated shutdown check
+
 const root = await mkdtemp(path.join(os.tmpdir(), 'dalan-deadman-test-'));
 const token = 'test-token-'.padEnd(40, 'x');
 const minute = 60_000;
