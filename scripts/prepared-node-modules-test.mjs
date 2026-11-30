@@ -65,6 +65,30 @@ try {
   assert.equal(result.runtime.node, process.version);
   write('package.json', {...manifest, description:'changed'});
   assert.throws(()=>resolvePreparedNodeModules(src, options), {code:'dependencies_unprepared', message:/\(missing\)/});
+  // Deterministically schedule another publisher between the last probe and our rename.
+  for (const mismatch of [false,true]) {
+    const competing={...options,cacheDir:path.join(root,mismatch?'race-mismatch':'race-same')};
+    const rename=fs.renameSync;
+    let raced=false;
+    fs.renameSync=(from,to)=>{
+      if(path.dirname(from)===competing.cacheDir&&path.basename(from).startsWith('.stage-')) {
+        raced=true;
+        fs.cpSync(from,to,{recursive:true});
+        if(mismatch) {
+          const file=path.join(to,'metadata.json');
+          const data=JSON.parse(fs.readFileSync(file,'utf8'));data.identity.runtime.abi='different';
+          fs.chmodSync(file,0o600);fs.writeFileSync(file,JSON.stringify(data));fs.chmodSync(file,0o400);
+        }
+      }
+      return rename(from,to);
+    };
+    try {
+      if(mismatch) assert.throws(()=>prepareNodeModules(src,competing),{code:'dependencies_unprepared',message:/identity mismatch/});
+      else assert.deepEqual(prepareNodeModules(src,competing),resolvePreparedNodeModules(src,competing));
+    } finally { fs.renameSync=rename; }
+    assert.equal(raced,true,'collision was injected at publication');
+    assert.equal(fs.readdirSync(competing.cacheDir).some(name=>name.startsWith('.stage-')),false,'losing stage removed');
+  }
   const changedResult=prepareNodeModules(src, options);
   assert.equal(changedResult.lock_sha256,result.lock_sha256);
   assert.notEqual(changedResult.treePath,result.treePath);
