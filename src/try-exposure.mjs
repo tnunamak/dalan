@@ -128,8 +128,8 @@ async function readIdentityJson(response, signal, label, maxBytes = 65_536) {
     }
     let value;
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { return { kind: 'identity_changed', detail: `${label} returned invalid JSON` }; }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned invalid JSON` };
+    catch { return { kind: 'unresponsive', detail: `${label} returned invalid JSON` }; }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned a non-object identity document` };
     return { value };
   } finally { try { reader.releaseLock(); } catch { /* A timed-out stream may still be cancelling. */ } }
 }
