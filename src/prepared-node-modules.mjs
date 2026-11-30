@@ -253,7 +253,12 @@ export function prepareNodeModules(sourceDir, options = {}) {
       fs.renameSync(destination,path.join(base,'.replaced-'+randomUUID()));
     }
     // The private publication directory remains owner-writable for explicit recovery.
-    fs.renameSync(stage, destination);
+    try { fs.renameSync(stage, destination); }
+    catch(error) {
+      if(error?.code!=='EEXIST'&&error?.code!=='ENOTEMPTY') throw error;
+      // Another publisher won after the last probe. Use only a fully verified entry.
+      return lookup(input, base);
+    }
     return lookup(input, base);
   } finally { if (fs.existsSync(stage)) {
     thawTree(stage); fs.rmSync(stage, { recursive: true, force: true });
