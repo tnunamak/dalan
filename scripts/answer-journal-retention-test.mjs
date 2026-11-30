@@ -118,6 +118,21 @@ http.request=(options,callback)=>{
     assert.ifError(child.error);assert.equal(child.signal,null);
     return {...child,calls:fs.readFileSync(callsFile,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))};
   }
+  function waitCommand(...args) {
+    return spawnSync(process.execPath, [
+      fileURLToPath(new URL('../bin/dot-worker.mjs',import.meta.url)), 'wait', ...args, '--json',
+    ], {encoding:'utf8',timeout:10000,env:{HOME:cliHome,USERPROFILE:cliHome,PATH:process.env.PATH??'',NODE_NO_WARNINGS:'1'}});
+  }
+  for (const [flag, value] of [['--producer-thread','test-producer'],['--max-claimed','0'],['--max-queued','0']]) {
+    const denied = waitCommand('untouched-fixture',flag,value);
+    assert.ifError(denied.error);
+    assert.equal(denied.status,1);
+    assert.equal(JSON.parse(denied.stderr.trim()).error,flag+' needs --drained');
+  }
+  const drained = waitCommand('--drained','--producer-thread','test-producer','--max-claimed','0','--max-queued','101');
+  assert.ifError(drained.error);
+  assert.equal(drained.status,1);
+  assert.equal(JSON.parse(drained.stderr.trim()).error,'--max-queued must be an integer from 0 to 100');
   const expiredCommand=answerCommand(cliExpired);
   assert.equal(expiredCommand.status,1);
   assert.match(JSON.parse(expiredCommand.stderr.trim()).error,/Question Q is no longer answerable/);
