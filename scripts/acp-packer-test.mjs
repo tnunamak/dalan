@@ -5,11 +5,21 @@ import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
+
+const namedSha = 'a'.repeat(40), namedAllowed = new Set(['acme/packer', 'acme/other']);
+const namedPinned = { inputs: [{ github_repo: 'acme/packer', base_sha: namedSha, head_sha: namedSha }] };
+assert.deepEqual(namedRepoInputs(`Inspect acme/packer@${namedSha}.`, namedAllowed), namedPinned);
+assert.deepEqual(namedRepoInputs(`acme/private@${namedSha}`, namedAllowed), { refused: 'repo_not_allowed', repo: 'acme/private' });
+assert.deepEqual(namedRepoInputs('acme/packer@abcd123', namedAllowed), { refused: 'short_sha' });
+assert.deepEqual(namedRepoInputs(`acme/packer@${namedSha} and acme/other@${'b'.repeat(40)}`, namedAllowed), namedPinned);
+assert.deepEqual(namedRepoInputs('Review https://github.com/acme/other/pull/19', namedAllowed), { needs_head: true, repo: 'acme/other', pr: 19 });
+assert.equal(namedRepoInputs('Plain prose, without a repository pointer.', namedAllowed), null);
+assert.equal(namedRepoInputs(`Email someone@example.invalid; compare ./acme/packer@${namedSha} and assets/build@stable.`, namedAllowed), null);
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-packer-')), originalHome = process.env.HOME;
 process.env.HOME = join(root, 'home');
@@ -44,6 +54,21 @@ try {
   assert.deepEqual(clean.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+
+  const namedOptions = { ...options, allowedRepos: namedAllowed };
+  write('a.txt', 'dirty named-context fixture\n');
+  const explicit = await prepareAssignment({ ...request, brief: `Review acme/other@${namedSha}` }, namedOptions);
+  assert.deepEqual(explicit.inputs, [{ github_repo: 'acme/other', base_sha: namedSha, head_sha: namedSha }]);
+  assert.doesNotMatch(explicit.brief, /packed context|checkout is at pushed base/);
+  for (const [brief, code] of [['Review acme/packer@abcd123', 'short_sha'],
+      [`Review acme/private@${namedSha}`, 'repo_not_allowed']]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, namedOptions),
+      error => error.code === code && error.message.includes('File it as a backlog row instead, or name owner/repo@FULL_SHA'));
+  }
+  const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
+  assert.deepEqual(none.inputs, []);
+  assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
+  git('restore', 'a.txt');
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };

@@ -127,20 +127,62 @@ export function verdictRefusal(order) {
   return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
 }
 
+export function unnamedWorkerRefusal(status, worker) {
+  const workers = Object.entries(status.by_worker ?? {});
+  if (worker || workers.length <= 1) return null;
+  const available = workers.filter(([, state]) =>
+    !state?.paused && !(state?.worker_break?.active && state.worker_break.source === 'owner')
+  ).map(([name]) => name).sort();
+  return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
+}
+
+export function expectedWait(status, worker) {
+  const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
+  const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
+  const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
+  const free_lanes = count(dispatch?.free_lanes, live?.free_lanes);
+  const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
+  const median = status?.median_job_minutes;
+  let minutes_estimate = null;
+  if (state !== 'paused' && free_lanes > 0 && queued !== null) {
+    if (queued === 0) minutes_estimate = 0;
+    else if (Number.isFinite(median) && median > 0) {
+      const estimate = queued / free_lanes * median;
+      if (Number.isFinite(estimate)) minutes_estimate = estimate;
+    }
+  }
+  return {queued, free_lanes, state, minutes_estimate};
+}
+
+export function withExpectedWait(acknowledgement, status, worker) {
+  const workers = Object.keys(status?.by_worker ?? {});
+  const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
+  const wait = expectedWait(status, target);
+  const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
+    wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
+  return `${acknowledgement}\nExpected wait: ${label}.`;
+}
+
 // The router's checks repeated as a backstop: the worker must be able to take work now.
 export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
+  const unnamed = unnamedWorkerRefusal(status, worker);
+  if (unnamed) throw new Refusal(unnamed, 'worker_unavailable');
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
   const workers = status.by_worker;
   const names = Object.keys(workers ?? {});
+  if (worker != null && names.length && !Object.hasOwn(workers, worker)) {
+    return `worker_unavailable: no worker ${worker} is registered; registered: ${names.sort().join(', ')}`;
+  }
   // Omitted targets resolve to the single configured worker or the legacy default worker.
   // In a named multi-worker profile, submit still owns target validation.
-  const target = workers?.[worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot')];
+  const targetWorker = worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot');
+  const target = workers?.[targetWorker];
   const queued = callerWaiting ? (priority === 'background' ? target?.queued_waiting_background : target?.queued_waiting) : priority === 'background' ? target?.queued_background : !workers
     ? status.counts?.find(c => c.status === 'queued')?.count
     : target?.queued_normal ?? (priority === undefined && worker ? target?.queued_live : undefined);
-  if (queued >= inFlightCap) return `worker queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
+  if (queued >= inFlightCap) return `worker ${targetWorker} queue is full (${queued} queued, in-flight cap ${inFlightCap})`;
   return null;
 }
 
@@ -168,6 +210,25 @@ export const withoutNote = brief => {
   const note = NOTES.find(n => brief.startsWith(`${n}\n\n`));
   return stripPacked(note ? brief.slice(note.length + 2) : brief);
 };
+// Parse an explicit repository mention without granting access or performing network I/O.
+export function namedRepoInputs(text, allowedRepos = []) {
+  if (typeof text !== 'string') return null;
+  const match = /(?<![A-Za-z0-9_.\/:@\\-])(?:https:\/\/github\.com\/([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)\/pull\/([1-9]\d*)|([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([0-9a-f]{40}|[0-9a-f]{7,39}))(?![A-Za-z0-9_\/@\\-]|\.[A-Za-z0-9])/i.exec(text);
+  if (!match) return null;
+  const [, pullRepo, pullNumber, shaRepo, revision] = match;
+  const repo = pullRepo ?? shaRepo;
+  const allowed = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name]));
+  if (!allowed.has(repo.toLowerCase())) return { refused: 'repo_not_allowed', repo };
+  const githubRepo = allowed.get(repo.toLowerCase());
+  if (pullRepo) {
+    const pr = Number(pullNumber);
+    return Number.isSafeInteger(pr) ? { needs_head: true, repo: githubRepo, pr } : null;
+  }
+  if (revision.length !== 40) return { refused: 'short_sha' };
+  const sha = revision.toLowerCase();
+  return { inputs: [{ github_repo: githubRepo, base_sha: sha, head_sha: sha }] };
+}
+
 export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   if (!cwd || !fs.existsSync(cwd)) return { inputs: [] };
   if (!(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return { inputs: [] };
@@ -229,8 +290,32 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const hostPath = request.brief.match(/(?<![\w:/.-])(?:~\/|\/(?:home|Users|tmp|root|var|etc|mnt|opt)\/)[^\s'"`)<>]+/);
     if (hostPath) throw new Refusal(`text-only worker: the brief names a local path (${hostPath[0].slice(0, 80)}) that the worker cannot read; paste the needed content into the brief instead`);
   }
-  const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+  const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  const named = namedRepoInputs(request.brief, options?.allowedRepos);
+  const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
+  const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
+  if (named?.refused) {
+    const reason = named.refused === 'short_sha' ? 'The named revision is abbreviated' : 'The named repository is outside the configured allowlist';
+    throw refuseNamed(named.refused, reason);
+  }
+  if (named?.needs_head) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+  if (named?.inputs && textOnly) throw refuseNamed('unresolved_repo', 'This worker has no repository access');
+  let context;
+  if (named?.inputs && !build) {
+    context = named;
+  } else {
+    context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+    if (named?.inputs && build) {
+      const actual = context.inputs[0], requested = named.inputs[0];
+      // A build's path checks below inspect the local HEAD. Do not classify paths against a different tree.
+      if (!actual || context.packBase || context.note || actual.github_repo.toLowerCase() !== requested.github_repo.toLowerCase() ||
+          actual.head_sha !== requested.head_sha)
+        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
+      context = named;
+    }
+  }
+  if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);

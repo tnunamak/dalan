@@ -427,9 +427,20 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
+  for(const candidate of rendered.inputs??[]) {
+    if(!candidate?.github_repo) continue;
+    for(const field of ['base_sha','head_sha','source_sha']) {
+      const value=candidate[field];
+      if(typeof value==='string'&&/^[a-f0-9]{7,12}$/i.test(value))
+        throw new Error(`invalid ${field}: use the full 40-character SHA`);
+    }
+  }
   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
   const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
+  if(input&&rendered.execution_scope==='implementation'&&!review&&scope.length===1&&
+      /(?:\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)(?:test_.+\.py|[^/]+_test\.(?:go|py))$)/i.test(scope[0]))
+    throw new Error('implementation code pointer is a test file; add the production source file to scope_paths');
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
@@ -472,7 +483,13 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // Unified-diff /dev/null markers are sentinels, not filesystem requests. An exact exclusion diagnostic grants no
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
   // a well-formed, actually sensitive name from instruction references.
-  const instructionBrief=rendered.brief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
+  // Only a standalone quoted path is a display note. It cannot grant access.
+  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$HOME\/|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(line,quote,file)=>{
+    if(!file.startsWith('/')&&!file.startsWith('~/')&&!file.startsWith('$HOME/')&&!file.startsWith('../')) return line;
+    inspectPath(file);
+    return 'note: [external path, not an input]';
+  });
+  const instructionBrief=scopedBrief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
     try { paths([file],'omitted path'); } catch { return line; }
     try { inspectPath(file); return line; }
     catch(error) { if(/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) return '';throw error; }
