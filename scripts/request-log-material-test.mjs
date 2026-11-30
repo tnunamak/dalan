@@ -3,11 +3,16 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { scanIsLinear } from './request-log-ratio.mjs';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { createRequestLog } from '../src/request-log.mjs';
 import { redactLogEntry, registerSecret } from '../src/redaction.mjs';
 
+
+// Only the standalone performance command evaluates machine-speed thresholds.
+const performanceRun = process.argv[1] === fileURLToPath(import.meta.url);
 
 // Known gap on this trunk: a single field such as 'end-to-end success. ... private certificate ...' is masked as armor
 // (the legacy hyphen-END rule). Marked todo so the failure stays visible without failing the suite; remove todo with the fix.
@@ -98,9 +103,10 @@ test('joined array preserves unrelated elements', () => {
   assert.deepEqual(JSON.parse(logged({ detail })).detail, ['before ', '[redacted secret]', '[redacted secret]', '[redacted secret]', ' after']);
 });
 for (const pattern of ['-----BEGIN-----', '-BEGIN-PRIVATE-KEY-']) {
-  test(`linear scan ${pattern}`, () => {
+  test(`linear scan ${pattern}`, { skip: !performanceRun }, () => {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
       import { redactSecrets } from './src/redaction.mjs';
+      import { scanIsLinear } from './scripts/request-log-ratio.mjs';
       const pattern = ${JSON.stringify(pattern)};
       const input = size => pattern.repeat(Math.ceil(size / pattern.length)).slice(0, size);
       const inputs = [input(64 * 1024), input(256 * 1024)];
@@ -120,7 +126,7 @@ for (const pattern of ['-----BEGIN-----', '-BEGIN-PRIVATE-KEY-']) {
       const ratio = large / small;
       console.log('64 KiB=' + small.toFixed(2) + ' CPU ms, 256 KiB=' + large.toFixed(2) +
         ' CPU ms, ratio=' + ratio.toFixed(2) + 'x');
-      if (!(small > 0 && ratio < 8)) process.exitCode = 1;
+      if (!(small > 0 && scanIsLinear(ratio, 8))) process.exitCode = 1;
       else {
         const completion = measure(input(1024 * 1024));
         console.log('1 MiB completed (' + completion.toFixed(2) + ' CPU ms; no speed threshold)');
@@ -141,10 +147,14 @@ for (const [kind, options, format] of [['ec', { namedCurve: 'P-256' }, 'sec1'], 
     });
   }
 }
-test('colliding keys scale', t => {
-  const values = [2000, 20000].map(length => Object.fromEntries(
-    Array.from({ length }, (_, i) => [`token=ABCDEF123456${i}`, i]),
-  ));
+const collidingKeys = length => Object.fromEntries(
+  Array.from({ length }, (_, i) => [`token=ABCDEF123456${i}`, i]),
+);
+test('colliding keys preserve all entries', () => {
+  assert.equal(Object.keys(JSON.parse(logged({ value: collidingKeys(20000) })).value).length, 20000);
+});
+test('colliding keys scale', { skip: !performanceRun }, t => {
+  const values = [2000, 20000].map(collidingKeys);
   const measure = value => {
     // CPU time (user plus system), not wall time: a loaded host stretches wall time but not the work done.
     const start = process.cpuUsage();
@@ -171,7 +181,7 @@ test('colliding keys scale', t => {
   // Ten times as many colliding keys is about 10x work for suffix tracking,
   // but about 100x if every collision scans suffixes from the beginning.
   // 30x leaves a 3x margin over linear growth without a host-speed deadline.
-  assert(ratio < 30, `colliding-key growth was ${ratio.toFixed(1)}x; expected under 30x for 10x as many keys`);
+  assert(scanIsLinear(ratio, 30), `colliding-key growth was ${ratio.toFixed(1)}x; expected under 30x for 10x as many keys`);
 });
 test('circular and deeply nested values', () => {
   const circular = {}; circular.self = circular;
