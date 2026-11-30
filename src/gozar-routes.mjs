@@ -263,20 +263,22 @@ async function dispatchRouteOperation(query, recovery, remember, dispatch) {
 
 const sameRouteHandle = (left, right) => left?.kind === right.kind && left?.id === right.id && left?.generation === right.generation;
 
+const removalConfirmed = view => view?.state === 'released' && view.published === null && view.cleanup?.state === 'confirmed';
+
 export async function closeExactRoute(gozar, { home, operationId, handle }) {
   try {
     if (!handle) {
       const observed = await observeRetainedRoute(gozar, { home, operationId });
       if (observed.state !== 'recorded') return { removed: false, detail: 'Gozar has not confirmed whether the retained operation started.' };
       const retained = observed.view;
-      if (retained.state === 'released' && retained.cleanup.state === 'confirmed') return { removed: true };
+      if (removalConfirmed(retained)) return { removed: true };
       handle = retained.handle;
     }
     const closed = await gozar.closeRoute({ home, handle, mode: 'remove' });
     if (!sameRouteHandle(closed.handle, handle)) {
       return { removed: false, detail: 'Gozar returned cleanup evidence for a different handle.' };
     }
-    if (closed.state === 'released' && closed.published === null && closed.cleanup.state === 'confirmed') return { removed: true };
+    if (removalConfirmed(closed)) return { removed: true };
     const remedy = closed.cleanup.nextAction ?? closed.binding?.remedy;
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
