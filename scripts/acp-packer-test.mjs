@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
@@ -53,6 +53,21 @@ try {
   assert.deepEqual(clean.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+
+  const namedOptions = { ...options, allowedRepos: namedAllowed };
+  write('a.txt', 'dirty named-context fixture\n');
+  const explicit = await prepareAssignment({ ...request, brief: `Review acme/other@${namedSha}` }, namedOptions);
+  assert.deepEqual(explicit.inputs, [{ github_repo: 'acme/other', base_sha: namedSha, head_sha: namedSha }]);
+  assert.doesNotMatch(explicit.brief, /packed context|checkout is at pushed base/);
+  for (const [brief, code] of [['Review acme/packer@abcd123', 'short_sha'],
+      [`Review acme/private@${namedSha}`, 'repo_not_allowed']]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, namedOptions),
+      error => error.code === code && error.message.includes('File it as a backlog row instead, or name owner/repo@FULL_SHA'));
+  }
+  const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
+  assert.deepEqual(none.inputs, []);
+  assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
+  git('restore', 'a.txt');
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
