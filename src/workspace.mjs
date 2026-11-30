@@ -189,14 +189,44 @@ export function validateIntegrationPatch(dir,patch,assignment) {
   }
   return files;
 }
+function newFilePatchHint(file,scope) {
+  const creatable = scope?.outputs?.has(file) === true;
+  return `${file}: ${creatable?'creatable (listed in output_paths)':'not creatable (not listed in output_paths)'}; for an absent file use these headers: diff --git a/${file} b/${file}, new file mode 100644, --- /dev/null, +++ b/${file}`;
+}
+
+function normalizeGrantedNewFiles(dir,patch,scope) {
+  return patch.split(/(?=^diff --git )/m).map(section=>{
+    const lines=section.split('\n');
+    const match=/^diff --git a\/(.+) b\/(.+)$/.exec(lines[0]);
+    if(!match||match[1]!==match[2]) return section; // patchPaths already rejected unsafe headers
+    const file=match[1],first=lines.findIndex(line=>line.startsWith('@@ '));
+    if(first<3) return section;
+    // Do not rewrite mode changes, binary data, deletion, context-bearing or mixed hunks.
+    const headers=lines.slice(1,first);
+    if(headers.at(-2)!==`--- a/${file}`||headers.at(-1)!==`+++ b/${file}`||
+       headers.slice(0,-2).some(line=>!/^index [0-9a-f]+\.\.[0-9a-f]+(?: 100644)?$/.test(line))) return section;
+    const hunks=lines.slice(first).filter(line=>line.startsWith('@@'));
+    if(!hunks.length||!hunks.every(line=>/^@@ -0,0 \+\d+(?:,\d+)? @@(?:.*)$/.test(line))) return section;
+    if(lines.slice(first).some(line=>line!==''&&!line.startsWith('@@ ')&&!line.startsWith('+')&&line!=='\\ No newline at end of file')) return section;
+    const exists=fs.existsSync(path.join(dir,file))||existsAtHead(dir,file);
+    if(exists) {
+      if(scope?.outputs?.has(file)) throw new Error(`patch rejected: ${file} already exists; use an ordinary edit hunk for an existing file`);
+      return section; // an ordinary zero-context insertion into a tracked file
+    }
+    if(!scope?.outputs?.has(file)) throw new Error(`patch rejected: ${newFilePatchHint(file,scope)}`);
+    return [lines[0],'new file mode 100644','--- /dev/null',`+++ b/${file}`,...lines.slice(first)].join('\n');
+  }).join('');
+}
+
 function applyPatchToTree(dir,patch,scope=null) {
   if(Buffer.byteLength(patch)>262144) throw new Error('patch too large');
   const files=patchPaths(patch);
   for(const p of files) requireScope(p,scope);
   for(const p of files) safePath(dir,p);
-  const check=spawnSync('git',['-C',dir,'apply','--check','-'],{input:patch,encoding:'utf8',timeout:10000,env:gitEnv()});
-  if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)}`);
-  const applied=spawnSync('git',['-C',dir,'apply','-'],{input:patch,encoding:'utf8',timeout:10000,env:gitEnv()});
+  const normalized=normalizeGrantedNewFiles(dir,patch,scope);
+  const check=spawnSync('git',['-C',dir,'apply','--check','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
+  if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)} ${files.slice(0,3).map(file=>newFilePatchHint(file,scope)).join('; ')}`);
+  const applied=spawnSync('git',['-C',dir,'apply','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(applied.status!==0) throw new Error(`patch apply failed: ${(applied.stderr||'').slice(0,200)}`);
   for(const p of files) {const f=path.join(dir,p);if(fs.existsSync(f))safePath(dir,p,true);}
   return files;

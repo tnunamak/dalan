@@ -476,6 +476,31 @@ const uploadArgs=(id,claim,tag)=>{const bytes=Buffer.from('held upload '+tag);
   return {request_id:id,claim_id:claim.claim_id,artifact_id:'art_held_'+tag,offset:0,data_base64:bytes.toString('base64'),final:true,
     sha256:createHash('sha256').update(bytes).digest('hex'),command_key:'chunk-'+tag,expected_revision:claim.revision};};
 const NEW_FILE_PATCH='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+held patch\n';
+
+test('workspace normalizes additions only for absent granted output files',()=> {
+  const dir=fs.mkdtempSync(path.join(root,'output-header-'));
+  try {
+    const git=(...args)=>execFileSync('git',['-C',dir,...args],{stdio:'ignore'});
+    git('init','-q');
+    fs.writeFileSync(path.join(dir,'README.md'),'fixture\n');
+    git('add','README.md');
+    git('-c','user.email=fixture@example.invalid','-c','user.name=Fixture','commit','-qm','fixture');
+    const assignment={execution_scope:'implementation',scope_paths:['.'],output_paths:['out.txt','canonical.txt']};
+    const current={status:'claimed',assignment};
+    const workspace={context(){},ensure:()=>({dir,input:{},a:current}),
+      store:{get:()=>current,transaction:fn=>fn(),assertClaim(){}},noteIgnoredWritten(){},diff:()=>({sha256:'fixture'})};
+    const apply=patch=>Workspace.prototype.apply.call(workspace,'request','claim','subject',patch);
+    const short=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+fixture line\n`;
+    assert.deepEqual(apply(short('out.txt')).files,['out.txt']);
+    assert.equal(fs.readFileSync(path.join(dir,'out.txt'),'utf8'),'fixture line\n');
+    assert.throws(()=>apply(short('other.txt')),/not creatable.*new file mode 100644/);
+    assert.equal(fs.existsSync(path.join(dir,'other.txt')),false);
+    assert.throws(()=>apply(short('out.txt')),/already exists/);
+    assert.deepEqual(apply(NEW_FILE_PATCH.replaceAll('out.txt','canonical.txt')).files,['canonical.txt']);
+    assert.equal(fs.readFileSync(path.join(dir,'canonical.txt'),'utf8'),'held patch\n');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
 const workspaceArgs=(tool,id,claim)=>({request_id:id,claim_id:claim.claim_id,
   ...({list_files:{},read_file:{path:'README.md'},apply_patch:{patch:NEW_FILE_PATCH},run_check:{check_id:'default'},workspace_result:{}})[tool]});
 
