@@ -697,7 +697,9 @@ function batchCapacityReply(name,reply,principal) {
   const next=Math.min(free_lanes,ready_queued,8,hintFree);
   const next_action=quiescing?restartQuiesceText:store.paused()?'Claims are paused; call list_pending again later.':
     next>0?`claim with next=${next} now`:
-    free_lanes===0||hintFree===0?'Continue held work and finish one before claiming more.':'No ready queued work; call list_pending again later.';
+    free_lanes===0?'Continue held work and finish one before claiming more.':
+    ready_queued>0&&hintFree===0?'Worker lanes are free, but recent acquisitions used the suggested claim allowance; call list_pending again later.':
+    'No ready queued work; call list_pending again later.';
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
   return {next_action,free_lanes,ready_queued,...rest};
 }
