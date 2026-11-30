@@ -127,6 +127,31 @@ export function verdictRefusal(order) {
   return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
 }
 
+export function expectedWait(status, worker) {
+  const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
+  const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
+  const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
+  const free_lanes = count(dispatch?.free_lanes, live?.free_lanes);
+  const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
+  const median = status?.median_job_minutes;
+  let minutes_estimate = null;
+  if (state !== 'paused' && free_lanes > 0 && queued !== null) {
+    if (queued === 0) minutes_estimate = 0;
+    else if (Number.isFinite(median) && median > 0) {
+      const estimate = queued / free_lanes * median;
+      if (Number.isFinite(estimate)) minutes_estimate = estimate;
+    }
+  }
+  return {queued, free_lanes, state, minutes_estimate};
+}
+
+export function withExpectedWait(acknowledgement, status, worker) {
+  const wait = expectedWait(status, worker);
+  const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
+    wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
+  return `${acknowledgement}\nExpected wait: ${label}.`;
+}
+
 // The router's checks repeated as a backstop: the worker must be able to take work now.
 export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
