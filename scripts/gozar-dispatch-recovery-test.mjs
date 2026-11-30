@@ -11,9 +11,22 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createTestingGozar, fakeRegistry } from '@tnunamak/gozar/testing';
-import { approvalFor, buildQuery, pickCandidate } from '../src/gozar-routes.mjs';
+import { approvalFor, buildQuery, pickCandidate, closeExactRoute } from '../src/gozar-routes.mjs';
 import { installService, uninstallService } from '../src/service.mjs';
 import { runTry } from '../src/try.mjs';
+
+test('retained removal requires the same coherent evidence as direct close', async () => {
+  const handle={kind:'durable',id:'fixture',generation:1};
+  const operationId='fixture-operation';
+  for (const published of ['https://route.example.invalid',null]) {
+    const view={operationId,handle,state:'released',published,cleanup:{state:'confirmed'}};
+    let closes=0;
+    const gozar={async listRoutes(){return {routes:[view]};},async closeRoute(){closes++;return view;}};
+    assert.equal((await closeExactRoute(gozar,{home:'fixture-home',operationId})).removed,published===null);
+    assert.equal(closes,published===null?0:1);
+    assert.equal((await closeExactRoute(gozar,{home:'fixture-home',handle})).removed,published===null);
+  }
+});
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(homedir(), '.tmp', 'dr-'));
