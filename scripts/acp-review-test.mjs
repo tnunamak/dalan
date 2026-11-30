@@ -2,11 +2,12 @@
 // Deterministic review reproductions: isolated adapters and a controllable admin socket, never the live service.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
 import { Store } from '../src/store.mjs';
@@ -357,6 +358,7 @@ cases.set(11, async () => fixture(async f => {
   await waitFor(() => answered,'answer written');
   await waitFor(async () => JSON.parse(await readFile(join(f.home,'state','answers','review_question.answers','format.json'),'utf8')).state === 'committed','receipt committed');
   assert.equal(answer.text,'JSON'); assert.equal(settled,false);
+  assert.equal(a.requests.length,1,'one elicitation for the accepted question');
   f.finish('review_question','ANSWER RESULT');
   assert.equal((await bounded(p)).result.stopReason,'end_turn');
 }));
@@ -551,7 +553,7 @@ cases.set(22, async () => fixture(async f => {
 // Muse 1127 defect 5: a declined question is reported to the parent; the job keeps waiting and the turn stays held.
 cases.set(23, async () => fixture(async f => {
   const rid = 'review_q_nope';
-  questionFixture(f, rid, () => [{ question_id: 'nope', text: 'Which?', purpose: 'clarification' }]);
+  const answers = questionFixture(f, rid, () => [{ question_id: 'nope', text: 'Which?', purpose: 'clarification' }]);
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   let settled = false;
   const p = a.prompt(sid, `[dot-decision:${rid}]\nAsk declined`).then(r => { settled = true; return r; });
@@ -560,6 +562,9 @@ cases.set(23, async () => fixture(async f => {
   await waitFor(() => /declined/.test(a.rawText('agent_message_chunk')), 'decline reported');
   assert.match(a.rawText('agent_message_chunk'), /question nope.*still open|still open.*question nope/s);
   assert.equal(settled, false);
+  await sleep(150);
+  assert.equal(answers.length, 0);
+  assert.equal(a.requests.length, 1, 'declining never re-asks in the same turn');
   f.finish(rid, 'DECLINED RESULT');
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
@@ -732,6 +737,74 @@ cases.set(34, async () => fixture(async f => {
     assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
     assert.equal(store.listPending()[0].request_id, 'migrated_waiting');
   } finally { store.db.close(); }
+}));
+// A client without this optional request may answer with JSON-RPC method-not-found.
+cases.set(35, async () => fixture(async f => {
+  const rid = 'review_q_unsupported', qid = 'manual', qtext = 'Which format?';
+  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
+    env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
+      DOT_ACP_SECRET_FILE: join(f.home,'secret'), DOT_ACP_STATE_DIR: join(f.home,'state'),
+      DOT_ACP_HEARTBEAT_MS: '50' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const exited = new Promise(resolve => child.once('close', resolve));
+  const messages = [], questions = [];
+  const send = frame => child.stdin.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\n');
+  let rest = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    rest += chunk;
+    while (rest.includes('\n')) {
+      const at = rest.indexOf('\n'), line = rest.slice(0,at); rest = rest.slice(at+1);
+      const msg = JSON.parse(line);
+      messages.push(msg);
+      if (msg.method === 'elicitation/create') {
+        questions.push(msg);
+        send({id:msg.id,error:{code:-32601,message:'Method not found'}});
+      }
+    }
+  });
+  const result = id => messages.find(m => m.id === id && !m.method);
+  try {
+    send({id:10,method:'initialize',params:{protocolVersion:1,clientCapabilities:{}}});
+    await waitFor(() => result(10), 'fixture initialize');
+    send({id:11,method:'session/new',params:{cwd:f.cwd,mcpServers:[]}});
+    await waitFor(() => result(11)?.result?.sessionId, 'fixture session');
+    send({id:12,method:'session/prompt',params:{sessionId:result(11).result.sessionId,
+      prompt:[{type:'text',text:`[dot-decision:${rid}]\nAsk unsupported`}]}});
+    const hint = () => messages.filter(m => m.method === 'session/update' &&
+      JSON.stringify(m).includes(`dot-worker answer ${rid} ${qid} TEXT`));
+    await waitFor(() => hint().length || result(12), 'fallback instruction or premature stop');
+    assert.equal(result(12), undefined, 'unsupported elicitation must not end the turn');
+    assert.equal(hint().length, 1);
+    assert.match(questions[0].params.message, /review_q_unsupported.*manual[\s\S]*Which format\?/);
+    await sleep(150);
+    assert.equal(questions.length, 1);
+    assert.equal(answers.length, 0);
+    f.finish(rid, 'FALLBACK RESULT');
+    await waitFor(() => result(12), 'terminal prompt result');
+    assert.equal(result(12).result?.stopReason, 'end_turn');
+  } finally {
+    child.kill('SIGKILL');
+    await bounded(exited);
+  }
+}));
+cases.set(36, async () => fixture(async f => {
+  const rid = 'review_q_human';
+  const answers = questionFixture(f, rid, () => [
+    { question_id:'owner-only', text:'Confirm the scope', purpose:'approval' },
+  ]);
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  let settled = false;
+  const p = a.prompt(sid, `[dot-decision:${rid}]\nAsk the human`).then(r => { settled = true; return r; });
+  await waitFor(() => /requires the human owner/.test(a.rawText('agent_message_chunk')), 'human-only notice');
+  await sleep(150);
+  assert.equal(a.rawText('agent_message_chunk').match(/requires the human owner/g).length, 1);
+  assert.equal(a.requests.length, 0);
+  assert.equal(answers.length, 0);
+  assert.equal(settled, false);
+  f.finish(rid, 'HUMAN RESULT');
+  assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
