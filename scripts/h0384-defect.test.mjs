@@ -5,7 +5,7 @@ import test from 'node:test';
 // The ACP bin binds stdio on import. Exercise its exact question handler with
 // inert request and journal seams, without booting a bridge or eliciting a person.
 function questionHandler() {
-  const source = readFileSync(new URL('./dot-acp-agent.mjs', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('async function handleQuestions(');
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
