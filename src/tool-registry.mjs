@@ -196,11 +196,11 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   const capResult = result => {
     const clean = redactOutput(result ?? null);
     const text = JSON.stringify(clean) ?? 'null';
-    if (text.length <= LIMITS.resultBytes) return clean;
+    if (Buffer.byteLength(text, 'utf8') <= LIMITS.resultBytes) return clean;
     let length = LIMITS.resultBytes - 64;
     for (;;) {
       const capped = { truncated: true, preview: redactSecrets(text.slice(0, length)).text };
-      if (JSON.stringify(capped).length <= LIMITS.resultBytes || length < 16) return capped;
+      if (Buffer.byteLength(JSON.stringify(capped), 'utf8') <= LIMITS.resultBytes) return capped;
       length = Math.floor(length * 0.9);
     }
   };
