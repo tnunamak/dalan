@@ -330,6 +330,22 @@ try {
   }
   pass('workspace and uploads rebind on every new claim_id; check evidence keeps its claim_id; finish accepts rebound sealed artifacts');
 
+  // ---- the queued count in the lane hints leaves out the worker's own idle claim
+  {
+    process.env.DOT_BRIDGE_RESUME_IDLE_MS='1000';
+    const s=open('queued-count');
+    s.submit(payload('req_held'),{mode:'none'},null,'owner');
+    s.claim('req_held','dot','subject_a',6);
+    now+=2*LEASE; // the lease of the held claim has expired
+    assert.ok(s.listPending('dot').some(x=>x.request_id==='req_held'&&x.resume===true),'idle claim missing from the listing');
+    assert.equal(s.laneState('subject_a','dot').queued,0,'an idle claim the worker holds counted as queued work');
+    s.submit(payload('req_wait'),{mode:'none'},null,'owner');
+    assert.equal(s.laneState('subject_a','dot').queued,1,'queued assignment not counted');
+    s.db.close();
+    process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
+  }
+  pass('queued count excludes the worker\'s own idle claim');
+
   console.log('PASS claim epoch test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }
