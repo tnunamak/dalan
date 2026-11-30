@@ -478,8 +478,8 @@ async function handleQuestions(s, ctl, say, client, notice) {
         });
       } catch (error) {
         if (ctl.cancelled) return;
-        if (error?.code !== -32601) throw error;
-        await say('agent_message_chunk', `Work ${rid}: this client cannot ask question ${q.question_id}. The question is still open. To answer it: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
+        const why = error?.code === -32601 ? 'this client cannot ask question' : `asking failed (${String(error?.message ?? error).slice(0,120)}) for question`;
+        await say('agent_message_chunk', `Work ${rid}: ${why} ${q.question_id}. The question is still open. To answer it: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
         continue;
       }
       if (ctl.cancelled) return;

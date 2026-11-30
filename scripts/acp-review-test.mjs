@@ -739,8 +739,8 @@ cases.set(34, async () => fixture(async f => {
   } finally { store.db.close(); }
 }));
 // A client without this optional request may answer with JSON-RPC method-not-found.
-cases.set(35, async () => fixture(async f => {
-  const rid = 'review_q_unsupported', qid = 'manual', qtext = 'Which format?';
+const unsupportedQuestion = (rid, code, label) => async () => fixture(async f => {
+  const qid = 'manual', qtext = 'Which format?';
   const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
   const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
     env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
@@ -760,7 +760,7 @@ cases.set(35, async () => fixture(async f => {
       messages.push(msg);
       if (msg.method === 'elicitation/create') {
         questions.push(msg);
-        send({id:msg.id,error:{code:-32601,message:'Method not found'}});
+        send({id:msg.id,error:{code,message:label}});
       }
     }
   });
@@ -777,7 +777,7 @@ cases.set(35, async () => fixture(async f => {
     await waitFor(() => hint().length || result(12), 'fallback instruction or premature stop');
     assert.equal(result(12), undefined, 'unsupported elicitation must not end the turn');
     assert.equal(hint().length, 1);
-    assert.match(questions[0].params.message, /review_q_unsupported.*manual[\s\S]*Which format\?/);
+    assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
     await sleep(150);
     assert.equal(questions.length, 1);
     assert.equal(answers.length, 0);
@@ -788,7 +788,10 @@ cases.set(35, async () => fixture(async f => {
     child.kill('SIGKILL');
     await bounded(exited);
   }
-}));
+});
+cases.set(35, unsupportedQuestion('review_q_unsupported', -32601, 'Method not found'));
+// Any other failure to ask must also hold the turn and show the instruction, not end the child turn in error.
+cases.set(37, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
 cases.set(36, async () => fixture(async f => {
   const rid = 'review_q_human';
   const answers = questionFixture(f, rid, () => [
