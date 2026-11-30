@@ -129,7 +129,7 @@ export function verdictRefusal(order) {
 
 export function unnamedWorkerRefusal(status, worker) {
   const workers = Object.entries(status.by_worker ?? {});
-  if (worker || status.default_worker || workers.length <= 1) return null;
+  if (worker || workers.length <= 1) return null;
   const available = workers.filter(([, state]) =>
     !state?.paused && !(state?.worker_break?.active && state.worker_break.source === 'owner')
   ).map(([name]) => name).sort();

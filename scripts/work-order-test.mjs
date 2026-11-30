@@ -22,7 +22,7 @@ try {
   const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};
   assert.equal(bridgeRefusal(queues,5,fullWorker,'normal'),`worker ${fullWorker} queue is full (5 queued, in-flight cap 5)`);
   assert.equal(bridgeRefusal(queues,5,availableWorker,'normal'),null);
-  assert.equal(bridgeRefusal(queues,5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
+  assert.throws(()=>bridgeRefusal(queues,5,undefined,'normal'),{failure_type:'worker_unavailable'});
   assert.equal(bridgeRefusal({by_worker:{[fullWorker]:{queued_normal:5}}},5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
   const workers={by_worker:{first:{queued_normal:0},second:{queued_normal:0}}};
   assert.match(unnamedWorkerRefusal(workers),/first, second\. Re-file with --worker NAME\.$/);
