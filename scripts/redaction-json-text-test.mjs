@@ -14,3 +14,10 @@ test('ordinary JSON and non-credential names pass unchanged',() => {
   for(const text of ['{"request_id":{"x":1}}','{"token_count":3}','{"a":{"b":[1,2]}}','{"name":"plain","list":[1,2,3]}'])
     assert.equal(maskText(text),text);
 });
+
+test('JSON credential scalars are masked without masking usage or identity fields', () => {
+  const input = {otp: 123456, access_token: '42', session_token: 'x', password: null,
+    request_id: 'fixture-id', token_count: 3, idempotency_key: 'fixture-key'};
+  assert.deepEqual(JSON.parse(maskText(JSON.stringify(input))), {...input,
+    otp: '[redacted secret]', access_token: '[redacted secret]', session_token: '[redacted secret]'});
+});

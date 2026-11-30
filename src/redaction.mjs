@@ -892,12 +892,18 @@ export function redactLogEntry(value, seen = new WeakSet(), depth = 0, idValue =
   return value;
 }
 
-// JSON text bound for a sink: only the structural split check runs here, so ordinary JSON values (identifier keys,
+// JSON text bound for a sink: run structural explicit-field checks first, so ordinary JSON values (identifier keys,
 // long base64 fields) pass unchanged; the text core then masks the serialized text.
 function splitJson(value, depth = 0) {
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return value;
   const keys = Object.keys(value), raws = keys.map(key => value[key]);
-  const entries = keys.map((key, i) => [key, isCredentialField(key) && raws[i] !== null && typeof raws[i] === 'object' ? '[redacted secret]' : splitJson(raws[i], depth + 1), false]);
+  const entries = keys.map((key, i) => {
+    const item = raws[i];
+    const explicitScalar = typeof item === 'number' && !/(?:^|_)tokens$/.test(fieldName(key))
+      || typeof item === 'string' && explicitValue(item) && !realValue(item);
+    const mask = isCredentialField(key) && ((item !== null && typeof item === 'object') || explicitScalar);
+    return [key, mask ? '[redacted secret]' : splitJson(item, depth + 1), false];
+  });
   const out = Array.isArray(value) ? [] : {};
   for (const [key, clean] of splitSiblings(raws, entries)) out[key] = clean;
   return out;
