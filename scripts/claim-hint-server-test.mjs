@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { runInNewContext } from 'node:vm';
 import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
@@ -213,3 +214,26 @@ if(!batchFixture&&!plainFixture) {
     assert.equal(store.listPending('dot').some(row=>row.request_id===id),false);
   } finally {store.db.close();}
 }
+
+// Exercise the request admission ordering without the independent timer sweep.
+const admissionSource=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+const admissionStart=admissionSource.indexOf('async function dispatchTool(');
+const admissionEnd=admissionSource.indexOf('  switch(name) {',admissionStart);
+assert.ok(admissionStart>=0&&admissionEnd>admissionStart,'dispatch admission section not found');
+const prepared={state:'expired but untouched'};
+const runAdmission=runInNewContext(admissionSource.slice(admissionStart,admissionEnd)+'\n}\ndispatchTool',{
+  t3Tools:new Set(),notifyTools:new Set(),toolNames:new Set(['list_pending']),
+  store:{recordWorkerCall(){},pullQueue:{row(){return null;}},isProtocolJob(){return false;}},
+  sweepExpired(){prepared.state='swept';},
+  repairArguments(_name,args){return {args};},
+  validate(_name,args){if(args.invalid)throw Error('invalid arguments');},
+  oauth:true,scopeFor(){return 'read';},
+  needScope(principal,scope){if(principal.scope!==scope)throw Error('insufficient scope');},
+  disabled:new Set(),phaseTrace:{},absentId:'not-found'
+});
+await assert.rejects(runAdmission('list_pending',{invalid:true},{worker:'fixture',subject:'fixture',scope:'read'}),/invalid arguments/);
+assert.equal(prepared.state,'expired but untouched','bad arguments must not sweep');
+await assert.rejects(runAdmission('list_pending',{},{worker:'fixture',subject:'fixture',scope:'unrelated'}),/insufficient scope/);
+assert.equal(prepared.state,'expired but untouched','wrong scope must not sweep');
+await runAdmission('list_pending',{},{worker:'fixture',subject:'fixture',scope:'read'});
+assert.equal(prepared.state,'swept','admitted requests still sweep');
