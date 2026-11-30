@@ -92,7 +92,7 @@ async function withTrialPort(home, start) {
 }
 
 // ---- a hosted run ------------------------------------------------------------------------------------------------------
-async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity } = {}) {
+async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
@@ -104,7 +104,7 @@ async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, r
   run.finished = withTrialPort(home, port => runTry({
     argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`) },
     out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(trialMs ? { trialMs } : {}) },
+    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(trialMs ? { trialMs } : {}) },
   })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
   run.gozar = route.gozar;
   run.until = async (pattern, ms = 60_000) => {
@@ -471,6 +471,21 @@ test('a route that is lost stops the trial, with the route closed and the restar
   } finally { await run.close(); }
 });
 
+test('a trial that loses its route reports cleanup debt with the trial failure as cause', async () => {
+  const run = await hostedRun('lost-route-cleanup-debt', {
+    gozarFor: base => ({ ...base, closeRoute: async () => { throw new Error('fixture-only close failure'); } }),
+  });
+  try {
+    await run.handoff();
+    run.route.die();
+    const { error } = await run.finished;
+    assert.equal(error?.code, 'cleanup_debt');
+    assert.match(error.message, /route removal/);
+    assert.equal(error.cause?.tryKind, 'route_lost');
+    assert.match(run.out, /public-route cleanup is unconfirmed/);
+  } finally { await run.close(); }
+});
+
 test('a pending reproof withdraws the handoff and resumes the same hosted trial', async () => {
   const run = await hostedRun('reproof');
   try {
@@ -508,7 +523,7 @@ test('a public address that never answers as this bridge stops the trial before 
 });
 
 // Startup readiness is held open while the route watcher either records a local handoff failure or does not, then readiness is released.
-async function heldReadiness(name, { localFailure, stopWhileHeld = false, release }) {
+async function heldReadiness(name, { localFailure, stopWhileHeld = false, release, retainObstruction = false }) {
   const gate = Promise.withResolvers(), watcherClosed = Promise.withResolvers();
   let held = false, rejectNow = false, run;
   const fetchImpl = async () => {
@@ -531,7 +546,7 @@ async function heldReadiness(name, { localFailure, stopWhileHeld = false, releas
   try {
     while (!held) await sleepMs(10);
     // The obstruction was transient: once the watcher has recorded its failure, ordinary cleanup can succeed.
-    if (localFailure) { await watcherClosed.promise; await sleepMs(0); fs.rmSync(path.join(run.home, 'resource-url'), { recursive: true, force: true }); }
+    if (localFailure) { await watcherClosed.promise; await sleepMs(0); if (!retainObstruction) fs.rmSync(path.join(run.home, 'resource-url'), { recursive: true, force: true }); }
     if (stopWhileHeld) run.controller.abort();
     gate.resolve();
     return { run, result: await run.finished };
@@ -731,6 +746,103 @@ test('denial or input EOF never exposes a route', async () => {
     assert.equal(done.error.tryKind, 'consent');
     assert.equal(run.gozar.fake.state.calls.includes('expose'), false, `${name}: no route is exposed`);
     assert.equal(run.gozar.fake.state.effects.length, 0, `${name}: no route cleanup is needed`);
+  }
+});
+
+for (const failed of [false, true]) {
+  test(`stopping a hosted trial reports only an unconfirmed worker revocation (failed=${failed})`, async () => {
+    let revocations = 0;
+    const warning = 'worker access revocation not confirmed';
+    const run = await hostedRun(`worker-revocation-${failed}`, {
+      revokeWorkerAccess: async () => {
+        revocations++;
+        if (failed) throw new Error('fixture-only revocation failure');
+      },
+    });
+    try { await run.handoff(); }
+    finally { assert.equal((await run.close()).error, undefined); }
+    assert.equal(revocations, 1);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(run.errorContext.stopResult?.workerAccessRevocationWarning, failed ? warning : null);
+    assert.equal(run.out.split(warning).length - 1, failed ? 1 : 0);
+    assert.doesNotMatch(run.out, /fixture-only revocation failure/);
+  });
+}
+
+test('stopping before handoff reports a failed cleanup', async t => {
+  const started = Promise.withResolvers(), ready = Promise.withResolvers();
+  const run = await hostedRun('early-stop-cleanup', {
+    watchPublicIdentity: async () => {
+      started.resolve();
+      return { lost: new Promise(() => {}), ready: ready.promise, stop: async () => {} };
+    },
+  });
+  const rm = fs.rmSync;
+  const mock = t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(run.home, 'resource-url')) throw new Error('fixture-only handoff error');
+    return rm(file, ...args);
+  });
+  try {
+    await started.promise;
+    run.input.end();
+    await new Promise(resolve => setImmediate(resolve));
+    ready.resolve(true);
+    const result = await run.finished;
+    assert.match(result.error?.message ?? '', /handoff cleanup/);
+    assert.doesNotMatch(run.out, /Connector name:/);
+  } finally { mock.mock.restore(); ready.resolve(true); await run.close(); }
+});
+
+test('a known unpublished handoff obstruction does not turn deliberate stop into failure', async () => {
+  const {run, result} = await heldReadiness('held-stop-obstructed',
+    {localFailure:true, stopWhileHeld:true, retainObstruction:true, release:'false'});
+  assert.equal(result.error, undefined);
+  assert.equal(run.route.stopped, 1);
+});
+
+test('an earlier handoff cleanup failure takes precedence over later route debt', async t => {
+  const run = await hostedRun('first-cleanup-wins', {
+    gozarFor: base => ({ ...base, closeRoute: async () => { throw new Error('fixture-only route error'); } }),
+  });
+  await run.handoff();
+  const rm = fs.rmSync;
+  const mock = t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(run.home, 'resource-url')) throw new Error('fixture-only handoff error');
+    return rm(file, ...args);
+  });
+  try {
+    const result = await run.close();
+    assert.match(result.error?.message ?? '', /handoff cleanup/);
+    assert.match(run.out, /public-route cleanup is unconfirmed/);
+  } finally { mock.mock.restore(); await run.close(); }
+});
+
+test('a handoff cleanup error does not prevent trial shutdown or revocation reporting', async t => {
+  let revocations = 0;
+  const run = await hostedRun('handoff-cleanup-error', {
+    revokeWorkerAccess: async () => {
+      revocations++;
+      throw new Error('fixture-only revocation error');
+    },
+  });
+  await run.handoff();
+  const rm = fs.rmSync;
+  let injected = 0;
+  const mock = t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(run.home, 'resource-url') && injected++ === 0) {
+      throw new Error('fixture-only handoff cleanup error');
+    }
+    return rm(file, ...args);
+  });
+  try {
+    const done = await run.close();
+    assert.match(done.error?.message ?? '', /handoff cleanup/i);
+    assert.equal(revocations, 1);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(fs.existsSync(path.join(run.home, '.hosted-lock')), false);
+    assert.match(run.out, /worker access revocation not confirmed/);
+  } finally {
+    mock.mock.restore();
   }
 });
 

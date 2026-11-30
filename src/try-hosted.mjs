@@ -35,8 +35,8 @@ export const hostedPrompt = (requestId, requestPhrase) =>
 export const handoffText = ({ url }) => [`Connector name: ${CONNECTOR_NAME}`, 'Paste this URL into your connector (it is a secret; it stays on this terminal and in the private resource-url file):', url, '', ...STEPS.map((step, i) => `${i + 1}. ${step}`)].map(line => terminalSafe(line)).join('\n');
 // Files that hold a credential of a finished trial. The job history stays.
 // A home that a restart reuses keeps the bridge's own config (its path secret); the others lose it.
-export function removeTrialSecrets(home, configDir, { keepConfig = false } = {}) {
-  for (const file of [path.join(home, 'resource-url'), ...(keepConfig ? [] : [path.join(configDir, 'env')])]) fs.rmSync(file, { force: true });
+export function removeTrialSecrets(home, configDir, { keepConfig = false, skipHandoff = false } = {}) {
+  for (const file of [...(skipHandoff ? [] : [path.join(home, 'resource-url')]), ...(keepConfig ? [] : [path.join(configDir, 'env')])]) fs.rmSync(file, { force: true });
 }
 const REPORT = 'bridge first report';
 
@@ -207,6 +207,9 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
 
   let gozar, route = null, routeStopped = null, cleaned = true;
+  const earlyStop = Symbol('hosted trial stopped');
+  let cleanupError, cleanupStep, trialError, trialFailed = false, handoffAnnounced = false;
+  const stopResult = { workerAccessRevocationWarning: null };
   const referenceFile = path.join(home, '.route-reference.json');
   let routeRef, dispatchedHere = false;
   const remember = ref => {
@@ -383,7 +386,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
       await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
     }
-    if (stopRequested()) return;
+    if (stopRequested()) throw earlyStop;
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
     if (!sdkPublished || trialOver()) throw Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' });
@@ -391,6 +394,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     writeHandoff();
     if (trialEndsAt !== null) say(`This trial has a local shutdown limit of ${timeLeft(trialEndsAt - clock.now())}; the temporary link can stop earlier or without warning. Run \`dalan setup\` to choose a stable route. Setup does not install a background service.`);
     say('');
+    handoffAnnounced = true;
     say(handoffText({ url: mcpUrl }));
     say('');
     say(`Waiting for sign-in. Ctrl-C stops the trial and attempts to remove its public route. This terminal shows the connection code. Type help here to see the steps again. The URL is also in ${urlFile}.`);
@@ -488,31 +492,88 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (trialOver() && !stopRequested()) { const error = new Error(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`); error.tryKind = 'route'; throw error; }
     if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
   } catch (error) {
-    if (signal?.aborted) { /* a normal stop */ }
-    else throw error;
+    if (error !== earlyStop && !signal?.aborted) {
+      trialFailed = true;
+      trialError = error;
+    }
+
   } finally {
+
+    const cleanup = async (step, run) => {
+      try { await run(); }
+      catch (cause) {
+        if (!cleanupError) {
+          cleanupStep = step;
+          cleanupError = new Error(`Trial shutdown could not confirm ${step}.`, { cause });
+        }
+      }
+    };
     lines.close();
     clearTimeout(expireTimer);
-    await identityWatcher?.stop();
+    await cleanup('identity watcher cleanup', () => identityWatcher?.stop());
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
-    try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
-    catch (error) { if (!route?.handoffFailure?.()) throw error; }
-    if (errorContext.started && !exited) await dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }).catch(() => {});
-    if (route) routeStopped = await route.stop().catch(error => ({ removed: false, detail: safeDiagnostic(error.message, 240) }));
-    else if (dispatchedHere && routeRef && !routeNotDispatched(routeRef)) routeStopped = await closeExactRoute(gozar, routeRef);
-    if (routeRef && routeStopped?.removed) fs.rmSync(referenceFile, { force: true });
+    let ignoredHandoffCleanup = false;
+    await cleanup('handoff cleanup', () => {
+      try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
+      catch (error) {
+        if (handoffAnnounced || !route?.handoffFailure?.()) throw error;
+        ignoredHandoffCleanup = true;
+      }
+    });
+    if (errorContext.started) {
+      if (exited) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
+      else {
+        try {
+          const revoke = deps.revokeWorkerAccess ?? (() => dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }));
+          await revoke();
+        } catch {
+          stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
+        }
+      }
+    }
+    errorContext.stopResult = stopResult;
+    if (route || (dispatchedHere && routeRef && !routeNotDispatched(routeRef))) {
+      await cleanup('route cleanup', async () => {
+        try { routeStopped = route ? await route.stop() : await closeExactRoute(gozar, routeRef); }
+        catch (error) {
+          routeStopped = { removed: false, detail: safeDiagnostic(error.message, 240) };
+          throw error;
+        }
+      });
+    }
+    if (routeRef && routeStopped?.removed) {
+      await cleanup('route reference cleanup', () => fs.rmSync(referenceFile, { force: true }));
+    }
     if (routeRef && !routeStopped?.removed) errorContext.freshTrialCommand = retry(true).trim();
-    await stopServer();
+    await cleanup('bridge shutdown', stopServer);
     // The connector URL and the bridge's secrets are no use after the trial and stay on disk for nobody.
-    removeTrialSecrets(home, configDir, { keepConfig: stableAddress });
-    releaseHome();
+    await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress, skipHandoff: ignoredHandoffCleanup }));
+    await cleanup('trial home release', releaseHome);
+    if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
     cleaned = routeStopped ? routeStopped.removed : true;
     if (!cleaned) out.write(`dalan: Bridge stopped; public-route cleanup is unconfirmed: ${terminalSafe(routeStopped.detail)}\n`);
+    if (cleanupError) {
+      stopResult.cleanupWarning = cleanupError.message;
+      out.write(`dalan: ${cleanupError.message}\n`);
+    }
   }
-  if (!cleaned) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
+  if (trialFailed) {
+    // Cleanup that threw, or a started route whose removal was not confirmed, is reported with the trial failure as its
+    // cause. A route that never started keeps the trial's own error.
+    if (cleanupError || (route && !cleaned)) {
+      const debt = new RouteError('cleanup_debt', cleanupError?.message ?? 'Gozar could not confirm route removal.');
+      throw Object.assign(debt, { cause: trialError });
+    }
+    throw trialError;
+  }
+  if (!cleaned && (!cleanupError || cleanupStep === 'route cleanup')) throw new RouteError('cleanup_debt', 'Gozar could not confirm route removal.');
+  if (stopResult.cleanupWarning) {
+    throw Object.assign(cleanupError, { tryKind: 'unexpected' });
+  }
   if (route) say(durable ? 'Bridge stopped. The saved route remains.' : 'Public route removed. Bridge stopped.');
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
   else say('No public route was started. Bridge stopped.');
   say(`Trial history kept at ${home}`);
   say(`To run it again: ${retry(!!routeRef && !routeStopped?.removed).trim()}`);
+  return stopResult;
 }
