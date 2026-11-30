@@ -147,6 +147,8 @@ try {
   // and it lists ahead of a newer job. Before, the old eligible_since survived the requeue and re-marked it at once.
   {
     const s=fresh('window');seed(s,5);
+    // This case is about a worker that refuses idle: the seed claims only teach queue timing, so end them. A busy worker keeps waiting jobs unskipped.
+    s.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id LIKE 'seed_%'").run();s.db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id LIKE 'seed_%'").run();
     s.submit(payload('window_job',iso(now+HOUR)),{mode:'none'},'','owner');asLearned(s,'window_job');
     s.recordListed(s.listPending('dot'),6);
     now+=11*MIN; s.recordListed(s.listPending('dot'),6);
@@ -162,6 +164,64 @@ try {
     const order=s.listPending('dot').filter(x=>x.kind==='assignment').map(x=>x.request_id);
     assert(order.indexOf('window_job')<order.indexOf('newer_job'),'F3b order: '+JSON.stringify(order));
     s.db.close();log('F3b expiry requeue restarts the claimable window');
+  }
+
+  // F3c. Heartbeats can prove a claim is live, not suppress queue skip detection forever.
+  {
+    const s=fresh('busy-window');seed(s,1);
+    const id='waiting_behind_heartbeat', active=s.get('seed_0').claim.claim_id;
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    const row=()=>s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+    const listed=()=>s.recordListed(s.listPending('dot'),5);
+    listed();
+    for(let i=0;i<6;i++) {
+      now+=10*MIN;s.progress('seed_0',active,'still working');
+      if(i<5) { listed(); assert(row().eligible_since===null&&row().skipped_at===null,'F3c: a normally busy worker must not skip'); }
+    }
+    listed();
+    assert(row().eligible_since===iso(now)&&row().skipped_at===null,'F3c: a live heartbeat must not indefinitely suppress eligibility');
+    now+=10*MIN;s.progress('seed_0',active,'still working');listed();
+    assert(row().skipped_at!==null,'F3c: waiting job never marked skipped');
+    assert(s.liveWorkerClaims('dot')===1,'F3c: skip accounting must not revoke a live claim');
+    s.db.close();log('F3c heartbeat-only live claim cannot stall skip accounting indefinitely');
+  }
+
+  // A claim that began workspace work remains busy beyond its first lease.
+  {
+    const s=fresh('active-workspace');seed(s,1);
+    const id='waiting_behind_workspace', active=s.get('seed_0').claim;
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    s.recordToolActivity('seed_0','local-principal',active.worker,'read_file',{workspace:true});
+    for(let i=0;i<7;i++) {
+      now+=10*MIN;
+      s.progress('seed_0',active.claim_id,'still working');
+      s.recordListed(s.listPending(),5);
+      const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+      assert(row.eligible_since===null&&row.skipped_at===null,'workspace activity must keep the waiting job unskipped');
+    }
+    s.db.close();log('active workspace claim protects waiting jobs after the first lease');
+  }
+
+  // Explicitly continuing an expired heartbeat-only claim starts a fresh grace window.
+  {
+    const s=fresh('resumed-grace');seed(s,1);
+    const id='waiting_behind_resume';
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    now+=HOUR+MIN;
+    const resumed=s.resume('seed_0','local-principal');
+    assert(resumed.epoch===2,'fixture must use the explicit resume path');
+    for(let i=0;i<6;i++) {
+      s.progress('seed_0',resumed.claim_id,'still working');
+      s.recordListed(s.listPending(),5);
+      const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+      assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
+      now+=10*MIN;
+    }
+    s.progress('seed_0',resumed.claim_id,'still working');
+    s.recordListed(s.listPending(),5);
+    assert(s.db.prepare('SELECT eligible_since FROM assignments WHERE request_id=?').get(id).eligible_since===iso(now),
+      'a resumed heartbeat-only claim must not suppress eligibility forever');
+    s.db.close();log('explicit resume grants one fresh lease of queue grace');
   }
 
   // F6. Requeue preserves pending notifications and legacy armed watches; final cancel suppresses them.
