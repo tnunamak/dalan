@@ -714,14 +714,23 @@ export async function validateSubmissionAsync(assignment,options={}) {
   let worker;
   try { worker=new Worker(new URL(import.meta.url),{workerData:{operation:'submission',assignment,options:{...options,warnings:undefined},secrets:registeredSecrets()}}); }
   catch(error) { throw infrastructureError(error.message); }
+  return awaitSubmissionScanner(worker, assignment, options);
+}
+
+export function awaitSubmissionScanner(worker, assignment, options = {}) {
   return new Promise((resolve,reject)=>{
+    let replied = false;
     const timer=setTimeout(()=>{reject(infrastructureError('submission scope scanner timeout'));worker.terminate();},180000);
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{clearTimeout(timer);if(lateSecret())reject(new Error('hard sensitive content exclusion'));else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret())reject(new Error('hard sensitive content exclusion'));else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
-    worker.once('exit',code=>{clearTimeout(timer);if(code!==0)reject(infrastructureError('submission scope scanner failed'));});
+    worker.once('exit',code=>{
+      clearTimeout(timer);
+      if (replied) return;
+      reject(infrastructureError(code === 0 ? 'scanner_no_reply: submission scope scanner exited without a reply' : 'submission scope scanner failed'));
+    });
   });
 }
 if(!isMainThread&&workerData?.operation==='submission') {
