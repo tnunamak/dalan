@@ -16,6 +16,7 @@ const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-auth-repository-
 if (process.env.DALAN_KEEP_TEST_FIXTURES === '1') console.log(`Security fixtures retained: ${home}`);
 else process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
 process.env.HOME = home;
+process.env.DALAN_HOME = home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT = path.join(home, 'work');
 process.env.DOT_BRIDGE_MIN_FREE_BYTES = '0';
 const awaitRedactor = await import('../src/redaction.mjs');

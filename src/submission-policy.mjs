@@ -1,4 +1,5 @@
 import { defaultPath } from './paths.mjs';
+import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
@@ -103,10 +104,49 @@ export function renderAssignment(assignment) {
   return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\nRead allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
 }
 function loadPolicy() {
-  const file=defaultPath(os.homedir(),'.config/dot-bridge/submission-policy.json');
-  if(!fs.existsSync(file)) return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
-  if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
-  const p=JSON.parse(fs.readFileSync(file,'utf8'));
+  const policyName='.config/dot-bridge/submission-policy.json';
+  const serviceHome=serviceHomeFor(process.env);
+  const file=defaultPath(serviceHome,policyName);
+  const ownerHome=os.homedir();
+  let legacy;
+  let differentHomes=path.resolve(serviceHome)!==path.resolve(ownerHome);
+  if(differentHomes) {
+    try { differentHomes=fs.realpathSync(serviceHome)!==fs.realpathSync(ownerHome); }
+    catch { /* If a home cannot be resolved, keep the conservative lexical comparison. */ }
+  }
+  const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
+  const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
+  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
+  try {
+    entry=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(differentHomes) {
+      try { legacy=defaultPath(ownerHome,policyName);legacyEntry=fs.lstatSync(legacy,{throwIfNoEntry:false}); }
+      // A legacy location that cannot be listed (a loop or a non-directory above it) holds no policy, so it cannot
+      // refuse a valid service policy. With no service policy, stay fail-closed.
+      catch(error) { if(!entry) throw error; }
+    }
+    if(entry) {
+      resolved=fs.realpathSync(file);
+      canonicalHome=fs.realpathSync(serviceHome);
+      stat=fs.statSync(resolved);
+      if(legacyEntry) {
+        try { resolvedLegacy=fs.realpathSync(legacy); }
+        catch(error) { if(!['ENOENT','ELOOP','ENOTDIR'].includes(error.code)) throw error; }
+      }
+    }
+  } catch { throw unreadable(); }
+  if(!entry) {
+    if(legacyEntry) throw legacyLocation();
+    return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
+  }
+  if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
+  const relative=path.relative(canonicalHome,resolved);
+  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()) throw unreadable();
+  if((stat.mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
+  let raw;
+  try { raw=fs.readFileSync(resolved,'utf8'); } catch { throw unreadable(); }
+  let p;
+  try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
   paths(p.sensitive_paths?.length?p.sensitive_paths:['placeholder'],'sensitive_paths');
   for(const e of p.exceptions||[]) {
