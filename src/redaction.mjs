@@ -897,7 +897,7 @@ export function redactLogEntry(value, seen = new WeakSet(), depth = 0, idValue =
 function splitJson(value, depth = 0) {
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return value;
   const keys = Object.keys(value), raws = keys.map(key => value[key]);
-  const entries = keys.map((key, i) => [key, splitJson(raws[i], depth + 1), false]);
+  const entries = keys.map((key, i) => [key, isCredentialField(key) && raws[i] !== null && typeof raws[i] === 'object' ? '[redacted secret]' : splitJson(raws[i], depth + 1), false]);
   const out = Array.isArray(value) ? [] : {};
   for (const [key, clean] of splitSiblings(raws, entries)) out[key] = clean;
   return out;
