@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {changedColumns,fullSnapshot} from '../src/test-support/full-snapshot.mjs';
 
+test('changedColumns distinguishes absent and own undefined values',()=>{
+  assert.deepEqual(changedColumns({},{v:undefined}),['v']);
+  assert.deepEqual(changedColumns({v:undefined},{}),['v']);
+  assert.deepEqual(changedColumns({v:undefined},{v:undefined}),[]);
+});
+
 test('changedColumns compares exact SQLite values and preserves key order',()=>{
   for(const value of [Infinity,NaN]) assert.deepEqual(changedColumns({v:null},{v:value}),['v']);
   assert.deepEqual(changedColumns({v:Buffer.from('a')},{v:Buffer.from('b')}),['v']);
