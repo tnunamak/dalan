@@ -829,7 +829,14 @@ test('public readiness: wrong resource, wrong issuer, an unauthenticated 200 or 
     return new Response('', { status: 404 });
   };
   const check = async overrides => verifyPublicReady({ origin, secret, fetchImpl: respond(overrides), clock: virtualClock(), timeoutMs: 6000 });
-  assert.equal((await check({})).ready, true);
+  const identityReads = [];
+  const observed = await verifyPublicReady({
+    origin, secret, clock: virtualClock(), timeoutMs: 6_000,
+    fetchImpl: (url, init) => { if (new URL(url).pathname.startsWith('/.well-known/')) identityReads.push(url); return respond()(url, init); },
+  });
+  assert.equal(observed.ready, true);
+  assert.equal(identityReads.length, 2, 'read each discovery document once for startup');
+  assert.equal(new Set(identityReads).size, 2);
   assert.match((await check({ [`/.well-known/oauth-protected-resource/${secret}/mcp`]: () => Response.json({ resource: 'https://other/x', authorization_servers: [] }) })).last, /different resource/);
   assert.match((await check({ [`/.well-known/oauth-protected-resource/${secret}/mcp`]: () => Response.json({ resource: good.meta.resource, authorization_servers: ['https://elsewhere.example/o'] }) })).last, /outside this origin.*trial constraint/);
   assert.match((await check({ [`/${secret}/mcp`]: () => new Response('{}', { status: 200 }) })).last, /not an OAuth challenge/);
