@@ -315,6 +315,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
       context = named;
     }
   }
+  if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
