@@ -16,6 +16,33 @@ import { homePointerPath, readDefaultHome, recordDefaultHome, serviceHomeFor } f
 import { followTarget } from '../src/follow-current.mjs';
 import { controlService } from '../src/service-update-runtime.mjs';
 
+// BEGIN retained-route removal fixture
+{
+  const source=fs.readFileSync(new URL('../src/service.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('async function uninstallServiceLocked(');
+  const end=source.indexOf('  if (!receipt) fail(',start);
+  assert.ok(start>=0&&end>start);
+  function runRecovery(published) {
+    const calls=[];
+    const invoke=new Function('readReceipt','pendingInstallPath','readPendingInstall','routeNotDispatched',
+      'observeRetainedRoute','closeExactRoute','fs','fail',source.slice(start,end)+'\n}\nreturn uninstallServiceLocked;')(
+      ()=>null,()=>'/pending',()=>({home:'/fixture',operationId:'fixture'}),()=>false,
+      async()=>({state:'known',view:{state:'released',cleanup:{state:'confirmed'},published,handle:'fixture'}}),
+      async()=>{calls.push('close');return {removed:false,detail:'fixture'};},
+      {rmSync:()=>calls.push('removed receipt')},message=>{throw new Error(message);});
+    return {calls, done:invoke({home:'/fixture',confirmRouteStop:async()=>true},
+      {env:{},platform:'linux',gozar:{}})};
+  }
+  const live=runRecovery('https://fixture.invalid');
+  await assert.rejects(live.done,/Retained the install operation/);
+  assert.deepEqual(live.calls,['close']);
+  const gone=runRecovery(null);
+  await gone.done;
+  assert.deepEqual(gone.calls,['removed receipt']);
+  console.log('PASS recovered uninstall retains its receipt until published route removal');
+}
+// END retained-route removal fixture
+
 // A short root: each test home must leave its admin socket path under the platform limit (103 bytes on macOS), which install checks.
 // Include the longest default-home case when deciding whether TMPDIR needs a short fallback.
 const preferred = process.env.TMPDIR ?? path.join(os.homedir(), '.tmp');
