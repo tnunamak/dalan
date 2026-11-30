@@ -105,3 +105,18 @@ try {
   assert(JSON.stringify(u.sweepSkipped())==='["sk_short"]','custom threshold');
   log('skipExpireMs option (DOT_BRIDGE_SKIP_EXPIRE_HOURS) sets the threshold');
 } finally { await rm(home,{recursive:true,force:true}); }
+
+// A zero retry window requests one bounded readiness check, not zero checks.
+{
+  const { verifyPublicReady } = await import('../src/try-exposure.mjs');
+  let calls = 0, sleeps = 0;
+  const result = await verifyPublicReady({
+    origin: 'https://fixture.invalid',
+    secret: 'inert-test-path',
+    timeoutMs: 0,
+    fetchImpl: async () => { ++calls; return new Response('', { status: 503 }); },
+    clock: { now: () => 12, sleep: async () => { ++sleeps; } },
+  });
+  assert(calls === 1 && sleeps === 0, 'zero window must perform exactly one readiness check without retrying');
+  assert(result.ready === false && result.last.includes('503'), 'single-check failure should keep the observed status');
+}
