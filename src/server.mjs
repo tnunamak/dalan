@@ -676,7 +676,7 @@ const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].
 // finish gets the same job back, and a second finish by the same claimant name, which would otherwise count as an
 // exact retry of the first claim, is refused that job and takes the next one.
 // The claim starts on a short idle lease: the worker's finish_handoff.idle_lease_ms (workers.mjs, at most 2 minutes).
-const HANDOFF_POLL_MS=500,HANDOFF_MAX_ATTEMPTS=5,HANDOFF_PICK_WINDOW=64;
+const HANDOFF_POLL_MS=500,HANDOFF_MAX_ATTEMPTS=5;
 const nap=(ms,signal)=>new Promise(resolve=>{
   const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve();};
   const timer=setTimeout(done,ms);
@@ -727,7 +727,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
       if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
       const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       if(free_lanes<=0) return jobs.length?{jobs}:{};
-      if(store.hasQueuedFor([worker])) {
+      if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
         sawQueued=true;
         // A lost race or an unclaimable head moves on to the next job; an unclaimable queue ends in the old hint.
         // After the first job the same loop refills the other freed lanes, up to maxJobs and the free lanes.
