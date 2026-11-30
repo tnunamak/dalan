@@ -108,6 +108,13 @@ try {
 
   assert.deepEqual(byName.dalan_questions.inputSchema.required, ['id']);
   assert.deepEqual(byName.dalan_answer.inputSchema.required, ['id', 'question_id', 'text']);
+  // Test the answer identifier boundary as data only: invalid inputs are
+  // never sent through the child runner. The normal answer roundtrip below
+  // separately proves that a valid question ID still works.
+  const qidPattern = new RegExp(byName.dalan_answer.inputSchema.properties.question_id.pattern);
+  assert.doesNotMatch('-fixture', qidPattern);
+  assert.doesNotMatch('fixture' + String.fromCharCode(0) + 'question', qidPattern);
+  assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
@@ -143,6 +150,19 @@ try {
   // submit -> worker finishes -> wait -> result
   const requestId = `req_${randomUUID()}`;
   const assignment = { schema_version: 1, request_id: requestId, brief: 'Report the exact phrase: mcp roundtrip report.', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' };
+  // Malformed, inert fixture names must be rejected by the adapter, not by the CLI.
+  const workerRefusal = await call('dalan_submit', { assignment, worker: '-x', execution: 'none' });
+  assert.equal(workerRefusal.isError, true);
+  assert.match(workerRefusal.content[0].text, /worker name must not start with a dash/);
+  for (const [name, args] of [
+    ['dalan_wait', { request_id: '-fixture-id' }],
+    ['dalan_result', { request_id: '-fixture-id' }],
+    ['dalan_questions', { id: '-fixture-id' }],
+  ]) {
+    const refused = await call(name, args);
+    assert.equal(refused.isError, true, name);
+    assert.match(refused.content[0].text, /is not a valid request id.*cannot start with a dash/, name);
+  }
   const forecast = await call('dalan_forecast', { assignment, execution: 'none' });
   assert.notEqual(forecast.isError, true, JSON.stringify(forecast));
   const forecastAnswer = textOf(forecast);
