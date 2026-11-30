@@ -433,6 +433,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
   }
 }
 
+// Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
+const UPDATE_RESULT_OUTCOMES = new Set([
+  'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
+  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
+]);
+
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
@@ -455,7 +461,7 @@ export function serviceStatus({ home }) {
     try {
       const result = JSON.parse(raw);
       last_result = result && typeof result === 'object' && !Array.isArray(result) &&
-        Object.hasOwn(result, 'outcome') && typeof result.outcome === 'string'
+        Object.hasOwn(result, 'outcome') && UPDATE_RESULT_OUTCOMES.has(result.outcome)
         ? Object.fromEntries(UPDATE_RESULT_FIELDS.filter(key => Object.hasOwn(result, key)).map(key => [key, result[key]]))
         : { status: 'unavailable', reason: 'malformed' };
     } catch {
