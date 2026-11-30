@@ -996,7 +996,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
   store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
-  sweepExpired();
   if(t3Tools.has(name)||notifyTools.has(name)) {
     // Denials carry only verified identity, tool and a fixed reason. Never prepare
     // an argument-bearing audit until capability, scope and schema all pass.
@@ -1012,6 +1011,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
       t3Audit.appendT3Audit(store.db,t3Audit.prepareT3Audit(name,{},principal.worker),principal.subject,`denied: ${denial}`);
       throw error;
     }
+    sweepExpired();
     const audit=t3Audit.prepareT3Audit(name,a,principal.worker);
     t3Audit.appendT3Audit(store.db,audit,principal.subject,'started');
     try {
@@ -1061,6 +1061,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
   const isPolicyGet=policyRow&&name==='get'&&!store.hasAssignment(a.request_id);
   if(isPolicyPage||isPolicyClaim||isPolicyGet) {
     validate(name,a);if(oauth)needScope(principal,scopeFor(name));
+    sweepExpired();
     if(name==='get')return a.request_id.startsWith(PULL_PAGE_PREFIX)?{policy_work:policyPage(worker,a.request_id)}:store.pullQueue.get(a.request_id,worker,admitPolicyWorker);
     const offered=policyRow.child_request_id?null:store.pullQueue.get(a.request_id,worker,admitPolicyWorker);
     const preflight=offered?await preflightPR(offered.assignment):null;
@@ -1085,6 +1086,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
   const strictJob=typeof a.request_id==='string'&&store.isProtocolJob(a.request_id);
   if(strictJob&&catalogProfile!=='protocol-v0') throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
   if(strictJob)store.assertProtocolAvailable(a.request_id);
+  sweepExpired();
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
   if(!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)) store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId);
