@@ -171,17 +171,20 @@ export async function compileWorkOrder(request, deps) {
   const reasons = [];
   let refusal = null;
   let payload = null, expanded = null, readiness = null, preflight = null;
+  const now=deps.now??Date.now;
+  const checkDeadline=assignment=>{
+    if(assignment?.valid_until==null) return;
+    const deadline=typeof assignment.valid_until==='string'?Date.parse(assignment.valid_until):NaN;
+    if(!Number.isFinite(deadline)) fail(new Error('invalid valid_until'));
+    else if(deadline<=now()) fail(new Error('valid_until has expired'));
+  };
   const fail = error => {
     if (error?.code === 'DOT_BRIDGE_INFRASTRUCTURE') throw error;
     refusal ??= error;
     reasons.push(...reasonsFromError(error));
   };
   try { payload = deps.render(request.assignment); } catch (error) { fail(error); }
-  if(payload&&payload.valid_until!==undefined&&payload.valid_until!==null) {
-    const deadline=typeof payload.valid_until==='string'?Date.parse(payload.valid_until):NaN;
-    if(!Number.isFinite(deadline)) fail(new Error('invalid valid_until'));
-    else if(deadline<=Date.now()) fail(new Error('valid_until has expired'));
-  }
+  checkDeadline(payload);
   if (payload && !reasons.length && deps.shapeOk) {
     try { deps.shapeOk(payload); } catch (error) { fail(error); }
   }
@@ -198,6 +201,7 @@ export async function compileWorkOrder(request, deps) {
       try { preflight = (await deps.preflight?.(expanded)) ?? null; } catch (error) { fail(error); }
     }
   }
+  if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) checkDeadline(expanded ?? payload);
   // State-dependent reasons never hide a rejection: they are added only when the order itself is sound.
   let retryAfter = null, state = null;
   if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {

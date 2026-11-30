@@ -25,6 +25,18 @@ try {
   assert.equal(bridgeRefusal(queues,5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
   assert.equal(bridgeRefusal({by_worker:{[fullWorker]:{queued_normal:5}}},5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
   let order=await compile(assignment()); assert.equal(order.verdict,'admissible'); assert.deepEqual(order.reasons,[]); assert.equal(VERDICT_EXIT.defer,4);
+  {
+    const initial=Date.parse('2026-11-29T10:00:00Z');
+    const deadline=new Date(initial+100).toISOString();
+    for (const advance of [99,100]) {
+      let time=initial;
+      const preview=await compile(assignment({valid_until:deadline}),{},{
+        now:()=>time,validate:async payload=>{await Promise.resolve();time+=advance;return payload;}
+      });
+      assert.equal(preview.verdict,advance<100?'admissible':'reject');
+      if (advance===100) assert.match(preview.reasons[0].message,/valid_until has expired/);
+    }
+  }
   order=await compile(assignment({scope_paths:['.env']})); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'sensitive_path_hard');
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);
   order=await compile(assignment(),{}, {state:()=>state({paused:true,pause_reason:'owner pause'})}); assert.equal(order.verdict,'defer'); assert.equal(order.reasons[0].code,'worker_paused');
