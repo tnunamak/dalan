@@ -37,10 +37,11 @@ export function authorizationServerMetadataUrl(issuer) {
 // resource, an OAuth challenge on an unauthenticated MCP request, and no owner route. The secret path is known only to this bridge,
 // so a matching discovery document also shows that the route reaches it and not another program.
 export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: () => performance.now(), sleep }, timeoutMs = 30_000, say = () => {}, signal }) {
+  const singleCheck = timeoutMs === 0;
   const end = clock.now() + timeoutMs;
-  const budget = AbortSignal.timeout(Math.max(0, Math.ceil(timeoutMs)));
+  const budget = AbortSignal.timeout(singleCheck ? 30_000 : Math.max(0, Math.ceil(timeoutMs)));
   const shared = signal ? AbortSignal.any([signal, budget]) : budget;
-  const expired = () => budget.aborted || clock.now() >= end;
+  const expired = () => budget.aborted || (!singleCheck && clock.now() >= end);
   const within = ms => AbortSignal.any([shared, AbortSignal.timeout(ms)]);
   const check = async () => {
     const outcome = await raceSignal(checkPublicIdentity({ origin, secret, fetchImpl, signal: shared, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true }), shared);
@@ -58,18 +59,18 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
   for (;;) {
     signal?.throwIfAborted();
-    if (expired()) return { ready: false, last: 'public readiness deadline exceeded' };
+    if (expired()) return { ready: false, last: last === 'no answer yet' ? 'public readiness deadline exceeded' : last };
     try {
       const observed = await check();
       signal?.throwIfAborted();
-      if (expired()) return { ready: false, last: 'public readiness deadline exceeded' };
+      if (expired()) return { ready: false, last: typeof observed === 'string' ? observed : 'public readiness deadline exceeded' };
       if (observed && typeof observed === 'object') return { ready: true, identity: observed };
       last = observed;
     } catch (error) {
       if (signal?.aborted) throw error;
       last = safeDiagnostic(error.cause?.code ?? error.message, 120);
     }
-    if (expired()) return { ready: false, last };
+    if (singleCheck || expired()) return { ready: false, last };
     if (clock.now() >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
     try { await raceSignal(clock.sleep(Math.min(2000, Math.max(0, end - clock.now()))), shared); }
     catch (error) { if (signal?.aborted) throw error; if (expired()) return { ready: false, last }; throw error; }
