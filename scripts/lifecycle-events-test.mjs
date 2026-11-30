@@ -201,6 +201,12 @@ try {
       if(run) s.db.prepare("INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,phase) VALUES(?,?,?,?,?,?,'art','sha',1,?,?)").run(id,'req_b2',c2.claim_id,'test',run.exit,run.timedOut?1:0,s.stamp(),run.phase); };
     job('check_pass','completed',{exit:0,phase:'check'}); job('check_install','completed',{exit:1,phase:'install'}); job('check_timeout','completed',{exit:0,phase:'check',timedOut:true}); job('check_err','failed'); job('check_int','interrupted'); job('check_run','running');
     s.submit(payload('req_b3'),{mode:'none'},null,'owner'); s.cancel('req_b3');
+    for(const id of ['req_legacy_late','req_second_finished']) {
+      s.submit(payload(id),{mode:'none'},null,'owner');
+      const claim=s.claim(id,'fixture-worker','subject_a',6);
+      s.finish(id,claim.claim_id,'completed','synthetic result','result','subject_a');
+    }
+    s.db.prepare('UPDATE reports SET late=1 WHERE request_id=?').run('req_legacy_late');
     s.verdict('req_b1',true);
     preWorkerFixture(s);
     s.db.exec(`DROP TABLE lifecycle_events; DROP TABLE lifecycle_daily; DROP TABLE lifecycle_retention; PRAGMA user_version=20;`);
@@ -217,6 +223,11 @@ try {
       ['queued','claimed','check_started:check_pass','check_passed:check_pass','check_started:check_install','check_failed:check_install;phase=install;exit=1','check_started:check_timeout','check_failed:check_timeout;phase=check;exit=0;timed_out',
        'check_started:check_err','check_failed:check_err;error','check_started:check_int','check_failed:check_int;interrupted','check_started:check_run']);
     assert.deepEqual(types(s,'req_b3'),['queued','cancelled']);
+    assert.deepEqual(types(s,'req_legacy_late'),['queued','claimed']);
+    assert.deepEqual(types(s,'req_second_finished'),['queued','claimed','completed']);
+    const metrics=lifecycleMetrics(s);
+    assert.equal(metrics.throughput.completed.value,2);
+    assert.equal(metrics.late_evidence.value,1);
     for(const type of ['consumed','accepted','integrated','abandoned','check_skipped']) assert.equal(rows.filter(e=>e.type===type).length,0,`backfill invented ${type}`);
     assert.ok(rows.every((e,i)=>i===0||rows[i-1].at<=e.at),'backfill not in time order');
     const count=rows.length;

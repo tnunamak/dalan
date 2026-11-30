@@ -78,6 +78,14 @@ function testReplaceTree() {
     assert.equal(fs.readFileSync(path.join(dst, 'old-only.txt'), 'utf8'), 'keep until copied');
     assert.equal(fs.existsSync(staging), false);
   }
+  const rename=fs.renameSync;
+  const failure=new Error('synthetic restore activation failure');
+  fs.renameSync=(from,to)=>{if(from===staging&&to===dst) throw failure; return rename(from,to);};
+  try { assert.throws(()=>replaceTree(src,dst),error=>error===failure); }
+  finally { fs.renameSync=rename; }
+  assert.equal(fs.readFileSync(path.join(dst,'a.txt'),'utf8'),'old');
+  assert.equal(fs.existsSync(staging),false);
+  assert.equal(fs.readdirSync(home).some(name=>name.startsWith('destination.previous-')),false);
   replaceTree(src, dst);
   assert.deepEqual(fs.readdirSync(dst).sort(), ['a.txt', 'b.txt']);
   assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'new');

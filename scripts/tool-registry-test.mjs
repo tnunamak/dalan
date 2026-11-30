@@ -433,6 +433,27 @@ test('the owner_message budget is shared by every t3_post tool', async () => {
   await assert.rejects(() => handler.run(as('third_message', 'w4')), error => error.code === 'rate_limited');
 });
 
+test('a lost send acknowledgement remains uncertain across an outbox restart', async () => {
+  const dbPath = path.join(scratch, `outbox-${counter++}.db`);
+  const key = { ...callArgs(), idempotencyKey: 'lost-send-ack' };
+  let store = new Store(dbPath), posts = 0;
+  const handler = () => createT3PostHandler({ store, post: async () => { posts++; } });
+  const registry = createToolRegistry({ store, handlers: { t3_post: handler() } });
+  registry.register({ ...postSpec(), handler: { kind: 't3_post', thread_id: key.config.thread_id } });
+  registry.grant('owner_message', key.worker);
+  store.db.exec("CREATE TRIGGER interrupted_ack BEFORE UPDATE OF sent_at ON tool_outbox BEGIN SELECT RAISE(ABORT, 'interrupted acknowledgement write'); END");
+  await assert.rejects(handler().run(key));
+  assert.equal(posts, 1);
+  store.db.exec('DROP TRIGGER interrupted_ack');
+  store.db.close();
+  store = new Store(dbPath);
+  try {
+    await handler().flushDue();
+    assert.equal(posts, 1, 'restart must not send the same message again');
+    assert.equal((await handler().run(key)).delivery_uncertain, true);
+  } finally { store.db.close(); }
+});
+
 test('concurrent calls with one idempotency key run the handler once', async () => {
   const dbPath = path.join(scratch, `bridge-${counter++}.db`);
   const store = new Store(dbPath);
@@ -730,8 +751,10 @@ test('registered tools use the real validator: nested objects, patterns, depth; 
 
 test('results are redacted and capped at 32 KiB with truncated:true', async () => {
   const secret = 'ghp_' + randomBytes(18).toString('hex');
-  const { registry } = fixture({ handlers: { big: { run: async () => ({ text: `${secret} ${'z'.repeat(200000)}` }) }, medium: { run: async () => ({ text: 'q'.repeat(20000) }) } } });
+  const { registry } = fixture({ handlers: { big: { run: async () => ({ text: `${secret} ${'z'.repeat(200000)}` }) }, medium: { run: async () => ({ text: 'q'.repeat(20000) }) }, unicode: { run: async () => ({ text: '漢'.repeat(20000) }) } } });
   for (const kind of ['big', 'medium']) { registry.register(spec({ name: kind, handler: { kind } })); registry.grant(kind, 'dot'); }
+  registry.register(spec({ name: 'unicode', handler: { kind: 'unicode' } }));
+  registry.grant('unicode', 'fixture-worker');
   const big = (await dispatch(registry, { tool: 'big', args: { text: 'x' } })).result;
   const text = JSON.stringify(big);
   assert.equal(big.truncated, true);
@@ -740,6 +763,9 @@ test('results are redacted and capped at 32 KiB with truncated:true', async () =
   const medium = (await dispatch(registry, { tool: 'medium', args: { text: 'x' } })).result;
   assert.equal(medium.truncated, undefined, '20 KB fits the cap');
   assert.equal(medium.text.length, 20000);
+  const unicode = (await dispatch(registry, { worker: 'fixture-worker', tool: 'unicode', args: { text: 'x' } })).result;
+  assert.equal(unicode.truncated, true, '20,000 three-byte characters exceed 32 KiB');
+  assert(Buffer.byteLength(JSON.stringify(unicode), 'utf8') <= 32768, 'preview also fits the byte cap');
 });
 
 // ---- owner_message: global budgets, retries, and the post log ----------------------------------------------------------

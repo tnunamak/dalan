@@ -112,8 +112,9 @@ export function backfillLifecycle(db) {
   for(const c of claims.values()) add(c.request_id,'claimed',c.claimed_at,c,c.epoch>1?'current epoch only; earlier epochs unknown':null);
   for(const p of db.prepare('SELECT request_id,note,created_at FROM progress ORDER BY id').all()) add(p.request_id,progressType(p.note),p.created_at,inClaim(p.request_id,p.created_at));
   for(const r of db.prepare('SELECT request_id,claim_id,outcome,late,created_at FROM reports').all()) {
+    if(r.late) continue; // Historical late reports are evidence, not terminal lifecycle transitions.
     const claim=byClaimId.get(r.claim_id)??{claim_id:r.claim_id,epoch:null};
-    add(r.request_id,'completed',r.created_at,claim,`outcome=${r.outcome}${r.late?';late':''}`);
+    add(r.request_id,'completed',r.created_at,claim,`outcome=${r.outcome}`);
     if(r.outcome==='blocked') add(r.request_id,'blocked',r.created_at,claim);
   }
   for(const n of db.prepare("SELECT request_id,kind,state,attempt_started_at,last_reconciled_at,uncertain_reason FROM notifications WHERE kind IN ('t3','blocker','watch') AND attempt_started_at IS NOT NULL AND state IN ('delivered','uncertain')").all()) {
@@ -137,7 +138,7 @@ export function backfillLifecycle(db) {
 // Events older than the retention window become per-day counts by type and kind, then leave the event table.
 export function retainLifecycle(store,days=retentionDays) { return store.transaction(()=>{
   const db=store.db, cutoff=new Date(store.nowMs()-days*86400000).toISOString();
-  db.prepare(`INSERT INTO lifecycle_daily(day,type,kind,count) SELECT substr(e.at,1,10),e.type,${kindSql},count(*) FROM lifecycle_events e LEFT JOIN assignments a ON a.request_id=e.request_id WHERE e.at<? GROUP BY 1,2,3
+  db.prepare(`INSERT INTO lifecycle_daily(day,type,kind,count) SELECT substr(e.at,1,10),e.type,${kindSql},count(*) FROM lifecycle_events e LEFT JOIN assignments a ON a.request_id=e.request_id WHERE e.at<? AND NOT (e.type='completed' AND e.source='backfill' AND COALESCE(e.reason,'') LIKE '%;late') GROUP BY 1,2,3
     ON CONFLICT(day,type,kind) DO UPDATE SET count=count+excluded.count`).run(cutoff);
   db.prepare('UPDATE lifecycle_retention SET cutoff=? WHERE id=1').run(cutoff);
   const deleted=db.prepare('DELETE FROM lifecycle_events WHERE at<?').run(cutoff).changes;
@@ -183,7 +184,7 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore) {
   const rows=db.prepare(`SELECT request_id,type,at,epoch,source,actor FROM lifecycle_events WHERE request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=? UNION SELECT request_id FROM assignments WHERE status IN ('queued','claimed')) ORDER BY request_id,at,id`).all(startText);
   const queuedNow=new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(a=>a.request_id));
   const timelines=new Map();
-  for(const row of rows) { row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
+  for(const row of rows) { if(row.type==='completed'&&row.source==='backfill'&&row.reason?.endsWith(';late')) continue; row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
   // delta = [ms, queued, claims, stale (queued longer than the pickup budget), completion marker, worker active (a claim event by the worker within activeGapMs), owner break]
   const deltas=[], work=[], pickups=[];
   const queuedSpan=(from,to)=>{ deltas.push([from,1,0,0,0],[to,-1,0,0,0]); if(to-from>pickupBudgetMs) deltas.push([from+pickupBudgetMs,0,0,1,0],[to,0,0,-1,0]); };
@@ -345,8 +346,8 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
-    // Output filed after cancel. Not a completion: throughput counts results only; late reports before migration 42 stay counted as completed.
-    late_evidence:metric(db.prepare('SELECT count(*) n FROM late_evidence WHERE created_at>=?').get(sinceText).n,'count'),
+    // Pre-migration late reports and current late evidence are separate storage paths.
+    late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at>=?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at>=?) n').get(sinceText,sinceText).n,'count'),
     orphaned_claims:{current:metric(store.claims().filter(c=>c.expired).length,'count'),lease_expired_takeovers:metric(windowed.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??'')).length,'count'),abandoned:metric(count('abandoned'),'count')},
     checks:{passed:metric(passed,'count'),failed:metric(failed,'count'),skipped:metric(skipped,'count'),pass_rate:ratio(passed,passed+failed+skipped,'ratio','no check passed, failed or skipped in the window'),started:metric(count('check_started'),'count')},
     acceptance:{finished:metric(finished,'count'),accepted:metric(verdicts.accepted,'count'),rejected:metric(verdicts.rejected,'count'),consumed_only:metric(verdicts.consumed_only,'count'),unknown:metric(verdicts.unknown,'count'),

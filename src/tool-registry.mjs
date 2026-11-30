@@ -196,11 +196,11 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   const capResult = result => {
     const clean = redactOutput(result ?? null);
     const text = JSON.stringify(clean) ?? 'null';
-    if (text.length <= LIMITS.resultBytes) return clean;
+    if (Buffer.byteLength(text, 'utf8') <= LIMITS.resultBytes) return clean;
     let length = LIMITS.resultBytes - 64;
     for (;;) {
       const capped = { truncated: true, preview: redactSecrets(text.slice(0, length)).text };
-      if (JSON.stringify(capped).length <= LIMITS.resultBytes || length < 16) return capped;
+      if (Buffer.byteLength(JSON.stringify(capped), 'utf8') <= LIMITS.resultBytes) return capped;
       length = Math.floor(length * 0.9);
     }
   };
@@ -422,13 +422,15 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
         batch.push({ row, part }); chars += part.length;
       }
       const marks = batch.map(() => '?').join(',');
+      // An unresolved dispatch is durable before contacting the receiver.
+      db.prepare(`UPDATE tool_outbox SET uncertain_at=? WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
       try { await post({ threadId, label: worker, text: batch.map(b => b.part).join('\n\n') }); }
       catch (error) {
-        if (error?.exitCode !== 3) db.prepare(`UPDATE tool_outbox SET uncertain_at=? WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
+        if (error?.exitCode === 3) db.prepare(`UPDATE tool_outbox SET uncertain_at=NULL WHERE id IN (${marks})`).run(...batch.map(b => b.row.id));
         if (attempt) settleLog(attempt, 'failed');
         throw error;
       }
-      db.prepare(`UPDATE tool_outbox SET sent_at=? WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
+      db.prepare(`UPDATE tool_outbox SET sent_at=?, uncertain_at=NULL WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
       if (attempt) settleLog(attempt, 'sent');
       return { sent: batch.length, remaining: rows.length - batch.length };
     });
@@ -467,14 +469,15 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
     async run({ tool, worker, args, config, idempotencyKey }) {
       if (!MESSAGE_KINDS.has(args.kind)) refuse('invalid_arguments', 'kind must be question or blocker');
       if (typeof args.text !== 'string' || !args.text.trim() || args.text.length > 2000) refuse('invalid_arguments', 'text must be 1-2000 characters');
-      // Delivery is at least once. If an earlier attempt under this key already posted (its row is marked sent) but the
+      // A lost delivery acknowledgement stays uncertain. If an earlier attempt under this key already posted (its row is marked sent) but the
       // registry never settled, return that receipt instead of posting again.
       const digest = createHash('sha256').update(canonical([args.kind, args.text])).digest('hex');
-      const earlier = idempotencyKey ? db.prepare('SELECT args_digest, sent_at FROM tool_outbox WHERE tool=? AND worker=? AND idempotency_key=? ORDER BY id DESC LIMIT 1').get(tool, worker, idempotencyKey) : undefined;
+      const earlier = idempotencyKey ? db.prepare('SELECT args_digest, sent_at, uncertain_at FROM tool_outbox WHERE tool=? AND worker=? AND idempotency_key=? ORDER BY id DESC LIMIT 1').get(tool, worker, idempotencyKey) : undefined;
       // A reused key must carry the same message. Rows from an older build have no digest and keep the old behaviour.
       if (earlier?.args_digest && earlier.args_digest !== digest) refuse('invalid_arguments', 'idempotency key reused with different content');
       const sentRow = earlier?.sent_at != null;
       if (sentRow) return { queued: false, sent: 1, remaining: 0, note: 'already sent; receipt reused' };
+      if (earlier?.uncertain_at != null) return { queued: false, sent: 0, remaining: 0, delivery_uncertain: true, note: 'Delivery is uncertain; check the destination before resending.' };
       const stamp = iso(now());
       // Budget first: every attempt that gets this far is logged with its kind, and counts until it ages out.
       if (overBudget()) { logPost('rate_limited', tool, worker, args.kind); refuse('rate_limited', 'message budget reached; retry later'); }
@@ -490,7 +493,7 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
       }
       catch (error) {
         settle('failed');
-        // Exit code 3 and any transport failure keep the message queued. Only exit 3 proves nothing was delivered,
+        // Only exit 3 proves nothing was delivered,
         // which is the one case where the caller may retry under the same idempotency key.
         throw Object.assign(new Error('delivery failed'), { userMessage: error?.exitCode === 3 ? 'delivery failed; the message is kept queued, retry later' : 'delivery failed and the message may have been delivered; it is not retried automatically, check the thread', cause: error, notDelivered: error?.exitCode === 3 });
       }

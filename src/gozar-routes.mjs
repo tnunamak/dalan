@@ -263,20 +263,22 @@ async function dispatchRouteOperation(query, recovery, remember, dispatch) {
 
 const sameRouteHandle = (left, right) => left?.kind === right.kind && left?.id === right.id && left?.generation === right.generation;
 
+const removalConfirmed = view => view?.state === 'released' && view.published === null && view.cleanup?.state === 'confirmed';
+
 export async function closeExactRoute(gozar, { home, operationId, handle }) {
   try {
     if (!handle) {
       const observed = await observeRetainedRoute(gozar, { home, operationId });
       if (observed.state !== 'recorded') return { removed: false, detail: 'Gozar has not confirmed whether the retained operation started.' };
       const retained = observed.view;
-      if (retained.state === 'released' && retained.cleanup.state === 'confirmed') return { removed: true };
+      if (removalConfirmed(retained)) return { removed: true };
       handle = retained.handle;
     }
     const closed = await gozar.closeRoute({ home, handle, mode: 'remove' });
     if (!sameRouteHandle(closed.handle, handle)) {
       return { removed: false, detail: 'Gozar returned cleanup evidence for a different handle.' };
     }
-    if (closed.state === 'released' && closed.published === null && closed.cleanup.state === 'confirmed') return { removed: true };
+    if (removalConfirmed(closed)) return { removed: true };
     const remedy = closed.cleanup.nextAction ?? closed.binding?.remedy;
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
@@ -418,7 +420,8 @@ export async function migrateLegacyRoute({
 }) {
   const hand = { from: `${OWNER}-legacy`, generation };
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
-  const journal = phase => writeJournal({ phase, generation, origin, routeId }, env);
+  const journal = (phase, extra = {}) => writeJournal({ phase, generation, origin, routeId, ...extra }, env);
+  const adoptionUnknown = () => Object.assign(new Error('Route adoption outcome is unknown. The old route remains fenced and the recovery journal was kept. Rerun migration to reconcile the existing route; do not start a new adoption until the provider confirms its state.'), { code: 'migration_adoption_unknown' });
   // A halt lifts the fence (a no-op when nothing moved) and leaves the old ingress and the old sign-in state exactly as found.
   const halt = async (reason, extra = {}) => {
     try { await unfence(); }
@@ -450,6 +453,7 @@ export async function migrateLegacyRoute({
     try { const view = await gozar.ensureRoute(q()); if (view.origin === origin) adopted = view; }
     catch (error) { if (error?.code !== 'consent_required' && error?.code !== 'route_not_found') throw error; }
   }
+  if (!adopted && (existing?.adoptionDispatched === true || existing?.phase === 'gozar-adopted')) throw adoptionUnknown();
   if (!adopted) {
     // Gozar reads the old state where it was written: lift an earlier fence, inspect, then fence again.
     await unfence();
@@ -463,8 +467,16 @@ export async function migrateLegacyRoute({
     const candidate = pickCandidate(catalog);
     if (!candidate) return halt('Gozar offered no route to adopt this origin');
     if (!await consent(candidate, catalog)) return halt('adoption was not approved');
+    // Record the dispatch before it can reach the provider. Absence on a later
+    // read is not proof that a previously dispatched operation did not commit.
+    journal('old-owner-fenced', { adoptionDispatched: true });
     try { adopted = await gozar.adoptRoute({ ...intent, origin, approval: approvalFor(candidate), handover: hand }); }
-    catch (error) { return halt(`Gozar did not adopt the route (${explainRouteError(error).line}); the old route is unchanged`); }
+    catch (error) {
+      if (PRE_ALLOCATION_REFUSALS.has(error?.code) && !error?.view && !error?.handle) {
+        return halt(`Gozar did not adopt the route (${explainRouteError(error).line}); the old route is unchanged`);
+      }
+      throw adoptionUnknown();
+    }
     crash('after-adopt');
   }
   journal('gozar-adopted'); crash('after-adopt-journal');
