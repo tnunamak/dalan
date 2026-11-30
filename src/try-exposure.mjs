@@ -42,7 +42,12 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
   const check = async () => {
     const meta = await fetchImpl(`${origin}/.well-known/oauth-protected-resource/${secret}/mcp`, { redirect: 'manual', signal: within(10_000) });
     if (meta.status !== 200) return `discovery returned HTTP ${meta.status}`;
-    const doc = await meta.json().catch(() => null);
+    let doc;
+    try { doc = await meta.json(); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return `discovery answer is not JSON (status ${meta.status})`;
+    }
     if (doc?.resource !== resource) return 'discovery names a different resource';
     if (!Array.isArray(doc.authorization_servers) || doc.authorization_servers.length === 0) return 'discovery names no authorization server';
     if (!doc.authorization_servers.every(s => onOrigin(origin, String(s)))) return `discovery names an issuer outside this origin (${TRIAL_ORIGIN_RULE})`;
@@ -51,7 +56,12 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
     let asUrl; try { asUrl = authorizationServerMetadataUrl(issuer); } catch (error) { return error.message; }
     const asMeta = await fetchImpl(asUrl, { redirect: 'manual', signal: within(10_000) });
     if (asMeta.status !== 200) return `authorization-server metadata returned HTTP ${asMeta.status}`;
-    const as = await asMeta.json().catch(() => null);
+    let as;
+    try { as = await asMeta.json(); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return `authorization-server metadata answer is not JSON (status ${asMeta.status})`;
+    }
     if (as?.issuer !== issuer) return 'the authorization-server issuer does not match the issuer in discovery';
     for (const key of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint']) {
       if (typeof as[key] !== 'string' || !onOrigin(origin, as[key])) return `the authorization server's ${key} is missing or is not an address on this origin (${TRIAL_ORIGIN_RULE})`;
@@ -111,8 +121,8 @@ async function readIdentityJson(response, signal, label, maxBytes = 65_536) {
     }
     let value;
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { return { kind: 'identity_changed', detail: `${label} returned invalid JSON` }; }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned invalid JSON` };
+    catch { return { kind: 'unresponsive', detail: `${label} returned invalid JSON` }; }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned a non-object identity document` };
     return { value };
   } finally { try { reader.releaseLock(); } catch { /* A timed-out stream may still be cancelling. */ } }
 }
