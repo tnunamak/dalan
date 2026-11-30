@@ -102,10 +102,12 @@ function createJournal(file, entry, io) {
 }
 function setState(file, entry, state) {
   if (entry.state === state) return;
-  entry.state = state;
-  const tmp = stage(file, entry);
-  fs.renameSync(tmp, file);
-  fsyncDir(path.dirname(file));
+  const tmp = stage(file, {...entry, state});
+  try {
+    fs.renameSync(tmp, file);
+    fsyncDir(path.dirname(file));
+    entry.state = state;
+  } finally { fs.rmSync(tmp, {force: true}); }
 }
 
 function classify(error) {
