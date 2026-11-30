@@ -66,8 +66,8 @@ try {
   const cliReceipts=path.join(cliHome,'.local/share/dalan/receipts');
   fs.mkdirSync(cliReceipts,{recursive:true,mode:0o700});
   const fakeBridge=path.join(root,'fake-bridge.mjs'),callsFile=path.join(root,'calls.jsonl');
-  const cliExpired='cli-expired-001',cliLive='cli-live-001';
-  for(const id of [cliExpired,cliLive])fs.writeFileSync(
+  const cliExpired='cli-expired-001',cliLive='cli-live-001',cliMissing='cli-missing-001';
+  for(const id of [cliExpired,cliLive,cliMissing])fs.writeFileSync(
     path.join(cliReceipts,createHash('sha256').update(id).digest('hex')+'.json'),
     JSON.stringify({request_id:id,token:'synthetic-offline-owner'}),{mode:0o600});
   fs.writeFileSync(fakeBridge,`
@@ -83,9 +83,14 @@ http.request=(options,callback)=>{
     const body=bytes?JSON.parse(bytes):null;
     fs.appendFileSync(process.env.FAKE_CALLS,JSON.stringify({method:options.method,path:options.path,body})+'\\n');
     let status=200,value;
-    if(options.method==='GET'&&options.path.startsWith('/get?id=')){
+    if(options.method==='GET'&&options.path.startsWith('/questions?id=')){
       const id=new URL(options.path,'http://offline.invalid').searchParams.get('id');
-      assert.ok(['cli-expired-001','cli-live-001'].includes(id));
+      assert.ok(['cli-expired-001','cli-live-001','cli-missing-001'].includes(id));
+      if(id==='cli-expired-001'){status=410;value={error:'TOMBSTONE'};}
+      else value={questions:id==='cli-live-001'?[{question_id:'Q'}]:[{question_id:'OTHER'}]};
+    }else if(options.method==='GET'&&options.path.startsWith('/get?id=')){
+      const id=new URL(options.path,'http://offline.invalid').searchParams.get('id');
+      assert.ok(['cli-expired-001','cli-live-001','cli-missing-001'].includes(id));
       if(id==='cli-expired-001'){status=410;value={error:'TOMBSTONE'};}
       else value={protocol_revision:7};
     }else if(options.method==='POST'&&options.path==='/answer'){
@@ -115,19 +120,21 @@ http.request=(options,callback)=>{
   }
   const expiredCommand=answerCommand(cliExpired);
   assert.equal(expiredCommand.status,1);
-  assert.equal(JSON.parse(expiredCommand.stderr.trim()).error,'TOMBSTONE');
+  assert.match(JSON.parse(expiredCommand.stderr.trim()).error,/Question Q is no longer answerable/);
   assert.equal(fs.existsSync(path.join(cliReceipts,cliExpired+'.answers')),false);
   assert.equal(expiredCommand.calls.length,1);
   assert.equal(expiredCommand.calls[0].method,'GET');
+  assert.match(expiredCommand.calls[0].path,/^\/questions\?/);
+  const missingCommand=answerCommand(cliMissing);
+  assert.equal(missingCommand.status,1);
+  assert.match(JSON.parse(missingCommand.stderr.trim()).error,/Question Q is no longer answerable/);
+  assert.equal(fs.existsSync(path.join(cliReceipts,cliMissing+'.answers')),false);
+  assert.deepEqual(missingCommand.calls.map(call=>call.path),['/questions?id='+cliMissing]);
   const liveCommand=answerCommand(cliLive);
   assert.equal(liveCommand.status,0,liveCommand.stderr);
   assert.equal(JSON.parse(liveCommand.stdout).answered,true);
-  assert.deepEqual(liveCommand.calls.map(call=>call.method),['GET','POST']); // revision read, then the send; the question is read back only to settle a failed send
+  assert.deepEqual(liveCommand.calls.map(call=>call.method),['GET','GET','POST']); // availability, revision, then the send
   assert.equal(JSON.parse(fs.readFileSync(journalPath(cliReceipts,cliLive,'Q'),'utf8')).state,'committed');
-  // Resuming a saved answer for an expired job is deliberately not gated in the CLI: the server refuses the send itself
-  // (protocol-owner-command.mjs:18 calls assertProtocolAvailable, which throws TOMBSTONE) and answer-journal.mjs:42,113 reads that
-  // reply as lost state. The original branch pinned a CLI-side GET with no POST; the fake bridge here cannot show the server refusal.
-
   console.log('PASS real Store retention fence, live preservation, expired pruning, encoded names, symlink and unexpected-entry refusal');
 } finally {
   store.db.close();
