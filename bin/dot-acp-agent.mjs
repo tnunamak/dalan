@@ -178,7 +178,11 @@ async function acquire(s, parsed, ctl) {
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
     catch (e) {
-      if (e.message === 'request_id conflict') { attempt--; continue; } // lost a race: re-read the row
+      if (e.message === 'request_id conflict') {
+        // Re-read the same deterministic assignment, within the shared submit retry budget.
+        if (submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
+        throw new Refusal('assignment conflict did not resolve within the submit retry limit');
+      }
       if(e.verdict) {
         // A first explicit admission refusal did not create work. After an ambiguous
         // send, even a later refusal cannot prove the original submit did not land.
