@@ -13,6 +13,7 @@ import {once} from 'node:events';
 import {DatabaseSync} from 'node:sqlite';
 import {randomUUID,createHash} from 'node:crypto';
 import {AsStore} from '../src/as-store.mjs';
+import {Workspace} from '../src/workspace.mjs';
 import {fullSnapshot,fileSnapshot,changedColumns} from '../src/test-support/full-snapshot.mjs';
 
 const code=path.resolve(new URL('..',import.meta.url).pathname);
@@ -501,6 +502,31 @@ test('held legacy artifact_chunk refuses revoke and changes nothing (legacy uplo
   const attempt=await heldChange(f,a,'revoke','artifact_chunk',legacyArgs,id);
   assertRefused(attempt,'legacy artifact_chunk');
   assert.deepEqual(attempt.after.tables.artifacts,[]);
+});
+
+test('workspace listing shows authorized future files before creation only on the first page',()=>{
+  const dir=fs.mkdtempSync(path.join(root,'creatable-'));
+  try {
+    fs.mkdirSync(path.join(dir,'tests'));
+    fs.mkdirSync(path.join(dir,'elsewhere'));
+    fs.writeFileSync(path.join(dir,'tests','existing.mjs'),'fixture');
+    fs.writeFileSync(path.join(dir,'elsewhere','existing.mjs'),'fixture');
+    const assignment={scope_paths:['tests','elsewhere'],output_paths:['tests/new.test.mjs','tests/another.test.mjs']};
+    const list=(p='',limit=200,cursor='')=>Workspace.prototype.list.call(
+      {ensure:()=>({dir,a:{assignment}})},'id','claim','subject',p,limit,'dot',cursor);
+    const future=['tests/another.test.mjs','tests/new.test.mjs'];
+    assert.deepEqual(list().creatable,future);
+    assert.deepEqual(list('tests').creatable,future);
+    assert.deepEqual(list('elsewhere').creatable,[]);
+    const page=list('',1);
+    assert.deepEqual(page.creatable,future);
+    assert.equal(Object.hasOwn(list('',1,page.next_cursor),'creatable'),false);
+    fs.writeFileSync(path.join(dir,'tests','new.test.mjs'),'fixture');
+    assert.deepEqual(list('tests').creatable,['tests/another.test.mjs']);
+    assert.ok(list('tests').files.includes('tests/new.test.mjs'));
+    delete assignment.output_paths;
+    assert.equal(Object.hasOwn(list(),'creatable'),false);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
 const WORKSPACE_TOOLS=['list_files','read_file','apply_patch','run_check','workspace_result'];
