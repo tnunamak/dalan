@@ -34,7 +34,7 @@ import { startAdapter } from './acp-client.mjs';
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
     sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
-    bridgeRefusal: () => null, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
+    bridgeRefusal: () => null, withExpectedWait: ack => ack, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
     tokenFor: () => 'fixture', saveSession: session => { saved = JSON.parse(JSON.stringify(session.pending)); },
     call: async (route) => {
       if (route === '/status') return {};
