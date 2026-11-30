@@ -495,6 +495,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
       : { status: 0, stdout: '', stderr: '' }, waitForSocket: async () => true,
   });
   assert.equal(fs.lstatSync(path.join(strayConfig, 'service-install.json')).mode & 0o777, 0o600, 'a stray receipt temp does not block a retried first install');
+  assert.equal(fs.readdirSync(strayConfig).some(name => name.endsWith('.tmp')), false, 'a retried install removes the stale receipt temp');
   const legacyFile = path.join(xdg, 'systemd/user', legacyResult.unit);
   const fresh = fs.readFileSync(legacyFile, 'utf8');
   assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));

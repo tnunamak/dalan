@@ -624,6 +624,10 @@ async function installServiceLocked(o, seams) {
     delete enrolled.enrollment_pending;
     writeServiceReceipt(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
   }
+  // A prior interrupted install may have left a private staging copy.
+  for (const name of fs.readdirSync(configDir)) {
+    if (/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) fs.rmSync(path.join(configDir, name), { force: true });
+  }
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
