@@ -313,6 +313,11 @@ cases.set(10, async () => {
   assert.equal(bridge.bridgeRefusal(scoped({ queued_live: 12, queued_normal: 12 }), 10, null, 'background'), null);
   assert.match(bridge.bridgeRefusal(scoped({ queued_normal: 2, queued_background: 10 }), 10, null, 'background'), /queue is full \(10 queued/);
   assert.equal(bridge.bridgeRefusal({ counts, by_worker: {} }, 10, 'missing', 'normal'), null);
+  const registered = { by_worker: { 'worker-b': { queued_normal: 0 }, 'worker-a': { queued_normal: 0 } } };
+  assert.equal(bridge.bridgeRefusal(registered, 10, 'missing', 'normal'), 'worker_unavailable: no worker missing is registered; registered: worker-a, worker-b');
+  assert.equal(bridge.bridgeRefusal(registered, 10, 'constructor', 'normal'), 'worker_unavailable: no worker constructor is registered; registered: worker-a, worker-b');
+  assert.equal(bridge.bridgeRefusal(registered, 10, 'worker-a', 'normal'), null);
+  assert.equal(bridge.bridgeRefusal({ counts: [] }, 10, 'missing', 'normal'), null);
   assert.equal(bridge.bridgeRefusal({ counts, by_worker: { dot: { queued_normal: 12 }, muse: { queued_normal: 0 } }, default_worker: 'muse' }, 10, null, 'normal'), null);
   assert.match(bridge.bridgeRefusal({ counts, by_worker: { muse: { queued_normal: 10 } } }, 10, null, 'normal'), /queue is full \(10 queued/);
   assert.equal(bridge.bridgeRefusal({ counts }, 10, null, 'background'), null);

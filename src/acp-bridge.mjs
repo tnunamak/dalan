@@ -170,6 +170,9 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
   const workers = status.by_worker;
   const names = Object.keys(workers ?? {});
+  if (worker != null && names.length && !Object.hasOwn(workers, worker)) {
+    return `worker_unavailable: no worker ${worker} is registered; registered: ${names.sort().join(', ')}`;
+  }
   // Omitted targets resolve to the single configured worker or the legacy default worker.
   // In a named multi-worker profile, submit still owns target validation.
   const targetWorker = worker ?? status.default_worker ?? (names.length === 1 ? names[0] : 'dot');
