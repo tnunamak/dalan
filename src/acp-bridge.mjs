@@ -168,6 +168,25 @@ export const withoutNote = brief => {
   const note = NOTES.find(n => brief.startsWith(`${n}\n\n`));
   return stripPacked(note ? brief.slice(note.length + 2) : brief);
 };
+// Parse an explicit repository mention without granting access or performing network I/O.
+export function namedRepoInputs(text, allowedRepos = []) {
+  if (typeof text !== 'string') return null;
+  const match = /(?<![A-Za-z0-9_.\/:@\\-])(?:https:\/\/github\.com\/([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)\/pull\/([1-9]\d*)|([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([0-9a-f]{40}|[0-9a-f]{7,39}))(?![A-Za-z0-9_\/@\\-]|\.[A-Za-z0-9])/i.exec(text);
+  if (!match) return null;
+  const [, pullRepo, pullNumber, shaRepo, revision] = match;
+  const repo = pullRepo ?? shaRepo;
+  const allowed = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name]));
+  if (!allowed.has(repo.toLowerCase())) return { refused: 'repo_not_allowed', repo };
+  const githubRepo = allowed.get(repo.toLowerCase());
+  if (pullRepo) {
+    const pr = Number(pullNumber);
+    return Number.isSafeInteger(pr) ? { needs_head: true, repo: githubRepo, pr } : null;
+  }
+  if (revision.length !== 40) return { refused: 'short_sha' };
+  const sha = revision.toLowerCase();
+  return { inputs: [{ github_repo: githubRepo, base_sha: sha, head_sha: sha }] };
+}
+
 export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   if (!cwd || !fs.existsSync(cwd)) return { inputs: [] };
   if (!(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return { inputs: [] };
