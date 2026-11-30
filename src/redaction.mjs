@@ -926,8 +926,11 @@ export function redactSinkText(value) {
 }
 
 function redactEntry(value,key,item,depth,seen) {
-  // A number under a credential name is masked like a string; plural `tokens` is a usage counter, not a credential.
-  if((typeof item==='string'||(typeof item==='number'&&!/(?:^|_)tokens$/.test(fieldName(key))))&&isCredentialField(key)&&explicitValue(item)) return '[redacted secret]';
+  // A credential-bearing container is private as a whole; numeric token usage is not.
+  if(isCredentialField(key)&&(
+    (item!==null&&typeof item==='object')||
+    ((typeof item==='string'||(typeof item==='number'&&!/(?:^|_)tokens$/.test(fieldName(key))))&&explicitValue(item))
+  )) return '[redacted secret]';
   // Old previews can start inside a PEM body and have no recognizable markers.
   // Only bridge-generated, versioned evidence can attest a complete scan.
   if(key==='diff_preview'&&typeof item==='string'&&value.output_redaction_version!==1) return '[legacy diff preview withheld; owner patch required]';
