@@ -5,7 +5,8 @@ import path from 'node:path';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { Deadman, createDeadmanFromEnv } from '../src/deadman.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 
 const root = await mkdtemp(path.join(os.tmpdir(), 'dalan-deadman-test-'));
@@ -281,6 +282,23 @@ try {
   assert.equal(pingCalls, 1, 'stale health record sends no request');
   assert(!stalePing.stderr.includes(token), 'health gate error does not expose bearer');
   await new Promise(resolve => pingServer.close(resolve));
+
+  const reconcileArg = id => spawnSync(process.execPath, [
+    fileURLToPath(new URL('../bin/dot-deadman.mjs', import.meta.url)),
+    'reconcile', id, 'initial', 'sent', '--evidence', 'fixture',
+  ], { encoding: 'utf8', timeout: 5000, env: {
+    ...process.env, DOT_DEADMAN_PORT: '0', DOT_DEADMAN_ENV: path.join(root, 'no-env-file'),
+  } });
+  for (const id of ['01', '+1', ' 1', '1e0', '0', '9007199254740992']) {
+    const result = reconcileArg(id);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /invalid episode id/);
+  }
+  const canonical = reconcileArg('1');
+  assert.ifError(canonical.error);
+  assert.equal(canonical.status, 1);
+  assert.match(canonical.stderr, /invalid dead-man service port/, 'a canonical id reaches the next validation without networking');
 
   const db = new DatabaseSync(path.join(root, 'uncertain.sqlite'), { readOnly: true });
   assert.equal(db.prepare('SELECT count(*) AS n FROM episodes').get().n, 1, 'one durable episode per outage');
