@@ -105,9 +105,21 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw error;
   }
-  // Keep the existing destination until the replacement tree is complete.
-  fs.rmSync(dst, { recursive: true, force: true });
-  fs.renameSync(staging, dst);
+  // Keep the existing destination until the replacement is ready and recover it if activation fails.
+  const aside=dst+'.previous-'+randomUUID();
+  let moved=false;
+  try {
+    if(fs.lstatSync(dst,{throwIfNoEntry:false})) { fs.renameSync(dst,aside); moved=true; }
+    fs.renameSync(staging,dst);
+  } catch (error) {
+    if(moved) {
+      try { fs.renameSync(aside,dst); }
+      catch(rollbackError) { throw new AggregateError([error,rollbackError], 'restore activation and rollback failed; previous directory retained at '+aside); }
+    }
+    fs.rmSync(staging,{recursive:true,force:true});
+    throw error;
+  }
+  if(moved) fs.rmSync(aside,{recursive:true,force:true});
 }
 function snapshot(home, txn) {
   const target = path.join(txn, 'snapshot.pending'); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
