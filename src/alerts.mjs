@@ -128,8 +128,9 @@ async function checkAlertsNow(store,log) {
       const started=old?.active&&old.started_at?old.started_at:now;
       if(!old?.active||!old.started_at)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,1,?,?,NULL) ON CONFLICT(condition) DO UPDATE SET active=1,started_at=excluded.started_at,last_change_at=excluded.last_change_at,attention_sent_at=NULL').run(name,started,now);
       if(store.nowMs()-Date.parse(started)>=ALERT_ATTENTION_DELAY_MS&&!old?.attention_sent_at) {
-        const published=await emit('Dalan attention',message?message():`${name}: inspect dalan status --json`,log,settings);
-        // Remote acceptance and the local marker are not atomic; lost replies may duplicate transport.
+        // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
+        const idempotencyKey=`alert:attention:${name}:${started}`;
+        const published=await emit('Dalan attention',message?message():`${name}: inspect dalan status --json`,log,settings,{idempotencyKey});
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
