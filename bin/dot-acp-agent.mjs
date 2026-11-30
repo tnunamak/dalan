@@ -181,6 +181,8 @@ async function acquire(s, parsed, ctl) {
       if (e.message === 'request_id conflict') {
         // Re-read the same deterministic assignment, within the shared submit retry budget.
         if (submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
+        // The conflict never cleared, so no work was stored: release the pending intent for the next prompt.
+        if (currentTurn(s, ctl) && ctl.pending === intent) { ctl.pending = null; publishPending(s, ctl); }
         throw new Refusal('assignment conflict did not resolve within the submit retry limit');
       }
       if(e.verdict) {

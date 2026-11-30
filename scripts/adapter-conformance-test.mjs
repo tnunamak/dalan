@@ -200,6 +200,12 @@ try {
     assert.match(r.error.message, /conflict did not resolve/);
     assert.equal(fake.submitSeen,3);
     assert.equal(fake.rows.size,0);
+    // The exhausted conflict stored no work: the next prompt in the session starts a fresh submit.
+    fake.submitError = null;
+    const r2=await b.prompt(sid,'[dot-decision:dec_after_conflict]\nsmall synthetic task');
+    assert.doesNotMatch(r2.error?.message ?? '', /not yet confirmed/);
+    assert.equal(r2.result?.stopReason,'end_turn');
+    assert.ok(fake.submitSeen>3);
   }
   {
     reset();
