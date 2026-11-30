@@ -480,7 +480,6 @@ async function handleQuestions(s, ctl, say, client, notice) {
     let text = saved && saved.state !== 'committed' ? saved.text : null;
     if (text === null) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
-      (ctl.askedQuestions ??= new Set()).add(q.question_id);
       let response;
       try {
         response = await client.request(acp.methods.client.elicitation.create, {
@@ -494,6 +493,8 @@ async function handleQuestions(s, ctl, say, client, notice) {
         continue;
       }
       if (ctl.cancelled) return;
+      // Only a returned elicitation is a completed ask; a transport error leaves it retryable.
+      (ctl.askedQuestions ??= new Set()).add(q.question_id);
       if (response.action !== 'accept') {
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
