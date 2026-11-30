@@ -12,6 +12,22 @@ import readline from 'node:readline';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
+import { handleFrame } from '../src/mcp-stdio.mjs';
+
+// BEGIN invalid identifier fixture
+for (const id of [true, false, {}]) {
+  const reply = await handleFrame({jsonrpc:'2.0',method:'ping',id});
+  assert.equal(reply.id,null);
+  assert.equal(reply.error?.code,-32600);
+  assert.equal(reply.result,undefined);
+}
+for (const id of [1,'a',null]) {
+  assert.deepEqual(await handleFrame({jsonrpc:'2.0',method:'ping',id}),{jsonrpc:'2.0',id,result:{}});
+}
+assert.equal(await handleFrame({jsonrpc:'2.0',method:'ping'}),null);
+console.log('PASS stdio validates request identifier types before dispatch');
+// END invalid identifier fixture
+
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'acme';
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
