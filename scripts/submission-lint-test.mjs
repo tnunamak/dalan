@@ -21,6 +21,7 @@ for(const field of ['base_sha','head_sha']) {
 }
 assert.doesNotThrow(()=>ok('Update src/app.js'),'a full revision stays valid');
 assert.throws(()=>ok('Update tests/app.test.js',['tests/app.test.js']),/test file; add the production source file/);
+assert.doesNotThrow(()=>validateSubmission({...task('Review tests/app.test.js',['tests/app.test.js']),execution_scope:'read-only',expected_output:'findings'},{scanInput:scan}),'a read-only review may name only a test file');
 assert.doesNotThrow(()=>ok('Update src/app.js and tests/app.test.js',['src/app.js','tests/app.test.js']));
 const externalNote='note: "/tmp/example-notes.txt"';
 const noted=validateSubmission(task('Update src/app.js.\n'+externalNote),{scanInput:scan});
