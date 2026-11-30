@@ -12,12 +12,43 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
+import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
 import { finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry } from '../src/try.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
+test('startup and watcher share bounded public identity metadata validation', async () => {
+  const origin = 'https://fixture.invalid', secret = 'fixture';
+  const resource = `${origin}/${secret}/mcp`;
+  const pr = `${origin}/.well-known/oauth-protected-resource/${secret}/mcp`;
+  const as = `${origin}/.well-known/oauth-authorization-server`;
+  const makeFetch = (oversized, ownerCalls) => async url => {
+    if (url === pr) return Response.json({ resource, authorization_servers: [origin], ...(oversized ? { padding: 'x'.repeat(65_536) } : {}) });
+    if (url === as) return Response.json({ issuer: origin, authorization_endpoint: `${origin}/auth`,
+      token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register` });
+    if (url === resource) return new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer' } });
+    assert.ok(url.startsWith(origin));
+    ownerCalls.push(url.slice(origin.length));
+    return new Response(null, { status: 404 });
+  };
+  const ownerCalls = [];
+  const preflight = fetchImpl => verifyPublicReady({ origin, secret, fetchImpl, timeoutMs: 0 });
+  const check = fetchImpl => checkPublicIdentity({ origin, secret, fetchImpl });
+  const oversized = makeFetch(true, ownerCalls);
+  const refused = await check(oversized);
+  assert.equal(refused.detail, 'protected-resource metadata returned an oversized identity document');
+  assert.deepEqual(await preflight(oversized), { ready: false, last: refused.detail });
+  assert.deepEqual(ownerCalls, []);
+  const normal = makeFetch(false, ownerCalls);
+  const healthy = await check(normal);
+  assert.equal(healthy.kind, 'ready');
+  assert.deepEqual(ownerCalls, []);
+  assert.deepEqual(await preflight(normal), { ready: true, identity: healthy.identity });
+  assert.deepEqual(ownerCalls, ['/admin', '/connect/pending', '/connect/list']);
+});
+
 test('interactive public mode rejects local callbacks before hosted setup', async () => {
   let chooseCalls = 0, hostedCalls = 0;
   const input = new PassThrough();
