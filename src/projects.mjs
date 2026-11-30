@@ -350,9 +350,17 @@ export function ownerChecks() {
 // describe checks, but it cannot supply this authority or an owner budget.
 export function ownerCheck(repo, checkId) {
   const data = ownerChecks();
-  const check = data?.[repo]?.checks?.[checkId];
-  if (!check) return null;
-  try { return normalizeCheck(check, checkId); } catch { return null; }
+  const checks = data?.[repo]?.checks;
+  if (!checks || !Object.hasOwn(checks, checkId)) return null;
+  return normalizeOwnerCheck(checks[checkId], checkId);
+}
+
+function normalizeOwnerCheck(check, id) {
+  try { return normalizeCheck(check, id); }
+  catch {
+    // Do not copy an owner command or secrets it may contain into a worker-visible error.
+    throw Object.assign(new Error(`owner_check_invalid: check "${id}" is invalid; review its command and limits in owner configuration`), {code:'owner_check_invalid'});
+  }
 }
 
 const repoCheckFile=dir=>hasCheckMetadata(dir,'.dalan.json')?'.dalan.json':'.dot-bridge.json';
@@ -372,8 +380,10 @@ function overrideCheck(repo, dir, checkId) {
     }
     const data = parseCheckMetadata(text);
     const source = ownerConfig ? data[repo] : data;
+    if (ownerConfig && source?.checks && Object.hasOwn(source.checks, checkId))
+      return { spec: normalizeOwnerCheck(source.checks[checkId], checkId), from: 'owner_config' };
     if (source?.checks?.[checkId]) {
-      try { return { spec: normalizeCheck(source.checks[checkId], checkId), from: ownerConfig ? 'owner_config' : 'workspace_file' }; }
+      try { return { spec: normalizeCheck(source.checks[checkId], checkId), from: 'workspace_file' }; }
       catch { throw new Error('invalid check metadata'); }
     }
   }
