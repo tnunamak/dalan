@@ -454,6 +454,9 @@ export class AsStore {
   commitApproval({ code, worker, grantId, snapshot, replace }) {
     return this.tx(() => {
       const now = this.now();
+      const reserved = this.db.prepare("SELECT expires_at FROM pairings WHERE code=? AND state='approving'").get(code);
+      if (!reserved) throw new Error('pairing is no longer being approved');
+      if (!Number.isFinite(reserved.expires_at) || reserved.expires_at <= now) throw new Error('pairing approval expired');
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
