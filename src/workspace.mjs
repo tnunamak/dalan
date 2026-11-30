@@ -575,7 +575,21 @@ export class Workspace {
     }
     return {...ctx,dir};
   }
-  list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);relative(p,true);if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);if(p) safePath(dir,p,true);const listed=guardedFiles(dir,p,limit,scope,cursor);return listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false}; }
+  list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
+    const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
+    relative(p,true);
+    if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
+    if(p) safePath(dir,p,true);
+    const listed=guardedFiles(dir,p,limit,scope,cursor);
+    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    const outputs=outputsOf(a.assignment);
+    if(!cursor&&outputs.size) reply.creatable=[...outputs].filter(output=>{
+      if(!inScope(output,scope)||(p&&!output.startsWith(p+'/'))) return false;
+      try { fs.lstatSync(safePath(dir,output)); return false; }
+      catch(error) { return error.code==='ENOENT'; }
+    }).sort();
+    return reply;
+  }
   read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
     const {text:clean,redacted}=redactSecrets(whole);
