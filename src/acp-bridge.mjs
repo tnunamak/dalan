@@ -285,8 +285,32 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const hostPath = request.brief.match(/(?<![\w:/.-])(?:~\/|\/(?:home|Users|tmp|root|var|etc|mnt|opt)\/)[^\s'"`)<>]+/);
     if (hostPath) throw new Refusal(`text-only worker: the brief names a local path (${hostPath[0].slice(0, 80)}) that the worker cannot read; paste the needed content into the brief instead`);
   }
-  const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+  const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  const named = namedRepoInputs(request.brief, options?.allowedRepos);
+  const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
+  const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
+  if (named?.refused) {
+    const reason = named.refused === 'short_sha' ? 'The named revision is abbreviated' : 'The named repository is outside the configured allowlist';
+    throw refuseNamed(named.refused, reason);
+  }
+  if (named?.needs_head) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+  if (named?.inputs && textOnly) throw refuseNamed('unresolved_repo', 'This worker has no repository access');
+  let context;
+  if (named?.inputs && !build) {
+    context = named;
+  } else {
+    context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+    if (named?.inputs && build) {
+      const actual = context.inputs[0], requested = named.inputs[0];
+      // A build's path checks below inspect the local HEAD. Do not classify paths against a different tree.
+      if (!actual || context.packBase || context.note || actual.github_repo.toLowerCase() !== requested.github_repo.toLowerCase() ||
+          actual.head_sha !== requested.head_sha)
+        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
+      context = named;
+    }
+  }
+  if (!build && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
