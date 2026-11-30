@@ -119,6 +119,58 @@ async function legacyInstall() {
 }
 const adopts = gozar => gozar.fake.state.effects.filter(e => e.type === 'adopt').length;
 
+test('a lost adoption acknowledgement retains the fence and reconciles without redispatch', async () => {
+  const home = path.join(tmp, 'lost-adopt-ack');
+  const env = { HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') };
+  const origin = 'https://lost-adopt.invalid', routeId = 'dalan-lost-adopt';
+  let fenced = false, calls = 0, visible = false, committed = false;
+  const kit = {
+    gozar: {
+      ensureRoute: async () => {
+        if (!visible) throw Object.assign(new Error('not observed'), { code: 'route_not_found' });
+        assert.ok(committed);
+        return { origin };
+      },
+      inspectLegacyRoute: async () => ({ state: 'adoptable', migrationRef: 'fixture' }),
+      catalogRoutes: async () => ({ candidates: [{ eligible: true, setup: { state: 'ready' }, candidateToken: 'fixture', disclosure: { id: 'fixture', revision: 'fixture' }, rank: 1 }] }),
+      adoptRoute: async () => { assert.ok(fenced); calls++; committed = true; throw Object.assign(new Error('reply lost'), { code: 'ECONNRESET' }); },
+    },
+    env, gozarHome: path.join(home, 'gozar'), routeId, origin, target: '127.0.0.1:51999', bridgeHome: home, generation: 1,
+    stateFiles: () => [], fence: async () => { fenced = true; }, unfence: async () => { fenced = false; },
+    restart: async () => {}, authenticatedCheck: async () => true, consent: async () => true,
+  };
+  await assert.rejects(migrateLegacyRoute(kit), { code: 'migration_adoption_unknown' });
+  assert.equal(fenced, true);
+  assert.equal(readJournal(env)?.routeId, routeId);
+  await assert.rejects(migrateLegacyRoute(kit), { code: 'migration_adoption_unknown' });
+  assert.equal(fenced, true);
+  assert.equal(calls, 1);
+  visible = true;
+  assert.equal((await migrateLegacyRoute(kit)).migrated, true);
+  assert.equal(calls, 1);
+  assert.equal(readJournal(env), null);
+});
+
+test('an explicit pre-allocation refusal still unfences the old route', async () => {
+  const home = path.join(tmp, 'refused-adopt');
+  const env = { HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') };
+  const origin = 'https://refused-adopt.invalid';
+  let fenced = false;
+  const result = await migrateLegacyRoute({
+    gozar: {
+      inspectLegacyRoute: async () => ({ state: 'adoptable', migrationRef: 'fixture' }),
+      catalogRoutes: async () => ({ candidates: [{ eligible: true, setup: { state: 'ready' }, candidateToken: 'fixture', disclosure: { id: 'fixture', revision: 'fixture' }, rank: 1 }] }),
+      adoptRoute: async () => { assert.ok(fenced); throw Object.assign(new Error('candidate stale'), { code: 'candidate_stale' }); },
+    },
+    env, gozarHome: path.join(home, 'gozar'), routeId: 'dalan-refused', origin, target: '127.0.0.1:51999', bridgeHome: home, generation: 1,
+    stateFiles: () => [], fence: async () => { fenced = true; }, unfence: async () => { fenced = false; },
+    restart: async () => assert.fail('must not restart'), authenticatedCheck: async () => assert.fail('must not authenticate'), consent: async () => true,
+  });
+  assert.equal(result.migrated, false);
+  assert.equal(fenced, false);
+  assert.equal(readJournal(env), null);
+});
+
 test('a failed pre-adoption rollback retains the fenced recovery journal', async () => {
   const home = path.join(tmp, 'failed-rollback');
   const env = { HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') };
