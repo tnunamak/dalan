@@ -122,8 +122,13 @@ for (const pattern of ['-----BEGIN-----', '-BEGIN-PRIVATE-KEY-']) {
         ' CPU ms, ratio=' + ratio.toFixed(2) + 'x');
       if (!(small > 0 && ratio < 8)) process.exitCode = 1;
       else {
-        const completion = measure(input(1024 * 1024));
-        console.log('1 MiB completed (' + completion.toFixed(2) + ' CPU ms; no speed threshold)');
+        const biggest = input(1024 * 1024);
+        redactSecrets(biggest);
+        const completion = Math.min(measure(biggest), measure(biggest));
+        const largeRatio = completion / large;
+        console.log('1 MiB=' + completion.toFixed(2) + ' CPU ms, 256 KiB=' + large.toFixed(2) +
+          ' CPU ms, ratio=' + largeRatio.toFixed(2) + 'x');
+        if (!(completion > 0 && largeRatio < 8)) process.exitCode = 1;
       }
     `], { encoding: 'utf8', timeout: 30_000 });
     assert.equal(result.status, 0, [result.error, result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n'));
