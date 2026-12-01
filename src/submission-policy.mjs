@@ -116,7 +116,7 @@ function loadPolicy() {
   }
   const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
   const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
-  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
+  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome;
   try {
     entry=fs.lstatSync(file,{throwIfNoEntry:false});
     if(differentHomes) {
@@ -128,7 +128,6 @@ function loadPolicy() {
     if(entry) {
       resolved=fs.realpathSync(file);
       canonicalHome=fs.realpathSync(serviceHome);
-      stat=fs.statSync(resolved);
       if(legacyEntry) {
         try { resolvedLegacy=fs.realpathSync(legacy); }
         catch(error) { if(!['ENOENT','ELOOP','ENOTDIR'].includes(error.code)) throw error; }
@@ -141,10 +140,18 @@ function loadPolicy() {
   }
   if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
   const relative=path.relative(canonicalHome,resolved);
-  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()) throw unreadable();
-  if((stat.mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
-  let raw;
-  try { raw=fs.readFileSync(resolved,'utf8'); } catch { throw unreadable(); }
+  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)) throw unreadable();
+  // The service owner controls the policy directory. Validate and read one file snapshot during rotation.
+  const modeError=new Error('submission policy must be mode 0600');
+  let fd, raw;
+  try {
+    fd=fs.openSync(resolved,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()) throw unreadable();
+    if((stat.mode&0o777)!==0o600) throw modeError;
+    raw=fs.readFileSync(fd,'utf8');
+  } catch(error) { throw error===modeError?error:unreadable(); }
+  finally { if(fd!==undefined) fs.closeSync(fd); }
   let p;
   try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
