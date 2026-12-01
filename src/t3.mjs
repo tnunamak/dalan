@@ -32,6 +32,7 @@ export function callT3(args,input='',options={}) {
     return dispatchT3Result(threadId,environmentId,jobId,effectId,input,options.resultDelivery.transportOptions);
   }
   const timeoutMs = options.timeoutMs ?? 15000;
+  const cleanupGraceMs = 1000;
   const maxOutputBytes = options.maxOutputBytes ?? 5 * 1024 * 1024;
   return new Promise((resolve,reject)=>{
     const bin=t3Bin();
@@ -39,12 +40,35 @@ export function callT3(args,input='',options={}) {
     const processGroupId=process.platform!=='win32'?child.pid:null;
     let output='',error='',spawnError=null,limitError=null;
     let outputBytes=0;
-    let timedOut=false;
+    let timedOut=false, leaderClosed=false, settled=false, cleanupTimer;
+    const finish=(failure,value)=>{
+      if(settled) return;
+      settled=true;
+      clearTimeout(timer);
+      clearTimeout(cleanupTimer);
+      if(failure) reject(failure); else resolve(value);
+    };
+    const cleanupUnconfirmed=()=>Object.assign(
+      new Error(`t3code${timedOut?` timeout after ${timeoutMs}ms,`:''} process cleanup unconfirmed`),
+      {code:'T3_PROCESS_CLEANUP_UNCONFIRMED'},
+    );
     const killTree=()=>{
       try { if(processGroupId) process.kill(-processGroupId,'SIGKILL'); else child.kill('SIGKILL'); }
       catch(error) { if(error.code!=='ESRCH') try{child.kill('SIGKILL');}catch{} }
     };
-    const timer=setTimeout(()=>{timedOut=true;killTree();},timeoutMs);
+    const timer=setTimeout(()=>{
+      timedOut=true;
+      if(leaderClosed) return;
+      killTree();
+      // A wedged child or descendant can keep pipes open and prevent 'close'.
+      cleanupTimer=setTimeout(()=>{
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        finish(cleanupUnconfirmed());
+      },cleanupGraceMs);
+    },timeoutMs);
     const capture=(which,b)=>{
       if(outputBytes+b.length>maxOutputBytes) { limitError=new Error(`t3code output exceeded ${maxOutputBytes} bytes`); killTree(); return; }
       outputBytes+=b.length;
@@ -54,15 +78,18 @@ export function callT3(args,input='',options={}) {
     child.stderr.on('data',b=>capture('stderr',b));
     child.on('error',error=>{spawnError=error;});
     child.stdin.on('error',()=>{});
-    child.on('close',async (code,signal)=>{
-      clearTimeout(timer);
+    child.once('close',async (code,signal)=>{
+      if(settled) return;
+      leaderClosed=true;
       if(processGroupId) {
-        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
-        try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
+        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return finish(error); }
+        try {
+          if(!await settleProcessGroup(processGroupId,performance.now()+cleanupGraceMs)) return finish(cleanupUnconfirmed());
+        } catch(error) { return finish(error); }
       }
-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
-      if(limitError)return reject(limitError);
-      if(spawnError)return reject(spawnError);
+      if(timedOut)return finish(new Error(`t3code timeout after ${timeoutMs}ms`));
+      if(limitError)return finish(limitError);
+      if(spawnError)return finish(spawnError);
       if(code!==0) {
         let parsed;
         try { parsed=JSON.parse(output||error); } catch {}
@@ -71,16 +98,16 @@ export function callT3(args,input='',options={}) {
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
-        return reject(err);
+        return finish(err);
       }
-      try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
-      catch(e){reject(e);}
+      try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}finish(null,parsed.data);}
+      catch(e){finish(e);}
     });
     child.stdin.end(input);
   });
 }
 
-async function settleProcessGroup(groupId) {
+async function settleProcessGroup(groupId,deadline) {
   // Linux /proc distinguishes non-running zombies from executing group members;
   // other POSIX systems conservatively wait for the group ID to disappear.
   const groupHasExecutingProcess=()=>{
@@ -98,7 +125,12 @@ async function settleProcessGroup(groupId) {
     try { process.kill(-groupId,0); return true; }
     catch(error) { if(error.code==='ESRCH') return false; throw error; }
   };
-  while(groupHasExecutingProcess()) await new Promise(resolve=>setTimeout(resolve,10));
+  while(groupHasExecutingProcess()) {
+    const left=deadline-performance.now();
+    if(left<=0) return false;
+    await new Promise(resolve=>setTimeout(resolve,Math.min(left,10)));
+  }
+  return true;
 }
 
 function add(args, flag, value) { if (value !== undefined && value !== null && value !== '') args.push(flag, String(value)); }
