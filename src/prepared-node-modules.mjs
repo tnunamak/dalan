@@ -12,12 +12,24 @@ export const preparedNodeStore = options => path.resolve(options.cacheDir ?? def
 export const failure = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))}`;
 
-export function readRegular(file, optional = false) {
+const MAX_INPUT_BYTES = 128 * 1024 * 1024;
+
+export function readRegular(file, optional = false, maxBytes = MAX_INPUT_BYTES) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    if (!fs.fstatSync(fd).isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
-    return fs.readFileSync(fd);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
+    if (stat.size > maxBytes) throw failure('dependencies_invalid', 'dependency input exceeds size limit');
+    const bytes = Buffer.allocUnsafe(stat.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!count) break;
+      offset += count;
+    }
+    if (offset !== stat.size) throw failure('dependencies_invalid', 'dependency input changed during read');
+    return bytes.subarray(0, offset);
   } catch (e) {
     if (optional && e.code === 'ENOENT') return null;
     if (e.code === 'dependencies_invalid') throw e;
@@ -66,7 +78,8 @@ function inputs(source) {
   if (fs.realpathSync(root) !== root || !fs.lstatSync(root).isDirectory()) throw failure('dependencies_invalid', 'source directory must be canonical');
   const lock = readRegular(path.join(root, 'package-lock.json'), true);
   if (!lock) return null;
-  const manifest = readRegular(path.join(root, 'package.json'));
+  const manifest = readRegular(path.join(root, 'package.json'), false, MAX_INPUT_BYTES - lock.length);
+  let remainingBytes = MAX_INPUT_BYTES - lock.length - manifest.length;
   let pkg, data;
   try { pkg = JSON.parse(manifest); data = JSON.parse(lock); } catch { throw failure('dependencies_invalid', 'invalid manifest or lock JSON'); }
   const unsupported = unsupportedReason(pkg, data);
@@ -77,7 +90,9 @@ function inputs(source) {
   for (const name of localInputFiles(lock)) {
     const dir = path.dirname(path.join(root, name));
     if (fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
-    files.set(name, readRegular(path.join(root, name)));
+    const bytes = readRegular(path.join(root, name), false, remainingBytes);
+    remainingBytes -= bytes.length;
+    files.set(name, bytes);
   }
   if (workspaces.length) identity.workspaces = Object.fromEntries(workspaces.map(name => [name, hash(files.get(`${name}/package.json`))]));
   const manifests = new Set(workspaces.map(name => `${name}/package.json`));
@@ -106,7 +121,10 @@ export function checkParents(dir) {
 // `place` says where this tree sits in the repository layout (dir: its node_modules' parent, relative to the repository root) and which
 // workspace paths a link may point at: npm links each workspace into node_modules, and that target is the source checkout, not this tree.
 export function validateTree(root, place = null) {
-  const walk = dir => {
+  let remainingEntries = 500_000;
+  const walk = (dir, depth) => {
+    if (depth > 128) throw failure('dependencies_invalid', 'dependency tree exceeds depth limit');
+    if (--remainingEntries < 0) throw failure('dependencies_invalid', 'dependency tree exceeds entry limit');
     const st = fs.lstatSync(dir);
     if (st.uid !== process.getuid() || (!st.isSymbolicLink() && (st.mode & 0o222))) throw failure('dependencies_invalid', 'dependency tree ownership or mode invalid');
     if (st.isSymbolicLink()) {
@@ -123,17 +141,24 @@ export function validateTree(root, place = null) {
       }
       const target = fs.realpathSync(dir);
       if (!target.startsWith(root + path.sep)) throw failure('dependencies_invalid', 'dependency link escapes tree');
-    } else if (st.isDirectory()) for (const name of fs.readdirSync(dir)) walk(path.join(dir, name));
-    else if (!st.isFile()) throw failure('dependencies_invalid', 'special file in dependency tree');
+    } else if (st.isDirectory()) {
+      const entries = fs.opendirSync(dir);
+      try {
+        for (let entry; (entry = entries.readSync()) !== null;) walk(path.join(dir, entry.name), depth + 1);
+      } finally { entries.closeSync(); }
+    } else if (!st.isFile()) throw failure('dependencies_invalid', 'special file in dependency tree');
   };
-  walk(root);
+  walk(root, 0);
 }
 function entryPath(base, input) { return path.join(base, input.identity.lock_sha256, input.key); }
 // Record that a check resolved this entry: the prune ranks entries by the mtime of metadata.json. Touching at most hourly keeps the
 // metadata write rare; an owner-only 0400 file can still have its times set by its owner, and a failure here never fails a lookup.
 export function markUsed(entry, now = Date.now()) {
   const meta = path.join(entry, 'metadata.json');
-  try { if (now - fs.lstatSync(meta).mtimeMs >= 3600e3) fs.utimesSync(meta, now / 1000, now / 1000); } catch { /* best effort */ }
+  try {
+    const age = now - fs.lstatSync(meta).mtimeMs;
+    if (age < 0 || age >= 3600e3) fs.utimesSync(meta, now / 1000, now / 1000);
+  } catch { /* best effort */ }
 }
 // Tools write caches and temp files under node_modules: vite bundles its config into node_modules/.vite-temp (and fails the whole run when it
 // cannot), vitest and vite keep results in .vite, babel, eslint and prettier in .cache. The sandbox mounts the tree read-only, so each of these
@@ -187,15 +212,13 @@ function lookup(input, base) {
 }
 // The `npm` file beside Node is not always JavaScript: mise installs a Bash wrapper there, and
 // running that wrapper under Node fails before npm starts. Find npm's own JavaScript entry point:
-// the running npm (`npm_execpath`), then the layouts Node installers use, then the sibling file.
-export function npmCliPath({ execPath = process.execPath, env = process.env } = {}) {
+// use the layouts Node installers use or the sibling file. An inherited npm_execpath can point at a different install.
+export function npmCliPath({ execPath = process.execPath } = {}) {
   const binDir = path.dirname(execPath);
   const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
   const entry = file => { const resolved = real(file); return resolved && fs.statSync(resolved).isFile() ? resolved : null; };
-  const fromEnv = env.npm_execpath && path.basename(env.npm_execpath) === 'npm-cli.js' ? entry(env.npm_execpath) : null;
   const sibling = path.join(binDir, 'npm');
-  return fromEnv
-    ?? entry(path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+  return entry(path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'))
     ?? entry(path.join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'))
     ?? (path.basename(real(sibling) ?? '') === 'npm-cli.js' ? real(sibling) : sibling);
 }
@@ -217,6 +240,7 @@ export function prepareNodeModules(sourceDir, options = {}) {
     catch(error) { if(!options.replaceInvalid)throw error; }
   }
   const stage = fs.mkdtempSync(path.join(base, `.stage-${process.pid}-`));
+  let preparationError;
   try {
     // npm runs in work/ with the lock, the root manifest, every workspace manifest and every local tarball; only the node_modules trees are published.
     const work = path.join(stage, 'work');
@@ -225,7 +249,7 @@ export function prepareNodeModules(sourceDir, options = {}) {
     fs.writeFileSync(path.join(work, 'package-lock.json'), input.lock, { mode: 0o600 });
     for (const [name, bytes] of input.files) { fs.mkdirSync(path.dirname(path.join(work, name)), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(work, name), bytes, { mode: 0o600 }); }
     const env = options.env ?? process.env, execPath = options.execPath ?? process.execPath;
-    const npm = npmCliPath({ execPath, env });
+    const npm = npmCliPath({ execPath });
     const run = spawnSync(execPath, [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: work, env: { ...env, npm_config_ignore_scripts: 'true' }, stdio: 'ignore' });
     if (run.error || run.status !== 0) {
       const exit = run.error ? `error: ${run.error.message}` : run.signal ? `signal ${run.signal}` : `exit status ${run.status}`;
@@ -244,25 +268,44 @@ export function prepareNodeModules(sourceDir, options = {}) {
     fs.rmSync(work, { recursive: true, force: true });
     for (const [dir, tree] of [['', path.join(stage, 'node_modules')], ...trees.map(name => [name, path.join(stage, 'workspaces', name, 'node_modules')])]) { addScratchMountpoints(tree); freezeTree(tree); validateTree(tree, { dir, workspaces }); }
     fs.writeFileSync(path.join(stage, 'metadata.json'), JSON.stringify({ identity: input.identity, trees }) + '\n', { mode: 0o400 });
+    let retired;
     if(fs.existsSync(destination)) {
       // Recheck after npm: a concurrent owner preparation may have finished.
       try { return lookup(input, base); }
       catch(error) { if(!options.replaceInvalid)throw error; }
       // Preserve old inodes for any active read-only mount. An explicit owner
       // repair publishes new bytes without modifying a running check's input.
-      fs.renameSync(destination,path.join(base,'.replaced-'+randomUUID()));
+      retired = path.join(base, '.replaced-' + randomUUID());
+      fs.renameSync(destination, retired);
     }
     // The private publication directory remains owner-writable for explicit recovery.
     try { fs.renameSync(stage, destination); }
     catch(error) {
-      if(error?.code!=='EEXIST'&&error?.code!=='ENOTEMPTY') throw error;
+      if (error?.code !== 'EEXIST' && error?.code !== 'ENOTEMPTY') {
+        if (retired && !fs.existsSync(destination)) {
+          try { fs.renameSync(retired, destination); }
+          catch (restoreError) { error.message += `; restoring the previous preparation failed: ${restoreError.message}`; }
+        }
+        throw error;
+      }
       // Another publisher won after the last probe. Use only a fully verified entry.
       return lookup(input, base);
     }
     return lookup(input, base);
-  } finally { if (fs.existsSync(stage)) {
-    thawTree(stage); fs.rmSync(stage, { recursive: true, force: true });
-  } }
+  } catch (error) {
+    preparationError = error;
+    throw error;
+  } finally {
+    if (fs.existsSync(stage)) {
+      try {
+        thawTree(stage);
+        fs.rmSync(stage, { recursive: true, force: true });
+      } catch (error) {
+        if (!preparationError) throw error;
+        preparationError.message += `; staging cleanup failed: ${error.message}`;
+      }
+    }
+  }
 }
 
 // Prepare in a child process so a minutes-long `npm ci` does not stop the bridge's event loop. The child is the same
@@ -270,7 +313,28 @@ export function prepareNodeModules(sourceDir, options = {}) {
 // Callers must only pass a source whose manifest and lock the owner already trusts (a pinned base commit).
 const inFlight = new Map();
 // A stage directory names the process that owns it, so a killed child's parent removes exactly that child's stages.
-const listStages = (base, pid) => { try { return fs.readdirSync(base).filter(name => name.startsWith(`.stage-${pid}-`)); } catch { return []; } };
+function listStages(base, pid) {
+  try { return fs.readdirSync(base).filter(name => name.startsWith(`.stage-${pid}-`)); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
+function validChildReceipt(receipt, base, key, flags) {
+  if (!receipt || typeof receipt !== 'object' || !receipt.runtime || typeof receipt.runtime !== 'object') return false;
+  const go = flags.includes('--go');
+  const [name, slot] = key.split(':').slice(-2);
+  const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  if (!sha(name) || !sha(slot)) return false;
+  const entry = path.join(base, name, slot);
+  if (receipt.treePath !== path.join(entry, go ? 'modcache' : 'node_modules')) return false;
+  if (go) {
+    return sha(receipt.go_mod_sha256) && sha(receipt.go_sum_sha256)
+      && hash(`${receipt.go_mod_sha256}:${receipt.go_sum_sha256}`) === name;
+  }
+  return receipt.lock_sha256 === name && sha(receipt.manifest_sha256)
+    && Array.isArray(receipt.workspaceTrees)
+    && receipt.workspaceTrees.every(tree => safeRelative(tree?.path)
+      && tree.treePath === path.join(entry, 'workspaces', tree.path, 'node_modules'));
+}
 export function prepareNodeModulesInChild(sourceDir, { timeoutMs = 600000, env = process.env } = {}) {
   const root = fs.realpathSync(sourceDir);
   const input = inputs(root);
@@ -303,12 +367,30 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
       clearTimeout(timer);
       clearTimeout(cleanupDeadline);
       // A stopped child cannot still use these paths; never delete another preparation's stage.
-      if (Number.isInteger(child.pid)) for (const name of listStages(base, child.pid)) {
-        try { thawTree(path.join(base, name)); fs.rmSync(path.join(base, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
-      }
-      if (timedOut) return reject(timeoutFailure());
-      if (code !== 0) return reject(failure('dependencies_install_failed', `automatic preparation failed (exit ${code}): ${err.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
-      try { resolve(JSON.parse(out)); } catch { reject(failure('dependencies_install_failed', 'automatic preparation printed no result')); }
+      const cleanupErrors = [];
+      try {
+        if (Number.isInteger(child.pid)) for (const name of listStages(base, child.pid)) {
+          try {
+            const stage = path.join(base, name);
+            thawTree(stage);
+            fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+          } catch (error) { cleanupErrors.push(error.message); }
+        }
+      } catch (error) { cleanupErrors.push(error.message); }
+      const fail = error => {
+        if (cleanupErrors.length) {
+          error.cleanupErrors = cleanupErrors;
+          error.message += `; staging cleanup failed: ${cleanupErrors.join(', ')}`;
+        }
+        reject(error);
+      };
+      if (timedOut) return fail(timeoutFailure());
+      if (code !== 0) return fail(failure('dependencies_install_failed', `automatic preparation failed (exit ${code}): ${err.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
+      let receipt;
+      try { receipt = JSON.parse(out); } catch { /* Invalid output is handled below. */ }
+      if (!validChildReceipt(receipt, base, key, flags)) return fail(failure('dependencies_install_failed', 'automatic preparation printed an invalid preparation receipt'));
+      if (cleanupErrors.length) return fail(failure('dependencies_install_failed', 'automatic preparation published its result'));
+      resolve(receipt);
     });
   }).finally(() => inFlight.delete(key));
   inFlight.set(key, done);

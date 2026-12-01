@@ -30,7 +30,7 @@ try {
   fs.copyFileSync(layoutCli, parentCli);
   fs.symlinkSync(path.resolve(path.dirname(layoutCli), '../lib'), path.join(ambient, 'lib'));
   process.env.npm_execpath = parentCli;
-  assert.equal(npmCliPath(), fs.realpathSync(parentCli), 'the parent npm hint is usable');
+  assert.equal(npmCliPath(), layoutCli, 'the parent npm hint outside the Node layout is ignored');
   const src = path.join(root, 'source'), cache = path.join(root, 'cache');
   fs.mkdirSync(src);
   const testHome = privateDir(path.join(root,'fixture-home'));
@@ -158,10 +158,10 @@ try {
   const wrapperOnly = fakeNode('wrapper-only',{});
   assert.equal(npmCliPath({ execPath: wrapperOnly.execPath, env: env2 }), path.join(path.dirname(wrapperOnly.execPath),'npm'));
   assert.throws(()=>prepareNodeModules(fakeSrc,{ cacheDir: path.join(root,'cache-wrapper-only'), execPath: wrapperOnly.execPath, env: env2 }), error => error.code==='dependencies_install_failed');
-  // `npm_execpath` (set when a running npm started this process) wins over the install layout, but only if it is npm's own entry.
+  // An unrelated inherited npm_execpath must not override the install layout.
   const running = fakeNode('running',{cli:'lib/node_modules/npm/bin/npm-cli.js'}), other = path.join(root,'other','npm-cli.js');
   fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other,fakeNpmCli);
-  assert.equal(npmCliPath({ execPath: running.execPath, env: { npm_execpath: other } }), fs.realpathSync(other));
+  assert.equal(npmCliPath({ execPath: running.execPath, env: { npm_execpath: other } }), fs.realpathSync(running.cli));
   assert.equal(npmCliPath({ execPath: running.execPath, env: { npm_execpath: '/usr/lib/node_modules/pnpm/bin/pnpm.cjs' } }), fs.realpathSync(running.cli));
   console.log('prepared dependencies focused tests passed (actual npm ci, no-network fixture)');
 } finally {
