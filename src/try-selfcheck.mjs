@@ -13,7 +13,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // The check registers a throwaway generic client. Its redirect is an ordinary HTTPS URL: the bridge accepts any plain one.
 export const SELFCHECK_REDIRECT = 'https://selfcheck.example/oauth/callback';
 
-export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchImpl = fetch, say = () => {}, approveWaitMs = 300_000, requestMs = 30_000, signal, approve, discoveryOnly = false } = {}) {
+export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchImpl = fetch, say = () => {}, approveWaitMs = 300_000, requestMs = 30_000, signal, approve, discoveryOnly = false, recordClient } = {}) {
   // `approve({ code })` lets the caller approve the pairing the page just showed (the owner's side); without it a human approves.
   // `discoveryOnly` stops after the steps that need no approval: no registration, no RESULT line.
   let mcp;
@@ -55,6 +55,7 @@ export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchIm
     if (!ctx.metadataUrl) throw new Error('the challenge names no resource_metadata');
   });
   await step('discovery: protected-resource metadata names this resource and an authorization server', async () => {
+    if (!onOrigin(mcp.origin, ctx.metadataUrl)) throw new Error('the resource metadata is not on the trial origin');
     const res = await get(ctx.metadataUrl);
     if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
     const doc = await json(res, 'resource metadata');
@@ -92,6 +93,11 @@ export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchIm
   const here = location => new URL(location, mcp.origin).href;
   const verifier = randomBytes(32).toString('base64url'), state = randomBytes(6).toString('hex');
   await step('authorize: a PKCE request reaches the pairing page', async () => {
+    if (recordClient) {
+      if (typeof ctx.clientId !== 'string' || !ctx.clientId.trim() || Buffer.byteLength(ctx.clientId) > 256) throw new Error('registration did not return a usable client ID');
+      try { await recordClient({ client_id: ctx.clientId, authority: mcp.host }); }
+      catch { throw new Error('could not save the client cleanup receipt'); }
+    }
     const authorize = new URL(ctx.meta.authorization_endpoint);
     for (const [k, v] of Object.entries({ client_id: ctx.clientId, response_type: 'code', redirect_uri: callback, scope: 'dalan.read dalan.work', state, resource: url, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
     const first = await send(authorize.href);
