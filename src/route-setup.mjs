@@ -29,20 +29,35 @@ function reserveReference(file, home, providerId) {
     try {
       writeAtomic(staged, JSON.stringify({ home, owner: OWNER, providerId, operationId: randomUUID() }));
       try { fs.linkSync(staged, file); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      const fd = fs.openSync(dir, 'r');
-      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     } finally { fs.rmSync(staged, { force: true }); }
   }
   const ref = readReference(file);
   if (ref.home !== home || ref.providerId !== providerId) throw new Error('The saved Gozar setup reference has a different scope.');
+  // Another caller can observe the link before its publisher syncs the directory.
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   return ref;
 }
 
 function readReference(file) {
-  const ref = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (ref.owner !== OWNER || typeof ref.home !== 'string' || !path.isAbsolute(ref.home) ||
+  let fd, ref;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || (process.getuid && stat.uid !== process.getuid()) ||
+        stat.size > 64 * 1024) throw new Error();
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== stat.size) throw new Error();
+    ref = JSON.parse(bytes.subarray(0, stat.size).toString('utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw error;
+    throw new Error('Invalid Gozar setup reference.');
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref) || 'version' in ref || 'schemaVersion' in ref ||
+      ref.owner !== OWNER || typeof ref.home !== 'string' || !path.isAbsolute(ref.home) ||
       typeof ref.providerId !== 'string' || typeof ref.operationId !== 'string') throw new Error('Invalid Gozar setup reference.');
-  return ref;
+  return { home: ref.home, owner: OWNER, providerId: ref.providerId, operationId: ref.operationId };
 }
 
 export function muteableTerminal(input, output) {
@@ -165,18 +180,23 @@ export async function runRouteSetup({ gozar, candidate, home, env, ...interactio
 export async function cancelRouteSetup({ gozar, home, operationId, env, say, ask }) {
   const dir = refDirectory(env);
   const files = fs.readdirSync(dir, { throwIfNoEntry: false }) ?? [];
-  const found = files.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => {
+  const found = files.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).flatMap(name => {
     const file = path.join(dir, name);
-    return { file, ref: readReference(file) };
+    try { return [{ file, ref: readReference(file) }]; }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   }).filter(({ ref }) => ref.home === home && ref.operationId === operationId);
   if (found.length !== 1) throw new Error('No exact Dalan setup reference matches that operation.');
   const { ref, file } = found[0];
   if (!ask || !yes(await ask('Cancel this Gozar setup operation? [y/N] '))) return false;
   const view = await drive({ gozar, ref, view: await gozar.cancelSetupOperation(ref), say, ask, cancelling: true });
-  const settled = view.evidence.known && !view.nextAction && view.resources.every(resource => resource.removal === 'retained' ||
+  const settled = view.state === 'cancelled' && view.evidence.known && !view.nextAction && view.resources.every(resource => resource.removal === 'retained' ||
     (resource.ownership === 'owned' && resource.removal === 'confirmed' && resource.presence.known && !resource.presence.value));
-  if (settled) fs.unlinkSync(file);
-  else say(`Cleanup is unconfirmed. Resume operation ${ref.operationId} after following the current Gozar instructions.`);
+  if (settled) {
+    try {
+      // The file may have been removed by a concurrent cancellation.
+      if (readReference(file).operationId === ref.operationId) fs.unlinkSync(file);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  } else say(`Cleanup is unconfirmed. Resume operation ${ref.operationId} after following the current Gozar instructions.`);
   return settled;
 }
 
