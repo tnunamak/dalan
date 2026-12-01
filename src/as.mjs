@@ -43,7 +43,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {} }, owner) {
+function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, registrationBodyTimeoutMs = 5000, onConnectionRevoked = () => {} }, owner) {
   const config = loadAsConfig(dir, { allowHttp, loopback });
   // Ownership precedes every key-state write and stays held while this provider can sign.
   owner.pruneKeys(now());
@@ -179,7 +179,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
           if (source.consumed && !retry) {
             // A concurrent holder of the same connection may present the one token that was rotated away moments ago. Inside the
             // window, answer with a fresh access token and the current head, without rotating. Anything else the provider revokes.
-            const reuse = source.clientId === clientId && source.exp * 1000 > Date.now() ? store.reuseHead(source.grantId, tokenValue, REUSE_WINDOW_MS) : undefined;
+            const reuse = source.clientId === clientId && source.exp * 1000 > now() ? store.reuseHead(source.grantId, tokenValue, REUSE_WINDOW_MS) : undefined;
             if (reuse && store.refreshValid(source.grantId, clientId, reuse.head)) {
               ctx.dalanReuseHead = reuse.head;
               ctx.oidc.params.refresh_token = reuse.head;
@@ -200,7 +200,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
             if (!retry && error instanceof errors.InvalidTarget) store.commitFailedRefresh(exchange);
             throw error;
           }
-          if (source.exp * 1000 <= Date.now()) throw new errors.InvalidGrant('refresh token expired');
+          if (source.exp * 1000 <= now()) throw new errors.InvalidGrant('refresh token expired');
           if (retry) {
             if (!store.refreshReceipt(tokenValue)) return await handler(ctx);
             if (!store.refreshValid(source.grantId, clientId, receipt.value.response.refresh_token) ||
@@ -222,10 +222,23 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     const refuse = (status, title, text) => { ctx.status = status; ctx.type = 'html'; ctx.body = `<!doctype html><title>${title}</title><h1>${title}</h1><p>${text}</p>`; };
     if (route === '/reg' && ctx.method === 'POST') {
       const reject = (status, error, description) => { ctx.status = status; ctx.body = { error, error_description: description }; };
-      if (!store.window()) return reject(403, 'access_denied', 'Open a pairing window before registering.');
+      const window = store.window();
+      if (!window) return reject(403, 'access_denied', 'Open a pairing window before registering.');
       if (!store.reserveRegistration()) return reject(429, 'temporarily_unavailable', 'Registration limit reached. Reuse the client this worker already registered. If you cannot, ask the owner to run dalan connect reset, then retry.');
       if (Number(ctx.get('content-length')) > 8192) return reject(413, 'invalid_client_metadata', 'Registration body exceeds 8192 bytes.');
-      const normalized = await normalizeRegistration(ctx.req);
+      let normalized;
+      const deadline = setTimeout(() => ctx.req.destroy(), registrationBodyTimeoutMs);
+      try {
+        normalized = await normalizeRegistration(ctx.req);
+      } catch (error) {
+        if (ctx.req.complete) throw error;
+        store.releaseRegistration(window.generation);
+        if (!ctx.req.destroyed) throw error;
+        ctx.respond = false;
+        return;
+      } finally {
+        clearTimeout(deadline);
+      }
       if (normalized === 'too_large') { ctx.req.destroy(); return; }
       if (normalized === 'invalid') return reject(400, 'invalid_request', 'The registration body must be a UTF-8 JSON object.');
       let bytes = 0;
@@ -295,8 +308,8 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     const alias = WELL_KNOWN[pathname];
     if (!alias && pathname !== PREFIX && !pathname.startsWith(`${PREFIX}/`)) return false;
     const interaction = interactionPath.exec(pathname.slice(PREFIX.length));
-    // One line per request with a fixed route name and the status, never a path, query or body: a connection that stalls after
-    // approval can then be told apart (no token request vs a refused one) without the log holding a secret.
+    // Each request log records a fixed route name, method, status and a User-Agent-derived token. It omits the path,
+    // query and body. This distinguishes a missing token request from a refused one after approval.
     const routeName = alias ? 'discovery' : ({ '/reg': 'registration', '/auth': 'authorize', '/token': 'token', '/token/revocation': 'revocation', '/jwks': 'jwks' }[pathname.slice(PREFIX.length).toLowerCase().replace(/\/+$/, '')]
       ?? (interaction ? 'interaction' : pathname.slice(PREFIX.length).startsWith('/auth/') ? 'authorize_resume' : 'other'));
     res.once('finish', () => log({ kind: 'as_request', route: routeName, http_method: req.method, status: res.statusCode, ua: uaToken(req) }));
@@ -317,7 +330,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   // Returns 'ok', or 'invalid' for a body that is not a UTF-8 JSON object (the caller answers it as the library answers a bad body).
   async function normalizeRegistration(req) {
     const type = req.headers['content-type'] ?? '';
-    if (!/^application\/json\b/i.test(type)) return 'ok';
+    if (type.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return 'ok';
     const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(type)?.[1];
     if (charset && !/^utf-?8$/i.test(charset)) return 'invalid';
     const chunks = []; let size = 0;
@@ -369,7 +382,10 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (details.params.resource !== resource) return page(res, 400, 'Wrong resource', '<p>The app did not ask for this bridge\'s resource.</p>');
       try {
         pairing = store.pairingFor(uid, { client_id: client.clientId, client_name: untrusted(client.clientName), redirect_uri: redirect, resource, scopes: scopes.join(' '), interaction_expires_at: details.exp * 1000 }, window);
-      } catch (error) { return page(res, 503, 'Busy', `<p>${html(error.message)}.</p>`); }
+      } catch {
+        log({ kind: 'as_pairing_storage_error' });
+        return page(res, 503, 'Busy', '<p>Dalan could not start this pairing attempt. Try again shortly.</p>');
+      }
     }
     if (pairing.state === 'approved') return complete(req, res, details, pairing, client);
     if (pairing.state !== 'pending' && pairing.state !== 'approving') return page(res, 410, 'Finished', '<p>This connection attempt is already finished. Start again from the app.</p>');
@@ -490,25 +506,35 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         if (store.pairingByCode(pairing.code)?.state === 'pending') throw new Error('pairing code was superseded by a newer attempt for this worker; approve the newest code (dalan connect pending)');
         throw new Error('pairing code is being approved or already used');
       }
-      let grantId;
+      let grantId, committed, approval;
+      const wanted = pairing.scopes.split(' ');
       try {
         const grant = new provider.Grant({ accountId: ACCOUNT, clientId: pairing.client_id });
-        const wanted = pairing.scopes.split(' ');
         // The owner approved exactly these scopes. With the bridge scopes in `scopes` (so DCR accepts a `scope` field), the
         // provider also checks them as OIDC scopes at consent, so the grant carries them there too; tokens use the resource scope.
         grant.addOIDCScope(wanted.join(' '));
         grant.addResourceScope(pairing.resource, wanted.filter(scope => scope !== 'openid').join(' '));
         grantId = await grant.save();
-        const { connection_id, replaced } = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace });
-        if (replaced) store.revokeGrant(replaced.grant_id, 'replaced');
-        log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
-        const approval = approvalRecord({ worker, issuer: shownIssuer, resource: shownResource(pairing.resource), clientId: pairing.client_id, redirectUri: pairing.redirect_uri, scopes: pairing.scopes.split(' '), approvedAt: now(), connectionId: connection_id });
-        return { approved: true, connection_id, worker, grant_id: grantId, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri, redirect_origin: approval.redirectOrigin, approval, scopes: pairing.scopes.split(' '), replaced: replaced?.connection_id ?? null };
+        approval = approvalRecord({ worker, issuer: shownIssuer, resource: shownResource(pairing.resource), clientId: pairing.client_id, redirectUri: pairing.redirect_uri, scopes: wanted, approvedAt: now() });
+        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace });
       } catch (error) {
         store.failPairing(pairing.code);
         if (grantId) { try { store.revokeGrant(grantId, 'approval_failed'); } catch { /* the grant has no connection row; deleting its rows is enough */ } }
         throw error;
       }
+      const { connection_id, replaced } = committed;
+      let cleanupWarning;
+      if (replaced) {
+        try { store.revokeGrant(replaced.grant_id, 'replaced'); }
+        catch { cleanupWarning = 'The previous connection ended, but its grant cleanup could not be confirmed.'; }
+      }
+      try {
+        if (cleanupWarning) log({ kind: 'as_replaced_grant_cleanup_error', connection_id: replaced.connection_id });
+        log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
+      } catch { /* A logging failure cannot undo or obscure the committed approval. */ }
+      return { approved: true, connection_id, worker, grant_id: grantId, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri,
+        redirect_origin: approval.redirectOrigin, approval: { ...approval, connectionId: connection_id }, scopes: wanted,
+        replaced: replaced?.connection_id ?? null, ...(cleanupWarning && { cleanup_warning: cleanupWarning }) };
     },
     list() {
       const window = store.window();
@@ -549,9 +575,9 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       const token = await provider.AccessToken.find(value);
       if (!token || token.kind !== 'AccessToken' || token.accountId !== ACCOUNT || token.aud !== resource || !token.grantId || token.isExpired) throw new Error('invalid bearer token');
       reason = 'connection_inactive';
+      const grant = await provider.Grant.find(token.grantId);
       const connection = store.connectionByGrant(token.grantId);
       if (!connection || connection.revoked_at !== null || connection.client_id !== token.clientId || connection.resource !== resource) throw new Error('connection inactive');
-      const grant = await provider.Grant.find(token.grantId);
       if (!grant || grant.accountId !== ACCOUNT || grant.clientId !== token.clientId) throw new Error('grant inactive');
       reason = 'invalid_scope';
       const granted = canonicalScopes(connection.scopes.split(' '));

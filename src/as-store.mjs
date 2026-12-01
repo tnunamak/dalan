@@ -387,6 +387,10 @@ export class AsStore {
     return this.db.prepare('UPDATE windows SET registrations=registrations+1 WHERE id=1 AND expires_at>? AND registrations<?')
       .run(this.now(), this.limits.registrations).changes === 1;
   }
+  // A body that never arrived can release only its own window's reservation.
+  releaseRegistration(generation) {
+    this.db.prepare('UPDATE windows SET registrations=registrations-1 WHERE id=1 AND generation=? AND registrations>0').run(generation);
+  }
   reset() {
     return this.tx(() => {
       const result = this.#purgeUnapproved();

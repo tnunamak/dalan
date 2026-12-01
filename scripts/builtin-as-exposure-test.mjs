@@ -169,7 +169,7 @@ try {
     socket.on('close', () => {
       clearTimeout(timer); clearInterval(drip);
       const elapsed = Math.round(performance.now() - began);
-      if (elapsed < (kind === 'header' ? 8000 : 28000)) return reject(new Error(`${kind} closed early; deadline was not exercised`));
+      if (elapsed < (kind === 'header' ? 8000 : 4000)) return reject(new Error(`${kind} closed early; deadline was not exercised`));
       console.log(`NOTE ${kind} closed in ${elapsed}ms while bytes arrived every 200ms`);
       resolve();
     });
@@ -200,7 +200,7 @@ try {
       await assert.rejects(async () => (await fetch(base + '/json')).text(), 'ordinary stalled response did not expire');
     } finally { for (const timer of timers) clearTimeout(timer); streaming.closeAllConnections(); await new Promise(resolve => streaming.close(resolve)); }
   });
-  await check('P2-5 slow body closed by deadline', async () => { start(); await slow('body', 33000); });
+  await check('P2-5 registration body closed by its own deadline', async () => { start(); await slow('body', 9000); });
 } finally {
   child.kill('SIGTERM'); if (child.exitCode === null && child.signalCode === null) await new Promise(resolve => child.once('exit', resolve));
   fs.rmSync(root, { recursive: true, force: true });

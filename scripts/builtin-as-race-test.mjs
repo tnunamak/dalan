@@ -13,15 +13,17 @@ import { createAs, REUSE_WINDOW_MS } from '../src/as.mjs';
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dbrace-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
-let as;
-const server = http.createServer(async (req, res) => { if (!as.hostOk(req)) { res.writeHead(421); res.end(); return; } if (!(await as.handle(req, res))) { res.writeHead(404); res.end(); } });
+let as, failApprovalLog = false, registrationRequest;
+const server = http.createServer(async (req, res) => { if (req.url.endsWith('/reg')) registrationRequest = req; if (!as.hostOk(req)) { res.writeHead(421); res.end(); return; } if (!(await as.handle(req, res))) { res.writeHead(404); res.end(); } });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 const pub = `http://127.0.0.1:${port}`, resource = `${pub}/secret/mcp`, oauth = `${pub}/secret/oauth`, CALLBACK = 'https://vendor.example/oauth/callback';
 const dir = path.join(root, 'cfg');
 initAsFiles(dir, { publicUrl: pub, allowHttp: true });
 let offset = 0;
-const makeAs = () => createAs({ dir, resource, allowHttp: true, now: () => Date.now() + offset, workerNames: () => ['lark', 'duet'] });
+const makeAs = () => createAs({ dir, resource, allowHttp: true, now: () => Date.now() + offset, workerNames: () => ['lark', 'duet'], registrationBodyTimeoutMs: 150,
+  log(event) { if (failApprovalLog && event.kind === 'connection_approved') throw new Error('fixture logging failure'); },
+});
 as = makeAs();
 as.ops.allowCallback({ pattern: CALLBACK });
 
@@ -351,6 +353,90 @@ await check('R6', 'a code that a newer attempt superseded while its approval was
   assert.equal(as.store.pairingByCode(older.code).state, 'pending', 'the refused attempt was not consumed');
   assert.equal(as.store.db.prepare('SELECT count(*) n FROM connections').get().n, connectionsBefore, 'no connection was made for the superseded code');
   assert.equal((await as.ops.approve({ code: newer.code, worker: 'lark', replace: true })).approved, true);
+});
+
+await check('F-086ece11', 'an interrupted registration times out and releases its slot', async () => {
+  as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
+  const controller = new AbortController();
+  const request = http.request(`${oauth}/reg`, { method: 'POST', signal: controller.signal,
+    headers: { 'content-type': 'application/json', 'content-length': 20 } });
+  const closed = new Promise(resolve => request.once('error', error => resolve(error.code)));
+  const fallback = setTimeout(() => controller.abort(), 800);
+  try {
+    request.write('{');
+    assert.equal(await closed, 'ECONNRESET', 'the server must close the incomplete request first');
+    assert.equal(as.store.window().registrations, 0);
+  } finally { clearTimeout(fallback); request.destroy(); }
+});
+
+await check('F-b6df956c', 'registration normalizes only the JSON media type', async () => {
+  as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
+  const response = await fetch(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json-extra' },
+    body: JSON.stringify({ redirect_uris: [CALLBACK] }) });
+  assert.equal(response.status, 400);
+  await response.arrayBuffer();
+  assert.equal(registrationRequest.body, undefined, 'an unsupported type was read as JSON');
+  await register();
+  assert.equal(registrationRequest.body.token_endpoint_auth_method, 'none');
+});
+
+await check('F-2c025477', 'the pairing page keeps storage diagnostics local', async () => {
+  as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
+  const original = as.store.pairingFor;
+  as.store.pairingFor = () => { throw new Error('fixture-private-diagnostic'); };
+  try {
+    const clientId = await register();
+    const verifier = randomBytes(32).toString('base64url'), jar = new Map();
+    const query = new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: CALLBACK,
+      scope: 'dot-bridge.read', state: 's', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256', resource });
+    const start = await hit(`${oauth}/auth?${query}`, jar);
+    const response = await hit(pub + start.headers.get('location'), jar);
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /fixture-private-diagnostic/);
+  } finally { as.store.pairingFor = original; }
+});
+
+await check('F-4dd83c9b', 'bearer verification checks current connection after grant lookup', async () => {
+  const connection = await connected('duet');
+  const issued = await token(connection.clientId, { grant_type: 'authorization_code', code: connection.code,
+    redirect_uri: CALLBACK, code_verifier: connection.flow.verifier, resource });
+  assert.equal(issued.status, 200);
+  const original = as.provider.Grant.find;
+  as.provider.Grant.find = async function (...args) {
+    const grant = await original.apply(this, args);
+    as.ops.revoke({ worker: 'duet' });
+    return grant;
+  };
+  try {
+    await assert.rejects(as.verifyBearer(`Bearer ${issued.body.access_token}`), /connection inactive/);
+  } finally { as.provider.Grant.find = original; }
+});
+
+await check('F-d84e98bb', 'logging failure cannot undo a committed approval', async () => {
+  as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
+  const flow = await begin(await register());
+  failApprovalLog = true;
+  try {
+    const approval = await as.ops.approve({ code: flow.code, worker: 'lark', replace: true });
+    assert.equal(approval.approved, true);
+    assert.equal(as.store.activeConnection('lark').connection_id, approval.connection_id);
+  } finally { failApprovalLog = false; }
+});
+
+await check('F-ddc57701', 'refresh commit uses the configured expiry clock', async () => {
+  const connection = await connected('duet');
+  const refreshToken = await exchangeFirst(connection);
+  const original = as.store.find('RefreshToken', refreshToken);
+  original.exp = Math.floor(Date.now() / 1000) + 30;
+  as.store.upsert('RefreshToken', refreshToken, original, 30 * 86400);
+  offset = 60 * 1000;
+  try {
+    const result = await refresh(connection, refreshToken);
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, 'invalid_grant');
+    assert.equal(Boolean(as.store.find('RefreshToken', refreshToken).consumed), false);
+  } finally { offset = 0; }
 });
 
 server.close(); as.close();
