@@ -649,6 +649,17 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
   const removed = [];
+  const spawn = seams.spawn ?? spawnSync;
+  let stoppedUnits = null;
+  const stopLinuxUnits = () => {
+    if (mac || !receipt || stoppedUnits !== null) return;
+    const unitDir = receipt.unit_dir, name = receipt.unit;
+    if (!unitDir || !path.isAbsolute(unitDir)) fail('the service receipt names no unit directory');
+    const units = [`${name}.service`, `${name}-target.socket`, `${name}-target.service`, `${name}-update.service`, `${name}-update.timer`]
+      .filter(unit => fs.existsSync(path.join(unitDir, unit)));
+    if (units.length) runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env, spawn });
+    stoppedUnits = units;
+  };
   if (pending && !receipt?.route_handle) {
     const gozar = routeNotDispatched(pending) ? null : seams.gozar ?? await resolveGozar({ env, home: pending.home });
     const observed = await observeRetainedRoute(gozar, pending);
@@ -656,6 +667,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const view = observed.view;
     const subject = view?.handle ?? { operationId: pending.operationId };
     if (!confirmRouteStop || !await confirmRouteStop(subject)) fail('The saved route or pending operation requires explicit approval.');
+    stopLinuxUnits();
     if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed')) {
       const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
       if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
@@ -673,6 +685,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const home = receipt.gozar_home ?? gozarHomeFor(env);
     const gozar = seams.gozar ?? await resolveGozar({ env, home, custody: receipt.route_custody });
     if (!confirmRouteStop || !await confirmRouteStop(receipt.route_handle)) fail('Public route stop requires explicit approval for the saved handle.');
+    stopLinuxUnits();
     const result = await closeExactRoute(gozar, { home, handle: receipt.route_handle });
     if (!result.removed) fail(`Public route removal is unconfirmed. Retained the service receipt. ${result.detail}`);
     const file = path.join(defaultPath(receipt.home, '.config/dot-bridge'), 'service-install.json');
@@ -682,14 +695,13 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     if (pending?.handle && JSON.stringify(pending.handle) === JSON.stringify(receipt.route_handle)) fs.rmSync(pendingPath, { force: true });
     removed.push('public route released');
   }
+  stopLinuxUnits();
   if (receipt.auto_update) { try { await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform }); removed.push('automatic updates off'); } catch (error) { if (mac) throw error; removed.push(`update job not removed: ${error.message}`); } }
   if (mac) removed.push(...removeAgents({ unit: receipt.unit, unit_dir: unitDir }, seams.launchd));
   else {
-    const spawn = seams.spawn ?? spawnSync, name = receipt.unit;
-    const units = [`${name}.service`, `${name}-target.socket`, `${name}-target.service`, `${name}-update.service`, `${name}-update.timer`].filter(unit => fs.existsSync(path.join(unitDir, unit)));
-    if (units.length) { spawn('systemctl', ['--user', 'disable', '--now', ...units], { encoding: 'utf8', env }); }
-    for (const unit of units) { fs.rmSync(path.join(unitDir, unit)); removed.push(`removed ${path.join(unitDir, unit)}`); }
-    spawn('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8', env });
+    for (const unit of stoppedUnits) { fs.rmSync(path.join(unitDir, unit), { force: true }); removed.push(`removed ${path.join(unitDir, unit)}`); }
+    try { runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn }); }
+    catch (error) { removed.push(`Warning: ${error.message}`); }
   }
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.

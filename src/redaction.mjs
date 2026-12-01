@@ -892,12 +892,18 @@ export function redactLogEntry(value, seen = new WeakSet(), depth = 0, idValue =
   return value;
 }
 
-// JSON text bound for a sink: only the structural split check runs here, so ordinary JSON values (identifier keys,
+// JSON text bound for a sink: run structural explicit-field checks first, so ordinary JSON values (identifier keys,
 // long base64 fields) pass unchanged; the text core then masks the serialized text.
 function splitJson(value, depth = 0) {
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return value;
   const keys = Object.keys(value), raws = keys.map(key => value[key]);
-  const entries = keys.map((key, i) => [key, splitJson(raws[i], depth + 1), false]);
+  const entries = keys.map((key, i) => {
+    const item = raws[i];
+    const explicitScalar = typeof item === 'number' && !/(?:^|_)tokens$/.test(fieldName(key))
+      || typeof item === 'string' && explicitValue(item) && !realValue(item);
+    const mask = isCredentialField(key) && ((item !== null && typeof item === 'object') || explicitScalar);
+    return [key, mask ? '[redacted secret]' : splitJson(item, depth + 1), false];
+  });
   const out = Array.isArray(value) ? [] : {};
   for (const [key, clean] of splitSiblings(raws, entries)) out[key] = clean;
   return out;
@@ -926,8 +932,11 @@ export function redactSinkText(value) {
 }
 
 function redactEntry(value,key,item,depth,seen) {
-  // A number under a credential name is masked like a string; plural `tokens` is a usage counter, not a credential.
-  if((typeof item==='string'||(typeof item==='number'&&!/(?:^|_)tokens$/.test(fieldName(key))))&&isCredentialField(key)&&explicitValue(item)) return '[redacted secret]';
+  // A credential-bearing container is private as a whole; numeric token usage is not.
+  if(isCredentialField(key)&&(
+    (item!==null&&typeof item==='object')||
+    ((typeof item==='string'||(typeof item==='number'&&!/(?:^|_)tokens$/.test(fieldName(key))))&&explicitValue(item))
+  )) return '[redacted secret]';
   // Old previews can start inside a PEM body and have no recognizable markers.
   // Only bridge-generated, versioned evidence can attest a complete scan.
   if(key==='diff_preview'&&typeof item==='string'&&value.output_redaction_version!==1) return '[legacy diff preview withheld; owner patch required]';

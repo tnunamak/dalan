@@ -53,5 +53,6 @@ export function fileSnapshot(root,id) {
 
 // Names of the columns that differ between two rows (or [] when equal).
 export function changedColumns(before,after) {
-  return Object.keys({...before,...after}).filter(key=>!isDeepStrictEqual(before?.[key],after?.[key]));
+  return Object.keys({...before,...after}).filter(key=>
+    Object.hasOwn(before??{},key)!==Object.hasOwn(after??{},key)||!isDeepStrictEqual(before?.[key],after?.[key]));
 }
