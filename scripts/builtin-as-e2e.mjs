@@ -400,6 +400,7 @@ try {
   // ---- 2. code and verifier --------------------------------------------------------------------------------------------------
   await check('2a', 'a code used twice: the second use is refused (and the family is revoked)', async () => {
     const c = await vendor.connect('lark');
+    assert.equal((await main.rpc(c.access, 'tools/list')).status, 200);
     const again = await vendor.exchange(c.callback.code, c.flow.pkce.verifier);
     assert.equal(again.status, 400); assert.equal(again.body.error, 'invalid_grant');
     const after = await main.rpc(c.access, 'tools/list');
@@ -872,6 +873,7 @@ try {
       assert.equal(callback.stage, 'callback');
       const tokens = await native.exchange(callback.code, flow.pkce.verifier);
       assert.equal(tokens.status, 200, JSON.stringify(tokens.body));
+      assert.equal((await tls.rpc(tokens.body.access_token, 'tools/list')).status, 200);
       const nativeReplay = await native.exchange(callback.code, flow.pkce.verifier);
       assert.equal(nativeReplay.status, 400);
       assert.equal(nativeReplay.body.error, 'invalid_grant', `native replay with the original verifier must be refused as replay, not verifier mismatch: ${JSON.stringify(nativeReplay.body)}`);
@@ -965,6 +967,35 @@ try {
     const flow = await vendor.begin(); const refused = main.approve(flow.code, 'lark', false); assert.notEqual(refused.code, 0); assert.match(refused.stderr + refused.stdout, /--replace/); assert.match(refused.stderr + refused.stdout, /every queued and future job for worker lark, including briefs approved before the switch/);
     const replaced = main.approve(flow.code, 'lark', true); assert.equal(replaced.code, 0); assert.equal(replaced.json().replaced, a.approval.connection_id);
     assert.equal((await main.rpc(a.access, 'tools/list')).status, 401, 'the replaced connection must end');
+  });
+
+  await check('11r', 'the replacement can recover a lost first token reply across a restart', async () => {
+    const previous = await vendor.connect('lark');
+    main.start_window('lark');
+    const flow = await vendor.begin();
+    const approval = main.approve(flow.code, 'lark', true);
+    assert.equal(approval.code, 0, approval.stderr);
+    assert.equal(approval.json().replaced, previous.approval.connection_id);
+    assert.equal((await main.rpc(previous.access, 'tools/list')).status, 401);
+    const callback = await vendor.finish(flow);
+    assert.ok(callback.code, 'the replacement received its authorization code');
+
+    // The fixture observes the server response, but the replacement has not
+    // acknowledged it by using either credential.
+    const lost = await vendor.exchange(callback.code, flow.pkce.verifier);
+    assert.equal(lost.status, 200);
+    await main.stop();
+    assert.equal(await main.start(), true, main.stderr);
+    const retries = await Promise.all([1, 2].map(() => vendor.exchange(callback.code, flow.pkce.verifier)));
+    for (const recovered of retries) {
+      assert.equal(recovered.status, 200, 'an exact retry recovers the already issued credentials');
+      assert.deepEqual(recovered.body, lost.body);
+    }
+    const [recovered] = retries;
+    assert.equal((await main.rpc(recovered.body.access_token, 'tools/list')).status, 200);
+    const replay = await vendor.exchange(callback.code, flow.pkce.verifier);
+    assert.equal(replay.status, 400, 'using the token closes the recovery window');
+    assert.equal(replay.body.error, 'invalid_grant');
   });
 
   // ---- 12. approval attacks --------------------------------------------------------------------------------------------------

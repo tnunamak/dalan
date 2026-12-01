@@ -13,6 +13,7 @@ import { isLoopbackCallback, PAIRING_MINUTES } from './as-files.mjs';
 //   pairings      one row per browser interaction that wants a connection
 //   windows       the open pairing window (at most one row)
 // Statements are synchronous, so a single statement or a BEGIN IMMEDIATE block is atomic inside this process.
+const REPLACEMENT_CODE_REPLAY_MS = 30_000;
 const CLOCK_TOLERANCE_S = 15; // the provider's default clockTolerance; consumed and expired records live this much longer
 export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
 const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
@@ -40,6 +41,7 @@ export class AsStore {
     this.limits = limits;
     this.admission = new AsyncLocalStorage();
     this.refreshExchange = new AsyncLocalStorage();
+    this.replacementCodeExchange = new AsyncLocalStorage();
     // Create the file with mode 0600 before SQLite sees it; WAL and shared-memory files copy the mode of the main file.
     fs.closeSync(fs.openSync(file, 'a', 0o600));
     fs.chmodSync(file, 0o600);
@@ -55,6 +57,8 @@ export class AsStore {
       CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS refresh_receipts(
         grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS replacement_codes(
+        grant_id TEXT PRIMARY KEY, code_id TEXT, deadline INTEGER, payload TEXT) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS refresh_heads(
         grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -79,19 +83,20 @@ export class AsStore {
     try { this.#initializeCodec(); } catch { this.db.close(); throw new Error('as: encrypted storage could not be opened'); }
     this.onGrantRevoked = () => {};
     const self = this;
+    const activeExchange = () => self.refreshExchange.getStore() ?? self.replacementCodeExchange.getStore();
     // oidc-provider builds one adapter object for each model name.
     this.Adapter = class SqliteAdapter {
       constructor(model) { this.model = model; }
       async upsert(id, payload, expiresIn) {
-        const exchange = self.refreshExchange.getStore();
+        const exchange = activeExchange();
         if (exchange && ['RefreshToken', 'AccessToken'].includes(this.model)) exchange.writes.push(['upsert', this.model, id, payload, expiresIn]);
         else self.upsert(this.model, id, payload, expiresIn);
       }
       async find(id) {
         const result = await self.find(this.model, id);
         if (this.model === 'AuthorizationCode' && result?.consumed) self.consume(this.model, id);
-        const exchange = self.refreshExchange.getStore();
-        if (exchange && ['RefreshToken', 'Grant'].includes(this.model)) {
+        const exchange = activeExchange();
+        if (exchange && (['RefreshToken', 'Grant'].includes(this.model) || this.model === 'AuthorizationCode' && id === exchange.code)) {
           exchange.reads.push([this.model, id, JSON.stringify(result)]);
           if (this.model === 'RefreshToken' && id === exchange.retryToken && result?.consumed) {
             const copy = { ...result }; delete copy.consumed; return copy;
@@ -104,8 +109,8 @@ export class AsStore {
       async destroy(id) { self.db.prepare('DELETE FROM oidc WHERE model=? AND id=?').run(this.model, self.#id(this.model, id)); }
       async revokeByGrantId(grantId) { self.deleteByGrant(grantId, this.model); }
       async consume(id) {
-        const exchange = self.refreshExchange.getStore();
-        if (exchange && this.model === 'RefreshToken') exchange.writes.push(['consume', this.model, id]);
+        const exchange = activeExchange();
+        if (exchange && (this.model === 'RefreshToken' || this.model === 'AuthorizationCode' && id === exchange.code)) exchange.writes.push(['consume', this.model, id]);
         else self.consume(this.model, id);
       }
     };
@@ -195,6 +200,50 @@ export class AsStore {
     try { const out = fn(); this.db.exec('COMMIT'); return out; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
+  replacementCodeGrant(code) {
+    return this.db.prepare(`SELECT c.grant_id FROM oidc c JOIN replacement_codes r ON r.grant_id=c.grant_id
+      WHERE c.model='AuthorizationCode' AND c.id=? AND c.expires_at>?`).get(this.#id('AuthorizationCode', code), this.now())?.grant_id;
+  }
+  replayReplacementCode(grantId, code, clientId, fingerprint) {
+    const row = this.db.prepare('SELECT code_id,deadline,payload FROM replacement_codes WHERE grant_id=?').get(grantId);
+    const now = this.now();
+    if (!row?.payload || row.code_id !== this.#id('AuthorizationCode', code) || now >= row.deadline || now < row.deadline - REPLACEMENT_CODE_REPLAY_MS) return undefined;
+    const saved = JSON.parse(this.#open(row.payload, `replacement-code:${grantId}`));
+    if (saved.fingerprint !== fingerprint) return undefined;
+    const connection = this.connectionByGrant(grantId);
+    if (!connection || connection.client_id !== clientId || !this.connectionIsLive(connection.connection_id)) return undefined;
+    const access = this.find('AccessToken', saved.response.access_token);
+    if (!access || access.grantId !== grantId || access.clientId !== clientId) return undefined;
+    if (saved.response.refresh_token && !this.refreshValid(grantId, clientId, saved.response.refresh_token)) return undefined;
+    return saved.response;
+  }
+  commitReplacementCode(exchange, grantId, clientId, fingerprint, response) {
+    this.tx(() => {
+      for (const [model, id, original] of exchange.reads) {
+        if (JSON.stringify(this.find(model, id)) !== original) throw new errors.InvalidGrant('authorization code state changed');
+      }
+      const connection = this.connectionByGrant(grantId);
+      if (!connection || connection.client_id !== clientId || !this.connectionIsLive(connection.connection_id) ||
+          !this.replacementCodeGrant(exchange.code) || !exchange.writes.some(([op, model]) => op === 'consume' && model === 'AuthorizationCode')) {
+        throw new errors.InvalidGrant('replacement connection is inactive');
+      }
+      for (const [op, model, id, payload, ttl] of exchange.writes) {
+        if (op === 'consume') this.consume(model, id);
+        else if (response) this.upsert(model, id, payload, ttl);
+      }
+      if (!response) { this.ackReplacementCode(grantId); return; }
+      const payload = this.#seal(JSON.stringify({ fingerprint, response }), `replacement-code:${grantId}`);
+      this.db.prepare('UPDATE replacement_codes SET code_id=?,deadline=?,payload=? WHERE grant_id=?')
+        .run(this.#id('AuthorizationCode', exchange.code), this.now() + REPLACEMENT_CODE_REPLAY_MS, payload, grantId);
+    });
+  }
+  ackReplacementCode(grantId) {
+    // Verified bearer calls are hot. Once the receipt is gone, keep them read-only.
+    if (this.db.prepare('SELECT 1 FROM replacement_codes WHERE grant_id=?').get(grantId)) {
+      this.db.prepare('DELETE FROM replacement_codes WHERE grant_id=?').run(grantId);
+    }
+  }
+
   refreshReceipt(token) {
     const tokenId = this.#id('RefreshToken', token);
     const row = this.db.prepare('SELECT * FROM refresh_receipts WHERE token_id=?').get(tokenId);
@@ -257,6 +306,7 @@ export class AsStore {
         else this.upsert(model, id, payload, ttl);
       }
       this.db.prepare('DELETE FROM refresh_receipts WHERE deadline<=? OR grant_id=?').run(this.now(), grantId);
+      this.ackReplacementCode(grantId);
       this.db.prepare('INSERT INTO refresh_receipts VALUES(?,?,?,?)').run(grantId, this.#id('RefreshToken', token), deadline,
         this.#seal(JSON.stringify({ clientId, params, response }), `refresh-receipt:${grantId}`));
       // No rotated token in the response means no head to serve; a stale head must not outlive it.
@@ -307,6 +357,7 @@ export class AsStore {
     this.db.prepare('DELETE FROM oidc WHERE grant_id=?').run(grantId);
     this.db.prepare("DELETE FROM oidc WHERE model='Grant' AND id=?").run(grantId);
     this.db.prepare('DELETE FROM refresh_heads WHERE grant_id=?').run(grantId);
+    this.ackReplacementCode(grantId);
     this.db.prepare('UPDATE connections SET revoked_at=?,revoked_reason=? WHERE grant_id=? AND revoked_at IS NULL').run(now, reason, grantId);
   }
   // The one revocation path: tokens, codes and the Grant record go, and the connection row is marked. Idempotent.
@@ -350,6 +401,7 @@ export class AsStore {
   purge() {
     const now = this.now();
     this.db.prepare('DELETE FROM refresh_receipts WHERE deadline<=?').run(now);
+    this.db.prepare("DELETE FROM replacement_codes WHERE deadline<=? OR grant_id NOT IN (SELECT id FROM oidc WHERE model='Grant' AND expires_at>?)").run(now, now);
     this.db.prepare('DELETE FROM refresh_heads WHERE grant_id NOT IN (SELECT grant_id FROM connections WHERE revoked_at IS NULL)').run();
     const expired = this.db.prepare('DELETE FROM oidc WHERE expires_at IS NOT NULL AND expires_at<=?').run(now).changes;
     // Registered clients that never got a connection are dropped after a day: anonymous registration must not grow without bound.
@@ -468,6 +520,10 @@ export class AsStore {
       const connectionId = randomUUID();
       this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
         .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now);
+      if (replaced) {
+        this.ackReplacementCode(replaced.grant_id);
+        this.db.prepare('INSERT INTO replacement_codes(grant_id) VALUES(?)').run(grantId);
+      }
       const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=? WHERE code=? AND state='approving'").run(grantId, connectionId, code);
       if (done.changes !== 1) throw new Error('pairing is no longer being approved');
       return { connection_id: connectionId, replaced };

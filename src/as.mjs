@@ -156,10 +156,46 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     },
   };
 
+  // Only replacement connections get a short recovery window. The exact
+  // request already passed the provider's client, PKCE and redirect checks.
+  let replacementCodeTail = Promise.resolve();
+  async function exchangeReplacementCode(ctx, handler) {
+    const code = ctx.oidc.params.code;
+    if (typeof code !== 'string' || !store.replacementCodeGrant(code) ||
+        configuration.features.dPoP.enabled || configuration.features.mTLS.enabled ||
+        configuration.features.attestClientAuth.enabled || ctx.get('dpop') ||
+        ctx.oidc.client.clientAuthMethod !== 'none') return await handler(ctx);
+
+    const previous = replacementCodeTail;
+    let release;
+    replacementCodeTail = new Promise(resolve => { release = resolve; });
+    await previous;
+    try {
+      const grantId = store.replacementCodeGrant(code);
+      if (!grantId) return await handler(ctx);
+      const clientId = ctx.oidc.client.clientId;
+      const params = Object.fromEntries(Object.keys(ctx.oidc.params).sort().map(key => [key, ctx.oidc.params[key]]));
+      const fingerprint = createHash('sha256').update(JSON.stringify([issuer, resource, clientId, params])).digest('hex');
+      const recovered = store.replayReplacementCode(grantId, code, clientId, fingerprint);
+      if (recovered) { ctx.body = recovered; return; }
+      const exchange = { code, reads: [], writes: [] };
+      try { await store.replacementCodeExchange.run(exchange, () => handler(ctx)); }
+      catch (error) {
+        // Preserve the provider's consume-on-rejection behavior after proof
+        // has passed. An internal failure leaves the original code retryable.
+        if (error instanceof errors.OIDCProviderError && error.status < 500 &&
+            exchange.writes.some(([op]) => op === 'consume')) store.commitReplacementCode(exchange, grantId, clientId, fingerprint, null);
+        throw error;
+      }
+      store.commitReplacementCode(exchange, grantId, clientId, fingerprint, ctx.body);
+    } finally { release(); }
+  }
+
   // Serialize refresh exchanges so a duplicate cannot enter the provider before its receipt is committed.
   let refreshTail = Promise.resolve();
   class BridgeProvider extends Provider {
     registerGrantType(name, handler, params, dupes) {
+      if (name === 'authorization_code') return super.registerGrantType(name, ctx => exchangeReplacementCode(ctx, handler), params, dupes);
       if (name !== 'refresh_token') return super.registerGrantType(name, handler, params, dupes);
       return super.registerGrantType(name, async ctx => {
         let release;
@@ -557,6 +593,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       const granted = canonicalScopes(connection.scopes.split(' '));
       const scopes = canonicalScopes(String(token.scope ?? '').split(' '));
       if (!scopes.size || [...scopes].some(s => !granted.has(s))) throw new Error('invalid bearer scope');
+      store.ackReplacementCode(token.grantId);
       trace.auth_outcome = 'success'; trace.auth_reason = 'verified';
       return { subject: ACCOUNT, scopes, issuer, client_id: token.clientId, connection_id: connection.connection_id, builtin: true, connection: { worker: connection.worker } };
     } catch (error) {
