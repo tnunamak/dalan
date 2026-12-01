@@ -133,7 +133,11 @@ function main() {
   for (const file of trackedFiles()) {
     if (SELF.has(file)) continue;
     let buffer;
-    try { buffer = readFileSync(path.join(root, file)); } catch { continue; }
+    try { buffer = readFileSync(path.join(root, file)); }
+    catch (error) {
+      console.error(`public-scan: cannot read tracked file ${file}: ${error.code ?? error.message}`);
+      process.exit(2);
+    }
     for (const [name, body] of scanUnits(file, buffer)) {
       hits.push(...scanText(`${name} (name)`, name, rules).map(h => ({ ...h, line: 0 })));
       if (!body.includes(0)) hits.push(...scanText(name, body.toString('utf8'), rules));
