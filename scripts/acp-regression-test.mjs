@@ -216,7 +216,7 @@ try {
   // ---- F4: submit deadline
   const home = process.env.HOME, repo = resolve(new URL('..', import.meta.url).pathname);
   let port=null;
-  const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0' };
+  const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DALAN_ALLOW_INSECURE_PUBLIC: '1', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: String(Number(process.env.ACP_FIXTURE_PORT) || 0) };
   fs.mkdirSync(join(home, '.config', 'dot-bridge'), { recursive: true });
   let ready = false, output='';
   service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });

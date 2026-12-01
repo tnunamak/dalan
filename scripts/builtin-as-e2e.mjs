@@ -94,7 +94,7 @@ class Bridge {
     this.rawWorkers = rawWorkers ?? JSON.stringify({ workers });
     this.authMode = authMode;
   }
-  get env() { const e = { ...process.env, PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ''}`, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: this.authMode, DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test' }; if (this.noTestFlag) delete e.DOT_BRIDGE_TEST_OAUTH; return e; }
+  get env() { const e = { ...process.env, PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ''}`, HOME: this.home, DALAN_PORT: String(this.port), DALAN_AUTH_MODE: this.authMode, DALAN_TEST_OAUTH: '1', DALAN_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test' }; if (this.noTestFlag) delete e.DALAN_TEST_OAUTH; return e; }
   async init() {
     this.port = await freePort();
     this.pub = `http://127.0.0.1:${this.port}`;
@@ -121,7 +121,7 @@ class Bridge {
     child.once('exit', code => { this.exited = code; });
     for (let i = 0; i < 300 && !ready && this.exited === null; i++) await sleep(50);
     if (!ready) {
-      if (!this.startedOnce && !gate && attempts > 1 && /EADDRINUSE/.test(this.stderr)) {
+      if (!gate && attempts > 1 && /EADDRINUSE/.test(this.stderr)) {
         await this.stop();
         const file = path.join(this.config, 'as.json');
         const config = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -134,7 +134,6 @@ class Bridge {
       }
       return false;
     }
-    this.startedOnce = true;
     this.secret = fs.readFileSync(path.join(this.config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     this.resource = `${this.pub}/${this.secret}/mcp`;
     this.oauth = `${this.pub}/${this.secret}/oauth`;
@@ -213,6 +212,16 @@ try {
     assert.equal(await main.start(), true, `main bridge did not start: ${main.stderr}`);
     assert.notEqual(main.port, occupiedPort, 'initial OAuth startup retries a lost port');
   } finally { await new Promise(resolve => occupied.close(resolve)); }
+  await check('R1', 'restart retries when the configured OAuth port is taken', async () => {
+    await main.stop();
+    const occupiedAgain = net.createServer();
+    await new Promise(resolve => occupiedAgain.listen(main.port, '127.0.0.1', resolve));
+    const occupiedPort = main.port;
+    try {
+      assert.equal(await main.start(), true, main.stderr);
+      assert.notEqual(main.port, occupiedPort, 'restart retries a port collision after the first successful start');
+    } finally { await new Promise(resolve => occupiedAgain.close(resolve)); }
+  });
   assert.equal(await second.start(), true, `second bridge did not start: ${second.stderr}`);
   for (const srv of [main, second]) { const r = srv.cli(['connect', 'allow-callback', CALLBACK]); assert.equal(r.code, 0, r.stderr); }
   assert.equal(main.cli(['connect', 'allow-callback', 'https://vendor.example/other/*']).code, 0);
