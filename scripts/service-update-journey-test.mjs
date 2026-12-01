@@ -168,5 +168,29 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(failedCheck.outcome, 'failed');
     assert.equal(failedCheck.error, 'registry unreachable');
     assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
+    // A check that started before an update finished must not overwrite the completed update's status.
+    // The check parks inside the registry lookup, the update runs to 0.9.1, and only then is the check
+    // allowed to finish; its 'update_available' result is newer work than nothing, but older than the
+    // completed update, so the status file must still say the update completed.
+    failRestart = false;
+    let resolveCheckLatest;
+    let checkLatestStarted;
+    const checkStarted = new Promise(resolve => { checkLatestStarted = resolve; });
+    const racingCheck = updateService({ home, check: true }, { ...seams,
+      latestRelease: async () => {
+        checkLatestStarted();
+        return new Promise(resolve => { resolveCheckLatest = resolve; });
+      },
+    });
+    await checkStarted;
+    const raced = await updateService({ home, yes: true, retry: true }, { ...seams, latestRelease: async () => release('0.9.1'), installRelease: async () => next });
+    assert.equal(raced.outcome, 'updated');
+    assert.equal(serviceStatus({ home }).version, '0.9.1');
+    assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
+    resolveCheckLatest(release('0.9.2'));
+    const racingChecked = await racingCheck;
+    assert.equal(racingChecked.outcome, 'update_available');
+    assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
+    assert.equal(serviceStatus({ home }).last_result.outcome, 'updated');
   } finally { await stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
