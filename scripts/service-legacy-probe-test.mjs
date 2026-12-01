@@ -26,7 +26,7 @@ await new Promise(r => tcp.listen(0, '127.0.0.1', r));
 const port = tcp.address().port;
 try {
   const probe = await probeService(home, { repo, port });
-  assert.equal(probe.legacy, true); assert.equal(probe.version, '0.6.0'); assert.equal(probe.catalogs, null);
+  assert.equal(probe.legacy, true); assert.equal(probe.version, undefined); assert.equal(probe.installed_version, '0.6.0'); assert.equal(probe.catalogs, null);
   await assert.rejects(probeService(home, { repo }), /404/, 'with no recorded port a 404 is still an error');
   tcp.close(); await new Promise(r => setTimeout(r, 50));
   await assert.rejects(probeService(home, { repo, port }), /loopback listener is unavailable/, 'a 404 with nothing listening is not a live server');

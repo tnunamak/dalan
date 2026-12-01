@@ -264,6 +264,10 @@ export function recoverService({ home }) {
     return { outcome: 'recovered' };
   } finally { release(); }
 }
+function selectionMatchesProbe(probe, version) {
+  return (probe.legacy === true ? probe.installed_version : probe.version) === version;
+}
+
 async function recover(home, control, probe, healthTimeoutMs) {
   const journal = readJournal(home);
   if (!journal) return;
@@ -272,13 +276,13 @@ async function recover(home, control, probe, healthTimeoutMs) {
   if (tx.phase === 'prepared') {
     await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
-    if (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
+    if (!selectionMatchesProbe(live, tx.oldVersion) || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
   } else {
     validateSnapshot(tx);
     await control(oldReceipt, 'stop'); restoreFiles(home, tx);
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
-    if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
+    if (tx.oldCatalogs && (!selectionMatchesProbe(live, tx.oldVersion) || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
   }
   discardJournal(home, tx);
 }
@@ -388,7 +392,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
-    if (base.version !== oldVersion || tested.version !== r.version) fail('service probe returned an unexpected package version');
+    if (!selectionMatchesProbe(base, oldVersion) || tested.version !== r.version) fail('service probe returned an unexpected package version');
     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
     if (changedCatalog && !yes) {
@@ -399,7 +403,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A catalog difference requires explicit consent; exact parity may proceed without it.
     const digestBeforeRecheck = configurationDigest(home, receipt);
     const liveAgain = await probe(home, receipt);
-    if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
+    if (!selectionMatchesProbe(liveAgain, oldVersion) || (liveAgain.legacy === true) !== legacy || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
@@ -459,7 +463,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') restoreFiles(home, tx);
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
-        if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
+        if (!selectionMatchesProbe(restored, oldVersion) || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
       if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; throw e; }

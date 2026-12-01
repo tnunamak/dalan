@@ -96,7 +96,7 @@ try {
   const failedScratch = [];
   await assert.rejects(probeCandidate(home, { enable_workspace: false, enable_t3: false }, candidate, { spawn: (_command, _args, options) => {
     failedScratch.push(options.env.HOME); throw new Error('spawn failed');
-  } }), /spawn failed/);
+  } }), /candidate service could not start/);
   await assert.rejects(probeCandidate(home, { node: path.join(tmp, 'missing-node'), enable_workspace: false, enable_t3: false }, candidate, { spawn: (command, args, options) => {
     failedScratch.push(options.env.HOME); return spawn(command, args, options);
   } }), /could not start/);

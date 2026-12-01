@@ -19,12 +19,30 @@ const TIMEOUT = 30_000;
 const fail = message => { throw new Error(message); };
 const MAX_TARBALL_BYTES = 200 * 1024 * 1024;
 
+async function readTarball(body) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of body ?? []) {
+    size += chunk.byteLength;
+    if (size > MAX_TARBALL_BYTES) fail('release tarball is too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
 // npm 12 refuses a remote tarball URL as a dependency (allow-remote defaults to none), so the updater fetches the tarball itself,
 // checks every byte against the registry's sha512 integrity, and hands npm only a local file. Works the same on npm 10, 11 and 12.
 export async function fetchTarball(url, integrity, { timeout = 120_000, fetchImpl = fetch } = {}) {
   let bytes;
-  if (/^file:\/\//.test(url)) bytes = fs.readFileSync(fileURLToPath(url));
-  else {
+  if (/^file:\/\//.test(url)) {
+    const file = await fs.promises.open(fileURLToPath(url));
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) fail('release tarball fixture must be a regular file');
+      if (stat.size > MAX_TARBALL_BYTES) fail('release tarball is too large');
+      bytes = await readTarball(file.createReadStream({ autoClose: false }));
+    } finally { await file.close(); }
+  } else {
     const signal = AbortSignal.timeout(timeout);
     const origin = new URL(url).origin;
     let target = new URL(url), response;
@@ -37,12 +55,14 @@ export async function fetchTarball(url, integrity, { timeout = 120_000, fetchImp
       if (hops >= 5 || !location) fail('release tarball redirect did not resolve');
       target = new URL(location, target);
     }
-    if (!response.ok) fail(`release tarball download failed (${response.status})`);
     const length = Number(response.headers.get('content-length'));
-    if (Number.isFinite(length) && length > MAX_TARBALL_BYTES) fail('release tarball is too large');
-    bytes = Buffer.from(await response.arrayBuffer());
+    if (!response.ok || length > MAX_TARBALL_BYTES) {
+      await response.body?.cancel();
+      if (!response.ok) fail(`release tarball download failed (${response.status})`);
+      fail('release tarball is too large');
+    }
+    bytes = await readTarball(response.body);
   }
-  if (bytes.length > MAX_TARBALL_BYTES) fail('release tarball is too large');
   if (`sha512-${createHash('sha512').update(bytes).digest('base64')}` !== integrity) fail('release tarball integrity does not match registry metadata');
   return bytes;
 }
@@ -113,16 +133,35 @@ function installEnv(dir) {
   return env;
 }
 
+function syncPath(file) {
+  const fd = fs.openSync(file, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function syncInstalledTree(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) syncInstalledTree(file);
+    else if (entry.isFile()) syncPath(file);
+    else if (!entry.isSymbolicLink()) fail('installed package tree contains an unsupported file type');
+  }
+  syncPath(dir);
+}
+
 export async function installRelease(home, input, options = {}) {
   const localTestRegistry = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(options.registry ?? '');
   const release = validRelease(input, { allowLocalTarball: localTestRegistry }), versions = path.join(home, 'versions'), destination = packageAt(home, release.version);
   fs.mkdirSync(versions, { recursive: true, mode: 0o700 });
-  const marker = path.join(path.dirname(path.dirname(path.dirname(destination))), '.dalan-release.json');
+  const versionDir = path.join(versions, release.version);
+  const marker = path.join(versionDir, '.dalan-release.json');
   if (fs.existsSync(destination)) {
     let existing;
     try { existing = JSON.parse(fs.readFileSync(marker, 'utf8')); } catch { fail(`installed version ${release.version} has no valid integrity receipt`); }
     const pkg = JSON.parse(fs.readFileSync(path.join(destination, 'package.json'), 'utf8'));
     if (existing.integrity !== release.dist.integrity || pkg.name !== PACKAGE || pkg.version !== release.version) fail(`installed version ${release.version} does not match registry integrity`);
+    if (existing.durable !== true) fail(`installed version ${release.version} has no durable install receipt; remove the unused version directory before retrying`);
+    syncPath(versions);
+    syncPath(home);
     return destination;
   }
   const staging = path.join(versions, `.stage-${release.version}-${process.pid}-${randomBytes(5).toString('hex')}`);
@@ -142,11 +181,17 @@ export async function installRelease(home, input, options = {}) {
     await (options.run ?? run)(npm, ['ci', ...base, '--omit=dev'], { cwd: staging, env, timeout: options.timeout ?? TIMEOUT });
     const installed = JSON.parse(fs.readFileSync(path.join(staging, 'node_modules', PACKAGE, 'package.json'), 'utf8'));
     if (installed.name !== PACKAGE || installed.version !== release.version) fail('installed package identity does not match registry metadata');
-    fs.writeFileSync(path.join(staging, '.dalan-release.json'), JSON.stringify({ name: PACKAGE, version: release.version, integrity: release.dist.integrity }), { mode: 0o600 });
     fs.rmSync(path.join(staging, '.cache'), { recursive: true, force: true });
     fs.rmSync(path.join(staging, '.npmrc'), { force: true });
     fs.rmSync(path.join(staging, tarballName), { force: true });
-    fs.renameSync(staging, path.join(versions, release.version));
+    syncInstalledTree(staging);
+    const stagedMarker = path.join(staging, '.dalan-release.json');
+    fs.writeFileSync(stagedMarker, JSON.stringify({ name: PACKAGE, version: release.version, integrity: release.dist.integrity, durable: true }), { mode: 0o600 });
+    syncPath(stagedMarker);
+    syncPath(staging);
+    fs.renameSync(staging, versionDir);
+    syncPath(versions);
+    syncPath(home);
     return destination;
   } catch (error) { fs.rmSync(staging, { recursive: true, force: true }); throw error; }
 }
@@ -191,7 +236,7 @@ export async function probeService(home, _receipt, options = {}) {
     const left = deadline - performance.now();
     if (left <= 0) fail('service probe timed out');
     await checkLoopback(_receipt.port, left);
-    return { legacy: true, version: expected.expectedVersion, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
+    return { legacy: true, installed_version: expected.expectedVersion, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
   }
   const remaining = deadline - performance.now();
   if (remaining <= 0) fail('service probe timed out');
@@ -204,7 +249,7 @@ function checkLoopback(port, timeout = 1500) {
     const socket = net.connect({ host: '127.0.0.1', port });
     const timer = setTimeout(() => socket.destroy(new Error('service listener check timed out')), timeout);
     socket.once('connect', () => { clearTimeout(timer); socket.end(); resolve(); });
-    socket.once('error', error => { clearTimeout(timer); reject(new Error(`reported loopback listener is unavailable: ${error.message}`)); });
+    socket.once('error', () => { clearTimeout(timer); reject(new Error('reported loopback listener is unavailable')); });
   });
 }
 
@@ -220,33 +265,52 @@ function prepareProbeConfig(from, to) {
   }
   const origin = JSON.parse(fs.readFileSync(path.join(source, 'as.json'), 'utf8'));
   initAsFiles(target, { publicUrl: origin.public_url });
-  fs.writeFileSync(path.join(target, 'as.json'), JSON.stringify({ ...origin, public_url: origin.public_url }), { mode: 0o600 });
   fs.writeFileSync(path.join(target, 'operator.key'), `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 }
 
+class UnconfirmedCandidateStop extends Error {
+  constructor() { super('candidate service stop could not be confirmed; its scratch directory was retained'); }
+}
+
 async function stopChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null || child.spawned === false) return;
-  if (!child.pid) return;
-  child.kill('SIGTERM');
-  let timer;
-  await Promise.race([new Promise(resolve => child.once('close', resolve)), new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
-  clearTimeout(timer);
-  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  if (child.exitCode === null && child.signalCode === null && child.spawned !== false) await new Promise(resolve => child.once('close', resolve));
+  if (!child?.pid || child.spawned === false) return;
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const closed = await new Promise(resolve => {
+      const finish = result => {
+        clearTimeout(timer);
+        child.off('close', onClose);
+        resolve(result);
+      };
+      const onClose = () => finish(true);
+      const timer = setTimeout(() => finish(false), 3000);
+      child.once('close', onClose);
+      try { child.kill(signal); } catch { finish(false); }
+    });
+    if (closed || child.exitCode !== null || child.signalCode !== null) return;
+  }
+  throw new UnconfirmedCandidateStop();
+}
+
+function spawnCandidate(repo, env, receipt, options, stdio) {
+  try {
+    return (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio });
+  } catch { fail('candidate service could not start'); }
 }
 
 async function requireCatalogGuard(repo, env, receipt, options) {
-  const child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnCandidate(repo, env, receipt, options, ['ignore', 'pipe', 'pipe']);
   let stdout = '', stderr = '';
   let spawnError = null, closed = false;
   child.on('error', error => { spawnError = error; });
-  child.once('close', () => { closed = true; });
+  const onClose = () => { closed = true; };
+  child.once('close', onClose);
   child.stdout?.on('data', chunk => { if (stdout.length < 8192) stdout += chunk.toString().slice(0, 8192 - stdout.length); });
   child.stderr?.on('data', chunk => { if (stderr.length < 8192) stderr += chunk.toString().slice(0, 8192 - stderr.length); });
   try {
     const deadline = performance.now() + (options.guardTimeoutMs ?? 10_000);
     while (performance.now() < deadline) {
-      if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
+      if (spawnError) fail('candidate service could not start');
       if (/MCP listening|admin socket/.test(stdout)) fail('candidate started despite mismatched service catalog pin');
       if (closed) break;
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -254,7 +318,10 @@ async function requireCatalogGuard(repo, env, receipt, options) {
     if (!closed) fail('candidate did not enforce the service catalog pin before timeout');
     if (/MCP listening|admin socket/.test(stdout)) fail('candidate announced a listener before enforcing the service catalog pin');
     if (child.exitCode === 0 || !stderr.includes('service catalog guard mismatch')) fail('candidate did not reject the mismatched service catalog pin');
-  } finally { await stopChild(child); }
+  } finally {
+    child.off('close', onClose);
+    if (!closed) await stopChild(child);
+  }
 }
 
 // Only fixed diagnostics authored by this module; never propagate socket or filesystem data.
@@ -274,7 +341,8 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
   fs.mkdirSync(scratchBase, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(scratchBase, 'dalan-candidate-'));
   fs.chmodSync(scratch, 0o700);
-  let child;
+  let child, closed = false, guardStopUnconfirmed = false;
+  const onClose = () => { closed = true; };
   try {
     prepareProbeConfig(home, scratch);
     const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: receipt.enable_workspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: receipt.enable_t3 ? '1' : '0' };
@@ -283,16 +351,20 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
     fs.writeFileSync(pinFile, JSON.stringify({ version, catalogs: {} }), { mode: 0o600, flag: 'wx' });
     try { await requireCatalogGuard(repo, env, receipt, options); }
-    finally { fs.rmSync(pinFile, { force: true }); }
-    child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'ignore', 'ignore'] });
-    let spawnError = null, closed = false;
+    catch (error) {
+      guardStopUnconfirmed = error instanceof UnconfirmedCandidateStop;
+      throw error;
+    }
+    fs.rmSync(pinFile, { force: true });
+    child = spawnCandidate(repo, env, receipt, options, ['ignore', 'ignore', 'ignore']);
+    let spawnError = null;
     child.on('error', error => { spawnError = error; });
-    child.once('close', () => { closed = true; });
+    child.once('close', onClose);
     const deadline = performance.now() + (options.startupTimeoutMs ?? 20_000);
     let result, lastSafeProbeFailure;
     const probe = options.probeService ?? probeService;
     while (performance.now() < deadline) {
-      if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
+      if (spawnError) fail('candidate service could not start');
       if (closed) fail('candidate service exited before self-check');
       if (child.exitCode !== null || child.signalCode !== null) fail('candidate service exited before self-check');
       try { result = await probe(scratch, { ...receipt, repo }); break; }
@@ -306,8 +378,9 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
       : 'candidate service did not pass its self-check before timeout');
     return result;
   } finally {
-    await stopChild(child);
-    fs.rmSync(scratch, { recursive: true, force: true });
+    child?.off('close', onClose);
+    if (!closed) await stopChild(child);
+    if (!guardStopUnconfirmed) fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
