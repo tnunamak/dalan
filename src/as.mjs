@@ -510,6 +510,14 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         throw error;
       }
     },
+    approvalStatus({ code, worker, interactionFingerprint } = {}) {
+      if (typeof code !== 'string' || normalizeCode(code).length !== 8) throw new Error('invalid pairing code');
+      const pairing = store.pairingByCode(code);
+      if (!pairing || pairing.worker !== worker || (interactionFingerprint !== undefined && fingerprint(pairing.uid) !== interactionFingerprint)) return { state: 'unknown' };
+      const connection = pairing.grant_id ? store.connectionByGrant(pairing.grant_id) : null;
+      const state = pairing.connection_id && (!connection || connection.revoked_at !== null) ? 'revoked' : pairing.state;
+      return { state, ...(pairing.connection_id ? { connection_id: pairing.connection_id } : {}) };
+    },
     list() {
       const window = store.window();
       return { window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, callbacks: patterns.map(p => p.pattern),

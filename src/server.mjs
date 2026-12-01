@@ -1641,6 +1641,7 @@ const adminServer=http.createServer(async(req,res)=>{
         ensureWorkerRelationship(store.db,approval.worker);
         return json(res,200,approval);
       }
+      if(url.pathname==='/connect/approval-status'&&req.method==='POST') return json(res,200,ops.approvalStatus({code:body.code,worker:body.worker,interactionFingerprint:body.interaction_fingerprint}));
       if(url.pathname==='/connect/list'&&req.method==='GET') return json(res,200,ops.list());
       if(url.pathname==='/connect/revoke'&&req.method==='POST') return json(res,200,ops.revoke({worker:body.worker}));
       if(url.pathname==='/connect/signal-token'&&req.method==='POST') return json(res,200,signal.tokenUrl({worker:body.worker,rotate:body.rotate===true}));

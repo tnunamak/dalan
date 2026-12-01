@@ -352,8 +352,13 @@ try {
       const done = await complete(url);
       assert.equal(done.code, 0, 'owner complete should exit successfully');
       const publicResult = JSON.parse(done.stdout);
-      assert.deepEqual(Object.keys(publicResult).sort(), ['connection_id']);
+      assert.deepEqual(Object.keys(publicResult).sort(), ['connection_id', 'replaced', 'status']);
+      assert.equal(publicResult.status, 'callback_delivered');
       assert.equal(typeof publicResult.connection_id, 'string');
+      const pairing = main.sql('SELECT code FROM pairings WHERE connection_id=?', publicResult.connection_id)[0];
+      const receipt = main.cli(['connect', 'check-approval', pairing.code, '--worker', 'dot', '--json']);
+      assert.equal(receipt.code, 0);
+      assert.deepEqual(receipt.json(), { state: 'done', connection_id: publicResult.connection_id });
       assert.equal(callbacks.length, 1);
       assert.equal(callbacks[0].cookie, undefined);
       const actual = new URL(callbacks[0].url, redirect);

@@ -6,10 +6,28 @@ import { request as httpRequest } from 'node:http';
 import { assertPrivateDir, isLoopbackCallback, untrusted, writeAtomic } from './as-files.mjs';
 import { normalizeCode, PAIRING_MINUTES } from './as-files.mjs';
 const WAKE_POLL_SECONDS = 60;
+const MAX_INTERACTION_COOKIE_BYTES = 8192;
+const CONNECT_OPTIONS = {
+  'add-client': ['--redirect-uri', '--name'],
+  clients: [],
+  'remove-client': [],
+  start: ['--worker', '--minutes'],
+  reset: [],
+  stop: [],
+  pending: [],
+  complete: ['--worker', '--replace'],
+  approve: ['--worker', '--confirm-redirect', '--replace'],
+  'check-approval': ['--worker'],
+  list: [],
+  revoke: [],
+  'signal-token': ['--worker', '--rotate'],
+  'allow-callback': [],
+};
+const CONNECT_VALUE_OPTIONS = new Set(['--worker', '--minutes', '--redirect-uri', '--name', '--confirm-redirect']);
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
 // socket with the operator key; none of it exists on the public listener.
-const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
+const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] | complete URL --worker NAME [--replace] [--json] | check-approval CODE --worker NAME | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
 
 // Terminal-safe text: vendor-supplied strings never reach the terminal as raw bytes.
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
@@ -50,10 +68,15 @@ function interactionBrowser(issuer, signal) {
     const headers = {};
     const cookies = [...jar.values()].filter(c => c.expires > now && (!c.secure || url.protocol === 'https:')
       && (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith('/') ? c.path : c.path + '/')));
-    if (cookies.length) headers.cookie = cookies.sort((a, b) => b.path.length - a.path.length).map(c => c.part).join('; ');
+    if (cookies.length) {
+      const size = cookies.reduce((bytes, cookie) => bytes + Buffer.byteLength(cookie.part) + 2, -2);
+      if (size > MAX_INTERACTION_COOKIE_BYTES) throw new Error('Bridge authorization cookies exceed the request header limit.');
+      headers.cookie = cookies.sort((a, b) => b.path.length - a.path.length).map(c => c.part).join('; ');
+    }
     let response;
     try { response = await fetch(url, { headers, signal, redirect: 'manual' }); }
     catch { throw new Error('Could not load the bridge authorization page.'); }
+    for (const [key, cookie] of jar) if (cookie.expires <= now) jar.delete(key);
     const cookieHeaders = response.headers.getSetCookie();
     for (const line of cookieHeaders) {
       const [part, ...attrs] = line.split(';').map(s => s.trim());
@@ -156,63 +179,79 @@ async function completeLocalConnection(input, worker, replace, request, headers)
   if (matches.length !== 1 || pairing.worker !== worker || !pairing.native || pairing.redirect_uri !== redirects[0]) {
     throw new Error('Could not verify the exact loopback pairing for this authorization request.');
   }
-  const result = await owner('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri });
+  const attempt = { code: pairing.code, worker, interaction_fingerprint: pairing.interaction_fingerprint };
+  let result;
+  try {
+    result = await request('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri }, headers());
+  } catch {
+    const status = await owner('/connect/approval-status', 'POST', attempt).catch(() => null);
+    if (!status?.connection_id) {
+      const code = q(pairing.code), name = q(worker);
+      throw new Error(`Approval could not be confirmed. Run dalan connect check-approval ${code} --worker ${name} before retrying or replacing this connection.`);
+    }
+    result = status;
+  }
+  const incomplete = () => {
+    const replaced = result.replaced ? ` Replaced connection ${q(result.replaced)}.`
+      : replace && !Object.hasOwn(result, 'replaced') ? ' A prior connection may have been replaced.' : '';
+    return new Error(`The bridge approved connection ${q(result.connection_id)}.${replaced} Client completion is unconfirmed. Check the client and run dalan connect list before retrying.`);
+  };
+  if (result.state && result.state !== 'approved') throw incomplete();
   const expected = new URL(pairing.redirect_uri);
   let step = interaction;
-  for (let hop = 0; hop < 5; hop++) {
-    const target = nextUrl(await get(step), step);
-    if (sameLocalCallback(target, expected, auth, issuer)) {
-      await sendLocalCallback(target, signal);
-      return { connection_id: result.connection_id };
+  try {
+    for (let hop = 0; hop < 5; hop++) {
+      const target = nextUrl(await get(step), step);
+      if (sameLocalCallback(target, expected, auth, issuer)) {
+        await sendLocalCallback(target, signal);
+        return { connection_id: result.connection_id, ...(Object.hasOwn(result, 'replaced') ? { replaced: result.replaced } : {}), status: 'callback_delivered' };
+      }
+      if (!target || target.origin !== issuer.origin || !target.pathname.startsWith(issuer.pathname + '/auth/')) break;
+      step = target;
     }
-    if (!target || target.origin !== issuer.origin || !target.pathname.startsWith(issuer.pathname + '/auth/')) break;
-    step = target;
-  }
-  throw new Error('The bridge did not return the approved local callback. Check the connection before retrying.');
+  } catch { throw incomplete(); }
+  throw incomplete();
 }
 
-export async function connectCommand(args, { request, operator, option, json }) {
+export async function connectCommand(args, { request, operator, json }) {
   const sub = args.shift();
+  if (!Object.hasOwn(CONNECT_OPTIONS, sub)) throw new Error(USAGE);
   const headers = () => ({ 'x-operator-key': operator() });
-  const flags = new Set(['--json', '--replace', '--rotate']);
-  const valued = new Set(['--worker', '--minutes', '--redirect-uri', '--name', '--confirm-redirect']);
-  const positional = [];
+  const options = new Map(), positional = [];
   for (let i = 0; i < args.length; i++) {
-    if (valued.has(args[i])) {
-      if (!args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`${args[i]} requires a value`);
-      i++; continue;
-    }
-    if (flags.has(args[i])) continue;
-    if (args[i].startsWith('--')) throw new Error(`unknown option ${args[i]}; ${USAGE}`);
-    positional.push(args[i]);
+    const arg = args[i];
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    if (arg !== '--json' && !CONNECT_OPTIONS[sub].includes(arg)) throw new Error(`${sub} does not accept ${arg}; ${USAGE}`);
+    if (options.has(arg)) throw new Error(`duplicate option ${arg}`);
+    if (!CONNECT_VALUE_OPTIONS.has(arg)) { options.set(arg, true); continue; }
+    const value = args[++i];
+    if (!value || value.startsWith('--')) throw new Error(`${arg} requires a value`);
+    options.set(arg, value);
   }
-  if (sub !== 'add-client' && (args.includes('--redirect-uri') || args.includes('--name'))) throw new Error(`${sub} does not accept --redirect-uri or --name; ${USAGE}`);
-  if (sub !== 'approve' && args.includes('--confirm-redirect')) throw new Error(`${sub} does not accept --confirm-redirect; ${USAGE}`);
-  const worker = option('--worker');
-  if (args.includes('--worker') && (!worker || worker.startsWith('--'))) throw new Error('--worker requires a name');
+  const worker = options.get('--worker');
   switch (sub) {
     case 'add-client': {
-      const redirectUri = option('--redirect-uri'), name = option('--name');
-      if (!redirectUri || positional.length || args.includes('--worker') || args.includes('--minutes') || args.includes('--replace')
-        || args.filter(arg => arg === '--redirect-uri').length !== 1 || args.filter(arg => arg === '--name').length > 1) throw new Error(USAGE);
-      const result = await request('/connect/add-client', 'POST', { redirect_uri: redirectUri, ...(name !== null ? { name } : {}) }, headers());
+      const redirectUri = options.get('--redirect-uri'), name = options.get('--name');
+      if (!redirectUri || positional.length) throw new Error(USAGE);
+      const result = await request('/connect/add-client', 'POST', { redirect_uri: redirectUri, ...(name !== undefined ? { name } : {}) }, headers());
       return json ? { result } : { result: `Created public client.\nclient_id ${q(result.client_id)}`, plain: true };
     }
     case 'clients': {
-      if (positional.length || args.some(arg => arg !== '--json')) throw new Error(USAGE);
+      if (positional.length) throw new Error(USAGE);
       const result = await request('/connect/clients', 'GET', null, headers());
       return json ? { result } : { result: formatClients(result), plain: true };
     }
     case 'remove-client': {
-      if (positional.length !== 1 || args.some(arg => arg.startsWith('--') && arg !== '--json')) throw new Error(USAGE);
+      if (positional.length !== 1) throw new Error(USAGE);
       const result = await request('/connect/remove-client', 'POST', { client_id: positional[0] }, headers());
       return json ? { result } : { result: `Removed static client ${q(result.client_id)}.`, plain: true };
     }
     case 'start': {
       if (!worker || positional.length) throw new Error(USAGE);
-      const minutes = option('--minutes');
-      if (args.includes('--minutes') && (!/^\d+$/.test(minutes ?? ''))) throw new Error('--minutes requires an integer');
-      return { result: await request('/connect/start', 'POST', { worker, ...(minutes ? { minutes: Number(minutes) } : {}) }, headers()) };
+      const rawMinutes = options.get('--minutes');
+      const minutes = Number(rawMinutes);
+      if (rawMinutes !== undefined && (!/^\d+$/.test(rawMinutes) || minutes < 1 || minutes > 60)) throw new Error('--minutes requires an integer from 1 to 60');
+      return { result: await request('/connect/start', 'POST', { worker, ...(rawMinutes === undefined ? {} : { minutes }) }, headers()) };
     }
     case 'reset': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/reset', 'POST', {}, headers()) };
     case 'stop': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/stop', 'POST', {}, headers()) };
@@ -223,10 +262,10 @@ export async function connectCommand(args, { request, operator, option, json }) 
       return json ? { result: publicView } : { result: formatPending(publicView), plain: true };
     }
     case 'complete': {
-      if (positional.length !== 1 || !worker || args.filter(arg => arg === '--worker').length !== 1
-          || args.some((arg, i) => arg.startsWith('--') && !['--worker', '--replace', '--json'].includes(arg))) throw new Error(USAGE);
-      const result = await completeLocalConnection(positional[0], worker, args.includes('--replace'), request, headers);
-      return json ? { result } : { result: 'Connected: ' + q(result.connection_id), plain: true };
+      if (positional.length !== 1 || !worker) throw new Error(USAGE);
+      const result = await completeLocalConnection(positional[0], worker, options.has('--replace'), request, headers);
+      const replaced = result.replaced ? ` Replaced connection ${q(result.replaced)}.` : '';
+      return json ? { result } : { result: `Callback delivered for connection ${q(result.connection_id)}.${replaced} Confirm sign-in in the client.`, plain: true };
     }
     case 'approve': {
       if (positional.length !== 1 || !worker) throw new Error(USAGE);
@@ -238,27 +277,36 @@ export async function connectCommand(args, { request, operator, option, json }) 
         throw new Error(`${reason}\n\n${formatPending({ ...view, pending: matches.length ? matches : view.pending })}`);
       }
       const pairing = matches[0];
-      const confirmRedirect = option('--confirm-redirect');
+      const confirmRedirect = options.get('--confirm-redirect');
       if (pairing.native) {
         const review = formatPending({ ...view, pending: [pairing] });
-        if (confirmRedirect === null) throw new Error(`Native callback needs explicit redirect typo confirmation. Compare the full URI with the browser page and compare the code the teammate reads from that page over a trusted channel; this flag does not prove identity. Rerun with --confirm-redirect ${q(pairing.redirect_uri)}.\n\n${review}`);
+        if (confirmRedirect === undefined) throw new Error(`Native callback needs explicit redirect typo confirmation. Compare the full URI with the browser page and compare the code the teammate reads from that page over a trusted channel; this flag does not prove identity. Rerun with --confirm-redirect ${q(pairing.redirect_uri)}.\n\n${review}`);
         if (confirmRedirect !== pairing.redirect_uri) throw new Error(`confirmed redirect does not match the pending callback ${q(pairing.redirect_uri)}; this flag is only a typo check, not identity proof.\n\n${review}`);
-      } else if (confirmRedirect !== null) throw new Error('--confirm-redirect is only valid for a native callback');
-      const approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers());
+      } else if (confirmRedirect !== undefined) throw new Error('--confirm-redirect is only valid for a native callback');
+      const approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: options.has('--replace'), ...(confirmRedirect !== undefined ? { confirm_redirect: confirmRedirect } : {}) }, headers());
       const review = formatPending({ ...view, pending: [pairing] });
       return json ? { result: approval, review } : { result: `${review}\n\nApproved ${q(pairing.code)} for worker ${q(pairing.worker)}.${approval.replaced ? ` Replaced connection ${q(approval.replaced)}: this client now gets every queued and future job for worker ${q(pairing.worker)}, including briefs approved before the switch.` : ''}`, plain: true };
     }
+    case 'check-approval': {
+      if (positional.length !== 1 || !worker) throw new Error(USAGE);
+      return { result: await request('/connect/approval-status', 'POST', { worker, code: positional[0] }, headers()) };
+    }
     case 'list': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/list', 'GET', null, headers()) };
-    case 'revoke': if (positional.length !== 1 || worker) throw new Error(USAGE); return { result: await request('/connect/revoke', 'POST', { worker: positional[0] }, headers()) };
+    case 'revoke': if (positional.length !== 1) throw new Error(USAGE); return { result: await request('/connect/revoke', 'POST', { worker: positional[0] }, headers()) };
     case 'signal-token': {
-      if (positional.length || args.some((arg, i) => arg !== '--json' && arg !== '--rotate' && arg !== '--worker' && args[i - 1] !== '--worker')) throw new Error(USAGE);
-      const result = await request('/connect/signal-token', 'POST', { rotate: args.includes('--rotate'), ...(worker ? { worker } : {}) }, headers());
+      if (positional.length) throw new Error(USAGE);
+      const dir = defaultPath(os.homedir(), '.config/dot-bridge');
+      assertPrivateDir(dir);
+      const result = await request('/connect/signal-token', 'POST', { rotate: options.has('--rotate'), ...(worker ? { worker } : {}) }, headers());
       // The poll interval is advice for the hook owner; it is set in the hook, not on the bridge.
       const seconds = WAKE_POLL_SECONDS;
-      const dir = defaultPath(os.homedir(),'.config/dot-bridge');
-      assertPrivateDir(dir);
       const file = path.join(dir, `signal-url.${result.worker}`);
-      writeAtomic(file, `${result.url}\n`);
+      try { writeAtomic(file, `${result.url}\n`); }
+      catch {
+        const workerFlag = /^[a-z][a-z0-9_-]{0,31}$/.test(result.worker) ? ` --worker ${result.worker}` : '';
+        const outcome = result.rotated ? 'The bridge rotated the signal token, but Dalan could not save the new URL.' : 'Dalan could not save the signal URL.';
+        throw new Error(`${outcome} Fix the local save location and run dalan connect signal-token${workerFlag} to retrieve the current URL.`);
+      }
       // stdout contains only the private file path; the hook owner can read it without exposing the URL in logs.
       if (json) return { result: { path: file, worker: result.worker, rotated: result.rotated, poll_interval_seconds: seconds } };
       process.stderr.write(`Hook poll interval: ${seconds} s or more. Do not poll faster than every 60 s.\n`);
