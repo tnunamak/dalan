@@ -42,7 +42,7 @@ try {
   fs.writeFileSync(path.join(repo,'hello.txt'),'base\n');
   fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:{argv:['/runtime/node','-e','0'],timeout_ms:10000,output_bytes:4096}}}));
   run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);
   function assignment({install=false}={}) {
     const id=`req_${randomUUID()}`,payload={schema_version:1,request_id:id,brief:'cancel during awaited preparation',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};

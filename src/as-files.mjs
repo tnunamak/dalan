@@ -37,12 +37,13 @@ export function assertPrivateDir(dir) {
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) fail(`directory ${dir} must belong to the bridge user`);
 }
 
-// Write to a new 0600 file, flush it, then rename it over the target. A crash leaves the old file or the new file, never half of one.
-export function writeAtomic(file, text) {
+// Write to a new file (0600 by default), flush it, then rename it over the target. A crash leaves the old file or the new file, never half of one.
+export function writeAtomic(file, text, { mode = 0o600 } = {}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o600);
+  const fd = fs.openSync(temp, 'wx', mode);
   try {
-    fs.writeSync(fd, text);
+    if (mode !== 0o600) fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, text);
     fs.fsyncSync(fd);
   } catch (error) {
     fs.closeSync(fd);

@@ -33,7 +33,7 @@ try {
   const repo=path.join(home,'repo');fs.mkdirSync(path.join(repo,'docs'),{recursive:true});run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
   fs.writeFileSync(path.join(repo,'docs/private-note.txt'),'secret\n');fs.writeFileSync(path.join(repo,'docs/public.txt'),'ok\n');fs.writeFileSync(path.join(repo,'docs/Private-Note.txt'),'alias\n');
   run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store),id=`req_${randomUUID()}`;
   store.submit({schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'findings',execution_scope:'read-only',scope_paths:['docs'],scope_excluded:[{path:'docs/private-note.txt',reason:'test'}]},'thread','environment','owner');
   const claim=store.claim(id,'dot','subject',10).claim_id;

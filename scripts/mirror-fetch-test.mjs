@@ -157,7 +157,7 @@ const timer=setInterval(()=>{
   process.env.PATH = bin + ':' + process.env.PATH;
   process.env.FETCH_FAULT = 'exit';
   for (let i = 0; i < 3; i++) {
-    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /injected interrupted index-pack/);
+    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /GitHub mirror fetch failed/);
     console.log('CAUSAL', fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8'));
     assert.deepEqual(packs(mirror), ['tmp_pack_unrelated'], 'failed fetch leaked newly created Git tmp_pack');
     assertRetained();

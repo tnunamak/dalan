@@ -569,7 +569,7 @@ test('workspace check stores bridge evidence, a budget failure, and default-off 
   const allowedPair={repo:'example-owner/fixture',check_id:'default'};writeAllowlist([allowedPair]);
   const writeOwnerCheck=check=>fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:check}}}),{mode:0o600});
   writeOwnerCheck(checks.default);
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   const {Store}=await import('../src/store.mjs');const {Workspace}=await import('../src/workspace.mjs');
   const {hostCheckRefusal}=await import('../src/host-execution-policy.mjs');
   const store=new Store(path.join(home,'db.sqlite'));const ws=new Workspace(store);

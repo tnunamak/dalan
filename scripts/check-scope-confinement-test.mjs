@@ -65,7 +65,7 @@ fs.writeFileSync(path.join(repo, 'ci/gen-writer.js'), GEN_WRITER); fs.writeFileS
 fs.writeFileSync(path.join(repo, '.dot-bridge.json'), JSON.stringify({ checks: { gen: { argv: [NODE, 'ci/gen-writer.js'], timeout_ms: 30000, output_bytes: 65536 }, raw: { argv: [NODE, 'ci/raw-writer.js'], timeout_ms: 30000, output_bytes: 65536 } } }));
 run('git', ['add', '-A'], repo); run('git', ['commit', '-qm', 'base2'], repo);
 const base2 = run('git', ['rev-parse', 'HEAD'], repo);
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const OWNER_CHECKS = {
   default: { argv: [NODE, 'test/in-scope.test.js'], timeout_ms: 30000, output_bytes: 65536 }, write: { argv: [NODE, 'test/write.test.js'], timeout_ms: 30000, output_bytes: 65536 },
   gen: { argv: [NODE, 'ci/gen-writer.js'], timeout_ms: 30000, output_bytes: 65536 }, raw: { argv: [NODE, 'ci/raw-writer.js'], timeout_ms: 30000, output_bytes: 65536 },

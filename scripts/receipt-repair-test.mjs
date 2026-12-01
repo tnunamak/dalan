@@ -39,7 +39,7 @@ fs.mkdirSync(path.join(repo, 'libdir')); fs.writeFileSync(path.join(repo, 'libdi
 fs.writeFileSync(path.join(repo, '.dot-bridge.json'), def({ argv: [NODE, 'run.cjs'] }));
 run('git', ['add', '-A', '-f'], repo); run('git', ['commit', '-qm', 'base'], repo);
 const base = run('git', ['rev-parse', 'HEAD'], repo);
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const store = new Store(path.join(home, 'db.sqlite'));
 const ws = new Workspace(store);
 // Enabling the backend alone does not authorize this legacy fixture. Probe the
