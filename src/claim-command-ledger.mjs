@@ -32,11 +32,12 @@ export function createClaimCommands({db,authorize,clock=Date.now,maxLeaseMs=3600
     const {job,subject,worker,claim,epoch,operation,key,expectedRevision,args}=command;
     if(![job,subject,worker,claim,operation,key].every(str)||!nat(epoch)||epoch<1||!nat(expectedRevision)||typeof mutate!=='function')fail('invalid_command');
     const now=clock();if(!nat(now))fail('invalid_clock');
-    const authority=authorize({job,subject,worker,claim,epoch,operation,now});
-    assertClaimAuthority({job,subject,worker,claim,epoch},authority,now);
     const identity=json(command);
     const old=db.prepare('SELECT identity,result FROM claim_command_receipts WHERE job=? AND command_key=?').get(job,key);
-    if(old){if(old.identity!==identity)fail('command_conflict');return JSON.parse(old.result);}
+    if(old&&old.identity===identity)return JSON.parse(old.result);
+    const authority=authorize({job,subject,worker,claim,epoch,operation,now});
+    assertClaimAuthority({job,subject,worker,claim,epoch},authority,now);
+    if(old)fail('command_conflict');
     const decision=decide({revision:revision(job)},{expectedRevision,operation,args},{now,maxLeaseMs});
     // Keep the requested duration in command identity while applying owner policy to the deadline.
     const leaseUntil=decision.leaseUntil===undefined?undefined:Math.min(decision.leaseUntil,now+leaseCapMs);
