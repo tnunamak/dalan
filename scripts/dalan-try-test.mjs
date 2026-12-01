@@ -474,6 +474,36 @@ test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_
   assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
 });
 
+// A trial left behind by a run that was killed still holds its demo files. If removing them fails, starting
+// another trial on top of that home would reuse the dirty state, so try stops before the bridge starts, and
+// the closing cleanup does not retry the cleanup that already failed.
+test('failed leftover cleanup does not start another trial', { timeout: 60_000 }, async () => {
+  const home = path.join(tmp, 'failed-leftover-cleanup');
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), 'created by `dalan try`\n', { mode: 0o600 });
+  const demo = path.join(home, 'demo');
+  fs.mkdirSync(demo, { recursive: true });
+  const realRmSync = fs.rmSync;
+  let starts = 0, demoRemovals = 0;
+  fs.rmSync = (target, ...rest) => {
+    if (path.resolve(target) === demo) { demoRemovals++; throw new Error('synthetic leftover cleanup failure'); }
+    return realRmSync(target, ...rest);
+  };
+  // The failed cleanup sets the test process exit code; the trial's own failure, not this test's.
+  const exitCode = process.exitCode;
+  try {
+    await assert.rejects(runTry({
+      argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
+      spawnServer: () => { starts++; throw new Error('fixture server must not start'); },
+    }), /Previous trial cleanup failed/);
+  } finally {
+    fs.rmSync = realRmSync;
+    process.exitCode = exitCode;
+  }
+  assert.equal(starts, 0, 'no server was started');
+  assert.equal(demoRemovals, 1, 'the closing cleanup does not retry the failed startup cleanup');
+});
+
 test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
   const [lost, free] = [await reservedPort(), await reservedPort()];
   const blocker = await listenOn(lost);
