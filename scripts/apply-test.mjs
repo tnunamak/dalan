@@ -219,7 +219,7 @@ const RID = 'req_applycli0001', ART = 'art_applycli0001';
 fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('hex') + '.json'), JSON.stringify({ request_id: RID, token: 't'.repeat(32), body: 'x', delivery: 'none' }) + '\n');
 let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
-let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
+let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, reserveGate = null, reserveSeen = null, artifactGate = null, artifactSeen = null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, assignment: { inputs: [{ base_sha: 'f'.repeat(40), github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
@@ -236,8 +236,12 @@ const server = http.createServer((req, res) => {
       const open = reservation === 'applying';
       if (corrected) return refuse();
       log(); reservation = 'applying'; currentAttempt = 'tok' + (++attemptNo); if (correctionAfterReserve) corrected = true;
-      const mine = currentAttempt; if (takeoverAfterReserve) currentAttempt = 'tok-other-run';
-      return json(200, { request_id: RID, state: 'applying', resumed: open, attempt: mine });
+      const response = { request_id: RID, state: 'applying', resumed: open, attempt: currentAttempt };
+      if (reserveGate) {
+        const gate = reserveGate; reserveGate = null; reserveSeen();
+        return gate.then(() => json(200, response));
+      }
+      return json(200, response);
     }
     if (body.phase === 'confirm') {
       if (dropConfirm) return req.socket.destroy();
@@ -447,6 +451,30 @@ try {
     r = await run('apply', RID, '--dir', sub); assert.equal(r.code, 0, r.stderr); assert.deepEqual(phases(at), ['reserve', 'release', 'reserve', 'confirm']);
     served = stash; evidenceSha = sha(PATCH);
   }
+  // If rollback cannot restore a file, keep the reservation open for manual recovery.
+  const damaged = clone('rollback-failure');
+  const fakeGit = path.join(base, 'apply-partial-write');
+  fs.writeFileSync(fakeGit, `#!/bin/sh
+if [ "$3" = apply ] && [ "$4" = - ]; then
+  printf 'partly written\n' > "$2/a.txt"
+  exit 1
+fi
+exec git "$@"`, { mode: 0o700 });
+  const restoreFault = 'data:text/javascript,' + encodeURIComponent(`
+    import fs from 'node:fs';
+    const rm = fs.rmSync;
+    fs.rmSync = function(target, ...args) {
+      if (target === ${JSON.stringify(path.join(damaged, 'a.txt'))}) throw new Error('fixture restore failure');
+      return rm.call(this, target, ...args);
+    };
+  `);
+  reservation = null; at = decided.length;
+  r = await runWithEnv({DALAN_GIT: fakeGit, NODE_OPTIONS: '--import=' + restoreFault}, 'apply', RID, '--dir', damaged);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /checkout is partially changed/);
+  assert.equal(fs.readFileSync(path.join(damaged, 'a.txt'), 'utf8'), 'partly written\n');
+  assert.deepEqual(phases(at), ['reserve']);
+  assert.equal(reservation, 'applying');
   // A crash after the write and before the confirm: the response is lost, the tree has the patch, the reservation is uncertain.
   // A re-run sees the patch in the tree, does not write again, and confirms.
   const crashed = clone('crash-after-write'); reservation = null; at = decided.length; dropConfirm = true;
@@ -455,6 +483,21 @@ try {
   assert.equal(fs.readFileSync(path.join(crashed, 'a.txt'), 'utf8'), 'uno\ntwo\n'); assert.equal(reservation, 'applying'); assert.deepEqual(phases(at), ['reserve']);
   r = await run('apply', RID, '--dir', crashed); assert.equal(r.code, 0, r.stderr); assert.match(r.stdout, /already in|already present/);
   assert.deepEqual(phases(at), ['reserve', 'reserve', 'confirm'], 'the re-run reserves again (a new token and a stale check), confirms and writes nothing'); assert.equal(reservation, 'applied');
+  // Recovery has the same provenance requirements as a fresh write.
+  const unrelated = repo('unrelated-postimage'); write(unrelated, 'a.txt', 'uno\ntwo\n'); write(unrelated, 'new.txt', 'hello\n'); commit(unrelated, 'unrelated base');
+  const wrongDigest = clone('wrong-digest-postimage'); write(wrongDigest, 'a.txt', 'uno\ntwo\n'); write(wrongDigest, 'new.txt', 'hello\n');
+  for (const [checkout, digest, reason] of [
+    [unrelated, sha(PATCH), /base .* is not in this checkout/],
+    [wrongDigest, 'f'.repeat(64), /sha256 does not match/],
+  ]) {
+    evidenceSha = digest; reservation = 'applying'; at = decided.length;
+    r = await run('apply', RID, '--dir', checkout);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, reason);
+    assert.deepEqual(phases(at), []);
+    assert.equal(reservation, 'applying');
+  }
+  evidenceSha = sha(PATCH);
   // A crash after the reservation and before the write: a re-run resumes the reservation, writes and confirms.
   const early = clone('crash-before-write'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
   r = await run('apply', RID, '--dir', early); assert.equal(r.code, 0, r.stderr);
@@ -484,10 +527,22 @@ try {
   assert.notEqual(r.code, 0); assert.match(r.stderr, /stale_revision.*revised by req_correction1/);
   assert.equal(fs.readFileSync(path.join(stalled, 'a.txt'), 'utf8'), 'one\ntwo\n', 'a run that read a stale open reservation writes nothing after the correction');
   assert.deepEqual(phases(at), [], 'and records nothing');
-  // A takeover during the write: another run took the reservation, so this run\'s confirm is refused and says so.
-  const taken = clone('taken-over'); reservation = null; at = decided.length; takeoverAfterReserve = true;
-  r = await run('apply', RID, '--dir', taken); takeoverAfterReserve = false;
-  assert.notEqual(r.code, 0); assert.match(r.stderr, /superseded/); assert.deepEqual(phases(at), ['reserve']); assert.equal(reservation, 'applying');
+  // While a live CLI holds an attempt, a second invocation cannot supersede it or change another checkout.
+  const first = clone('first-apply'), second = clone('second-apply');
+  reservation = null; at = decided.length;
+  let sendReserve;
+  reserveGate = new Promise(resolve => { sendReserve = resolve; });
+  const reserved = new Promise(resolve => { reserveSeen = resolve; });
+  const firstRun = run('apply', RID, '--dir', first);
+  await reserved;
+  let competing, original;
+  try { competing = await run('apply', RID, '--dir', second); }
+  finally { sendReserve(); original = await firstRun; }
+  assert.notEqual(competing.code, 0);
+  assert.match(competing.stderr, /another apply.*running/);
+  assert.equal(git(second, 'status', '--porcelain'), '');
+  assert.equal(original.code, 0, original.stderr);
+  assert.deepEqual(phases(at), ['reserve', 'confirm']);
   // Half-written tree: an open reservation, and the checkout matches neither the patch nor the base. The reservation stays
   // uncertain; the message names the request and the files, and gives the recovery steps. --release gives it up on purpose.
   const dirty = clone('dirty'); write(dirty, 'a.txt', 'changed\ntwo\n'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;

@@ -36,11 +36,12 @@ import { workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
-import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, baseProblem } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal } from '../src/answer-journal.mjs';
+import { acquireLock } from '../integrations/t3/acp-kit/src/lock.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -121,16 +122,17 @@ function download(id,output,ownerHeaders) {
     if(socketPathError) return reject(socketPathError);
     if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
     const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+      res.on('error',reject);
+      res.on('aborted',()=>reject(new Error('artifact response aborted')));
       if(res.statusCode!==200){
-        let body='', tooLarge=false;
+        const body=Buffer.alloc(8192);
+        let length=0;
         res.on('data',chunk=>{
-          if(tooLarge) return;
-          body+=chunk;
-          if(body.length>8192){ body=''; tooLarge=true; }
+          if(length<body.length) length+=chunk.copy(body,length);
         });
         res.on('end',()=>{
           let error;
-          try { error=JSON.parse(body)?.error; } catch { /* status fallback */ }
+          try { error=JSON.parse(body.toString('utf8',0,length))?.error; } catch { /* status fallback */ }
           reject(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
         });
         return;
@@ -170,16 +172,31 @@ function acpReceipt(id) {
   if(secret.length<32) return null;
   return {request_id:id,token:createHmac('sha256',secret).update(id).digest('hex'),acp:true};
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null) {
+function publishReceipt(id, value, {replace=false}={}) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
-  const file=receiptPath(id);
+  const file=receiptPath(id), staged=`${file}.${randomUUID()}.tmp`;
+  const fd=fs.openSync(staged,'wx',0o600);
   try {
-    const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeFileSync(fd,JSON.stringify(value)+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-  } catch(e) { if(e.code!=='EEXIST') throw e; }
+    if(replace) fs.renameSync(staged,file);
+    else {
+      try { fs.linkSync(staged,file); }
+      catch(error) { if(error.code!=='EEXIST') throw error; }
+    }
+  } finally { fs.rmSync(staged,{force:true}); }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+}
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null) {
+  publishReceipt(id,{request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{})});
   return receipt(id);
+}
+async function lockApply(id) {
+  try { return await acquireLock(receiptPath(id)+'.apply.lock'); }
+  catch(error) {
+    if(error.code!=='session_busy') throw error;
+    throw new Error(`another apply for ${id} is running; try again when it finishes`);
+  }
 }
 function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); return fs.readFileSync(file,'utf8').trim(); }
 async function waitForAssignment(id, timeout) {
@@ -542,13 +559,13 @@ async function main() {
       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{},0);
       try {
         try { result=await send(); }
         catch(error) {
           // Default: refuse with the exact scope fix. The bridge's suggested_scope_paths (brief files outside scope_paths added, unknown
           // scope paths dropped) are applied and the submit retried once only with --allow-scope-prune (--fix-scope is its old spelling).
-          // The refused first submit stored nothing, so the same request_id and receipt stay valid.
+          // The refused first submit stored nothing. Save the corrected body with the same owner token before sending it.
           if(!(error.kind==='http'&&error.http_status===400&&error.suggested_scope_paths)) throw error;
           const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
           const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
@@ -560,6 +577,10 @@ async function main() {
             throw error;
           }
           body.scope_paths=error.suggested_scope_paths;
+          if(!dryRun) {
+            saved={...saved,body:JSON.stringify(body)};
+            publishReceipt(id,saved,{replace:true});
+          }
           console.error(`dalan: --allow-scope-prune: changed scope_paths (${change}) and retried once`);
           result=await send();
         }
@@ -713,7 +734,9 @@ async function main() {
       if(args.includes('--release')) {
         // Gives up an uncertain apply on purpose, without writing or restoring any file. The job stays not applied.
         if(!open) throw new Error(`no apply in progress for ${id}; nothing to release`);
-        await request('/decide','POST',{id,decision:'applied',phase:'release',force:true,reason:'released by the owner (dalan apply --release)',via:'apply'},headers);
+        const lock=await lockApply(id);
+        try { await request('/decide','POST',{id,decision:'applied',phase:'release',force:true,reason:'released by the owner (dalan apply --release)',via:'apply'},headers); }
+        finally { lock.release(); }
         result={request_id:id,released:true};
         if(!json) { result=`released the apply in progress for ${id}; it is not applied and no file was changed`; plainOutput=true; }
         break;
@@ -728,16 +751,18 @@ async function main() {
       const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
       const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.http_status===400&&/^stale_revision/.test(e.message)) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
       const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
+      let lock;
       try {
         await download(art.artifact_id,file);
         const patch=fs.readFileSync(file), patchArgs={dir,patch,sha256:art.sha256,baseSha:ev.base_sha??got.assignment?.inputs?.[0]?.base_sha};
-        // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
-        // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
-        // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The
-        // patch is written only with a token from this run (every touched file is restored if the write fails), then confirmed.
-        // If the tree already holds the patch (a run died after the write), only the confirm is missing.
+        // Serialize local apply and release commands through the write and confirm. The bridge's reserve still checks
+        // for corrections after any earlier read. If a crashed run left the patch in the tree, only confirm is needed.
+        lock=await lockApply(id);
         let files=[], written=false;
         if(open&&patchMatchesWorktree(dir,patch)) {
+          if(patchArgs.sha256&&createHash('sha256').update(patch).digest('hex')!==patchArgs.sha256) throw new Error('patch sha256 does not match the recorded evidence; not applied');
+          const problem=baseProblem(dir,patchArgs.baseSha);
+          if(problem) throw new Error(`not applied: ${problem}`);
           // The tree already holds the patch. The bridge still checks for a correction: a revised job's result is never recorded.
           let reserved;
           try { reserved=await reserve(); }
@@ -771,6 +796,9 @@ async function main() {
           else {
             try { files=applyPatch(patchArgs); written=true; }
             catch(e) {
+              if(e.code==='patch_rollback_failed') {
+                throw Object.assign(new Error(`apply_failed: ${e.message}. ${id} still shows an apply in progress. Inspect and restore the affected files in ${dir} before retrying or releasing it.`),{local_code:'apply_failed'});
+              }
               let released=true; try { await phase('release',{attempt:reserved.attempt,reason:`apply_failed: ${e.message}`.slice(0,500)}); } catch { released=false; }
               throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run dalan apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
             }
@@ -778,7 +806,10 @@ async function main() {
             result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};
           }
         }
-      } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+      } finally {
+        try { lock?.release(); }
+        finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+      }
       if(!json&&result.already_present) { result=`the patch was already in ${dir}; recorded decision applied for ${id} without writing`; plainOutput=true; }
       else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}`; plainOutput=true; }
       break;

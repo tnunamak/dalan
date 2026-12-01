@@ -303,9 +303,8 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
   const run = git(dir, ['apply', '-'], body, env);
   if (run.status !== 0) {
     const failed = restore(before), reason = (run.stderr || run.error?.message || '').trim().slice(0, 300);
-    throw new Error(failed.length
-      ? `git apply failed after a clean check, and ${failed.join(', ')} could not be restored; the checkout is partially changed: ${reason}`
-      : `git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
+    if (failed.length) throw Object.assign(new Error(`git apply failed after a clean check, and ${failed.join(', ')} could not be restored; the checkout is partially changed: ${reason}`), {code:'patch_rollback_failed'});
+    throw new Error(`git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
   }
   return files;
 }

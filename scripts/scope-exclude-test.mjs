@@ -314,6 +314,11 @@ try {
     assert.equal(fixed.code, 0, fixed.out + fixed.err); assert.match(fixed.err, /changed scope_paths \(added web\/app\.js, web\/ok\/x\.js\) and retried once/);
     const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: join(root, 'admin.sock'), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md', 'web/app.js', 'web/ok/x.js']);
+    const receiptBody = JSON.parse(JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).body);
+    assert.deepEqual(receiptBody.scope_paths, storedFix.assignment.scope_paths, 'the durable receipt records the scope sent on the successful retry');
+    const replay = await cli(['submit', '--stdin', '--json'], JSON.stringify({...a, scope_paths: storedFix.assignment.scope_paths}));
+    assert.equal(replay.code, 0, replay.out + replay.err);
+    assert.equal(JSON.parse(replay.out).duplicate, true);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and /etc/hosts.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
     assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
   console.log('PASS e2e: --exclude-sensitive narrows a directory scope, records the reason with the assignment, and a retry matches');

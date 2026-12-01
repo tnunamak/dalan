@@ -79,3 +79,23 @@ test('on a terminal: the request ID reaches stdout before the wait ends', { skip
     assert.match(out.earlyStdout, /Send your worker: /);
   } finally { await b.close(); }
 });
+
+test('submit lets the bridge finish admission even after the generic admin timeout', async () => {
+  const home = fresh('slow-submit'), b = await bridge(home);
+  const preload = 'data:text/javascript,' + encodeURIComponent(`
+    import http from 'node:http';
+    const request = http.request;
+    http.request = function(options, ...args) {
+      const req = request.call(this, options, ...args);
+      if (options.path === '/submit') {
+        req.setTimeout = (ms, expire) => { if (ms > 0) queueMicrotask(expire); };
+      }
+      return req;
+    };
+  `);
+  try {
+    const out = await run(process.execPath, ['--import', preload, 'bin/dalan.mjs', ...submit.slice(0, -3), '--json'], home, b.state);
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(JSON.parse(out.stdout).status, 'queued');
+  } finally { await b.close(); }
+});

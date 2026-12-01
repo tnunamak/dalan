@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {readFileSync} from 'node:fs';
+import fs, {readFileSync} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {runInNewContext} from 'node:vm';
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 
 // The CLI entry point has side effects on load; evaluate only its transport
 // and long-poll helpers with a local fake request object and no socket/service.
@@ -25,13 +27,16 @@ function fakeSocket(writeFileSync=()=>{}) {
     receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
-  return {...helpers, writes:()=>writes, timer:()=>timer, reply(body,{status=200,raw=false,headers={}}={}) {
+  return {...helpers, writes:()=>writes, timer:()=>timer, reply(body,{status=200,raw=false,headers={}, aborted=false}={}) {
     const res=new EventEmitter();
     res.statusCode=status;
     res.headers=headers;
     respond(res);
-    if(!raw||body)res.emit('data',raw?body:JSON.stringify(body));
-    res.emit('end');
+    if(!raw||body)res.emit('data',Buffer.from(raw?body:JSON.stringify(body)));
+    if(aborted) {
+      res.emit('aborted');
+      res.emit('error',new Error('connection reset'));
+    } else res.emit('end');
   }};
 }
 
@@ -108,4 +113,43 @@ test('download rejects an exclusive output collision without throwing from respo
   assert.equal(written[1].toString(),'fixture bytes');
   assert.equal(written[2].flag,'wx');
   assert.equal(written[2].mode,0o600);
+});
+
+test('an interrupted artifact response rejects without throwing or creating an output file',async()=>{
+  const fake=fakeSocket();
+  const pending=fake.download('art_fixture_123','unused',{});
+  const rejected=assert.rejects(pending,/abort|connection reset/i);
+  assert.doesNotThrow(()=>fake.reply('partial bytes',{raw:true,aborted:true}));
+  await rejected;
+  assert.equal(fake.writes(),0);
+});
+
+test('download keeps a complete error message in the bounded response prefix',async()=>{
+  const fake=fakeSocket();
+  const pending=fake.download('art_fixture_123','unused',{});
+  const rejected=assert.rejects(pending,/fixture detail/);
+  fake.reply('{"error":"fixture detail"}'+' '.repeat(9000),{status:502,raw:true});
+  await rejected;
+  assert.equal(fake.writes(),0);
+});
+
+test('a failed receipt write leaves its final path absent and can be retried',t=>{
+  const receipts=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-receipt-'));
+  t.after(()=>fs.rmSync(receipts,{recursive:true,force:true}));
+  function partialWrite(fd, data, ...options) {
+    fs.writeSync(fd,data.slice(0,8),...options);
+    throw Object.assign(new Error('fixture disk full'),{code:'ENOSPC'});
+  }
+  const io={...fs,writeSync:partialWrite,writeFileSync:partialWrite};
+  const receiptSource=source.slice(source.indexOf('function receiptPath('),source.indexOf('function operator('));
+  const {receiptPath,writeReceipt}=runInNewContext(receiptSource+'\n({receiptPath,writeReceipt})',{
+    fs:io,receipts,path,createHash,randomUUID,process,
+  });
+  const id='req_disk_full';
+  assert.throws(()=>writeReceipt(id,'fixture-token','{}','none'),{code:'ENOSPC'});
+  assert.equal(fs.existsSync(receiptPath(id)),false);
+  assert.deepEqual(fs.readdirSync(receipts),[]);
+  Object.assign(io,{writeSync:fs.writeSync,writeFileSync:fs.writeFileSync});
+  assert.equal(writeReceipt(id,'fixture-token','{}','none').token,'fixture-token');
+  assert.equal(writeReceipt(id,'other-token','{}','none').token,'fixture-token');
 });
