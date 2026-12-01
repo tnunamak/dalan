@@ -62,6 +62,19 @@ const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope
   } finally { fs.rmSync(checkRoot,{recursive:true,force:true}); }
 }
 
+// A symlinked ancestor cannot prove that an excluded path is absent.
+{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-scope-unreadable-'));
+  const outside=fs.mkdtempSync(join(tmpdir(),'dalan-scope-outside-'));
+  try {
+    fs.symlinkSync(outside,join(root,'blocked'));
+    assert.equal(excludedPathsAbsent(root,{scope_excluded:[{path:'blocked/key.pem'}]}),false);
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+    fs.rmSync(outside,{recursive:true,force:true});
+  }
+}
+
 // Overflow is a plain client error, through the same git helper used by scanInput.
 for (const operation of ['diff', 'ls-tree']) {
   for (const code of ['ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER']) {
