@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Run the package's ordered test segments to completion and report every exit.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { readdirSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -34,6 +34,10 @@ async function initializeSuite() {
   suiteRoot = await mkdtemp(path.resolve(os.tmpdir(), 's-'));
   const homeScratch = path.join(os.homedir(), '.tmp');
   await mkdir(homeScratch, {recursive:true,mode:0o700});
+  const scratch = await lstat(homeScratch);
+  if (!scratch.isDirectory() || (process.getuid && ((scratch.mode & 0o022) || ![0, process.getuid()].includes(scratch.uid)))) {
+    throw new Error(`unsafe suite home scratch directory: ${homeScratch}`);
+  }
   suiteHome = await mkdtemp(path.join(homeScratch, 's-'));
   const suiteDirs = {
     HOME: suiteHome, TMPDIR: path.join(suiteRoot, 't'),
@@ -41,7 +45,9 @@ async function initializeSuite() {
     DALAN_SETUP_LOCK_DIR: path.join(suiteRoot, 'l'),
     npm_config_cache: path.join(suiteRoot, 'npm'),
   };
-  await Promise.all([...new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])].map(dir => mkdir(dir, {recursive:true,mode:0o700})));
+  for (const dir of new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])) {
+    await mkdir(dir, {recursive:true,mode:0o700});
+  }
   Object.assign(process.env, suiteDirs, {NODE_ENV:'test'});
   // Let XDG defaults follow each fixture HOME; retain the real user bus for systemd.
   for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME']) delete process.env[key];
@@ -175,6 +181,10 @@ async function runCommand(command, { cwd = root, env = process.env, quiet = fals
       child.once('close', (code, signal) => resolve({ code, signal }));
     });
   } finally {
+    // A normally exited shell can leave descendants in its process group.
+    if (!run.cleanup && process.platform !== 'win32' && signalRun(run, 'SIGKILL')) {
+      run.cleanup = awaitGroupStop(run);
+    }
     await run.cleanup;
     if (activeRun === run) activeRun = null;
   }
@@ -215,7 +225,7 @@ async function runSegment(command) {
       else {
         const status = exitStatus(result);
         return { ...result, code: status === 0 || status === 77 ? 1 : status,
-          error: new Error('unreadable skip report'), skippedChecks: [] };
+          error: new Error(`unreadable skip report: ${error.code}`), skippedChecks: [] };
       }
     }
     const skippedChecks = [], malformedLines = [];
