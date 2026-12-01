@@ -427,6 +427,20 @@ export function inspectGrantAudit(file) {
     .map(event=>({event_id:event.event_id,at:event.at,worker:event.worker,repos:diffRepos(event.before.repos??[],event.after.repos??[])}));
   return {unaudited,recorded,history_error:history.error,integrity_error:integrity_error??null};
 }
+function canonicalMigrationTime(value) {
+  const ms=typeof value==='string'?Date.parse(value):NaN;
+  if(!Number.isFinite(ms)||new Date(ms).toISOString()!==value) fail('invalid repository migration time: expected canonical UTC timestamp');
+  return value;
+}
+
+function syncAndRenameWorkerPolicy(temp,file) {
+  const fd=fs.openSync(temp,'r');
+  try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+  fs.renameSync(temp,file);
+  const dir=fs.openSync(path.dirname(file),'r');
+  try {fs.fsyncSync(dir);} finally {fs.closeSync(dir);}
+}
+
 export function seedWorkerRepos(file,db,{existingInstall=true,migrationNow=new Date().toISOString()}={}) {
   let journal=readRepoMigration(file);
   if(!journal) {
@@ -434,7 +448,7 @@ export function seedWorkerRepos(file,db,{existingInstall=true,migrationNow=new D
     const names=raw?Object.keys(raw.workers):['dot'];
     const entries=[];
     // One instant for the whole migration, so a job cannot expire between two workers' scans.
-    if(typeof migrationNow!=='string'||!Number.isFinite(Date.parse(migrationNow)))fail('invalid repository migration time');
+    migrationNow=canonicalMigrationTime(migrationNow);
     if(existingInstall)for(const worker of names) {
       if(raw&&Object.hasOwn(raw.workers[worker],'repos'))continue;
       const repos=new Map(),queuedRepositories=new Map();
@@ -595,7 +609,7 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
     try {
       fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
       fs.chmodSync(temp,0o600);
-      fs.renameSync(temp,file);
+      syncAndRenameWorkerPolicy(temp,file);
     } finally { fs.rmSync(temp,{force:true}); }
   },db);
   return after;
