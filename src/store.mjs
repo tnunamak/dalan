@@ -3069,11 +3069,12 @@ export class Store {
   activeCallerReserve(worker) {
     const reserve=this.callerReserve(worker);
     if(!(reserve>0)) return 0;
-    const waiting=this.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND caller_waiting=1 AND (valid_until IS NULL OR valid_until>?)").get(worker,iso(this.nowMs())).n;
+    const waiting=this.db.prepare(`SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND caller_waiting=1 AND ${live(this.nowMs())}`).get(worker).n;
     return Math.min(reserve,waiting);
   }
   fillerRoom(worker,exceptId=null) {
-    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ? AND a.caller_waiting IS NOT 1").all(worker,exceptId)
+    // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
+    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)).length;
     return this.callerCapacity(worker)-this.activeCallerReserve(worker)-occupied;
   }
