@@ -59,8 +59,9 @@ function catalogsEqual(a, b, workers) {
 const hasCatalogs = catalogs => !!catalogs && Object.keys(catalogs).length > 0;
 function releaseVersion(r, current) {
   if (!r || r.name !== PACKAGE || typeof r.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.version) || typeof r.dist?.integrity !== 'string' || !r.dist.integrity.startsWith('sha512-')) fail('registry returned invalid stable release metadata');
+  if (typeof current !== 'string' || !/^\d+\.\d+\.\d+$/.test(current)) fail('installed service version is not a stable semantic version');
   const parts = s => s.split('.').map(Number), a = parts(r.version), b = parts(current);
-  if (!/^\d+\.\d+\.\d+$/.test(current) || a.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
+  if (a.some(n => !Number.isSafeInteger(n)) || b.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
   return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] > b[2]);
 }
 function atomic(file, text) {
