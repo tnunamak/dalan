@@ -147,7 +147,7 @@ export function expectedWait(status, worker) {
   if (state !== 'paused' && free_lanes > 0 && queued !== null) {
     if (queued === 0) minutes_estimate = 0;
     else if (Number.isFinite(median) && median > 0) {
-      const estimate = queued / free_lanes * median;
+      const estimate = Math.floor(queued / free_lanes) * median;
       if (Number.isFinite(estimate)) minutes_estimate = estimate;
     }
   }

@@ -85,6 +85,17 @@ async function fixture(test) {
   }
 }
 const cases = new Map();
+// BEGIN wait batch fixture
+cases.set(37, async () => {
+  const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
+    by_worker:{fixture:{queued_normal:queued,free_lanes}}});
+  assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
+  assert.equal(bridge.expectedWait(status(8,4),'fixture').minutes_estimate,2);
+  assert.match(bridge.withExpectedWait('accepted',status(3,4),'fixture'),/Expected wait: 0 minutes/);
+  assert.match(bridge.withExpectedWait('accepted',status(8,0),'fixture'),/Expected wait: unknown/);
+});
+// END wait batch fixture
+
 cases.set(1, async () => fixture(async f => {
   const held = deferred(), entered = deferred(); let first = true;
   f.hook(async ({ url, rid }) => {
