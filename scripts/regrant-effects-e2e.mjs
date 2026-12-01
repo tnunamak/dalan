@@ -114,7 +114,7 @@ try {
   fs.writeFileSync(path.join(repo,'hello.txt'),'base\n');
   fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:{argv:['/runtime/node','-e',slow],timeout_ms:30000,output_bytes:8192,host_budget:budget},positive:{argv:['/usr/bin/true'],timeout_ms:5000,output_bytes:8192,host_budget:budget}}}));
   git(['add','.'],repo);git(['commit','-qm','fixture'],repo);const base=git(['rev-parse','HEAD'],repo);
-  adapter=new DotBridgeAdapter({serverEnv:{DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo}});
+  adapter=new DotBridgeAdapter({serverEnv:{DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE:repo}});
   await adapter.init();await adapter.reset();
   const job='effect-job',id=adapter.requestId(job),cap=adapter.ownerToken(job);
   const payload={...assignment(id),execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:'example-owner/fixture',base_sha:base}]};
