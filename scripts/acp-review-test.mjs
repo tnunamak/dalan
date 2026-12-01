@@ -86,7 +86,7 @@ async function fixture(test) {
 }
 const cases = new Map();
 // BEGIN wait batch fixture
-cases.set(37, async () => {
+cases.set(40, async () => {
   const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
     by_worker:{fixture:{queued_normal:queued,free_lanes}}});
   assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
@@ -876,6 +876,29 @@ cases.set(39, async () => fixture(async f => {
   assert.equal(result.error?.code, -32000);
   assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
   assert.equal(submits, 3, 'one initial submit and two retries');
+}));
+// The wait line counts the job that just joined the queue: with 4 queued, 2 free lanes and a
+// 3-minute median before submit, the printed line says about 8 min for the 5th job, not 6.
+cases.set(41, async () => fixture(async f => {
+  const id = 'review_wait_counts_self';
+  let submitted = false;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname === '/status') {
+      json(res, { default_worker: 'fixture', median_job_minutes: 3,
+        by_worker: { fixture: { queued_normal: submitted ? 5 : 4, free_lanes: 2 } } });
+      return true;
+    }
+    if (url.pathname === '/submit') submitted = true;
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${id}]\ncount this job in the wait line`);
+  await waitFor(() => f.rows.has(id), 'self-counted work stored');
+  f.finish(id, 'WAIT RESULT');
+  assert.equal((await bounded(prompt)).result?.stopReason, 'end_turn');
+  const text = a.rawText('agent_message_chunk');
+  assert.match(text, /Expected wait: about 8 min/, 'the wait line counts the job that just joined the queue');
+  assert.doesNotMatch(text, /Expected wait: about 6 min/);
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

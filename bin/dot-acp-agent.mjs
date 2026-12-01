@@ -14,7 +14,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
+  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, expectedWait,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -119,6 +119,31 @@ async function readRow(rid, signal) {
   }
 }
 
+// The wait line counts the job this submit just joined. A snapshot taken before the submit
+// excludes it, and the shared estimate counts only whole rounds of lanes ahead, which cannot
+// express one more job joining the queue: the line below shares the whole queued workload,
+// including the caller's own job, across the free lanes. `snapshotCountsSelf` is false for a
+// pre-submit snapshot (the job had not joined yet) and true for a fresh post-submit one.
+function waitLineForJoinedJob(status, worker, snapshotCountsSelf) {
+  const workers = Object.keys(status?.by_worker ?? {});
+  const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
+  const wait = expectedWait(status, target);
+  const ahead = status?.dispatch?.by_worker?.[target]?.queued_ahead;
+  let total = wait.queued;
+  // Jobs ahead never include the caller's own job; a plain queued count does once the submit landed.
+  if (Number.isSafeInteger(ahead) && ahead >= 0) total = ahead + 1;
+  else if (total !== null && !snapshotCountsSelf) total += 1;
+  const median = status?.median_job_minutes;
+  let minutes = wait.minutes_estimate;
+  if (wait.state !== 'paused' && wait.free_lanes > 0 && total !== null) {
+    if (total === 0) minutes = 0;
+    else if (Number.isFinite(median) && median > 0) minutes = (total * median) / wait.free_lanes;
+  }
+  const label = wait.state === 'paused' ? 'paused' : minutes === null ? 'unknown' :
+    minutes === 0 ? '0 minutes' : `about ${Math.ceil(minutes)} min`;
+  return `Expected wait: ${label}.`;
+}
+
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
 //   no row                     -> check eligibility, submit
@@ -203,8 +228,13 @@ async function acquire(s, parsed, ctl) {
       if (size) throw new Refusal(size);
       throw e;
     }
+    // The pre-submit status excludes this job, so a wait line built from it understates the queue by one:
+    // the admission line beside it uses the post-submit count. Re-read the queue after the submit landed
+    // and build the wait line from that snapshot; fall back to the pre-submit snapshot if the re-read fails.
+    let waitStatus = status, waitCountsSelf = false;
+    try { waitStatus = await call('/status', null); waitCountsSelf = true; } catch { /* keep the pre-submit snapshot */ }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil,
-      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: waitLineForJoinedJob(waitStatus, WORKER, waitCountsSelf), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
