@@ -224,15 +224,29 @@ function prepareProbeConfig(from, to) {
   fs.writeFileSync(path.join(target, 'operator.key'), `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 }
 
-async function stopChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null || child.spawned === false) return;
-  if (!child.pid) return;
-  child.kill('SIGTERM');
-  let timer;
-  await Promise.race([new Promise(resolve => child.once('close', resolve)), new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
-  clearTimeout(timer);
-  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  if (child.exitCode === null && child.signalCode === null && child.spawned !== false) await new Promise(resolve => child.once('close', resolve));
+function waitForChildClose(child, timeoutMs) {
+  return new Promise(resolve => {
+    let timer;
+    const finish = closed => {
+      clearTimeout(timer);
+      child.removeListener('close', onClose);
+      resolve(closed);
+    };
+    const onClose = () => finish(true);
+    child.once('close', onClose);
+    timer = setTimeout(() => finish(false), timeoutMs);
+  });
+}
+
+export async function stopChild(child, { termTimeoutMs = 3000, killTimeoutMs = 5000 } = {}) {
+  if (!child || child.exitCode !== null || child.signalCode !== null || child.spawned === false || !child.pid) return true;
+  const termWait = waitForChildClose(child, termTimeoutMs);
+  try { child.kill('SIGTERM'); } catch { /* a probe child may exit while it is being stopped */ }
+  if (await termWait) return true;
+  if (child.exitCode !== null || child.signalCode !== null || child.spawned === false) return true;
+  const killWait = waitForChildClose(child, killTimeoutMs);
+  try { child.kill('SIGKILL'); } catch { /* bounded cleanup must not replace the probe result */ }
+  return await killWait || child.exitCode !== null || child.signalCode !== null || child.spawned === false;
 }
 
 async function requireCatalogGuard(repo, env, receipt, options) {
