@@ -7,8 +7,31 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+
+const fakeProbeChild = () => Object.assign(new EventEmitter(), { pid: 42, exitCode: null, signalCode: null, spawned: true, signals: [] });
+{
+  const child = fakeProbeChild();
+  child.kill = signal => { child.signals.push(signal); return true; };
+  let deadline;
+  try {
+    const completed = await Promise.race([
+      stopChild(child, {termTimeoutMs: 5, killTimeoutMs: 10}),
+      new Promise(resolve => { deadline = setTimeout(() => resolve('still waiting'), 100); }),
+    ]);
+    assert.equal(completed, false, 'a child that never closes returns within the cleanup budget');
+  } finally { clearTimeout(deadline); }
+  assert.deepEqual(child.signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(child.listenerCount('close'), 0);
+}
+{
+  const child = fakeProbeChild();
+  child.kill = signal => { child.signals.push(signal); child.emit('close'); return true; };
+  assert.equal(await stopChild(child, {termTimeoutMs: 5, killTimeoutMs: 10}), true);
+  assert.deepEqual(child.signals, ['SIGTERM']);
+  assert.equal(child.listenerCount('close'), 0);
+}
 
 // BEGIN isolated registry redirect check
 {
