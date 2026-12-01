@@ -198,7 +198,7 @@ if (hostReadiness().ready) {
 assert.equal(isolated[0].issuer, 'owner');
 assert.equal(isolated[0].trust_profile, 'bridge_verified');
 
-// The restricted runner must distinguish a test invocation from production.
+// Integration checks keep production behavior and the live serialized host unit.
 const priorMode=process.env.NODE_ENV, priorSuffix=process.env.DALAN_HOST_CHECK_UNIT_SUFFIX, originalSpawn=childProcess.spawn;
 try {
   for (const mode of ['production','test']) {
@@ -213,8 +213,8 @@ try {
     syncBuiltinESMExports();
     const captured=await runEvidencePlan(budgetPlan(['/usr/bin/true']),verified.scratch_dir);
     assert.match(captured[0].error,/CONTROL_CAPTURE_RUNNER/);
-    assert.equal(childEnv.NODE_ENV,mode);
-    assert.equal(childEnv.DALAN_HOST_CHECK_UNIT_SUFFIX,mode==='test'?'fixture-evidence':undefined);
+    assert.equal(childEnv.NODE_ENV,'production');
+    assert.equal(childEnv.DALAN_HOST_CHECK_UNIT_SUFFIX,undefined);
   }
 } finally {
   childProcess.spawn=originalSpawn;syncBuiltinESMExports();
