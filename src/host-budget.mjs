@@ -7,6 +7,7 @@ import path from 'node:path';
 import {prepareHostReceipts,assertHostReceiptIsolation,readVerifiedHostStop} from './host-budget-receipts.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 
 // The fixed production unit reserves one active envelope per Unix user.
@@ -22,6 +23,7 @@ export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 120000, wall_ms: 180
 // unit is shared by every job of a Unix user, so the key includes the workload:
 // one job's memory kill must not fail another job's check.
 export const HOST_CHECK_OOM_RETRY_DELAY_MS = 60_000;
+export const HOST_CHECK_BUSY_WAIT_MS = 120_000;
 const oomKilledReservations = new Map();
 let processUnitSuffix;
 const minima = { cpu_ms: 50, wall_ms: 100, memory_bytes: 128 * 1024 ** 2, processes: 16, disk_write_bytes: 1024 ** 2, output_bytes: 1024 };
@@ -65,10 +67,41 @@ function deferredOomReservation({ unit, budgets, killedAt, at }) {
     notStarted: true, timedOut: false, cancelled: false, truncated: false, duration_ms: 0 };
 }
 
+function hostCheckBusyWaitMs() {
+  const override = process.env.NODE_ENV === 'production' ? undefined : process.env.HOST_CHECK_BUSY_WAIT_MS;
+  const value = override === undefined || override === '' ? NaN : Number(override);
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, HOST_CHECK_BUSY_WAIT_MS) : HOST_CHECK_BUSY_WAIT_MS;
+}
+
+async function waitForHostAdmission(until, cancelled) {
+  while (!cancelled()) {
+    const remaining = until - performance.now();
+    if (remaining <= 0) return;
+    await delay(Math.min(50, Math.ceil(remaining)));
+  }
+}
+
+const busyBeforeStart = Symbol('busyBeforeStart');
+
 export async function runHostBudget(options) {
-  let spawned=false;
-  try { return await runHostBudgetAttempt(options,()=>{spawned=true;}); }
-  catch(error) { if(spawned) error.hostInvoked=true;throw error; }
+  let spawned=false, waitStarted, busyRetries=0;
+  const cancelled = options.cancelled ?? (() => false);
+  const busyWait = hostCheckBusyWaitMs();
+  try {
+    for (;;) {
+      const result = await runHostBudgetAttempt(options,()=>{spawned=true;});
+      if (!result[busyBeforeStart]) return busyRetries ? {...result,busy_retries:busyRetries} : result;
+      delete result[busyBeforeStart];
+      waitStarted ??= performance.now();
+      const deadline = waitStarted + busyWait;
+      await waitForHostAdmission(Math.min(deadline,performance.now()+1000+Math.random()*2000),cancelled);
+      if (cancelled()) return {...result,cancelled:true,busy_retries:busyRetries};
+      if (performance.now() >= deadline) {
+        return {...result,error:`${result.error} (waited ${Math.round(performance.now()-waitStarted)} ms)`,busy_retries:busyRetries};
+      }
+      busyRetries++;
+    }
+  } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
 async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
@@ -190,5 +223,9 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const bytes = Buffer.concat(phaseResults.map(p => p.bytes)).subarray(0, budgets.output_bytes);
   const notStarted=provesHostNotStarted({spawnError:exit.error,pid,stopped}); // stderr is not trusted for this decision.
   const usage = message?.usage ? { ...partialUsage, ...message.usage } : partialUsage;
-  return { unit, dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
+  // Recognize only the systemd admission refusal, with no supervisor bytes or stop evidence.
+  // Never use this diagnosis to mark a started check stopped or retry it.
+  const busy = Number.isInteger(exit.code) && exit.code !== 0 && !exit.signal && received === 0 && !stopEvidence &&
+    diagnostic.includes('Failed to start transient service unit:') && diagnostic.includes('already loaded or has a fragment file');
+  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
 }
