@@ -2783,7 +2783,7 @@ export class Store {
         return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
       } catch { return true; }
     };
-    let filler=this.callerReserve(worker)>0?this.fillerRoom(worker):Infinity;
+    let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
@@ -3051,7 +3051,7 @@ export class Store {
     const max=this.workerMaxClaims(worker);
     if(max!==null&&this.liveWorkerClaims(worker,id)>=max)
       throw new Error(JSON.stringify({error:'capacity_full',message:`Worker ${worker} already holds its ${max} live claims`,worker}));
-    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.callerReserve(worker)>0&&
+    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
       this.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(id)?.caller_waiting!==1&&this.fillerRoom(worker,id)<=0)
       throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
   }
@@ -3063,10 +3063,19 @@ export class Store {
     const requested=Object.hasOwn(reserve,worker)?reserve[worker]:0;
     return Math.min(requested,Math.max(0,this.callerCapacity(worker,limits,capacity)-1));
   }
+  // The reserve is work-conserving: a lane is held back only for a caller that is waiting now. With no waiting caller queued every
+  // lane is open to normal jobs; with n waiting callers queued, up to n lanes (never more than the reserve) are held for them. A
+  // running job is never stopped for this: the held lane is the next one that frees.
+  activeCallerReserve(worker) {
+    const reserve=this.callerReserve(worker);
+    if(!(reserve>0)) return 0;
+    const waiting=this.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND caller_waiting=1 AND (valid_until IS NULL OR valid_until>?)").get(worker,iso(this.nowMs())).n;
+    return Math.min(reserve,waiting);
+  }
   fillerRoom(worker,exceptId=null) {
     const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ? AND a.caller_waiting IS NOT 1").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)).length;
-    return this.callerCapacity(worker)-this.callerReserve(worker)-occupied;
+    return this.callerCapacity(worker)-this.activeCallerReserve(worker)-occupied;
   }
   workerMaxClaims(worker,limits=this.limits) {
     const caps=limits.workerMaxClaims??{};
