@@ -4,10 +4,6 @@ import { safeDiagnostic } from './diagnostic.mjs';
 export { processCommand } from './process-inspection.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const abortReason = signal => signal.reason ?? Object.assign(new Error('stopped'), { name: 'AbortError', code: 'ABORT_ERR' });
-const raceAbort = (promise, signal) => !signal ? promise : Promise.race([promise, new Promise((_, reject) => {
-  if (signal.aborted) reject(abortReason(signal)); else signal.addEventListener('abort', () => reject(abortReason(signal)), { once: true });
-})]);
 // Complete lines from chunks that may split anywhere; `end()` hands over a last line that had no newline.
 export function lineBuffer(onLine, max = 65_536) {
   let buf = '';
@@ -36,30 +32,48 @@ export function authorizationServerMetadataUrl(issuer) {
 // The public address answers as this bridge: trusted TLS (the platform's fetch checks it), discovery that names this origin and
 // resource, an OAuth challenge on an unauthenticated MCP request, and no owner route. The secret path is known only to this bridge,
 // so a matching discovery document also shows that the route reaches it and not another program.
-export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: Date.now, sleep }, timeoutMs, say = () => {}, signal }) {
-  const within = ms => signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms);
+export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: () => performance.now(), sleep }, timeoutMs, say = () => {}, signal }) {
+  const end = clock.now() + timeoutMs;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const startupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const check = async () => {
-    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl, signal, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true });
-    signal?.throwIfAborted();
+    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl, signal: startupSignal, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true });
+    startupSignal.throwIfAborted();
     if (outcome.kind !== 'ready') return outcome.detail ?? 'no answer yet';
     for (const owner of ['/admin', '/connect/pending', '/connect/list']) {
-      const res = await fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: within(10_000) });
+      const requestSignal = AbortSignal.any([startupSignal, AbortSignal.timeout(10_000)]);
+      requestSignal.throwIfAborted();
+      const res = await raceSignal(fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: requestSignal }), requestSignal);
       const status = res.status;
       void res.body?.cancel().catch(() => {});
       if (status === 200) return `${owner} answers on the public address`;
     }
     return outcome.identity;
   };
-  const end = clock.now() + timeoutMs;
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
-  for (;;) {
+  try {
+    do {
+      startupSignal.throwIfAborted();
+      try {
+        const result = await check();
+        startupSignal.throwIfAborted();
+        if (result && typeof result === 'object') return { ready: true, identity: result };
+        last = result;
+      } catch (error) {
+        startupSignal.throwIfAborted();
+        last = safeDiagnostic(error?.cause?.code ?? error?.message ?? String(error), 120);
+      }
+      const now = clock.now();
+      const remaining = end - now;
+      if (remaining <= 0) break;
+      if (now >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
+      await raceSignal(clock.sleep(Math.min(2000, remaining)), startupSignal);
+    } while (clock.now() < end);
+  } catch (error) {
     signal?.throwIfAborted();
-    try { last = await check(); if (last && typeof last === 'object') return { ready: true, identity: last }; }
-    catch (error) { if (signal?.aborted) throw error; last = safeDiagnostic(error.cause?.code ?? error.message, 120); }
-    if (clock.now() >= end) return { ready: false, last };
-    if (clock.now() >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
-    await raceAbort(clock.sleep(2000), signal);
+    if (!deadline.aborted) throw error;
   }
+  return { ready: false, last };
 }
 
 const identityMatches = (actual, expected) => actual.resource === expected.resource &&
@@ -98,7 +112,7 @@ function raceSignal(promise, signal, onAbort = () => {}) {
   if (signal.aborted) {
     const failed = Promise.reject(signal.reason ?? new Error('identity check timed out'));
     onAbort();
-    return failed;
+    return Promise.race([failed, promise]);
   }
   let listener;
   const aborted = new Promise((_, reject) => {
@@ -113,8 +127,10 @@ export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, s
   const deadline = AbortSignal.timeout(timeoutMs);
   const checkSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const requestSignal = () => requestTimeoutMs === undefined ? checkSignal : AbortSignal.any([checkSignal, AbortSignal.timeout(requestTimeoutMs)]);
-  const request = (url, init = {}, requestDeadline = requestSignal()) =>
-    raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
+  const request = (url, init = {}, requestDeadline = requestSignal()) => {
+    requestDeadline.throwIfAborted();
+    return raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
+  };
   const metadata = async (url, label) => {
     const requestDeadline = requestSignal();
     return readIdentityJson(await request(url, {}, requestDeadline), requestDeadline, label);

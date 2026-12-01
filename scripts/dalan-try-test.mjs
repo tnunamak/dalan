@@ -49,6 +49,50 @@ test('startup and watcher share bounded public identity metadata validation', as
   assert.deepEqual(ownerCalls, ['/admin', '/connect/pending', '/connect/list']);
 });
 
+for (const stalledStage of ['identity', 'owner routes']) {
+  test(`public startup deadline bounds stalled ${stalledStage} probes`, async () => {
+    const origin = 'https://fixture.invalid', secret = 'fixture';
+    const resource = `${origin}/${secret}/mcp`;
+    const guard = new AbortController();
+    const timer = setTimeout(() => guard.abort(new Error('fixture guard: readiness overran its deadline')), 300);
+    let stalledSignal;
+    const fetchImpl = async (url, { signal }) => {
+      const pathname = new URL(url).pathname;
+      if (stalledStage === 'identity' || pathname === '/admin') {
+        stalledSignal = signal;
+        // The fallback guard makes a regression fail without waiting for the probe's original timeout.
+        return new Promise((_, reject) => guard.signal.addEventListener('abort', () => reject(guard.signal.reason), { once: true }));
+      }
+      if (pathname.startsWith('/.well-known/oauth-protected-resource/')) return Response.json({ resource, authorization_servers: [origin] });
+      if (pathname === '/.well-known/oauth-authorization-server') {
+        return Response.json({ issuer: origin, authorization_endpoint: `${origin}/auth`,
+          token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register` });
+      }
+      assert.equal(url, resource);
+      return new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer' } });
+    };
+    try {
+      const result = await verifyPublicReady({ origin, secret, fetchImpl, timeoutMs: 50, signal: guard.signal });
+      assert.equal(result.ready, false);
+      assert.equal(stalledSignal?.aborted, true, 'startup timeout cancels the active request');
+    } finally { clearTimeout(timer); }
+  });
+}
+
+test('public startup sleep uses only the remaining budget and starts no probe after expiry', async () => {
+  let now = 0, probes = 0;
+  const sleeps = [];
+  const clock = { now: () => now, sleep: async ms => { sleeps.push(ms); now += ms; } };
+  const result = await verifyPublicReady({
+    origin: 'https://fixture.invalid', secret: 'fixture', clock, timeoutMs: 1000,
+    fetchImpl: async () => { probes++; return new Response(null, { status: 503 }); },
+  });
+  assert.equal(result.ready, false);
+  assert.match(result.last, /HTTP 503/);
+  assert.deepEqual(sleeps, [1000]);
+  assert.equal(probes, 1);
+});
+
 test('interactive public mode rejects local callbacks before hosted setup', async () => {
   let chooseCalls = 0, hostedCalls = 0;
   const input = new PassThrough();
