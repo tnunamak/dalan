@@ -108,10 +108,13 @@ try {
       assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_a'),mismatch);
       assert.throws(()=>s.finish(target,old.claim_id,'completed','done','done','subject_a'),mismatch);
       assert.throws(()=>s.progress(target,'claim_fixture_unknown','fixture note','subject_a'),/^Error: invalid claim$/);
-      assert.equal(s.refuseClaim(target,old.claim_id,'subject_a','fixture-other').message,'invalid claim');
+      assert.equal(JSON.parse(s.refuseClaim(target,old.claim_id,'subject_a','dot').message).error,'claim_mismatch');
       assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_b'),/^Error: invalid claim$/);
       assert.deepEqual(row(s,target),claimBefore,'no lease, activity or holder change');
       assert.equal(journal(),beforeEvents,'a refusal never changes the journal');
+      now+=LEASE+1;
+      assert.equal(s.refuseClaim(target,old.claim_id,'subject_a','dot').message,'invalid claim',
+        'a stale cross-job claim is not disclosed after the target lease expires');
     } finally {s.db.close();}
   }
 
