@@ -307,6 +307,7 @@ function legacyRepoProfile(file,auditGrants=false) {
 // rewrite workers.json and the queue, so this check detects accidents and one-sided tampering, not a full compromise.
 const auditFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audit.jsonl');
 const checkpointFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audit-checkpoint.sqlite');
+const pendingGrantFile=workersFile=>path.join(path.dirname(workersFile),'.workers-repo-grant.json');
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const CHECKPOINT_SQL='CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),size INTEGER NOT NULL,sha256 TEXT NOT NULL,last_event_id TEXT)';
 export const AUDIT_INTEGRITY_HINT='The failed checkpoint makes every existing grant untrusted. Re-approve each grant you want with dalan worker allow NAME OWNER/REPO; the first allow or deny drops every current grant before applying that explicit change and establishing a new baseline.';
@@ -322,7 +323,7 @@ export function withAuditLock(workersFile,fn) {
     db.exec('PRAGMA busy_timeout=30000');
     db.exec('BEGIN EXCLUSIVE');
     let result;
-    try {db.exec(CHECKPOINT_SQL);result=fn(db);} catch(error) {try {db.exec('ROLLBACK');} catch {/* report the original error */}throw error;}
+    try {db.exec(CHECKPOINT_SQL);recoverPendingGrant(workersFile,db);result=fn(db);} catch(error) {try {db.exec('ROLLBACK');} catch {/* report the original error */}throw error;}
     db.exec('COMMIT');
     return result;
   } finally {db.close();}
@@ -403,7 +404,7 @@ function evaluateGrants(workersFile,current,write,db) {
 // view that a concurrent allow, deny or load has since replaced.
 function reconcileGrants(workersFile,readCurrent,{write=true}={}) {
   const first=evaluateGrants(workersFile,readCurrent(),write,null);
-  if(!write||!first.needsWrite) return first;
+  if(!write||!first.needsWrite&&!fs.existsSync(pendingGrantFile(workersFile))) return first;
   try {return withAuditLock(workersFile,db=>evaluateGrants(workersFile,readCurrent(),true,db));}
   catch {
     // The lock is unusable: fail closed and apply none of this load's unaudited additions.
@@ -433,12 +434,31 @@ function canonicalMigrationTime(value) {
   return value;
 }
 
+function syncDirectory(dir) {
+  const fd=fs.openSync(dir,'r');
+  try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+}
+
 function syncAndRenameWorkerPolicy(temp,file) {
   const fd=fs.openSync(temp,'r');
   try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
   fs.renameSync(temp,file);
-  const dir=fs.openSync(path.dirname(file),'r');
-  try {fs.fsyncSync(dir);} finally {fs.closeSync(dir);}
+  syncDirectory(path.dirname(file));
+}
+
+function workerPolicyTarget(file) {
+  const owned=info=>typeof process.getuid!=='function'||info.uid===process.getuid();
+  let stat=fs.lstatSync(file);
+  if(!owned(stat)) fail('workers file must be owned by the current user');
+  if(stat.isSymbolicLink()) {
+    file=fs.realpathSync(file);
+    stat=fs.lstatSync(file);
+    const dir=fs.lstatSync(path.dirname(file));
+    if(!dir.isDirectory()||!owned(dir)||(dir.mode&0o022)!==0) fail('linked workers file needs an owned directory that other users cannot write');
+  }
+  if(!stat.isFile()||!owned(stat)) fail('workers file must be an owned regular file');
+  if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
+  return file;
 }
 
 export function seedWorkerRepos(file,db,{existingInstall=true,migrationNow=new Date().toISOString()}={}) {
@@ -495,7 +515,7 @@ export function seedWorkerRepos(file,db,{existingInstall=true,migrationNow=new D
       worker.repos=[...entry.repos];
       parseOwnerWorkers(raw);
       // Preserve an operator's existing workers.json symlink.
-      writeAtomic(fs.realpathSync(file),JSON.stringify(raw,null,2)+'\n');
+      writeAtomic(workerPolicyTarget(file),JSON.stringify(raw,null,2)+'\n');
     }
     entry.complete=true;
     writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n');
@@ -506,22 +526,78 @@ export function seedWorkerRepos(file,db,{existingInstall=true,migrationNow=new D
       seeded_repositories:entry.event.after.repos.map(repo=>({repo,queued_request_ids:queued.get(repo.toLowerCase())??[]}))};
   })};
 }
-// A grant is recorded before it takes effect, so a grant never stands without its audit event. A removal takes effect
-// first: failing closed is safe, and the error then says that the audit event is missing.
-function commitRepoPolicyChange(action,auditFile,name,before,after,apply,db) {
+const recoveryRequired=(message,cause)=>{
+  const code='WORKER_REPO_AUDIT_RECOVERY_REQUIRED';
+  return Object.assign(new Error(message,{cause}),{code,local_code:code});
+};
+
+function readPendingGrant(file) {
+  const pending=pendingGrantFile(file);
+  let stat;
+  try {stat=fs.lstatSync(pending);} catch(error) {if(error.code==='ENOENT')return null;throw error;}
+  if(!stat.isFile()||(stat.mode&0o777)!==0o600||(typeof process.getuid==='function'&&stat.uid!==process.getuid())||stat.size>256) {
+    throw recoveryRequired('repository grant publication pending: the recovery record is not a private regular file');
+  }
+  try {
+    const record=JSON.parse(fs.readFileSync(pending,'utf8'));
+    if([record.grant,record.reverse].every(id=>typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id))&&record.grant!==record.reverse)return record;
+  } catch { /* Leave unreadable recovery evidence in place. */ }
+  throw recoveryRequired('repository grant publication pending: the recovery record is invalid');
+}
+
+function clearPendingGrant(file) {
+  fs.rmSync(pendingGrantFile(file),{force:true});
+  syncDirectory(path.dirname(file));
+}
+
+function recoverPendingGrant(file,db) {
+  const pending=readPendingGrant(file);
+  if(!pending)return;
+  const {auditFile,history,integrity_error}=auditedRepoState(file,db);
+  if(integrity_error||!history.complete) throw recoveryRequired(`repository grant publication pending: ${integrity_error??history.error}`);
+  const event=history.events.find(event=>event.event_id===pending.grant);
+  if(event&&!history.events.some(event=>event.event_id===pending.reverse)) {
+    const repos=currentGrants(file).get(event.worker);
+    if(JSON.stringify(repos)===JSON.stringify(event.after.repos)) {
+      const policy=fs.existsSync(file)?workerPolicyTarget(file):workerRepoMigrationFile(file);
+      syncDirectory(path.dirname(policy));
+      recordCheckpoint(db,auditFile);
+    } else appendWorkerRepoAudit(auditFile,event.worker,event.after,event.before,'grant-recovery',db,pending.reverse);
+  }
+  clearPendingGrant(file);
+}
+
+// A grant is recorded before it takes effect. A durable pointer distinguishes
+// an unfinished publication from a completed grant after the writer dies.
+function commitRepoPolicyChange(action,file,name,before,after,apply,db) {
+  const auditFile=auditFileOf(file);
   if(action!=='allow') {
     apply();
     try { appendWorkerRepoAudit(auditFile,name,before,after,undefined,db); }
     catch(error) { throw new Error(`repository policy was updated, but ${error.message}`); }
     return;
   }
-  try { appendWorkerRepoAudit(auditFile,name,before,after,undefined,db); }
-  catch(error) { throw new Error(`repository grant not applied: ${error.message}`); }
-  try { apply(); }
+  const pending={grant:randomUUID(),reverse:randomUUID()};
+  try {
+    writeAtomic(pendingGrantFile(file),JSON.stringify(pending)+'\n');
+    appendWorkerRepoAudit(auditFile,name,before,after,undefined,db,pending.grant);
+  } catch(error) {
+    // The write may have reached the log before the error. Recover under the
+    // lock when possible and retain the pointer for the next load otherwise.
+    try {recoverPendingGrant(file,db);} catch(recovery) {
+      throw recoveryRequired(`repository grant not applied: ${error.message}; recovery required: ${recovery.message}`,new AggregateError([error,recovery]));
+    }
+    throw new Error(`repository grant not applied: ${error.message}`);
+  }
+  try {apply();}
   catch(error) {
-    // The event now describes a grant that did not happen; add the reverse event so the history stays true.
-    try { appendWorkerRepoAudit(auditFile,name,after,before,undefined,db); } catch { /* report the original error */ }
+    try {recoverPendingGrant(file,db);} catch(recovery) {
+      throw recoveryRequired(`repository policy update failed: ${error.message}; audit recovery required: ${recovery.message}`,new AggregateError([error,recovery]));
+    }
     throw error;
+  }
+  try {clearPendingGrant(file);} catch(error) {
+    throw recoveryRequired(`repository policy was updated; audit recovery required: ${error.message}`,error);
   }
 }
 export function updateWorkerRepoPolicy(file,name,action,repo) {
@@ -542,7 +618,7 @@ export function updateWorkerRepoPolicy(file,name,action,repo) {
 // The grants now in the configuration per worker, read without any loader (so no second lock).
 function currentGrants(file) {
   if(fs.existsSync(file)) {
-    const profile=parseOwnerWorkers(JSON.parse(fs.readFileSync(file,'utf8')));
+    const profile=parseOwnerWorkers(JSON.parse(fs.readFileSync(workerPolicyTarget(file),'utf8')));
     return new Map([...profile.workers].map(([name,setting])=>[name,setting.repos]));
   }
   const journal=readRepoMigration(file);
@@ -564,7 +640,7 @@ function resetAfterIntegrityFailure(file,db) {
       const kept=listed.filter(repo=>audited.some(k=>repoKey(k)===repoKey(repo)));
       if(kept.length!==listed.length) {dropped.push({worker,repos:listed.filter(repo=>!kept.includes(repo))});setting.repos=kept;}
     }
-    if(dropped.length) writeAtomic(fs.realpathSync(file),JSON.stringify(raw,null,2)+'\n');
+    if(dropped.length) writeAtomic(workerPolicyTarget(file),JSON.stringify(raw,null,2)+'\n');
   } else if(journal) {
     for(const entry of journal.entries) if(entry.kind==='legacy') {
       const audited=state.get(entry.worker)??[];
@@ -586,14 +662,12 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
     entry.repos=[...repos.values()];
     const after={mode:'exact',repos:[...entry.repos]};
     if(JSON.stringify(before.repos)===JSON.stringify(after.repos))return after;
-    commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,
+    commitRepoPolicyChange(action,file,name,before,after,
       ()=>writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n'),db);
     return after;
   }
-  const stat=fs.lstatSync(file);
-  if(!stat.isFile()||stat.isSymbolicLink()) fail('workers file must be a regular file');
-  if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
-  const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+  const target=workerPolicyTarget(file);
+  const raw=JSON.parse(fs.readFileSync(target,'utf8'));
   const parseProfile=()=>parseOwnerWorkers(raw);
   const profile=parseProfile();
   if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
@@ -604,18 +678,18 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
   selected.repos=[...repos.values()];
   const after=parseProfile().repoPolicy(name);
   if(JSON.stringify(before.repos)===JSON.stringify(after.repos)) return after;
-  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,{mode:'exact',repos:before.repos},after,()=>{
-    const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+  commitRepoPolicyChange(action,file,name,{mode:'exact',repos:before.repos},after,()=>{
+    const temp=`${target}.${process.pid}.${randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
       fs.chmodSync(temp,0o600);
-      syncAndRenameWorkerPolicy(temp,file);
+      syncAndRenameWorkerPolicy(temp,target);
     } finally { fs.rmSync(temp,{force:true}); }
   },db);
   return after;
 }
-function appendWorkerRepoAudit(auditFile,worker,before,after,source,db) {
-  const event={event_id:randomUUID(),at:new Date().toISOString(),actor:{host_uid:typeof process.getuid==='function'?process.getuid():null},worker,before,after,...(source?{source}:{})};
+function appendWorkerRepoAudit(auditFile,worker,before,after,source,db,eventId=randomUUID()) {
+  const event={event_id:eventId,at:new Date().toISOString(),actor:{host_uid:typeof process.getuid==='function'?process.getuid():null},worker,before,after,...(source?{source}:{})};
   try {
     const flags=fs.constants.O_APPEND|fs.constants.O_CREAT|fs.constants.O_WRONLY|(fs.constants.O_NOFOLLOW??0);
     const fd=fs.openSync(auditFile,flags,0o600);
@@ -637,6 +711,13 @@ function appendWorkerRepoAudit(auditFile,worker,before,after,source,db) {
 // A bounded snapshot of history must never make the current policy unavailable.
 export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(file),'workers.json'),maxBytes=1024*1024,keepRaw=false}={}) {
   let seeded=[],seedError=null;
+  const pendingView=()=>{
+    if(keepRaw)return {};
+    try {
+      const pending=readPendingGrant(workersFile);
+      return pending?{pending,pendingError:'repository grant publication pending'}:{};
+    } catch {return {pendingError:'repository grant publication pending: recovery record unavailable'};}
+  };
   try {seeded=readRepoMigration(workersFile)?.entries.map(entry=>entry.event)??[];} catch {seedError='repository migration audit unavailable';}
   let fd;
   try {
@@ -647,6 +728,10 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
     const offset=Math.max(0,stat.size-maxBytes),bytes=Buffer.alloc(stat.size-offset);
     let read=0;
     while(read<bytes.length) {const n=fs.readSync(fd,bytes,read,bytes.length-read,offset+read);if(!n)break;read+=n;}
+    const {pending,pendingError}=pendingView();
+    // A recovery can append the reversal and clear its marker while this
+    // reader holds an earlier snapshot. Never show that snapshot as current.
+    if(!keepRaw&&fs.fstatSync(fd).size!==stat.size) return {events:seeded,complete:false,error:'audit history changed during read; retry'};
     let text=bytes.subarray(0,read).toString('utf8'),complete=offset===0&&read===bytes.length,error=null;
     if(offset>0)text=text.slice(text.indexOf('\n')+1);
     if(text&&!text.endsWith('\n')) {text=text.slice(0,text.lastIndexOf('\n')+1);complete=false;error='incomplete audit record; history counts are unknown';}
@@ -660,12 +745,14 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
         if(!/^[0-9a-f-]{36}$/.test(event?.event_id)||typeof event.at!=='string'||!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(event.at)||!Number.isFinite(Date.parse(event.at))||
           !/^[a-z][a-z0-9_-]{0,31}$/.test(event.worker)||!event.actor||!(event.actor.host_uid===null||Number.isSafeInteger(event.actor.host_uid)&&event.actor.host_uid>=0)||!snapshot(event.before)||!snapshot(event.after)) throw new Error('invalid record');
         const project=value=>({mode:value.mode,repos:value.repos});
-        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(event.source==='config-reconcile'?{source:event.source}:{})});
+        if(event.event_id===pending?.grant||event.event_id===pending?.reverse)continue;
+        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(['config-reconcile','grant-recovery'].includes(event.source)?{source:event.source}:{})});
       } catch {complete=false;error='invalid audit record; history counts are unknown';}
     }
-    return {events:[...seeded,...events],complete:complete&&!seedError,error:error??seedError,...(keepRaw&&offset===0?{raw:bytes.subarray(0,read)}:{})};
+    return {events:[...seeded,...events],complete:complete&&!seedError&&!pendingError,error:error??seedError??pendingError??null,...(keepRaw&&offset===0?{raw:bytes.subarray(0,read)}:{})};
   } catch(error) {
-    return error.code==='ENOENT'?{events:seeded,complete:!seedError,error:seedError}:{events:seeded,complete:false,error:'audit history unavailable; current policy is still shown'};
+    const {pendingError}=pendingView();
+    return error.code==='ENOENT'?{events:seeded,complete:!seedError&&!pendingError,error:seedError??pendingError??null}:{events:seeded,complete:false,error:'audit history unavailable; current policy is still shown'};
   } finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 // Profile mode needs a named target. A one-worker profile defaults to that worker; otherwise the caller must choose.

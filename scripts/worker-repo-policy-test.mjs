@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseWorkers, loadOwnerWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory } from '../src/workers.mjs';
+import { parseWorkers, loadOwnerWorkers, loadWorkers, seedWorkerRepos, updateWorkerRepoPolicy, readWorkerRepoHistory } from '../src/workers.mjs';
 
 const exact=parseWorkers({workers:{alpha:{repos:['acme/project']},beta:{repos:[]}}},{builtin:true});
 assert.equal(exact.allowsRepo('alpha','ACME/PROJECT'),true,'matching is case-insensitive');
@@ -80,4 +82,70 @@ try {
   updateWorkerRepoPolicy(file,'alpha','allow','acme/project');
   assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,['acme/project'],'first legacy allow narrows to the chosen exact list');
 } finally {fs.rmSync(dir,{recursive:true,force:true});}
+function policyFixture(t, worker={repos:[]}) {
+  const directory=fs.mkdtempSync(path.join(os.homedir(),'.tmp','repo-policy-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const file=path.join(directory,'workers.json'), audit=path.join(directory,'workers-audit.jsonl');
+  fs.writeFileSync(file,JSON.stringify({workers:{alpha:worker}}),{mode:0o600});
+  return {directory,file,audit,load:()=>loadWorkers(file,{builtin:true,auditGrants:true})};
+}
+
+await test('repository commands preserve an owned profile link after migration',t=>{
+  const {file,directory}=policyFixture(t,{});
+  const target=path.join(directory,'owned-profile.json');
+  fs.renameSync(file,target);
+  fs.symlinkSync(target,file);
+  const db={prepare:()=>({all:()=>[]})};
+  seedWorkerRepos(file,db);
+  updateWorkerRepoPolicy(file,'alpha','allow','fixture/repo');
+  assert.equal(fs.readlinkSync(file),target);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target,'utf8')).workers.alpha.repos,['fixture/repo']);
+  updateWorkerRepoPolicy(file,'alpha','deny','fixture/repo');
+  assert.equal(fs.readlinkSync(file),target);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target,'utf8')).workers.alpha.repos,[]);
+  fs.chmodSync(target,0o644);
+  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','fixture/repo'),/mode 0600/);
+});
+
+await test('a crash before policy publication leaves the audit pending until startup reconciles it',t=>{
+  const {file,audit,load}=policyFixture(t);
+  const module=new URL('../src/workers.mjs',import.meta.url).href;
+  const child=spawnSync(process.execPath,['--input-type=module','-e',`
+    import fs from 'node:fs';
+    import {updateWorkerRepoPolicy} from ${JSON.stringify(module)};
+    const rename=fs.renameSync;
+    fs.renameSync=(from,to)=>to===${JSON.stringify(file)}?process.exit(87):rename(from,to);
+    updateWorkerRepoPolicy(${JSON.stringify(file)},'alpha','allow','fixture/repo');
+  `],{encoding:'utf8',timeout:5000});
+  assert.equal(child.status,87,child.stderr);
+  assert.equal(loadOwnerWorkers(file).allowsRepo('alpha','fixture/repo'),false);
+  const pending=readWorkerRepoHistory(audit,{workersFile:file});
+  assert.equal(pending.complete,false);
+  assert.match(pending.error,/publication pending/);
+  assert.equal(load().allowsRepo('alpha','fixture/repo'),false);
+  const history=readWorkerRepoHistory(audit,{workersFile:file});
+  assert.equal(history.complete,true);
+  assert.deepEqual(history.events.at(-1).after.repos,[]);
+  assert.equal(history.events.at(-1).source,'grant-recovery');
+});
+
+await test('a failed grant and audit rollback report both errors and recover on restart',t=>{
+  const {file,audit,load}=policyFixture(t);
+  const rename=fs.renameSync,open=fs.openSync;
+  let failAudit=false;
+  fs.renameSync=(from,to)=>{
+    if(to===file){failAudit=true;throw new Error('fixture policy write failed');}
+    return rename(from,to);
+  };
+  fs.openSync=(name,...args)=>{
+    if(failAudit&&name===audit&&typeof args[0]==='number'&&(args[0]&fs.constants.O_APPEND)) throw new Error('fixture audit rollback failed');
+    return open(name,...args);
+  };
+  try {
+    assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','fixture/repo'),error=>
+      error.code==='WORKER_REPO_AUDIT_RECOVERY_REQUIRED'&&/fixture policy write failed.*fixture audit rollback failed/.test(error.message));
+  } finally {fs.renameSync=rename;fs.openSync=open;}
+  assert.equal(load().allowsRepo('alpha','fixture/repo'),false);
+  assert.equal(readWorkerRepoHistory(audit,{workersFile:file}).events.at(-1).source,'grant-recovery');
+});
 console.log('PASS exact repository policies, legacy narrowing, change audit and no-op behavior');
