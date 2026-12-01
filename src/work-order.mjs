@@ -7,22 +7,32 @@
 //               queue deeper than the requester's threshold); the reason carries a retry hint
 //
 // It runs the checks that already guarded submit (src/submission-policy.mjs, src/execution.mjs, src/check-readiness.mjs, PR
-// preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
-// call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
-// repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
+// preflight) and maps expected refusals to typed reasons {code, field, message, fix}. Preview and submit use the same admission
+// rules. Submit reevaluates live inputs, including pause state and queue depth. The compiler writes nothing to the store.
+// Checking a pinned repository may refresh the bridge's local mirror.
+import { isCrash } from './diagnostic.mjs';
+import { redactSinkText } from './redaction.mjs';
 import { submissionLimits, instructionBytes } from './submission-policy.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
 // Exit codes of `dalan submit` (0 = stored or admissible).
 export const VERDICT_EXIT = Object.freeze({ admissible: 0, reject: 2, clarify: 3, defer: 4 });
 const rank = { admissible: 0, defer: 1, clarify: 2, reject: 3 };
+const PLANNING_TIMEOUT_MS = 180_000;
 
 const bytes = value => Buffer.byteLength(String(value ?? ''), 'utf8');
 const list = text => String(text).split(', ').map(x => x.trim()).filter(Boolean);
 const fmt = n => n == null || !Number.isFinite(Number(n)) ? 'unknown' : Number(n).toLocaleString('en-US');
 
+const schemaFields = new Set([
+  'assignment', 'delivery', 'max_queued', 'review', 'background', 'allow_main', 'exclude_sensitive',
+  'required_capabilities', 'execution', 'sensitive scope override', 'dry_run', 'queue_anyway', 'refuse_defer',
+  'defer_queued', 'caller_waiting', 'destination_revision', 'command_key', 'owner_token', 'objective_resolved',
+  'brief', 'expected output', 'execution_scope', 'scope_text', 'base_sha', 'head_sha', 'source_sha', 'input_patch',
+]);
+
 // A thrown check error to typed reasons. Each rule: [pattern, build(match, error) -> reason | reason[]]; the first match wins.
-// `verdict` is the class the reason belongs to. Unmatched errors are rejections with code 'refused' and the original text.
+// This is the compatibility boundary for expected checks that still throw a written refusal instead of a typed error.
 const rules = [
   [/^(brief|task instructions|expected output): (\d+) UTF-8 bytes exceeds (\d+)/, m => {
     const field = m[1] === 'brief' ? 'brief' : m[1] === 'expected output' ? 'expected_output' : 'instructions';
@@ -56,13 +66,24 @@ const rules = [
   [/^valid_until has expired$/, m => ({ verdict: 'reject', code: 'validity_expired', field: 'valid_until', message: m.input, fix: 'refresh the pinned inputs and provide a new future valid_until; the bridge will not extend a caller deadline' })],
   [/^regression_test_scope: /, m => ({ verdict: 'clarify', code: 'missing_test_scope', field: 'scope_paths', message: m.input, fix: 'add a test path to scope_paths, or drop the regression-test request from expected_output' })],
   [/^BLOCKED: check prerequisites unmet: /, m => ({ verdict: 'defer', code: 'check_prerequisites_unmet', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'install the missing prerequisite on the bridge host, or submit with --execution worker', retry: true, blocking: true })],
-  [/^BLOCKED: check metadata unreadable/, m => ({ verdict: 'reject', code: 'check_metadata_unreadable', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'fix the check metadata file at base_sha, or submit with --execution worker' })],
+  [/^BLOCKED: check metadata unreadable(?: at ([a-f0-9]{12}))?/, m => ({ verdict: 'reject', code: 'check_metadata_unreadable', field: 'checks', message: m[0].replace(/^BLOCKED: /, ''), fix: 'fix the check metadata file at base_sha, or submit with --execution worker' })],
   [/^capability_not_available: (\w+) \((.*)\)$/, m => /declares unsupported/.test(m[2])
     ? { verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]} ${m[2]}`, fix: 'drop this required capability or run the job where the backend supports it' }
     : { verdict: 'defer', code: 'capability_unavailable', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`, fix: 'wait until the host provides it (install the executor), or submit with --execution worker', retry: true, blocking: true }],
   [/^(?:worker|dot) queue is full \((\d+) queued, in-flight cap (\d+)\)/, m => ({ verdict: 'defer', code: 'queue_full', field: 'max_queued', message: m.input, fix: 'wait for queued work to drain, or raise max_queued', retry: true })],
   [/^background_capacity_full$/, () => ({ verdict: 'defer', code: 'background_capacity_full', field: 'priority', message: 'background lane is full', fix: 'wait for background work to drain', retry: true })],
-  [/^invalid (assignment|delivery|max_queued|review|background|allow_main|exclude_sensitive|required_capabilities|execution|sensitive scope override|dry_run|queue_anyway|\w+)\b/, m => ({ verdict: 'reject', code: 'invalid_schema', field: m[1].replace(/ /g, '_'), message: m.input, fix: `correct ${m[1]} (see docs/usage.md, Submit)` })],
+  [/^request_id conflict(?:: caller_waiting changed)?$/, m => ({ verdict: 'reject', code: 'request_id_conflict', field: 'request_id', message: m[0], fix: 'retry the original request without changes, or use a new request_id' })],
+  [/^(one pinned GitHub input required|github_repo and full base_sha required|(?:base|head) SHA cannot be fetched from the GitHub repository)$/, m =>
+    ({ verdict: 'reject', code: 'invalid_repository_input', field: 'inputs', message: m[0], fix: 'pin the full SHA of an available revision' })],
+  [/^(one pinned PR input required|invalid pinned PR input|PR preparation expired or invalid; validity must be at most two hours|PR objective already resolved|PR is no longer open|pr_head_mismatch: pinned revision moved)$/, m =>
+    ({ verdict: 'reject', code: 'pinned_pr_refused', field: 'inputs', message: m[0], fix: 'check the current pull request and refresh the pinned input' })],
+  [/^PR diff too large to scan: /, m => ({ verdict: 'reject', code: 'diff_too_large', field: 'inputs', message: m.input, fix: 'split the review or name fewer files' })],
+  [/^implementation code pointer is a test file; add the production source file to scope_paths$/, m =>
+    ({ verdict: 'reject', code: 'test_only_scope', field: 'scope_paths', message: m[0], fix: 'include the production source file in the scope' })],
+  [/^invalid_named_check: /, m => ({ verdict: 'reject', code: 'invalid_named_check', field: 'checks', message: m.input, fix: 'supply a named check for a regular repository test file' })],
+  [/^invalid (sensitive scope override|expected output|[a-z_]+)\b/, m => schemaFields.has(m[1])
+    ? { verdict: 'reject', code: 'invalid_schema', field: m[1].replace(/ /g, '_'), message: m.input, fix: `correct ${m[1]} (see docs/usage.md, Submit)` }
+    : null],
   [/^unknown sensitive scope override/, m => ({ verdict: 'reject', code: 'unknown_override', field: 'sensitive_scope_override', message: m.input, fix: 'use an exception id from the submission policy' })],
   [/^(?:structured assignment requires|scope_text)/, m => ({ verdict: 'reject', code: 'invalid_schema', field: 'assignment', message: m.input, fix: 'give objective and stop_rule, or a plain brief' })],
 ];
@@ -71,7 +92,7 @@ const rules = [
 const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[1].split(', ').filter(x => x && x !== '...') : []; };
 
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
-export function reasonsFromError(error) {
+function matchedReasons(error) {
   const message = String(error?.message ?? error);
   const out = [];
   const lines = message.split('\n');
@@ -84,7 +105,7 @@ export function reasonsFromError(error) {
         fix: `write the full repository path of the one you mean instead of "${m[2]}"` });
       else if ((m = /^unknown bare filename "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'unknown_path', field: 'brief', message: line, candidates: [], fix: `write the full repository path of ${m[1]} (a new file needs its full path, in output_paths)` });
     }
-    return out;
+    if (out.length) return out;
   }
   const unknown = /^unknown scope path: (.+)$/.exec(message);
   if (unknown) {
@@ -99,16 +120,37 @@ export function reasonsFromError(error) {
     if (!m) continue;
     m.input = message;
     const built = build(m, error);
+    if (!built) continue;
     return (Array.isArray(built) ? built : [built]);
   }
-  return [{ verdict: 'reject', code: 'refused', field: 'assignment', message, fix: 'see the message; correct the assignment and submit again' }];
+  return null;
+}
+
+const refused = {
+  verdict: 'reject', code: 'refused', field: 'assignment', message: 'The bridge refused the assignment.',
+  fix: 'review the assignment and its submission requirements',
+};
+
+const publicText = text => redactSinkText(text).replace(/\p{C}/gu, ' ').slice(0, 2000);
+const publicPaths = value => safeRepositoryPaths(value).paths.filter(file => publicText(file) === file);
+
+function sanitizeReason(reason) {
+  const result = { ...reason, field: publicText(reason.field), message: publicText(reason.message), fix: publicText(reason.fix) };
+  for (const key of ['candidates', 'suggested_scope_paths']) {
+    if (key in reason) result[key] = publicPaths(reason[key]);
+  }
+  return result;
+}
+
+export function reasonsFromError(error) {
+  return (matchedReasons(error) ?? [refused]).map(sanitizeReason);
 }
 
 export const strongest = reasons => reasons.reduce((v, r) => rank[r.verdict] > rank[v] ? r.verdict : v, 'admissible');
 // Reasons as the public shape {code, field, message, fix, ...hints}.
 // A `blocking` defer is a host that cannot run the job at all (no executor, unmet check prerequisite): it always refuses, and
 // --queue-anyway does not apply, because a queued job would only fail later.
-const publicReason = ({ verdict, retry, blocking, ...r }) => r;
+const publicReason = ({ verdict, retry, blocking, ...r }) => sanitizeReason(r);
 function inputShape(inputs=[]) {
   const repositoryPins=[];
   for(const input of listOf(inputs)) {
@@ -158,20 +200,40 @@ export function accountBytes(submitted, expanded) {
   };
 }
 
+function infrastructure(message, cause) {
+  return Object.assign(new Error(message, { cause }), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+}
+
+async function runBeforeDeadline(check, deadline, now) {
+  const timedOut = () => infrastructure('Work order admission checks timed out.');
+  const remaining = deadline - now();
+  if (remaining <= 0) throw timedOut();
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(timedOut()), Math.ceil(remaining)); });
+    const result = await Promise.race([Promise.resolve().then(check), timeout]);
+    if (now() >= deadline) throw timedOut();
+    return result;
+  } finally { clearTimeout(timer); }
+}
+
 // request:  { assignment, review, backgroundPriority, excludeSensitive, sensitiveScopeOverride, jobExecution, requiredCapabilities,
 //             meta, maxQueued, target, deferQueued }
 // deps:     { render(assignment), shapeOk(payload), validate(payload, opts), admitExecution(payload, request), admitReadiness(payload, request),
 //             preflight(payload), state(request) -> {paused, pause_reason, worker_break, queued, claimed, ...}, kind(request, payload),
-//             defaultValidity(kind, request) -> queue-window evidence, retryAfterSeconds(request) }
-// Resolves to {verdict, reasons, bytes, normalized_scope, valid_until, warnings, retry_after_seconds?, refusal?}. `refusal` (a
-// non-enumerable property) is the first thrown error, so a caller that must keep its message can rethrow it.
-// Infrastructure failures (the scanner could not run) are not verdicts: they propagate.
+//             defaultValidity(kind, request) -> queue-window evidence, retryAfterSeconds(request), planningTimeoutMs, monotonicNow }
+// Resolves to {verdict, reasons, bytes, normalized_scope, valid_until, warnings, retry_after_seconds?, refusal?}. Callers may
+// rethrow the non-enumerable `refusal` to give the requester the first refusal's safe details.
+// Infrastructure failures and abandoned checks fail the operation without producing a verdict.
 export async function compileWorkOrder(request, deps) {
   const warnings = [];
   const reasons = [];
   let refusal = null;
   let payload = null, expanded = null, readiness = null, preflight = null;
   const now=deps.now??Date.now;
+  const monotonicNow = deps.monotonicNow ?? (() => performance.now());
+  const planningDeadline = monotonicNow() + (deps.planningTimeoutMs ?? PLANNING_TIMEOUT_MS);
+  const runCheck = check => runBeforeDeadline(check, planningDeadline, monotonicNow);
   const checkDeadline=assignment=>{
     if(assignment?.valid_until==null) return;
     const deadline=typeof assignment.valid_until==='string'?Date.parse(assignment.valid_until):NaN;
@@ -180,11 +242,34 @@ export async function compileWorkOrder(request, deps) {
   };
   const fail = error => {
     if (error?.code === 'DOT_BRIDGE_INFRASTRUCTURE') throw error;
-    refusal ??= error;
-    reasons.push(...reasonsFromError(error));
+    if (isCrash(error)) throw infrastructure('A work order admission check failed.', error);
+    const expected = matchedReasons(error);
+    if (!expected && error.code !== 'DOT_BRIDGE_INVALID_INPUT') throw infrastructure('A work order admission check failed.', error);
+    const details = expected ?? [refused];
+    if (!refusal) {
+      const metadataFailure = details[0].code === 'check_metadata_unreadable';
+      const message = publicText(expected && !metadataFailure ? error.message : details[0].message);
+      refusal = Object.assign(new Error(message, { cause: error }), { code: error.code });
+      if (error.suggested_scope_paths) {
+        refusal.suggested_scope_paths = publicPaths(error.suggested_scope_paths);
+      }
+    }
+    reasons.push(...details);
+  };
+  const invalidFields = new Set();
+  const rejectMalformed = value => {
+    for (const field of malformedFields(value)) {
+      if (invalidFields.has(field)) continue;
+      invalidFields.add(field);
+      const list = LIST_FIELDS.includes(field);
+      const message = `${field} must be ${list ? 'a list' : 'text'}`;
+      refusal ??= new Error(message);
+      reasons.push({ verdict: 'reject', code: 'invalid_field', field, message, fix: `send ${field} as ${list ? 'a JSON array' : 'a string'} and submit again` });
+    }
   };
   try { payload = deps.render(request.assignment); } catch (error) { fail(error); }
   checkDeadline(payload);
+  rejectMalformed(payload);
   if (payload && !reasons.length && deps.shapeOk) {
     try { deps.shapeOk(payload); } catch (error) { fail(error); }
   }
@@ -193,12 +278,13 @@ export async function compileWorkOrder(request, deps) {
     try { deps.admitExecution(payload, request); } catch (error) { fail(error); }
   }
   if (payload && !reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
-    try { expanded = await deps.validate(payload, { warnings }); } catch (error) { expanded=error.expandedPayload??null; fail(error); }
+    try { expanded = await runCheck(() => deps.validate(payload, { warnings })); } catch (error) { expanded=error?.expandedPayload??null; fail(error); }
+    rejectMalformed(expanded);
   }
   if (expanded && !reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
-    try { readiness = await deps.admitReadiness(expanded, request); } catch (error) { fail(error); }
+    try { readiness = await runCheck(() => deps.admitReadiness(expanded, request)); } catch (error) { fail(error); }
     if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
-      try { preflight = (await deps.preflight?.(expanded)) ?? null; } catch (error) { fail(error); }
+      try { preflight = (await runCheck(() => deps.preflight?.(expanded))) ?? null; } catch (error) { fail(error); }
     }
   }
   if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) checkDeadline(expanded ?? payload);
@@ -213,18 +299,12 @@ export async function compileWorkOrder(request, deps) {
     const capQueued = state.queued_same_priority ?? state.queued; // max_queued counts the submission's own priority, as atomic admission does
     if (request.maxQueued != null && capQueued >= request.maxQueued && !reasons.some(r => r.code === 'queue_depth')) reasons.push({ verdict: 'defer', code: 'queue_full', field: 'max_queued', message: `worker queue is full (${capQueued} queued, in-flight cap ${request.maxQueued})`, fix: 'wait for queued work to drain, or use --refuse-defer to leave it unsubmitted', retry: true });
   }
-  // A malformed field cannot be counted or admitted: a typed rejection, not a crash or a success-shaped count.
-  for (const field of new Set([...malformedFields(payload), ...malformedFields(expanded)])) {
-    const list = LIST_FIELDS.includes(field);
-    reasons.push({ verdict: 'reject', code: 'invalid_field', field, message: `${field} must be ${list ? 'a list' : 'text'}`, fix: `send ${field} as ${list ? 'a JSON array' : 'a string'} and submit again` });
-  }
   const verdict = strongest(reasons);
   if (verdict === 'defer') retryAfter = deps.retryAfterSeconds?.(request) ?? 300;
   const effective = expanded ?? payload;
   const kind = payload ? deps.kind(request, payload) : 'unknown';
   const requested = effective?.valid_until ?? null;
-  const malformed = [...malformedFields(payload), ...malformedFields(expanded)].length > 0;
-  const invalidOrder = malformed || reasons.some(r => ['reject','clarify'].includes(r.verdict) || r.blocking);
+  const invalidOrder = reasons.some(r => ['reject','clarify'].includes(r.verdict) || r.blocking);
   const canSizeDefault = !requested && !invalidOrder && request.priority !== 'background' && !state?.paused && !state?.worker_break;
   const dv = canSizeDefault && deps.defaultValidity ? deps.defaultValidity(kind, request) : null;
   const result = {
