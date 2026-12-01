@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER } from '../src/service-launchd.mjs';
+import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, lintPlist, writeAgentFile, MARKER } from '../src/service-launchd.mjs';
 
 const label = 'xyz.dalan.fixture';
 const seams = result => ({ uid: 501, spawn(command, args) {
@@ -63,7 +63,7 @@ test('updating an agent preserves its existing plist when launchd state is unkno
   const file = path.join(dir, `${label}.plist`), old = `${MARKER}\nold configuration`;
   const receipt = { unit, unit_dir: dir, node: '/usr/bin/node' };
   for (const failure of ['unknown', 'bootout']) {
-    fs.writeFileSync(file, old);
+    fs.writeFileSync(file, old, { mode: 0o644 });
     const calls = [];
     const spawn = (_command, args) => {
       calls.push(args[0]);
@@ -75,4 +75,61 @@ test('updating an agent preserves its existing plist when launchd state is unkno
     assert.equal(fs.readFileSync(file, 'utf8'), old);
     assert.deepEqual(calls, failure === 'unknown' ? ['print'] : ['print', 'bootout']);
   }
+});
+
+test('only a missing plutil is unchecked', () => {
+  const result = code => ({ spawn: () => ({ error: Object.assign(new Error('fixture failure'), { code }) }) });
+  assert.equal(lintPlist('fixture.plist', result('ENOENT')), null);
+  for (const code of ['ETIMEDOUT', 'EACCES']) {
+    assert.throws(() => lintPlist('fixture.plist', result(code)), /could not check.*plutil/i);
+  }
+  assert.equal(lintPlist('fixture.plist', { spawn: () => ({ status: 1 }) }), false);
+  assert.equal(lintPlist('fixture.plist', { spawn: () => ({ status: 0 }) }), true);
+});
+
+test('plist publication preserves a destination created during staging', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launchd-race-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'fixture.plist');
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    write(target, ...args);
+    if (target !== file) write(file, 'other configuration');
+  });
+  assert.throws(() => writeAgentFile(file, MARKER), /already exists|changed|EEXIST/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'other configuration');
+  assert.deepEqual(fs.readdirSync(dir), ['fixture.plist']);
+});
+
+test('a failed staging write leaves no temporary plist', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launchd-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'fixture.plist');
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    write(target, ...args);
+    throw new Error('fixture write failed');
+  });
+  assert.throws(() => writeAgentFile(file, MARKER), /fixture write failed/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('a changed generated plist is preserved when another writer updates it during staging', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launchd-replacement-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'fixture.plist');
+  const original = `${MARKER}\nold`, concurrent = `${MARKER}\nconcurrent`, wanted = `${MARKER}\nnew`;
+  const write = fs.writeFileSync;
+  write(file, original, { mode: 0o644 });
+  const staging = t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    write(target, ...args);
+    if (target !== file) write(file, concurrent);
+  });
+  assert.throws(() => writeAgentFile(file, wanted), /changed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), concurrent);
+  staging.mock.restore();
+  assert.equal(writeAgentFile(file, wanted), true);
+  assert.equal(writeAgentFile(file, wanted), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), wanted);
+  assert.deepEqual(fs.readdirSync(dir), ['fixture.plist']);
 });
