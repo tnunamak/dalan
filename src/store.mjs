@@ -3252,6 +3252,11 @@ export class Store {
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full)};
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
+    const unseenNotes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence')
+      .all(id,claim.last_seen_note_seq??0);
+    // The authenticated read, not a finish attempt, advances the watermark.
+    if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
+      guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
     const receipt=`report_${randomUUID()}`;
