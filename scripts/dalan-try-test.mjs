@@ -34,7 +34,11 @@ test('startup and watcher share bounded public identity metadata validation', as
     return new Response(null, { status: 404 });
   };
   const ownerCalls = [];
-  const preflight = fetchImpl => verifyPublicReady({ origin, secret, fetchImpl, timeoutMs: 0 });
+  const preflight = fetchImpl => {
+    let now = 0;
+    const clock = { now: () => now, sleep: async ms => { now += ms; } };
+    return verifyPublicReady({ origin, secret, fetchImpl, clock, timeoutMs: 100 });
+  };
   const check = fetchImpl => checkPublicIdentity({ origin, secret, fetchImpl });
   const oversized = makeFetch(true, ownerCalls);
   const refused = await check(oversized);

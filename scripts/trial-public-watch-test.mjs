@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { checkPublicIdentity, watchPublicIdentity } from '../src/try-exposure.mjs';
+import { checkPublicIdentity, verifyPublicReady, watchPublicIdentity } from '../src/try-exposure.mjs';
 
 const origin = 'https://trial.example';
 const secret = randomBytes(24).toString('hex');
@@ -110,4 +110,91 @@ test('identity probes cancel oversized metadata without reading an unbounded res
   const result = await checkPublicIdentity({ origin, secret, fetchImpl, timeoutMs: 500 });
   assert.equal(result.kind, 'identity_changed');
   assert.equal(cancelled, true, 'the oversized metadata stream is cancelled');
+});
+
+test('watcher verifies readiness only after the retry matches the original identity', async () => {
+  const retry = Promise.withResolvers();
+  const retrying = Promise.withResolvers();
+  const statuses = [];
+  let first = true;
+  const fetchImpl = (...args) => {
+    if (first) {
+      first = false;
+      return Promise.resolve(new Response(null, { status: 502 }));
+    }
+    return retry.promise.then(() => readyFetch(...args));
+  };
+  const watcher = await watchPublicIdentity({ origin, secret, identity, fetchImpl, retryMs: 1,
+    onStatus: status => { statuses.push(status); if (status === 'retrying') retrying.resolve(); } });
+  try {
+    await withTimeout(retrying.promise, 500, 'initial failure was not reported');
+    let ready = false;
+    watcher.ready.then(() => { ready = true; });
+    await Promise.resolve();
+    assert.equal(ready, false);
+    assert.deepEqual(statuses, ['retrying']);
+    retry.resolve();
+    assert.equal(await withTimeout(watcher.ready, 500, 'retry never verified readiness'), true);
+    assert.deepEqual(statuses, ['retrying', 'ready']);
+  } finally { await watcher.stop(); }
+});
+
+test('watcher never reports readiness after two failed startup probes', async () => {
+  const watcher = await watchPublicIdentity({ origin, secret, identity, retryMs: 1,
+    fetchImpl: async () => new Response(null, { status: 502 }) });
+  try {
+    assert.equal((await withTimeout(watcher.lost, 500, 'startup failure not reported')).reason, 'unresponsive');
+    assert.equal(await withTimeout(watcher.ready, 500, 'startup readiness remained pending'), false);
+  } finally { await watcher.stop(); }
+});
+
+test('stopping during the first probe resolves readiness false without a status update', async () => {
+  const statuses = [];
+  const watcher = await watchPublicIdentity({ origin, secret, identity,
+    fetchImpl: () => new Promise(() => {}), onStatus: status => statuses.push(status) });
+  await watcher.stop();
+  assert.equal(await watcher.ready, false);
+  assert.deepEqual(statuses, []);
+});
+
+test('temporary malformed metadata retries without changing the verified identity', async () => {
+  let first = true;
+  const watcher = await watchPublicIdentity({ origin, secret, identity, retryMs: 1, fetchImpl: (...args) => {
+    if (!first) return readyFetch(...args);
+    first = false;
+    return Promise.resolve(new Response('<html>temporary upstream error</html>'));
+  } });
+  try {
+    assert.equal(await withTimeout(watcher.ready, 500, 'watcher did not retry malformed metadata'), true);
+  } finally { await watcher.stop(); }
+});
+
+test('startup refuses a response completed after the shared readiness deadline', async () => {
+  let now = 0;
+  const clock = { now: () => now, sleep: async ms => { now += ms; } };
+  const fetchImpl = async (...args) => { now += 2; return readyFetch(...args); };
+  const result = await verifyPublicReady({ origin, secret, fetchImpl, clock, timeoutMs: 11 });
+  assert.equal(result.ready, false);
+});
+
+test('one injected deadline aborts a stalled owner route probe', async () => {
+  const overall = new AbortController();
+  const owner = Promise.withResolvers();
+  const deadlines = [];
+  const clock = { now: () => 0, sleep: async () => assert.fail('deadline should end startup'),
+    timeout(ms) {
+      deadlines.push(ms);
+      return ms === 100 ? overall.signal : new AbortController().signal;
+    } };
+  const fetchImpl = async (url, options) => {
+    if (url !== origin + '/admin') return readyFetch(url, options);
+    owner.resolve(options.signal);
+    return new Promise(() => {});
+  };
+  const pending = verifyPublicReady({ origin, secret, fetchImpl, clock, timeoutMs: 100 });
+  const ownerSignal = await withTimeout(owner.promise, 500, 'owner probe not reached');
+  overall.abort(new Error('fixture deadline'));
+  assert.equal(ownerSignal.aborted, true);
+  assert.deepEqual(await withTimeout(pending, 500, 'startup probe did not stop'), { ready: false, last: 'readiness deadline exceeded' });
+  assert.equal(deadlines.filter(ms => ms === 100).length, 1);
 });

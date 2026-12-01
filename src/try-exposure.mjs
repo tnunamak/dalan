@@ -4,10 +4,6 @@ import { safeDiagnostic } from './diagnostic.mjs';
 export { processCommand } from './process-inspection.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const abortReason = signal => signal.reason ?? Object.assign(new Error('stopped'), { name: 'AbortError', code: 'ABORT_ERR' });
-const raceAbort = (promise, signal) => !signal ? promise : Promise.race([promise, new Promise((_, reject) => {
-  if (signal.aborted) reject(abortReason(signal)); else signal.addEventListener('abort', () => reject(abortReason(signal)), { once: true });
-})]);
 // Complete lines from chunks that may split anywhere; `end()` hands over a last line that had no newline.
 export function lineBuffer(onLine, max = 65_536) {
   let buf = '';
@@ -37,28 +33,53 @@ export function authorizationServerMetadataUrl(issuer) {
 // resource, an OAuth challenge on an unauthenticated MCP request, and no owner route. The secret path is known only to this bridge,
 // so a matching discovery document also shows that the route reaches it and not another program.
 export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: Date.now, sleep }, timeoutMs, say = () => {}, signal }) {
-  const within = ms => signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms);
+  const timeout = ms => clock.timeout ? clock.timeout(ms) : AbortSignal.timeout(ms);
+  const end = clock.now() + timeoutMs;
+  const deadline = timeout(timeoutMs);
+  const startupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const expired = () => deadline.aborted || clock.now() >= end;
+  const timedOut = () => ({ ready: false, last: 'readiness deadline exceeded' });
+  const fetchBeforeDeadline = (url, options) => {
+    startupSignal.throwIfAborted();
+    if (expired()) throw new Error('readiness deadline exceeded');
+    return fetchImpl(url, options);
+  };
   const check = async () => {
-    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl, signal, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true });
-    signal?.throwIfAborted();
+    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl: fetchBeforeDeadline,
+      signal: startupSignal, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true, timeout });
+    startupSignal.throwIfAborted();
     if (outcome.kind !== 'ready') return outcome.detail ?? 'no answer yet';
     for (const owner of ['/admin', '/connect/pending', '/connect/list']) {
-      const res = await fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: within(10_000) });
+      const requestSignal = AbortSignal.any([startupSignal, timeout(10_000)]);
+      const res = await raceSignal(fetchBeforeDeadline(`${origin}${owner}`, { redirect: 'manual', signal: requestSignal }), requestSignal);
       const status = res.status;
       void res.body?.cancel().catch(() => {});
       if (status === 200) return `${owner} answers on the public address`;
     }
     return outcome.identity;
   };
-  const end = clock.now() + timeoutMs;
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
   for (;;) {
     signal?.throwIfAborted();
-    try { last = await check(); if (last && typeof last === 'object') return { ready: true, identity: last }; }
-    catch (error) { if (signal?.aborted) throw error; last = safeDiagnostic(error.cause?.code ?? error.message, 120); }
-    if (clock.now() >= end) return { ready: false, last };
+    if (expired()) return { ready: false, last };
+    try {
+      const result = await check();
+      signal?.throwIfAborted();
+      if (expired()) return timedOut();
+      if (typeof result === 'object') return { ready: true, identity: result };
+      last = result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (expired()) return timedOut();
+      last = safeDiagnostic(error?.cause?.code ?? error?.message, 120);
+    }
     if (clock.now() >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
-    await raceAbort(clock.sleep(2000), signal);
+    try { await raceSignal(clock.sleep(Math.min(2000, Math.max(0, end - clock.now()))), startupSignal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (!deadline.aborted) throw error;
+      return { ready: false, last };
+    }
   }
 }
 
@@ -88,8 +109,8 @@ async function readIdentityJson(response, signal, label, maxBytes = 65_536) {
     }
     let value;
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { return { kind: 'identity_changed', detail: `${label} returned invalid JSON` }; }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned invalid JSON` };
+    catch { return { kind: 'unresponsive', detail: `${label} returned invalid JSON` }; }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'unresponsive', detail: `${label} returned invalid JSON` };
     return { value };
   } finally { try { reader.releaseLock(); } catch { /* A timed-out stream may still be cancelling. */ } }
 }
@@ -109,10 +130,10 @@ function raceSignal(promise, signal, onAbort = () => {}) {
 }
 
 // One bounded identity check: one deadline covers TLS, all response bodies and every endpoint.
-export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, signal, timeoutMs = 5000, requestTimeoutMs, startup = false }) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, signal, timeoutMs = 5000, requestTimeoutMs, startup = false, timeout = AbortSignal.timeout }) {
+  const deadline = timeout(timeoutMs);
   const checkSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const requestSignal = () => requestTimeoutMs === undefined ? checkSignal : AbortSignal.any([checkSignal, AbortSignal.timeout(requestTimeoutMs)]);
+  const requestSignal = () => requestTimeoutMs === undefined ? checkSignal : AbortSignal.any([checkSignal, timeout(requestTimeoutMs)]);
   const request = (url, init = {}, requestDeadline = requestSignal()) =>
     raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
   const metadata = async (url, label) => {
@@ -175,46 +196,39 @@ export async function watchPublicIdentity({ origin, secret, identity, fetchImpl 
   let resolveReady, resolveLost;
   const ready = new Promise(resolve => { resolveReady = resolve; });
   const lost = new Promise(resolve => { resolveLost = resolve; });
-  let stopped = false, failure = null;
-  const check = async () => checkPublicIdentity({ origin, secret, fetchImpl, signal: controller.signal, timeoutMs });
   const run = (async () => {
-    const initial = await check();
-    if (initial.kind === 'identity_changed' || (initial.kind === 'ready' && !identityMatches(initial.identity, identity))) {
-      resolveLost({ origin, reason: 'identity_changed', detail: initial.detail });
-      resolveReady(false);
-      return;
-    }
-    if (initial.kind !== 'ready') {
-      failure = initial;
-      try { onStatus('retrying', initial.detail); } catch { /* A status message cannot keep a dead route alive. */ }
-    }
-    resolveReady(true);
-    for (;;) {
-      await sleepOrAbort(failure ? retryMs : intervalMs, controller.signal);
-      if (stopped) return;
-      const result = await check();
-      if (result.kind === 'stopped' || stopped) return;
-      if (result.kind === 'identity_changed' || (result.kind === 'ready' && !identityMatches(result.identity, identity))) {
-        resolveLost({ origin, reason: 'identity_changed', detail: result.detail });
-        return;
+    let initial = true, failure = null;
+    try {
+      while (!controller.signal.aborted) {
+        const result = await checkPublicIdentity({ origin, secret, fetchImpl, signal: controller.signal, timeoutMs });
+        if (controller.signal.aborted) return;
+        if (result.kind === 'identity_changed' || (result.kind === 'ready' && !identityMatches(result.identity, identity))) {
+          resolveLost({ origin, reason: 'identity_changed', detail: result.detail });
+          return;
+        }
+        if (result.kind === 'ready') {
+          failure = null;
+          resolveReady(true);
+          if (!initial) {
+            try { onStatus('ready'); } catch { /* A status message cannot keep a dead route alive. */ }
+          }
+        } else {
+          if (failure) {
+            resolveLost({ origin, reason: 'unresponsive', detail: result.detail ?? failure.detail });
+            return;
+          }
+          failure = result;
+          try { onStatus('retrying', result.detail); } catch { /* A status message cannot keep a dead route alive. */ }
+        }
+        initial = false;
+        await sleepOrAbort(failure ? retryMs : intervalMs, controller.signal);
       }
-      if (result.kind === 'ready') {
-        failure = null;
-        try { onStatus('ready'); } catch { /* A status message cannot keep a dead route alive. */ }
-        continue;
-      }
-      if (!failure) {
-        failure = result;
-        try { onStatus('retrying', result.detail); } catch { /* A status message cannot keep a dead route alive. */ }
-        continue;
-      }
-      resolveLost({ origin, reason: 'unresponsive', detail: result.detail ?? failure.detail });
-      return;
-    }
+    } finally { resolveReady(false); }
   })();
   return {
+    // True requires a matching identity. Loss or stop before that resolves false.
     ready,
     lost,
-    async stop() { stopped = true; controller.abort(); await run; },
+    async stop() { controller.abort(); await run; },
   };
 }
