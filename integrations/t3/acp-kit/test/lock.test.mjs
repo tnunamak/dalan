@@ -725,3 +725,30 @@ test('a saved session with broad access reports the mode and does not return its
   assert.throws(() => readJsonPrivate(file), {code: 'state_permissions', message: /must be mode 0600 \(found 644\)/});
   assert.equal(fs.statSync(file).mode & 0o777, 0o644);
 });
+
+test('partial and failed lock writes leave no acquired or orphan marker', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-lock-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  const realWrite = fs.writeSync;
+  const fault = Object.assign(new Error('fixture write failed'), { code: 'EIO' });
+  for (const mode of ['short', 'throw']) {
+    const mock = t.mock.method(fs, 'writeSync', (fd, data, ...args) => {
+      if (typeof data !== 'string' || !data.includes('"start_time"')) return realWrite(fd, data, ...args);
+      if (mode === 'throw') throw fault;
+      return realWrite(fd, data.slice(0, -1), ...args);
+    });
+    try {
+      await assert.rejects(acquireLock(file), error => {
+        assert.match(error.message, mode === 'short' ? /short lock record write/ : /could not publish lock record/);
+        if (mode === 'throw') assert.equal(error.cause, fault);
+        return true;
+      });
+    } finally { mock.mock.restore(); }
+    assert.deepEqual(fs.readdirSync(dir), []);
+  }
+  const locked = await acquireLock(file);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, locked.token);
+  locked.release();
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
