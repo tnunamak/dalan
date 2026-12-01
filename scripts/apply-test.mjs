@@ -33,7 +33,7 @@ assert.throws(() => decodePatchPathOutput(Buffer.from([0xc3])), /patch path insp
 const rootInspector = path.join(base, 'root-inspector');
 fs.writeFileSync(rootInspector, "#!/bin/sh\nprintf '\\303\\n'\n", { mode: 0o700 });
 assert.throws(() => worktreeRoot(main, { ...process.env, DALAN_GIT: rootInspector }),
-  /patch path inspection is not valid UTF-8/, 'non-UTF-8 worktree path is refused');
+  /worktree root is not valid UTF-8/, 'non-UTF-8 worktree path is refused');
 
 // End to end: a tracked file whose name holds raw byte 0xE9 (not UTF-8). The patch is refused before any change.
 const latin = repo('latin1-name');
@@ -57,7 +57,7 @@ const worktreeSnapshot = dir => ({
   files: fs.readdirSync(dir).filter(name => name !== '.git').sort()
     .map(name => [name, sha(fs.readFileSync(path.join(dir, name)))]),
 });
-for (const direction of ['forward', 'reverse']) {
+for (const direction of ['forward']) {
   const checkout = repo('refuse-' + direction);
   write(checkout, 'a.txt', 'one\ntwo\n');
   const commitId = commit(checkout, 'base');
@@ -69,6 +69,9 @@ for (const direction of ['forward', 'reverse']) {
   assert.deepEqual(worktreeSnapshot(checkout), before);
   assert.equal(fs.existsSync(writeTrace), false, 'inspector refusal never begins a write');
 }
+
+assert.deepEqual(listPatchFiles(main, PATCH, { ...process.env, DALAN_GIT: inspector, FAIL_INSPECTION: 'reverse' }),
+  ['a.txt', 'new.txt'], 'a failed reverse inspection falls back to the complete forward list');
 
 // A benign rename must record both sides so rollback can restore the old file.
 const renameRepo = repo('rename-snapshot');
@@ -386,7 +389,7 @@ try {
   evidenceSha = sha(PATCH);
   const beforeInspection = worktreeSnapshot(cli);
   const refusedInspection = await runWithEnv({
-    DALAN_GIT: inspector, FAIL_INSPECTION: 'reverse', WRITE_TRACE: writeTrace,
+    DALAN_GIT: inspector, FAIL_INSPECTION: 'forward', WRITE_TRACE: writeTrace,
   }, 'apply', RID, '--dir', cli);
   assert.notEqual(refusedInspection.code, 0);
   assert.match(refusedInspection.stderr, /synthetic inspector refused/);

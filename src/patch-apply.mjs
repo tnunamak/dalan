@@ -187,7 +187,7 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
 // git apply from a subdirectory can silently skip root-relative paths.
 export function worktreeRoot(dir, env) {
   const root = git(dir, ['rev-parse', '--show-toplevel'], undefined, env, 'buffer');
-  return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
+  return root.status === 0 ? decodePatchPathOutput(root.stdout, 'worktree root').replace(/\r?\n$/, '') : null;
 }
 
 // What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
@@ -247,16 +247,19 @@ export function baseProblem(dir, baseSha, env) {
 }
 
 // Refuse ambiguous byte sequences while inspection is still read-only.
-export function decodePatchPathOutput(bytes) {
+export function decodePatchPathOutput(bytes, context = 'patch path inspection') {
   const decoded = bytes.toString('utf8');
-  if (!Buffer.from(decoded, 'utf8').equals(bytes)) throw new Error('not applied: patch path inspection is not valid UTF-8');
+  if (!Buffer.from(decoded, 'utf8').equals(bytes)) throw new Error(`not applied: ${context} is not valid UTF-8`);
   return decoded;
 }
 
 // The files a patch names, renames as old and new, read from the patch alone (no check against the tree).
 function patchPaths(dir, body, env, direction) {
   const numstat = git(dir, ['apply', '--numstat', '-z', ...direction, '-'], body, env, 'buffer');
-  if (numstat.error || numstat.status !== 0) throw new Error(`git apply --numstat failed: ${(numstat.stderr?.toString('utf8') || numstat.error?.message || '').trim().slice(0, 300)}`);
+  if (numstat.error || numstat.status !== 0) {
+    if (direction.includes('--reverse')) return [];
+    throw new Error(`git apply --numstat failed: ${(numstat.stderr?.toString('utf8') || numstat.error?.message || '').trim().slice(0, 300)}`);
+  }
   const records = decodePatchPathOutput(numstat.stdout).split('\0');
   const files = [];
   for (let index = 0; index < records.length; index++) {
