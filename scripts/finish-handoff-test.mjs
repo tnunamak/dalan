@@ -145,6 +145,52 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 const bridges = [];
 const start = async (...args) => { const b = await startBridge(...args); bridges.push(b); return b; };
 try {
+  // The live profile omits only_when_empty: queued work is handed off immediately, with an acquisition tied to the
+  // finished claim. Retries return the same grant, and an empty queue does not invent a next job.
+  {
+    const profile = { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 };
+
+    const immediate = await start('profile-no-only-when-empty', { finish_handoff: profile });
+    const first = await immediate.claimNew('req_profile_first');
+    await immediate.submit('req_profile_next');
+    const handed = await immediate.finish(first);
+    assert.equal(handed.next_job?.request_id, 'req_profile_next', JSON.stringify(handed));
+    assert.ok(handed.next_job.claim_id, 'the reply contains a real claim');
+    const exactRetry = await immediate.ok('claim', {
+      request_id: 'req_profile_next',
+      claimant: 'fixture-worker',
+      acquisition_id: `handoff-${first.claim_id}`
+    });
+    assert.equal(exactRetry.claim_id, handed.next_job.claim_id, 'the claim uses handoff-<finished claim_id>');
+    assert.equal((await immediate.ok('get', { request_id: 'req_profile_next' })).status, 'claimed');
+    pass('profile without only_when_empty hands one queued job with acquisition handoff-<claim_id>');
+
+    const compatible = await start('profile-only-when-empty', { finish_handoff: { ...profile, only_when_empty: true } });
+    const compatFirst = await compatible.claimNew('req_compat_first');
+    await compatible.submit('req_compat_next');
+    const compatReply = await compatible.finish(compatFirst);
+    assert.equal(compatReply.next_job, undefined, JSON.stringify(compatReply));
+    assert.deepEqual(await compatible.queuedIds(), ['req_compat_next']);
+    pass('only_when_empty true preserves queued-work compatibility');
+
+    const retry = await start('profile-retry', { finish_handoff: profile });
+    const retryFirst = await retry.claimNew('req_profile_retry_first');
+    await retry.submit('req_profile_retry_one');
+    await retry.submit('req_profile_retry_two');
+    const firstReply = await retry.finish(retryFirst);
+    const repeatedReply = await retry.finish(retryFirst);
+    assert.equal(repeatedReply.next_job?.request_id, firstReply.next_job.request_id);
+    assert.equal(repeatedReply.next_job?.claim_id, firstReply.next_job.claim_id);
+    assert.deepEqual(await retry.queuedIds(), ['req_profile_retry_two'], 'the repeated finish took no second grant');
+    pass('repeated finish returns the same handed job without a second grant');
+
+    const empty = await start('profile-empty', { finish_handoff: profile });
+    const emptyFirst = await empty.claimNew('req_profile_empty_first');
+    const emptyReply = await empty.finish(emptyFirst);
+    assert.equal(emptyReply.next_job, undefined, JSON.stringify(emptyReply));
+    pass('empty queue returns no next_job');
+  }
+
   const b = await start('on', { finish_handoff: { wait_ms: WAIT_MS } });
 
   // 1. Work is queued: the finish reply carries the oldest queued job, already claimed through the normal claim path.
