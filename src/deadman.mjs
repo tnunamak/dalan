@@ -92,12 +92,19 @@ function publisherFromEnv(env) {
   });
 }
 
+function scheduleInterval(run, ms) {
+  const timer = setInterval(run, ms);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 export class Deadman {
-  constructor({ dbFile, token, publisher = null, now = Date.now, elapsedNow = () => performance.now(), ...config }) {
+  constructor({ dbFile, token, publisher = null, now = Date.now, elapsedNow = () => performance.now(), scheduleTick = scheduleInterval, ...config }) {
     if (typeof token !== 'string' || token.length < 32) throw new Error('dead-man bearer token must contain at least 32 characters');
     this.tokenHash = digest(token);
     this.now = now;
     this.elapsedNow = elapsedNow;
+    this.scheduleTick = scheduleTick;
     this.config = { ...defaults, ...config };
     for (const key of ['deadlineMs', 'clearMs', 'reminderMs', 'tickMs', 'retryMs']) {
       if (!Number.isInteger(this.config[key]) || this.config[key] < 1) throw new Error(`invalid ${key}`);
@@ -108,6 +115,10 @@ export class Deadman {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS monitor (id INTEGER PRIMARY KEY CHECK(id=1), started_at INTEGER NOT NULL, logical_now INTEGER NOT NULL, wall_at INTEGER NOT NULL, last_heartbeat_at INTEGER, active_episode_id INTEGER, recovery_since INTEGER);
       CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, opened_at INTEGER NOT NULL, closed_at INTEGER, initial_state TEXT NOT NULL DEFAULT 'pending', initial_sent_at INTEGER, reminder_state TEXT NOT NULL DEFAULT 'waiting', next_attempt_at INTEGER NOT NULL DEFAULT 0, uncertain_at INTEGER, last_error TEXT, initial_publication_id TEXT, reminder_publication_id TEXT, initial_receipt_hash TEXT, reminder_receipt_hash TEXT);
+      CREATE TABLE IF NOT EXISTS publication_reconciliations (
+        episode_id INTEGER NOT NULL, phase TEXT NOT NULL, receipt_hash TEXT NOT NULL, outcome TEXT NOT NULL, accepted_state TEXT NOT NULL,
+        PRIMARY KEY (episode_id, phase, receipt_hash)
+      ) WITHOUT ROWID;
       `);
     const columns=new Set(this.db.prepare("SELECT name FROM pragma_table_info('episodes')").all().map(row=>row.name));
     for(const name of ['initial_publication_id','reminder_publication_id','initial_receipt_hash','reminder_receipt_hash'])
@@ -123,12 +134,16 @@ export class Deadman {
     const wallAtStart = this.now(), elapsedAtStart = this.elapsedNow();
     this.db.prepare('INSERT OR IGNORE INTO monitor(id,started_at,logical_now,wall_at) VALUES(1,?,?,?)').run(wallAtStart, wallAtStart, wallAtStart);
     const previous = this.#row();
-    this.logicalAtStart = previous.logical_now + Math.max(0, wallAtStart - previous.wall_at);
+    // Downtime and a wall-clock adjustment are indistinguishable across restarts.
+    // Credit at most one heartbeat deadline and continue with monotonic time.
+    const restartCarry = Math.min(this.config.deadlineMs, Math.max(0, wallAtStart - previous.wall_at));
+    this.logicalAtStart = previous.logical_now + restartCarry;
     this.elapsedAtStart = elapsedAtStart;
     this.receivedHeartbeatSinceStart = false;
     this.db.prepare('UPDATE monitor SET logical_now=?,wall_at=? WHERE id=1').run(this.logicalAtStart, Math.max(previous.wall_at, wallAtStart));
     this.tickPromise = Promise.resolve();
-    this.timer = null;
+    this.stopTimer = null;
+    this.backgroundTick = null;
     this.server = null;
   }
 
@@ -152,11 +167,13 @@ export class Deadman {
   async heartbeat(token, body) {
     if (typeof token !== 'string' || !safeTokenEqual(token, this.tokenHash)) return { status: 401, body: { error: 'unauthorized' } };
     if (!body || body.healthy !== true || Object.keys(body).some(key => key !== 'healthy')) return { status: 400, body: { error: 'expected {"healthy":true}' } };
-    await this.tick();
     const at = this.#effectiveNow();
+    // Record an elapsed gap before replacing the previous heartbeat.
+    this.#observe(at);
     this.db.prepare('UPDATE monitor SET last_heartbeat_at=? WHERE id=1').run(at);
     this.receivedHeartbeatSinceStart = true;
-    await this.tick();
+    this.#observe(at);
+    this.#requestTick();
     return { status: 202, body: { accepted: true } };
   }
 
@@ -166,8 +183,14 @@ export class Deadman {
     return next;
   }
 
-  async #advance() {
-    const now = this.#effectiveNow();
+  #requestTick() {
+    if (this.backgroundTick) return;
+    this.backgroundTick = this.tick();
+    const done = () => { this.backgroundTick = null; };
+    void this.backgroundTick.then(done, done);
+  }
+
+  #observe(now) {
     let monitor = this.#row();
     const base = monitor.last_heartbeat_at ?? monitor.started_at;
     const timely = monitor.last_heartbeat_at !== null && now >= monitor.last_heartbeat_at && now - monitor.last_heartbeat_at <= this.config.deadlineMs;
@@ -200,6 +223,12 @@ export class Deadman {
         monitor = this.#row();
       }
     }
+    return monitor;
+  }
+
+  async #advance() {
+    const now = this.#effectiveNow();
+    const monitor = this.#observe(now);
     const episode = monitor.active_episode_id ? this.#episode(monitor.active_episode_id) : null;
     if (!episode || !this.publisher) return;
     if (episode.initial_state === 'pending' && now >= episode.next_attempt_at) {
@@ -240,8 +269,7 @@ export class Deadman {
 
   async start({ host = '127.0.0.1', port = 8788 } = {}) {
     await this.tick();
-    this.timer = setInterval(() => { this.tick().catch(() => {}); }, this.config.tickMs);
-    this.timer.unref();
+    this.stopTimer = this.scheduleTick(() => this.#requestTick(), this.config.tickMs);
     this.server = createServer(async (req, res) => {
       if (req.method !== 'POST' || !['/heartbeat','/reconcile'].includes(req.url)) return this.#reply(res, 404, { error: 'not found' });
       const authorization = req.headers.authorization || '';
@@ -289,9 +317,14 @@ export class Deadman {
       const episode=this.#episode(episodeId);
       if(!episode)throw new Error('dead-man episode not found');
       const stateColumn=phase==='initial'?'initial_state':'reminder_state';
-      if(episode[stateColumn]!=='uncertain')throw new Error('publication is not uncertain');
-      const receiptColumn=phase==='initial'?'initial_receipt_hash':'reminder_receipt_hash';
       const receiptHash=digest(receipt.trim()).toString('hex');
+      const previous=this.db.prepare('SELECT outcome,accepted_state FROM publication_reconciliations WHERE episode_id=? AND phase=? AND receipt_hash=?')
+        .get(episodeId,phase,receiptHash);
+      if(previous) {
+        if(previous.outcome!==outcome)throw new Error('receipt already confirmed a different outcome');
+        return {...episode,[stateColumn]:previous.accepted_state};
+      }
+      if(episode[stateColumn]!=='uncertain')throw new Error('publication is not uncertain');
       if(phase==='initial') {
         if(outcome==='sent') this.db.prepare("UPDATE episodes SET initial_state='sent',initial_sent_at=COALESCE(initial_sent_at,?),initial_receipt_hash=?,uncertain_at=NULL,last_error='operator reconciled publication' WHERE id=? AND initial_state='uncertain'").run(this.#effectiveNow(),receiptHash,episodeId);
         else if(episode.closed_at!==null) this.db.prepare("UPDATE episodes SET initial_state='suppressed_recovered',initial_receipt_hash=?,uncertain_at=NULL,last_error='operator confirmed publication absent after recovery' WHERE id=? AND initial_state='uncertain'").run(receiptHash,episodeId);
@@ -299,13 +332,16 @@ export class Deadman {
       } else if(outcome==='sent') this.db.prepare("UPDATE episodes SET reminder_state='sent',reminder_receipt_hash=?,last_error='operator reconciled reminder' WHERE id=? AND reminder_state='uncertain'").run(receiptHash,episodeId);
       else if(episode.closed_at!==null) this.db.prepare("UPDATE episodes SET reminder_state='suppressed_recovered',reminder_receipt_hash=?,last_error='operator confirmed reminder absent after recovery' WHERE id=? AND reminder_state='uncertain'").run(receiptHash,episodeId);
       else this.db.prepare("UPDATE episodes SET reminder_state='waiting',next_attempt_at=?,reminder_receipt_hash=?,last_error='operator confirmed reminder absent' WHERE id=? AND reminder_state='uncertain'").run(this.#effectiveNow(),receiptHash,episodeId);
-      return this.#episode(episodeId);
+      const resolved=this.#episode(episodeId);
+      this.db.prepare('INSERT INTO publication_reconciliations(episode_id,phase,receipt_hash,outcome,accepted_state) VALUES(?,?,?,?,?)')
+        .run(episodeId,phase,receiptHash,outcome,resolved[stateColumn]);
+      return resolved;
     });
   }
 
   close() {
     this.closePromise ??= (async () => {
-      if (this.timer) clearInterval(this.timer);
+      this.stopTimer?.();
       if (this.server) await new Promise(resolve => this.server.close(resolve));
       await this.tickPromise;
       this.db.close();
