@@ -210,6 +210,67 @@ try {
   }
   // END caller reserve fixture
 
+  // BEGIN reserve idle minutes fixture
+  {
+    // A worker with reserve 2 and no caller job for a simulated hour reports 60 idle minutes for that hour;
+    // the same hour with a caller job waiting reports 0; a worker with reserve 0 has no field.
+    const reserveIdle=(name,reserve)=>{
+      const s=new Store(join(dir,`${name}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+      const [worker]=s.workers.workers.keys();
+      s.limits={...s.limits,workerCallerReserve:{[worker]:reserve}};
+      return {s,worker,grant:id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run'),
+        idle:()=>s.status().by_worker[worker].capacity.reserve_idle_minutes_24h};
+    };
+    {
+      const {s,grant,idle}=reserveIdle('reserve-idle',2);
+      try {
+        submit(s,'i1','i2','i3','i4','i5','i6');
+        ['i1','i2','i3','i4','i5','i6'].forEach(grant);
+        now+=60*MIN;
+        assert.equal(idle(),60,'reserve 2 with no caller job for an hour reports 60 idle minutes');
+      } finally { s.db.close(); }
+    }
+    {
+      const {s,grant,idle}=reserveIdle('reserve-idle-waiting',2);
+      try {
+        submit(s,'w1','w2','w3','w4','w5','w6','wc1');
+        s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='wc1'").run();
+        ['w1','w2','w3','w4','w5','w6'].forEach(grant);
+        now+=60*MIN;
+        assert.equal(idle(),0,'reserve 2 with a caller job queued for the hour reports 0 idle minutes');
+      } finally { s.db.close(); }
+    }
+    {
+      const {s,grant,idle}=reserveIdle('reserve-idle-half',2);
+      try {
+        submit(s,'h1','h2','h3','h4','h5','h6');
+        ['h1','h2','h3','h4','h5','h6'].forEach(grant);
+        now+=30*MIN;
+        submit(s,'hc1');
+        s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='hc1'").run();
+        now+=30*MIN;
+        assert.equal(idle(),30,'a caller job queued for the second half of the hour leaves 30 idle minutes');
+      } finally { s.db.close(); }
+    }
+    {
+      const {s,grant,idle}=reserveIdle('reserve-idle-full',2);
+      try {
+        submit(s,'u1','u2','u3','u4','u5','u6','uc1','uc2');
+        s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('uc1','uc2')").run();
+        ['u1','u2','u3','u4','u5','u6','uc1','uc2'].forEach(grant);
+        now+=60*MIN;
+        assert.equal(idle(),0,'all lanes held for the hour leaves no idle reserved minute');
+      } finally { s.db.close(); }
+    }
+    {
+      const {s,idle}=reserveIdle('reserve-idle-zero',0);
+      try {
+        assert.equal(idle(),undefined,'reserve 0 has no reserve_idle_minutes_24h field');
+      } finally { s.db.close(); }
+    }
+  }
+  // END reserve idle minutes fixture
+
   console.log('PASS claim capacity test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }
