@@ -2994,14 +2994,15 @@ export class Store {
     return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:workerGuidance,...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
-  abandon(id,{actor='operator',reason='abandoned'}={}) { return this.transaction(() => {
+  abandon(id,{actor='operator',reason='abandoned',expectedClaimId=null}={}) { return this.transaction(() => {
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(a.status==='finished'||a.status==='cancelled') throw new Error('assignment is terminal');
     if(!old||a.status!=='claimed') throw new Error('no active claim');
+    const expired=reason==='lease_expired'&&this.leaseExpired(old);
+    if(expectedClaimId!==null&&(old.claim_id!==expectedClaimId||!expired||this.heldAfterStart(old))) return null;
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
-    const expired=reason==='lease_expired'&&this.leaseExpired(old);
     if(reason==='lease_expired') reason=Store.expirySummary(old);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(id);
@@ -3225,7 +3226,17 @@ export class Store {
     const rollback=[];
     let done;
     try { done=this.transaction(() => this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null,connectionId)); }
-    catch(error) {for(const cleanup of rollback)cleanup();throw error;}
+    catch(error) {
+      let failures=0;
+      for(const cleanup of rollback) {
+        try { cleanup(); } catch { failures++; }
+      }
+      // Preserve the original error and its code. Attach only a count of secondary failures.
+      if(failures&&error instanceof Error) {
+        try { Object.defineProperty(error,'rollbackCleanupFailures',{value:failures,configurable:true}); } catch { /* a frozen error still wins */ }
+      }
+      throw error;
+    }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
@@ -3277,13 +3288,17 @@ export class Store {
     const a=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
-      const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
-      const kept=this.db.prepare('SELECT outcome,full_sha256 FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
-      if(!kept) {
-        const s=Store.clipBytes(summary,limits.summary), r=Store.clipBytes(result,limits.result);
-        this.db.prepare('INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,claim.epoch,worker,outcome,s,r,full,s!==summary||r!==result?1:0,this.stamp());
+      const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(JSON.stringify([summary,result])).digest('hex');
+      const kept=this.db.prepare('SELECT outcome,full_sha256,summary,result FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
+      const s=Store.clipBytes(summary,limits.summary), r=Store.clipBytes(result,limits.result);
+      if(kept) {
+        // Older rows hash the concatenation. Require each stored field to match as well.
+        const sameOutput=kept.summary===s && kept.result===r && (kept.full_sha256===full ||
+          kept.full_sha256===createHash('sha256').update(summary+result).digest('hex'));
+        return {cancelled:true,reason:a.cancelled_reason,contradiction:kept.outcome!==outcome||!sameOutput};
       }
-      return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full)};
+      this.db.prepare('INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,claim.epoch,worker,outcome,s,r,full,s!==summary||r!==result?1:0,this.stamp());
+      return {cancelled:true,reason:a.cancelled_reason,contradiction:false};
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
     if(captureEvidence) evidence=captureEvidence();
@@ -3346,11 +3361,13 @@ export class Store {
   // Returns the abandoned request ids.
   sweepStaleLeases(limit=20) {
     const done=[];
-    const stale=this.db.prepare("SELECT c.request_id,c.worker,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all()
+    const stale=this.db.prepare("SELECT c.request_id,c.claim_id,c.worker,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all()
       .filter(c=>!this.heldAfterStart(c))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
-    for(const {request_id} of stale) {
-      try { this.abandon(request_id,{actor:'system',reason:'lease_expired'}); done.push(request_id); }
+    for(const {request_id,claim_id} of stale) {
+      try {
+        if(this.abandon(request_id,{actor:'system',reason:'lease_expired',expectedClaimId:claim_id})) done.push(request_id);
+      }
       catch(e) { if(!/uncertain_delivery|no active claim|terminal/.test(e.message)) throw e; }
     }
     return done;

@@ -269,4 +269,26 @@ const stoppedOutcome=(fn,pattern)=>{
   stoppedOutcome(()=>s.claim(id,'dot','local-principal',2,null,'dot','protocol-run',HOUR,{key:'claim',revision:1}),/lease_expired/);
   log('live protocol replay decorates old-shape progress, but expired replay cannot continue');
 }
+// Change the claim through a second connection after selection and before the sweep transaction.
+for(const change of ['renewed','replaced']) {
+  const s=fresh('sweep-race-'+change), id='race-'+change;
+  const peer=new Store(join(home,`sweep-race-${change}.db`),{now:()=>now,capacity:2,limits});
+  try {
+    submit(s,id);const original=claim(s,id);
+    now+=HOUR;
+    const abandon=s.abandon.bind(s);
+    let current=original.claim_id;
+    s.abandon=(requestId,options)=>{
+      if(change==='renewed') peer.refreshClaimActivity(id,current);
+      else {
+        current=peer.resume(id).claim_id;
+        now+=HOUR; // Even an expired successor is outside this sweep's snapshot.
+      }
+      return abandon(requestId,options);
+    };
+    assert(s.sweepStaleLeases().length===0,`${change} claim was abandoned by an older sweep`);
+    assert(s.get(id).status==='claimed'&&s.get(id).claim.claim_id===current,`${change} claim did not survive`);
+    log(`an older lease sweep leaves a ${change} claim alone`);
+  } finally { peer.db.close();s.db.close(); }
+}
 console.log('lease-sweep-test ok');

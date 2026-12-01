@@ -28,6 +28,19 @@ try {
     store.submit(payload,{mode:'none'},null,'offline-owner',false,null,'normal',null,payload,null,'dot','worker');
     return store.claim(id,'offline-claimant',subject,20,null,worker,'acq-'+id,1000);
   }
+  {
+    const grant=job('finish-rollback');
+    const failure=new Error('capture transaction failed');
+    let remainingCleanupRan=false;
+    assert.throws(() => store.finish(grant.request_id,grant.claim_id,'failed','summary','result',subject,null,worker,null,addCleanup => {
+      addCleanup(() => { throw new Error('first cleanup failed'); });
+      addCleanup(() => { remainingCleanupRan=true; });
+      throw failure;
+    }), error => error===failure && error.rollbackCleanupFailures===1);
+    assert.equal(remainingCleanupRan,true);
+    assert.equal(store.get(grant.request_id).status,'claimed');
+    store.cancel(grant.request_id);
+  }
   const row=(job,alias)=>store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload'").get(job,alias);
   function journal() {
     return createArtifactJournal({db:store.db,

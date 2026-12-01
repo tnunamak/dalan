@@ -27,10 +27,17 @@ try {
   assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='req_a'").get().status,before.status);
   assert.equal(s.db.prepare("SELECT count(*) n FROM notifications WHERE request_id='req_a' AND kind='t3'").get().n,0,'nothing delivered');
   const row=s.db.prepare('SELECT * FROM late_evidence WHERE request_id=?').get('req_a');
-  assert.deepEqual([row.claim_id,row.epoch,row.worker,row.outcome,row.summary,row.result,row.truncated,row.full_sha256],[c.claim_id,1,'dot','completed','my summary','my result',0,sha('my summary'+'my result')]);
+  assert.deepEqual([row.claim_id,row.epoch,row.worker,row.outcome,row.summary,row.result,row.truncated,row.full_sha256],[c.claim_id,1,'dot','completed','my summary','my result',0,sha(JSON.stringify(['my summary','my result']))]);
   // An identical retry is the same TERMINAL error and writes nothing.
   assert.equal(refusal(()=>s.finish('req_a',c.claim_id,'completed','my summary','my result','sub')).error,'assignment_cancelled');
   assert.equal(count('late_evidence','req_a'),1);
+  const resplit=refusal(()=>s.finish('req_a',c.claim_id,'completed','my summarymy',' result','sub'));
+  assert.match(resplit.message,/A different output was already kept/,'equal concatenation must not hide different fields');
+  s.db.prepare('UPDATE late_evidence SET full_sha256=? WHERE request_id=?').run(sha('my summary'+'my result'),'req_a');
+  const legacyReplay=refusal(()=>s.finish('req_a',c.claim_id,'completed','my summary','my result','sub'));
+  assert.doesNotMatch(legacyReplay.message,/A different output was already kept/,'the old digest still accepts an exact replay');
+  assert.match(refusal(()=>s.finish('req_a',c.claim_id,'completed','my summarymy',' result','sub')).message,
+    /A different output was already kept/,'legacy replay also compares the stored fields');
   // A different payload is refused, still TERMINAL, and the first row stays.
   assert.equal(refusal(()=>s.finish('req_a',c.claim_id,'completed','other','other','sub')).error,'assignment_cancelled');
   assert.equal(count('late_evidence','req_a'),1);
@@ -47,7 +54,7 @@ try {
   refusal(()=>s.finish('req_b',cb.claim_id,'failed',summary,result,'sub'));
   const big=s.db.prepare('SELECT * FROM late_evidence WHERE request_id=?').get('req_b');
   assert.equal(Buffer.byteLength(big.summary),4096);assert.equal(Buffer.byteLength(big.result),64*1024);
-  assert.equal(big.truncated,1);assert.equal(big.full_sha256,sha(summary+result));
+  assert.equal(big.truncated,1);assert.equal(big.full_sha256,sha(JSON.stringify([summary,result])));
   assert.equal(s.get('req_b').late_evidence.truncated,true);
   // Cancel without a reason still reads calmly.
   assert.match(refusal(()=>s.finish('req_b',cb.claim_id,'failed',summary,result,'sub')).message,/^req_b was cancelled before this finish\./);
