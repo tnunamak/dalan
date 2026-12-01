@@ -166,7 +166,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await assert.rejects(updateService({ home, check: true }, { ...seams, latestRelease: async () => { throw new Error('registry unreachable'); } }), /registry unreachable/);
     const failedCheck = JSON.parse(fs.readFileSync(obstructedResult, 'utf8'));
     assert.equal(failedCheck.outcome, 'failed');
-    assert.equal(failedCheck.error, 'registry unreachable');
+    assert.equal(failedCheck.phase, 'check_release');
     assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
     // A check that started before an update finished must not overwrite the completed update's status.
     // The check parks inside the registry lookup, the update runs to 0.9.1, and only then is the check
