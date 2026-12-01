@@ -4,6 +4,7 @@
 // Trust is the CLI's: whoever can run `dalan` here (the admin socket) can use these tools.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
@@ -12,6 +13,9 @@ import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
 export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
+const MAX_PENDING_TOOLS = 8;
+const MAX_CLI_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_CLI_STDERR_BYTES = 64 * 1024;
 const WAIT_DEFAULT = 120, WAIT_MAX = 300;
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
@@ -91,8 +95,8 @@ function validate(tool, args) {
   if (args === undefined) args = {};
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw fail('arguments must be an object');
   const { properties = {}, required = [] } = tool.inputSchema;
-  for (const key of Object.keys(args)) if (!(key in properties)) throw fail(`unknown argument ${shown(key)} for ${tool.name}`);
-  for (const key of required) if (args[key] === undefined) throw fail(`missing required argument "${key}"`);
+  for (const key of Object.keys(args)) if (!Object.hasOwn(properties, key)) throw fail(`unknown argument ${shown(key)} for ${tool.name}`);
+  for (const key of required) if (!Object.hasOwn(args, key) || args[key] === undefined) throw fail(`missing required argument "${key}"`);
   for (const [key, value] of Object.entries(args)) {
     const spec = properties[key];
     if (spec.type === 'object' ? !value || typeof value !== 'object' || Array.isArray(value)
@@ -108,13 +112,44 @@ function validate(tool, args) {
 function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
   return new Promise(resolve => {
     const child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '', done = false;
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
-    const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ code: null, stdout, stderr: `${stderr}dalan did not answer within ${Math.round(timeoutMs / 1000)}s` }); }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', error => finish({ code: null, stdout, stderr: error.message }));
-    child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
+    let stopped, spawnError, exited = false;
+    // A descendant can inherit a pipe. Once the stopped CLI exits, release its side of the streams.
+    const closePipes = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const stop = reason => {
+      if (stopped) return;
+      stopped = reason;
+      if (exited) closePipes();
+      else child.kill('SIGKILL');
+    };
+    const capture = (stream, limit, name) => {
+      let bytes, length = 0;
+      stream.on('data', chunk => {
+        if (stopped) return;
+        if (chunk.length > limit - length) {
+          stop(`dalan ${name} output exceeded the ${limit}-byte limit; outcome unknown`);
+          return;
+        }
+        bytes ??= Buffer.allocUnsafe(limit);
+        chunk.copy(bytes, length);
+        length += chunk.length;
+      });
+      return () => bytes?.toString('utf8', 0, length) ?? '';
+    };
+    const stdout = capture(child.stdout, MAX_CLI_STDOUT_BYTES, 'stdout');
+    const stderr = capture(child.stderr, MAX_CLI_STDERR_BYTES, 'stderr');
+    const timer = setTimeout(() => stop(`dalan timed out after ${Math.round(timeoutMs / 1000)}s; outcome unknown`), timeoutMs);
+    child.on('error', error => { spawnError = error.message; });
+    child.on('exit', () => {
+      exited = true;
+      if (stopped) closePipes();
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, stopped, stdout: stdout(), stderr: spawnError ?? stderr() });
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
   });
@@ -124,6 +159,7 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
 export function cliError(run, label) {
+  if (run.stopped) return { isError: true, message: `${label} failed: ${run.stopped}` };
   const body = lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) return { isError: true, value: body };
   const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
@@ -155,7 +191,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.execution) flags.push('--execution', args.execution);
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(args.assignment) });
-  const value = parseJson(run.stdout);
+  const value = run.stopped ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
@@ -166,7 +202,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
 async function ownerTransition(command, id, flag, text) {
   if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
   const run = await runCli([command, id, ...(text === undefined ? [] : [flag, text])]);
-  const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+  const value = !run.stopped && run.code === 0 ? parseJson(run.stdout) : undefined;
   return value !== undefined ? asResult({ value }) : asResult(cliError(run, command));
 }
 
@@ -180,17 +216,17 @@ const handlers = {
     const seconds = Math.min(args.timeout_seconds ?? WAIT_DEFAULT, WAIT_MAX);
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
-    const value = parseJson(run.stdout);
+    const value = run.stopped ? undefined : parseJson(run.stdout);
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
   },
   async dalan_result(args) {
     const run = await runCli(['get', args.request_id]);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    const value = !run.stopped && run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'get'));
   },
   async dalan_questions(args) {
     const run = await runCli(['questions', args.id]);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    const value = !run.stopped && run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'questions'));
   },
   async dalan_answer(args) {
@@ -200,12 +236,12 @@ const handlers = {
     if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('answer text must not start with a dash or contain NUL');
     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    const value = !run.stopped && run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer'));
   },
   async dalan_status() {
     const run = await runCli(['status']);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    const value = !run.stopped && run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'status'));
   }
 };
@@ -285,18 +321,39 @@ export async function main({ input = process.stdin, output = process.stdout, max
     throw new RangeError('invalid stdio frame limit');
   }
   const inflight = new Set();
-  const write = frame => output.write(`${JSON.stringify(frame)}\n`);
+  let drain;
+  const write = frame => {
+    if (frame && output.write(`${JSON.stringify(frame)}\n`) === false && !drain) {
+      drain = once(output, 'drain').then(() => { drain = undefined; });
+    }
+  };
   for await (const line of inputFrames(input, maxFrameBytes)) {
+    if (drain) await drain;
     if (line === null) { write(rpcError(null, -32600, 'request frame exceeds byte limit')); continue; }
     if (!line.trim()) continue;
     let message;
     try { message = JSON.parse(line); }
     catch { write(rpcError(null, -32700, 'parse error')); continue; }
-    // Requests run concurrently: a long dalan_wait must not block a ping or another tool.
-    const work = handleFrame(message).then(frame => { if (frame) write(frame); }, error => {
-      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack ?? error, 4000)}\n`); write(rpcError(message?.id ?? null, -32603, 'internal error'));
+    // Only tool calls consume a slot. Controls can still run while all slots wait for their CLI to close.
+    const id = message?.id;
+    const isRequest = message?.jsonrpc === '2.0' && (id === null || typeof id === 'string' || Number.isFinite(id));
+    if (!isRequest || message.method !== 'tools/call' || typeof message.params?.name !== 'string'
+        || !Object.hasOwn(handlers, message.params.name)) {
+      write(await handleFrame(message));
+      continue;
+    }
+    if (inflight.size >= MAX_PENDING_TOOLS) {
+      const result = asResult({ message: 'Dalan is busy with other tool calls; retry after one finishes' });
+      write({ jsonrpc: '2.0', id, result });
+      continue;
+    }
+    const work = handleFrame(message).then(write, error => {
+      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack ?? error, 4000)}\n`);
+      write(rpcError(id, -32603, 'internal error'));
     }).finally(() => inflight.delete(work));
     inflight.add(work);
   }
+  // EOF stops admission, then waits for admitted children and buffered responses.
   await Promise.all(inflight);
+  if (drain) await drain;
 }
