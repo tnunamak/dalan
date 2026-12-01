@@ -109,8 +109,8 @@ try {
       await Promise.all([checkAlerts(store,()=>{}),checkAlerts(store,()=>{})]);
       assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
       assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
-      assert.match(accepted[0],new RegExp(f.id));
-      assert.ok(accepted.every(text=>text.includes(`notification ${pending.notification_id}`)),'every transport identifies the same notice');
+      assert.ok(accepted.every(text=>!text.includes(f.id)));
+      assert.ok(accepted.every(text=>!text.includes(pending.notification_id)),'push summaries omit local notification identifiers');
       assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
       assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
       store.db.close();store=new Store(h.dbPath);
@@ -196,7 +196,7 @@ try {
       const old=process.env.DOT_BRIDGE_ALERTS_FILE;process.env.DOT_BRIDGE_ALERTS_FILE=config;
       try { await checkAlerts(store,()=>{});await checkAlerts(store,()=>{}); }
       finally { if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old; }
-      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/);assert.match(alerts[0],/No action is required/);
+      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/i);assert.match(alerts[0],/No action is required/);
       assert.equal(store.get(f.id).status,'queued','terminal notice does not change request or owner capability state');
       assert.deepEqual(accepted.filter(id=>id===event.id),[event.id],'terminal callback never retries');
       assert.deepEqual(await h2.sends(),[],'quiet webhook recovery must not send a T3 message');

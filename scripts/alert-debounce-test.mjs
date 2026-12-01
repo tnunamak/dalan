@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
-import {checkAlerts} from '../src/alerts.mjs';
+import {checkAlerts,publishAlert} from '../src/alerts.mjs';
 import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
 
 const MIN=60_000,origin=Date.parse('2026-10-27T12:00:00Z');
@@ -13,13 +13,13 @@ async function fixture(run) {
   const originalFile=process.env.DOT_BRIDGE_ALERTS_FILE,originalFetch=globalThis.fetch;
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
-  let now=origin,store,skipped=0,pause=0,mode='ok';
+  let now=origin,store,skipped=0,pause=0,mode='ok',expiresAt=null;
   const attempts=[],accepted=[],logged=[];
   globalThis.fetch=async(url,options)=>{
     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
     const notice={title:options.headers.Title,body:options.body,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
-    if(mode==='fail')return {ok:false,status:503};
+    if(mode==='fail'||(mode==='fail-delivery'&&notice.body.startsWith('uncertain_delivery:')))return {ok:false,status:503};
     accepted.push(notice);return {ok:true,status:200};
   };
   const configure=enabled=>writeFile(alertsFile,enabled?'NTFY_URL=http://publisher.invalid/fixture\n':'',{mode:0o600});
@@ -30,7 +30,7 @@ async function fixture(run) {
       queue_classes:{pause_suspected:pause,transport_failing:0},
       skipped_by_worker:{count:skipped,request_ids:skipped?['fixture-job']:[]},
       claimed_outer_count:0,max_claimed_outer_assignments:2,
-      subscription:{expires_at:null,auth_failures:0},subscriptions_active:1,
+      subscription:{expires_at:expiresAt,auth_failures:0},subscriptions_active:1,
       stale_claims:{count:0,max_idle_ms:0},unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
     store.overEstimate=()=>[];
     store.denialNotes=()=>({matches:[]});store.ackDenialNotes=()=>{};
@@ -38,7 +38,7 @@ async function fixture(run) {
   const h={
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
-    publisher:value=>{mode=value;},configure,attempts,accepted,logged,
+    publisher:value=>{mode=value;},expire:value=>{expiresAt=value;},alertsFile,configure,attempts,accepted,logged,
     removeConfig:()=>rm(alertsFile,{force:true}),
     tick:()=>checkAlerts(store,notice=>logged.push(notice)),
     reopen:()=>{store.db.close();open();},
@@ -249,4 +249,45 @@ await test('historical migration fixtures retain columns already present on repl
   assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,75);
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
+}));
+
+await test('publisher safely encodes non-ASCII titles and bounds UTF-8 bodies',()=>fixture(async h=>{
+  await publishAlert('🌿 hedge', '🌿'.repeat(1200),()=>{});
+  assert.match(h.accepted[0].title,/^=\?UTF-8\?B\?/);
+  assert.ok(Buffer.byteLength(h.accepted[0].body)<=4096);
+  await publishAlert('🌿'.repeat(1000),'body',()=>{});
+  assert.ok(Buffer.byteLength(h.accepted[1].title)<=1024);
+}));
+
+await test('epoch expiry is observed and invalid lead time is rejected',()=>fixture(async h=>{
+  h.expire('1970-01-01T00:00:00Z');
+  await h.tick();h.advance(30*MIN);await h.tick();
+  h.advance(-MIN);await h.tick();h.advance(MIN);await h.tick();
+  assert.equal(h.count('attention','subscription_lapse:'),1);
+  await writeFile(h.alertsFile,'ALERT_LEAD_MS=invalid\n',{mode:0o600});
+  await assert.rejects(h.tick(),/ALERT_LEAD_MS/);
+}));
+
+await test('automatic push summaries keep request details local',()=>fixture(async h=>{
+  h.skip(1);await h.tick();h.advance(30*MIN);await h.tick();
+  assert.match(h.logged.find(e=>e.message.startsWith('skipped_by_worker:')).message,/fixture-job/);
+  assert.doesNotMatch(h.accepted[0].body,/fixture-job/);
+}));
+
+await test('a break recovery backlog is split across ticks',()=>fixture(async h=>{
+  for(let i=0;i<9;i++) {
+    h.store.setBreak('old fixture break');h.advance(MIN);h.store.clearBreak();
+  }
+  h.store.db.exec("UPDATE worker_breaks SET attention_published_at=since");
+  await h.tick();
+  assert.equal(h.count('recovered','worker_break resolved:'),4);
+  await h.tick();await h.tick();
+  assert.equal(h.count('recovered','worker_break resolved:'),9);
+}));
+
+await test('one failed push does not prevent later alerts',()=>fixture(async h=>{
+  h.store.pendingDeliveryAlerts=()=>[{notification_id:'fixture-notice',reason:'fixture note',logged_at:h.store.stamp()}];
+  h.skip(1);await h.tick();h.advance(30*MIN);h.publisher('fail-delivery');
+  await assert.rejects(h.tick(),/ntfy HTTP 503/);
+  assert.equal(h.count('attention','skipped_by_worker:'),1);
 }));

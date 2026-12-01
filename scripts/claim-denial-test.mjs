@@ -100,7 +100,7 @@ try {
     now+=30*MIN;
     s.progress('host-1',h.claim_id,'BLOCKED: the claim of denied-2 was denied by auto-review for capacity overrun.','local-principal');
     await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
-    assert(pages().length===1&&/denied-2/.test(pages()[0].body)&&/capacity overrun/.test(pages()[0].body),'claim_denied page: '+JSON.stringify(received));
+    assert(pages().length===1&&!/denied-2/.test(pages()[0].body)&&/capacity overrun/.test(pages()[0].body),'claim_denied page: '+JSON.stringify(received));
     s.cancel('denied-2','owner');await checkAlerts(s,()=>{});
     assert(pages().length===2&&pages()[1].title==='Dalan recovered','recovery: '+JSON.stringify(pages()));
     server.closeAllConnections();await new Promise(r=>server.close(r));s.db.close();

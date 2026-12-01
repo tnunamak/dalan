@@ -110,7 +110,7 @@ try {
     s.setBreak('Your worker is on a break.');await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
     assert(starts().length===1,'owner break paged before its threshold');
     now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
-    assert(starts().length===2&&/\(owner\): Your worker is on a break\./.test(starts()[1].body),'owner start alert: '+JSON.stringify(starts()));
+    assert(starts().length===2&&/\(owner\)/.test(starts()[1].body)&&!starts()[1].body.includes('Your worker is on a break.'),'owner start alert: '+JSON.stringify(starts()));
     assert(/the worker is on a usage break/.test(starts()[1].body)&&/limited to one probe every 30 min/.test(starts()[1].body),'owner start alert text: '+starts()[1].body);
     s.clearBreak();await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
     assert(ends().length===2&&/by owner/.test(ends()[1].body),'owner end alert');
@@ -122,7 +122,7 @@ try {
     ntfy=null;
     s.db.close();
   }
-  log('ntfy: exactly one start (source, reason, no assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
+  log('ntfy: exactly one start (source, without private reasons or assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
 
   // probe cadence: during a break one re-wake every 30 min and nothing else; normal cadence after
   {
