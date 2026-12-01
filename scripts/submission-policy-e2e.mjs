@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,7 +8,22 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
+import { awaitSubmissionScanner,validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
+// BEGIN clean scanner exit check
+{
+  const scanner = new EventEmitter();
+  scanner.terminate = () => {};
+  const read = awaitSubmissionScanner(scanner, {});
+  scanner.emit('exit', 0);
+  let deadline;
+  try {
+    await assert.rejects(Promise.race([read, new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('fixture timeout')), 150);
+    })]), /scanner_no_reply/);
+  } finally { clearTimeout(deadline); }
+}
+// END clean scanner exit check
+
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-submission-policy-'));
 const env={...process.env,HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',PATH:`${path.join(home,'bin')}:${process.env.PATH}`,DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE:path.join(home,'fixture')};
