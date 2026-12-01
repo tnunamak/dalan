@@ -461,6 +461,23 @@ try {
   assert(msg.includes(`launchctl bootstrap user/${uid} ${plist}`) && msg.includes(`launchctl bootout user/${uid} ${plist}`), 'prints start and stop commands');
   assert(!msg.includes(envSecret) && !msg.includes(fernUrl), 'output holds no secret');
 
+  // A route-inspection error after service creation must explain that the install remains and how to retry it.
+  {
+    const routeHome = path.join(root, 'route-error-home');
+    const brokenGozar = createFakeGozar();
+    brokenGozar.catalogRoutes = async () => { throw new Error('fixture route inspection failed'); };
+    let failure;
+    await assert.rejects(run(['--worker', 'route-error', '--public-url', 'https://route-error.example.test', '--port', '18798', '--home', routeHome, '--start'], {
+      platform: 'linux', env, log() {}, gozar: brokenGozar, consent: async () => true, waitForSocket: () => true,
+    }), error => { failure = error; return /service and home were left in place/.test(error.message); });
+    assert.equal(failure.phase, 'route_observation');
+    assert.equal(failure.cause.message, 'fixture route inspection failed');
+    assert.match(failure.message, /--retry-public-check --worker route-error/);
+    assert.ok(fs.existsSync(routeHome), 'the bridge home remains available for retry');
+    assert.ok(fs.existsSync(path.join(unitDir, 'dot-bridge-route-error.service')), 'the installed service remains available for retry');
+    assert.equal(fs.existsSync(path.join(routeHome, 'resource-url')), false, 'a failed route inspection writes no connector URL');
+  }
+
   // A macOS public-check timeout happens after the service exists. Its printed retry validates and reuses that service.
   const slowHome=path.join(root,'slow-home'),slowArgs=['--worker','slow','--port','18796','--home',slowHome,'--route','work','--start'];
   const retryMacGozar=createFakeGozar(), routeStatus=retryMacGozar.routeStatus;

@@ -864,6 +864,15 @@ export function workerRouteReference(home, retained, view, custody) {
   };
 }
 
+function retainedRouteFailure(error, o, url) {
+  const message = `${error?.message ?? String(error)}. The service and home were left in place. Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`;
+  const failure = new Error(message, { cause: error });
+  failure.phase = 'route_observation';
+  if (error?.code) failure.code = error.code;
+  if (error?.nextAction) failure.nextAction = error.nextAction;
+  return failure;
+}
+
 export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic }) {
   const reference = path.join(configDir, 'route-reference.json');
   let ref = readReference(o.home, reference);
@@ -876,12 +885,18 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     write(reference, JSON.stringify(next));
     ref = next;
   };
-  gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRetainedRoute(gozar, ref);
-  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
-    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
-    consent, remember, recovery: ref, external: true,
-  });
+  let observed, view;
+  try {
+    gozar ??= await resolveGozar({ env, home, custody });
+    observed = ref && await observeRetainedRoute(gozar, ref);
+    view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
+      gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
+      consent, remember, recovery: ref, external: true,
+    });
+  } catch (error) {
+    if (error?.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
+    throw retainedRouteFailure(error, o, url);
+  }
   if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
   if (external) requireExternalRoute(view, url, target);
   if (!isPublished(view) || view.published !== url) {
