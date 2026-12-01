@@ -3881,14 +3881,29 @@ export class Store {
         }
       }
     }
-    let idle=0;
+    // Only intervals overlapping the 24 h window can cover a bucket, so drop the rest
+    // before sweeping: each remaining interval is visited once instead of once per minute.
+    const inWindow=([s,e])=>s<now&&e>start;
+    const claims=claimIntervals.filter(inWindow), waits=waitIntervals.filter(inWindow);
+    // A bucket k covers t=start+k*60000. An interval [s,e) covers it exactly when
+    // ceil((s-start)/60000)<=k<ceil((e-start)/60000), so count live claims and waiting
+    // jobs per bucket with difference arrays and keep the buckets below capacity with
+    // nobody waiting.
+    const ceilDiv=(a,b)=>a>=0?Math.floor((a+b-1)/b):-Math.floor(-a/b);
+    const liveDiff=new Array(buckets+1).fill(0), waitDiff=new Array(buckets+1).fill(0);
+    const sweep=(intervals,diff)=>{
+      for(const [s,e] of intervals) {
+        const lo=Math.max(0,ceilDiv(s-start,60000)), hi=Math.min(buckets,ceilDiv(e-start,60000));
+        if(lo<hi) { diff[lo]++; diff[hi]--; }
+      }
+    };
+    sweep(claims,liveDiff);
+    sweep(waits,waitDiff);
+    let idle=0, live=0, waiting=0;
     for(let k=0;k<buckets;k++) {
-      const t=start+k*60000;
-      let live=0;
-      for(const [s,e] of claimIntervals) if(s<=t&&t<e&&++live>=cap) break;
-      if(live>=cap) continue;
-      if(waitIntervals.some(([s,e])=>s<=t&&t<e)) continue;
-      idle++;
+      live+=liveDiff[k];
+      waiting+=waitDiff[k];
+      if(live<cap&&waiting===0) idle++;
     }
     return idle;
   }

@@ -268,6 +268,33 @@ try {
         assert.equal(idle(),undefined,'reserve 0 has no reserve_idle_minutes_24h field');
       } finally { s.db.close(); }
     }
+    {
+      // Long history: 5000 one-minute claims starting two days ago plus a few recent ones.
+      // At most one old claim is live at a time and the six recent claims stay below
+      // capacity 8 with nobody waiting, so the whole 24 h window is idle and the figure
+      // is 1440, the same as the old per-minute scan; the call must stay under 200 ms.
+      const {s,grant,idle}=reserveIdle('reserve-idle-history',2);
+      const recentStart=now;
+      try {
+        now-=2*24*60*MIN;
+        for(let i=0;i<5000;i++) {
+          const id=`old${i}`;
+          submit(s,id);
+          const held=grant(id);
+          now+=MIN;
+          s.finish(id,held.claim_id,'completed','done','done','fixture-subject');
+        }
+        now=recentStart;
+        submit(s,'r1','r2','r3','r4','r5','r6');
+        ['r1','r2','r3','r4','r5','r6'].forEach(grant);
+        now+=60*MIN;
+        const started=Date.now();
+        const figure=idle();
+        const elapsed=Date.now()-started;
+        assert.equal(figure,1440,'long history leaves the 24 h idle figure unchanged');
+        assert.ok(elapsed<200,`idle figure with 5000 old claims took ${elapsed} ms, expected under 200 ms`);
+      } finally { now=recentStart; s.db.close(); }
+    }
   }
   // END reserve idle minutes fixture
 
