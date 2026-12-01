@@ -21,11 +21,22 @@ const MAX_TARBALL_BYTES = 200 * 1024 * 1024;
 
 // npm 12 refuses a remote tarball URL as a dependency (allow-remote defaults to none), so the updater fetches the tarball itself,
 // checks every byte against the registry's sha512 integrity, and hands npm only a local file. Works the same on npm 10, 11 and 12.
-async function fetchTarball(url, integrity, { timeout = 120_000, fetchImpl = fetch } = {}) {
+export async function fetchTarball(url, integrity, { timeout = 120_000, fetchImpl = fetch } = {}) {
   let bytes;
   if (/^file:\/\//.test(url)) bytes = fs.readFileSync(fileURLToPath(url));
   else {
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout(timeout) });
+    const signal = AbortSignal.timeout(timeout);
+    const origin = new URL(url).origin;
+    let target = new URL(url), response;
+    for (let hops = 0; ; hops++) {
+      if (target.origin !== origin || target.username || target.password) fail('release tarball redirect left its approved origin');
+      response = await fetchImpl(target.href, { signal, redirect: 'manual' });
+      if (![301, 302, 303, 307, 308].includes(response.status)) break;
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (hops >= 5 || !location) fail('release tarball redirect did not resolve');
+      target = new URL(location, target);
+    }
     if (!response.ok) fail(`release tarball download failed (${response.status})`);
     const length = Number(response.headers.get('content-length'));
     if (Number.isFinite(length) && length > MAX_TARBALL_BYTES) fail('release tarball is too large');

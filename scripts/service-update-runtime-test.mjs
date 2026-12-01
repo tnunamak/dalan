@@ -7,8 +7,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { latestRelease, installRelease, controlService, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+
+// BEGIN isolated registry redirect check
+{
+  const origin = 'https://registry.npmjs.org';
+  const bytes = Buffer.from('synthetic approved response');
+  const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+  const seen = [];
+  const result = await fetchTarball(origin + '/fixture', integrity, {fetchImpl: async (url, options) => {
+    seen.push([url, options.redirect]);
+    return seen.length === 1
+      ? new Response(null, {status: 302, headers: {location: '/fixture-archive'}})
+      : new Response(bytes);
+  }});
+  assert.deepEqual(result, bytes);
+  assert.deepEqual(seen, [[origin + '/fixture', 'manual'], [origin + '/fixture-archive', 'manual']]);
+}
+// END isolated registry redirect check
 
 const testScratch = path.join(os.homedir(), '.tmp'); fs.mkdirSync(testScratch, { recursive: true, mode: 0o700 });
 const tmp = fs.mkdtempSync(path.join(testScratch, 'du-'));

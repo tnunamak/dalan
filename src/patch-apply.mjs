@@ -153,6 +153,8 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
     let pr_url;
     try {
+      // The push can finish after the owner changes or withdraws approval.
+      await recheck();
       try {
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
           '--title',title,'--body',summary],'open draft pull request');

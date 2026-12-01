@@ -7,6 +7,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch } from '../src/patch-apply.mjs';
 
+// BEGIN isolated pre-open permission check
+{
+  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('    let pr_url;'), end = source.indexOf('    return {branch,pr_url};', start);
+  assert.ok(start >= 0 && end > start);
+  const AsyncFunction = (async () => {}).constructor;
+  const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary',
+    source.slice(start, end) + 'return pr_url;');
+  let opens = 0;
+  await assert.rejects(body(async () => { throw new Error('approval withdrawn in fixture'); },
+    () => { opens++; return 'https://github.com/example/repo/pull/1'; },
+    'review-branch', 'example/repo', 'example/repo', 'main', 'Fixture', 'Fixture'),
+  /branch review-branch exists; draft pull request not confirmed. approval withdrawn/);
+  assert.equal(opens, 0);
+}
+// END isolated pre-open permission check
+
 const scratch = path.join(os.homedir(), '.tmp', 'dalan-integrator');
 fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
 const fixture = fs.mkdtempSync(path.join(scratch, 'patch-apply-default-'));

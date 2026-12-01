@@ -175,6 +175,41 @@ try {
     }
   }
 
+  // BEGIN caller reserve fixture
+  for (const named of [true,false]) {
+    const s=new Store(join(dir,`caller-reserve-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+    const [worker]=s.workers.workers.keys();
+    s.limits={...s.limits,workerCallerReserve:{[worker]:2},...(named?{workerMaxClaims:{[worker]:8}}:{})};
+    const invalid=join(dir,'invalid-reserve.json');
+    writeFileSync(invalid,JSON.stringify({worker_caller_reserve:{[worker]:10}}),{mode:0o600});
+    assert.throws(()=>loadRedeliveryLimits(invalid),/invalid worker_caller_reserve/);
+    const grant=id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
+    try {
+      submit(s,'f1','f2','f3','f4','f5','f6','f7','f8');
+      const holds=['f1','f2','f3','f4','f5','f6'].map(grant);
+      const ids=()=>s.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id);
+      assert.ok(!ids().includes('f7'),'filler cannot fill the caller reserve');
+      assert.throws(()=>grant('f7'),/caller reserve/);
+      const cap=()=>s.status().by_worker[worker].capacity;
+      assert.equal(cap().free_lanes_for_callers,2);
+      assert.equal(cap().caller_reserve,2);
+      submit(s,'c1','c2');
+      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c1','c2')").run();
+      assert.deepEqual(ids().slice(0,2),['c1','c2']);
+      grant('c1');
+      grant('c2');
+      assert.equal(cap().free_lanes_for_callers,0);
+      s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
+      assert.ok(ids().includes('f7'));
+      grant('f7');
+      s.finish('f2',holds[1].claim_id,'completed','done','done','fixture-subject');
+      s.limits.workerCallerReserve={[worker]:0};
+      assert.ok(ids().includes('f8'));
+      grant('f8');
+    } finally {s.db.close();}
+  }
+  // END caller reserve fixture
+
   console.log('PASS claim capacity test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }
