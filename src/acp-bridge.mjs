@@ -38,29 +38,47 @@ export class BridgeError extends Error {
 }
 export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
+const MAX_ADMIN_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+const timerDelay = (value, fallback) => Math.min(MAX_TIMER_MS, Math.max(1, positive(value, fallback)));
+
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
-  const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
   const url = new URL(route, 'http://localhost');
   const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
-  const deadlineMs = timeoutMs ?? (pollMs ? pollMs + graceMs : baseMs);
+  const deadlineMs = timerDelay(timeoutMs, pollMs ? Math.min(MAX_TIMER_MS, pollMs + graceMs) : baseMs);
   return new Promise((resolve, reject) => {
     const socketPathError = adminSocketPathError(socket);
     if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
     const bytes = payload ? JSON.stringify(payload) : '';
-    let timer;
-    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
+    let timer, failed = false;
+    const fail = error => {
+      if (failed) return;
+      failed = true;
+      clearTimeout(timer);
+      reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name }));
+    };
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}) };
     const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
-      let out = '';
-      res.on('data', b => { out += b; });
+      const chunks = [];
+      let size = 0;
+      res.on('data', chunk => {
+        if (failed) return;
+        size += chunk.length;
+        if (size > MAX_ADMIN_RESPONSE_BYTES) {
+          fail(new Error('admin response too large'));
+          req.destroy();
+        } else chunks.push(chunk);
+      });
       res.on('error', fail);
       res.on('aborted', () => fail(new Error('admin response aborted')));
       res.on('end', () => {
+        if (failed) return;
         clearTimeout(timer);
         let value;
-        try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+        try { value = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); } catch { return fail(new Error('invalid admin response')); }
         if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
         else resolve(value);
       });
@@ -94,19 +112,45 @@ export async function adminRequestThroughRestart(socket, route, options = {}) {
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
+export function adminArtifact(socket, artifactId, token, { sha256: expectedDigest, timeoutMs = 5000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(expectedDigest ?? '')) return Promise.resolve(null);
   return new Promise(resolve => {
+    let timer, settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
     const req = http.request({ socketPath: socket, path: `/artifact?id=${encodeURIComponent(artifactId)}`, headers: { 'x-owner-capability': token } }, res => {
       const chunks = [];
-      res.on('data', b => chunks.push(b));
-      res.on('error', () => resolve(null));
+      let size = 0;
+      res.on('error', () => finish(null));
+      res.on('aborted', () => finish(null));
+      if (res.statusCode !== 200 || res.headers['x-artifact-sha256'] !== expectedDigest) {
+        finish(null);
+        req.destroy();
+        return;
+      }
+      res.on('data', chunk => {
+        if (settled) return;
+        size += chunk.length;
+        if (size > MAX_ADMIN_RESPONSE_BYTES) {
+          finish(null);
+          req.destroy();
+        } else chunks.push(chunk);
+      });
       res.on('end', () => {
-        const data = Buffer.concat(chunks);
-        resolve(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
+        if (settled) return;
+        const data = Buffer.concat(chunks, size);
+        finish(sha256(data) === expectedDigest ? data : null);
       });
     });
-    req.on('error', () => resolve(null));
-    req.setTimeout(timeoutMs, () => req.destroy());
+    req.on('error', () => finish(null));
+    timer = setTimeout(() => {
+      finish(null);
+      req.destroy();
+    }, timerDelay(timeoutMs, 5000));
     req.end();
   });
 }
@@ -348,7 +392,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   if (build && (!context.inputs.length || context.packBase || context.note))
     throw new Refusal(env.DOT_ACP_TEXT_ONLY === '1' ? BUILD_NEEDS_PUSHED : await buildCheckoutRefusal(cwd, options));
   if (build) {
-    const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
+    const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief), env);
     if (why) throw new Refusal(why);
     // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
     // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
@@ -451,7 +495,6 @@ export function buildAssignment({ requestId, brief, inputs, validUntil, build = 
   };
 }
 
-const PREVIEW_BYTES = 3072;
 const CODE_COMMENT = /^(?:\/\/|\/\*|\*|#(?!\s*(?:include\b|!\/))|--|<!--)/;
 function addedProse(patch) {
   const prose = [];
@@ -577,7 +620,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
       grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
       download:async()=>patch, standingOnly:true, fetchBase:true});
     publication=result.published ? `Branch: ${result.branch}\nDraft PR: ${result.pr_url}` : `Not published: ${result.reason}`;
-  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+  } catch { publication = 'Publication unconfirmed. Check GitHub before retrying.'; }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
 
@@ -595,7 +638,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
-    if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
+    if (body !== null) lines.push(...diffstat(body));
     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);

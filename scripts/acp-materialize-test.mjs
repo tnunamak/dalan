@@ -62,26 +62,32 @@ try {
   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
   fs.unlinkSync(grant);
-  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.ok(noGrant.includes('```diff\n'+patch));
+  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant'));
   assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
   setGrant(); fs.writeFileSync(fail,'fail');
-  const failed=await answer({...row,request_id:'materialize_acp_fail'}); assert.ok(failed.includes('Not published:')); assert.ok(failed.includes('```diff\n'+patch));
+  const failed=await answer({...row,request_id:'materialize_acp_fail'});
+  assert.match(failed, /Publication unconfirmed/);
+  assert.doesNotMatch(noGrant, /\+after/);
+  assert.ok(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_fail'));
+  assert.doesNotMatch(failed, /\+after|materialize branch/);
+  assert.match(failed, /a\.txt \+1 -1/);
+  assert.match(failed, /dalan artifact artifact-test --output/);
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
   assert.ok(fetched.includes('Branch: dalan/materialize_acp_fetch'),fetched);
   assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
   assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
-  assert.ok((await answer(row,root)).includes('Not published: materialize: verify checkout failed'));
+  assert.ok((await answer(row,root)).includes('Publication unconfirmed'));
   const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{getCurrent:async()=>row});
-  assert.ok(noDirectory.includes('Not published: materialize requires a checkout directory'));
+  assert.ok(noDirectory.includes('Publication unconfirmed'));
   // Ambiguous push remotes and stale publication authority must fail without losing evidence.
   git(work,'remote','add','duplicate',remote);
-  assert.ok((await answer()).includes('Not published: materialize requires one matching GitHub push URL'));
+  assert.ok((await answer()).includes('Publication unconfirmed'));
   git(work,'remote','remove','duplicate');
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
-  assert.ok(stale.includes('Not published: materialize result changed before publication')); assert.ok(stale.includes('```diff\n'+patch));
+  assert.ok(stale.includes('Publication unconfirmed')); assert.match(stale, /dalan artifact artifact-test --output/);
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

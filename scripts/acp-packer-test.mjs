@@ -76,6 +76,9 @@ try {
   }
   await assert.rejects(prepareAssignment({ ...request, brief: `Review acme/packer@${namedSha}` }, options, { DALAN_ACP_REPO_CONFIG: cfg }),
     error => error.code === 'repo_not_allowed', 'no configured owners allows nothing');
+  git('restore', 'a.txt');
+  const buildWithEnv = await prepareAssignment({ ...request, brief: '[dot-build] a.txt\nUpdate the fixture.' }, options, env);
+  assert.deepEqual(buildWithEnv.inputs, clean.inputs);
   pass('a named repository is allowed by the configured owners and exclusions when no list is given');
   const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
   assert.deepEqual(none.inputs, []);
