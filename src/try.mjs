@@ -16,7 +16,7 @@ import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
 import { registerSecret } from './redaction.mjs';
-import { PAIRING_MINUTES, untrusted } from './as-files.mjs';
+import { PAIRING_MINUTES, untrusted, writeAtomic } from './as-files.mjs';
 import { beginPairing, DEMO_REDIRECT, workJob, workRepositoryJob } from './demo-worker.mjs';
 import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
@@ -139,7 +139,7 @@ export function parsePending(result) {
     return {
       code: p.code, worker: typeof p.worker === 'string' ? p.worker : '', client_id: p.client_id, client_name: typeof p.client_name === 'string' ? p.client_name : '', redirect_uri: p.redirect_uri,
       resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], superseded: p.superseded === true, native: p.native === true,
-      expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? p.expires_in_seconds : null,
+      expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? Math.max(0, p.expires_in_seconds) : null,
     };
   });
   // The trial bridge listens on loopback only and its one owner is the one person starting the client, so a client that
@@ -279,7 +279,7 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: Date.now, sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
+export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
   const interactive = hosted.interactive ?? Boolean(input.isTTY && out.isTTY);
@@ -374,7 +374,6 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   };
   // Returns true only when the grant is confirmed gone and the demo files are removed.
   const cleanupTrial = async () => {
-    let clean = true;
     try {
       if (grantHeld()) {
         await new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'worker', 'deny', WORKER, DEMO_REPO],
@@ -382,15 +381,17 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
         if (grantHeld()) throw new Error('the grant is still in the profile');
       }
     } catch (error) {
-      clean = false;
       printTryError(out, new Error(`Could not revoke the demo grant (${error.message.split('\n')[0]}).\n${commandBlock('Revoke it with:', ownCommand('worker', 'deny', WORKER, DEMO_REPO))}`), errorContext);
-      process.exitCode = 1;
+      return false;
     }
     try {
       fs.rmSync(path.join(home, 'demo'), { recursive: true, force: true });
       for (const name of fs.readdirSync(home)) if (/^req_[0-9a-f-]+\.json$/.test(name)) fs.rmSync(path.join(home, name), { force: true });
-    } catch (error) { clean = false; printTryError(out, new Error(`Could not remove the demo files in ${home}: ${error.message}`), errorContext); }
-    return clean;
+    } catch (error) {
+      printTryError(out, new Error(`Could not remove the demo files in ${home}: ${error.message}`), errorContext);
+      return false;
+    }
+    return true;
   };
 
   const logFile = path.join(home, 'server.log');
@@ -430,9 +431,12 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     return true;
   };
 
-  let cleaned = false;
+  let cleaned = false, priorCleanupConfirmed = false;
   try {
-    await cleanupTrial(); // state left by a run that was killed
+    priorCleanupConfirmed = await cleanupTrial(); // state left by a run that was killed
+    if (!priorCleanupConfirmed) {
+      throw Object.assign(new Error(`A previous trial still needs cleanup. Trial home kept at ${home}.`), { tryKind: 'cleanup' });
+    }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
     if (demoRepo.bare) baseEnv.DALAN_GITHUB_URL_DALAN_DEMO_HELLO = demoRepo.bare;
@@ -462,9 +466,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     const shownMcpUrl = `${new URL(mcpUrl).origin}/<secret>/mcp`;
     // The URL is a credential, so it goes to a private file in the trial home, never to the output.
     const urlFile = path.join(home, 'resource-url');
-    fs.rmSync(urlFile, { force: true });
-    fs.writeFileSync(urlFile, `${mcpUrl}\n`, { mode: 0o600 });
-    fs.chmodSync(urlFile, 0o600);
+    writeAtomic(urlFile, `${mcpUrl}\n`);
     writeWorkerInstructions(home);
 
     for (const pattern of [...DEFAULT_CALLBACKS, ...options.callbacks]) await dalan(['connect', 'allow-callback', pattern]);
@@ -573,6 +575,10 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
           if (!stopRequested()) { say('The bridge stays up. Ctrl-C stops it.'); await untilStopRequested(); }
           break;
         }
+        if (current.status === 'cancelled') {
+          say(`Job ${jobId} was cancelled. Stopping the bridge.`);
+          break;
+        }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
         if (current.status === 'queued') {
@@ -630,9 +636,12 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   } finally {
     lines.close();
     await stop();
-    cleaned = await cleanupTrial();
+    cleaned = priorCleanupConfirmed && await cleanupTrial();
   }
-  say(`Stopped. Trial home kept at ${home}; delete it to start over.${cleaned ? ' The demo grant and files are removed.' : ''}`);
+  if (!cleaned) {
+    throw Object.assign(new Error(`The bridge stopped, but demo cleanup is unconfirmed. Trial home kept at ${home}.`), { tryKind: 'cleanup' });
+  }
+  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 

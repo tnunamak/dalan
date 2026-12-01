@@ -1107,3 +1107,92 @@ test('a native attempt that a newer one follows before the approval runs is appr
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }
 });
+
+test('negative pairing time is reported as zero remaining seconds', () => {
+  const parsed = parsePending({ window: null, pending: [attempt({ expires_in_seconds: -3 })] });
+  assert.equal(parsed.pending[0].expires_in_seconds, 0);
+});
+
+test('a failed resource URL write preserves the previous private record', async t => {
+  const home = path.join(tmp, 'url-write-failure'), file = path.join(home, 'resource-url');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  fs.writeFileSync(file, 'previous private record\n', { mode: 0o600 });
+  const { openSync, writeSync, writeFileSync } = fs;
+  let stagedFd;
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    const fd = openSync(target, ...args);
+    if (typeof target === 'string' && target.startsWith(file + '.')) stagedFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, 'writeSync', (fd, ...args) => {
+    if (fd === stagedFd) throw new Error('fixture resource write failed');
+    return writeSync(fd, ...args);
+  });
+  t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    if (target === file) throw new Error('fixture resource write failed');
+    return writeFileSync(target, ...args);
+  });
+  await assert.rejects(runTry({
+    argv: ['--local', '--home', home], env: { PATH: process.env.PATH },
+    input: new PassThrough(), out: { write() {} },
+  }), /fixture resource write failed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'previous private record\n');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+test('failed prior cleanup prevents a new trial from starting', async t => {
+  const home = path.join(tmp, 'prior-cleanup-failure'), demo = path.join(home, 'demo');
+  const { rmSync } = fs;
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === demo) throw new Error('fixture cleanup failed');
+    return rmSync(target, options);
+  });
+  let triedToStart = false;
+  await assert.rejects(runTry({
+    argv: ['--local', '--home', home], env: { PATH: process.env.PATH },
+    input: new PassThrough(), out: { write() {} },
+    pickPort: async () => { triedToStart = true; throw new Error('tried to start after failed cleanup'); },
+  }), error => error.tryKind === 'cleanup');
+  assert.equal(triedToStart, false);
+});
+
+test('failed shutdown cleanup reports an error and retains the trial home', async t => {
+  const home = path.join(tmp, 'shutdown-cleanup-failure'), demo = path.join(home, 'demo');
+  const controller = new AbortController();
+  const { rmSync } = fs;
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    if (controller.signal.aborted && target === demo) throw new Error('fixture cleanup failed');
+    return rmSync(target, options);
+  });
+  const output = [];
+  await assert.rejects(runTry({
+    argv: ['--local', '--home', home], env: { PATH: process.env.PATH },
+    input: new PassThrough(), out: { write: text => output.push(text) }, signal: controller.signal,
+    pickPort: async () => { controller.abort(); controller.signal.throwIfAborted(); },
+  }), error => error.tryKind === 'cleanup');
+  assert.ok(fs.existsSync(home));
+  assert.doesNotMatch(output.join(''), /^Stopped\. Trial home kept/m);
+});
+
+test('a cancelled trial job ends polling and reports the cancellation', { timeout: 45000 }, async () => {
+  let run, cancelled = false;
+  run = await liveTry('cancelled-demo-job', {
+    clock: { now: () => 0, sleep: async () => { assert.fail('continued polling after cancellation'); } },
+    beforeCommand: async ([command, jobId]) => {
+      if (cancelled || command !== 'get' || !run?.out.includes('Waiting for your worker')) return;
+      const cli = spawnSync(process.execPath, [dalanBin, 'cancel', jobId], {
+        cwd: runCwd, encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: run.home, DALAN_HOME: run.home, DALAN_PORT: String(run.port), DALAN_LOOPBACK: '1' },
+      });
+      assert.equal(cli.status, 0, cli.stderr);
+      cancelled = true;
+    },
+  });
+  try {
+    assert.deepEqual(await run.finished, {});
+    assert.ok(cancelled);
+    assert.match(run.out, /Job req_[-\w]+ was cancelled/);
+    assert.doesNotMatch(run.out, /Accept this result/);
+  } finally { await run.close(); }
+});
