@@ -6,8 +6,10 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import path, { join, resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { test } from 'node:test';
+import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
@@ -16,6 +18,29 @@ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+await test('Git can mark more omitted paths than a single argument vector can hold',t=>{
+  // Insert tracked empty blobs directly, so the fixture needs only one index.
+  const dir=fs.mkdtempSync(join(homedir(),'.tmp','dalan-withhold-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const omitted=Array.from({length:11000},(_,i)=>`-withhold-${'long name '.repeat(19)}${i}`);
+  const git=(args,options={})=>{
+    const result=spawnSync('git',args,{encoding:'utf8',maxBuffer:8*1024*1024,...options});
+    if(result.error)throw result.error;
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout;
+  };
+  git(['-C',dir,'init','-q']);
+  const sha=git(['-C',dir,'hash-object','-w','--stdin'],{input:''}).trim();
+  git(['-C',dir,'update-index','-z','--index-info'],{input:omitted.map(file=>`100644 ${sha}\t${file}\0`).join('')});
+  const workspace=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const source=workspace.slice(workspace.indexOf('function withholdExcludedPaths('),workspace.indexOf('export function excludedPathsAbsent('));
+  const withhold=runInNewContext(source+'\nwithholdExcludedPaths',{fs,path,git,relative:file=>file});
+  withhold(dir,{execution_scope:'implementation',scope_paths:['.'],scope_excluded:omitted.map(file=>({path:file}))});
+  const marked=git(['-C',dir,'ls-files','-v','-z']).split('\0').filter(Boolean);
+  assert.equal(marked.length,omitted.length);
+  assert.ok(marked.every(record=>record.startsWith('S ')));
+});
 
 // A misspelled classification must not let this source tree run or expose the data fixture.
 {

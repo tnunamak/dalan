@@ -450,7 +450,7 @@ function withholdExcludedPaths(dir,assignment) {
   }
   const tracked=new Set(git(['-C',dir,'ls-files','-z']).split('\0').filter(Boolean));
   const omitted=excluded.filter(file=>tracked.has(file));
-  if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','--',...omitted]);
+  if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','-z','--stdin'],{input:omitted.join('\0')+'\0'});
 }
 export function excludedPathsAbsent(dir,assignment) {
   if(!assignment.scope_excluded?.length) return false;
