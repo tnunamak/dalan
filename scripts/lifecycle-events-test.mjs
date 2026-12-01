@@ -266,7 +266,7 @@ try {
     const m=lifecycleMetrics(s,{since:new Date(T0).toISOString()});
     const ms=x=>({value:x,unit:'ms'}), n=x=>({value:x,unit:'count'});
     assert.deepEqual(m.window,{since:'2026-10-08T00:00:00.000Z',until:'2026-10-08T10:00:00.000Z',wall_ms:10*HOUR,rolled_up:false});
-    assert.deepEqual(m.queue_latency,{n:n(3),p50:ms(10*MIN),p90:ms(2*HOUR),still_queued:n(1),earlier_epoch_unknown:n(0)});
+    assert.deepEqual(m.queue_latency,{n:n(3),p50:ms(10*MIN),p90:ms(2*HOUR),still_queued:n(1),earlier_epoch_unknown:n(0),clock_order_unknown:n(0)});
     assert.deepEqual(m.claim_to_first_activity,{n:n(2),p50:ms(5*MIN),p90:ms(10*MIN),closed_without_activity:n(2),awaiting_activity:n(0)});
     assert.deepEqual(m.time,{claimed:ms(590*MIN),working:ms(125*MIN),blocked:ms(60*MIN),waiting:ms(295*MIN),idle:ms(110*MIN),open_claims:n(1)});
     assert.deepEqual(m.utilization,{working_over_claimed:{value:0.212,unit:'ratio'}}); assert.equal(m.lane_utilization.lanes.value,2); assert.ok(!JSON.stringify(m).includes('working_over_wall'));
