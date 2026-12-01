@@ -62,6 +62,8 @@ function testReplaceTree() {
   fs.writeFileSync(path.join(src, 'b.txt'), 'second');
   fs.writeFileSync(path.join(dst, 'a.txt'), 'old');
   fs.writeFileSync(path.join(dst, 'old-only.txt'), 'keep until copied');
+  const abandoned = `${dst}.restore-999999`;
+  fs.mkdirSync(abandoned);
   for (const code of ['ENOSPC', 'EIO']) {
     const failure = Object.assign(new Error('synthetic copy failure'), { code });
     let calls = 0;
@@ -87,6 +89,7 @@ function testReplaceTree() {
   assert.equal(fs.existsSync(staging),false);
   assert.equal(fs.readdirSync(home).some(name=>name.startsWith('destination.previous-')),false);
   replaceTree(src, dst);
+  assert.equal(fs.existsSync(abandoned), false, 'a later restore removes staging left by a dead process');
   assert.deepEqual(fs.readdirSync(dst).sort(), ['a.txt', 'b.txt']);
   assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'new');
   assert.equal(fs.readFileSync(path.join(dst, 'b.txt'), 'utf8'), 'second');

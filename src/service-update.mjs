@@ -99,7 +99,10 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
     return;
   }
   const staging = dst + '.restore-' + process.pid;
-  fs.rmSync(staging, { recursive: true, force: true });
+  const parent = path.dirname(dst), prefix = `${path.basename(dst)}.restore-`;
+  for (const name of fs.readdirSync(parent)) {
+    if (name.startsWith(prefix)) fs.rmSync(path.join(parent, name), { recursive: true, force: true });
+  }
   try {
     copy(src, staging);
   } catch (error) {
@@ -485,7 +488,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
 ]);
 
-// Persisted fields written by updateService; do not publish arbitrary file keys.
+// Persisted fields written by updateService; keep this list in sync with the result objects returned below.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
