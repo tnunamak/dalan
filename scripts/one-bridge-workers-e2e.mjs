@@ -12,6 +12,31 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { Vendor, CALLBACK } from './live-trial/fake-vendor.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
+// BEGIN durable worker policy fixture
+{
+  const source=fs.readFileSync(new URL('../src/workers.mjs',import.meta.url),'utf8');
+  const a=source.indexOf('function canonicalMigrationTime(');
+  const b=source.indexOf('export function seedWorkerRepos(',a);
+  assert.ok(a>=0&&b>a,'durable policy preparation helper exists');
+  const c=source.indexOf('function commitRepoPolicyChange(');
+  const d=source.indexOf('\n}',c)+2;
+  const ops=[];
+  const fakeFs={openSync:f=>(ops.push('open:'+f),f),fsyncSync:f=>ops.push('sync:'+f),
+    closeSync:f=>ops.push('close:'+f),renameSync:()=>ops.push('rename')};
+  const [canonical,sync,commit]=new Function('fs','path','fail','appendWorkerRepoAudit',
+    source.slice(a,b)+source.slice(c,d)+'\nreturn [canonicalMigrationTime,syncAndRenameWorkerPolicy,commitRepoPolicyChange]')(
+    fakeFs,{dirname:()=>'/dir'},message=>{throw new Error(message);},()=>ops.push('audit'));
+  assert.throws(()=>canonical('2026-1-5T1:2:3Z'),/invalid repository migration time/);
+  assert.equal(canonical('2026-01-05T01:02:03.000Z'),'2026-01-05T01:02:03.000Z');
+  commit('remove','audit','worker',{}, {},()=>sync('/tmp','/file'));
+  assert.deepEqual(ops.filter(s=>s==='audit'||s==='rename'||s.startsWith('sync:')),['sync:/tmp','rename','sync:/dir','audit']);
+  ops.length=0;
+  commit('allow','audit','worker',{}, {},()=>sync('/tmp','/file'));
+  assert.deepEqual(ops.filter(s=>s==='audit'||s==='rename'||s.startsWith('sync:')),['audit','sync:/tmp','rename','sync:/dir']);
+  console.log('PASS policy durability keeps removal and grant audit ordering distinct');
+}
+// END durable worker policy fixture
+
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });

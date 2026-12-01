@@ -227,6 +227,9 @@ const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, me
 
 // One JSON-RPC message in, zero or one frame out. Never throws.
 export async function handleFrame(message) {
+  const candidateId = message?.id;
+  if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
+      (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return rpcError(message?.id ?? null, -32600, 'invalid request');
   const { id, method, params } = message;
   if (id === undefined) return null; // notification
