@@ -284,14 +284,27 @@ const GENERATED_EXCLUDES=[...GENERATED_DIRS].map(name=>`:(exclude,glob)**/${name
 // index): then the receipt says the observation is unavailable instead of hashing a placeholder. Explicitly withheld, absent
 // skip-worktree entries are omitted from the private digest index. The whole call has a 120 s deadline.
 export async function treeDigest(dir,scratch,withheldPaths=[]) {
+  const deadline=performance.now()+DIGEST_DEADLINE_MS;
+  const deadlineExceeded=new Error('git_timeout_or_error');
+  const remaining=(limit=DIGEST_DEADLINE_MS)=>{
+    const left=Math.floor(deadline-performance.now());
+    if(left<=0) throw deadlineExceeded;
+    return Math.min(left,limit);
+  };
+  const run=async (args,env,limit)=>{
+    const result=await gitAsync2(dir,args,env,remaining(limit));
+    remaining();
+    return result;
+  };
+  let index;
   const own=!scratch;if(own) fs.mkdirSync(path.join(root,'run'),{recursive:true,mode:0o700});scratch??=fs.mkdtempSync(path.join(root,'run','digest-'));
   try {
-    const base=gitEnv(),deadline=Date.now()+DIGEST_DEADLINE_MS,left=()=>Math.max(1000,deadline-Date.now());
-    const at=async args=>(await gitAsync2(dir,args,base,Math.min(30000,left())));
-    const common=(await at(['rev-parse','--git-common-dir'])).stdout.trim(),indexSrc=(await at(['rev-parse','--git-path','index'])).stdout.trim();
+    const base=gitEnv();
+    const common=(await run(['rev-parse','--git-common-dir'],base,30000)).stdout.trim();
+    const indexSrc=(await run(['rev-parse','--git-path','index'],base,30000)).stdout.trim();
     if(!common||!indexSrc) return {sha256:null,reason:'git_view_unavailable'};
     const objects=path.join(scratch,'objects');fs.mkdirSync(objects,{recursive:true});
-    const index=path.join(scratch,`index-${randomUUID()}`);
+    index=path.join(scratch,`index-${randomUUID()}`);
     // A missing or unreadable index must not become an empty one: every file would then look new.
     // The copy keeps the original index's mtime. Git's racy-stat rule (a file no older than the index may have changed within the same
     // clock second without its size or mtime changing) compares file times with the index time; a copy stamped "now" would hide such a change.
@@ -300,10 +313,11 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
     // git reads a tracked file it cannot stat (inside a mode-000 directory, say) as deleted. A path that is absent for any reason other
     // than not existing is unreadable, not deleted: no digest is promoted from it.
     // Index flags that tell git not to look at the worktree (skip-worktree, assume-unchanged) would hide changes from `add -u`.
-    const flags=await gitAsync2(dir,['ls-files','-v','-z'],env,left());
+    const flags=await run(['ls-files','-v','-z'],env);
     if(flags.status!==0) return {sha256:null,reason:flags.status===null?'git_timeout_or_error':`git_could_not_read_a_file: ${flags.stderr.split('\n')[0].slice(0,160)}`};
     const withheld=new Set(withheldPaths),omitted=[];
     for(const record of flags.stdout.split('\0').filter(Boolean)) {
+      remaining();
       const file=record.slice(2);
       if(record[0]==='S'&&withheld.has(file)&&!pathExistsOrThrow(absBytes(dir,file))) omitted.push(file);
       else if(record[0]==='S'||/[a-z]/.test(record[0])) return {sha256:null,reason:'index_flags_present'};
@@ -311,24 +325,31 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
     // Only this private index drops verified absent exclusions. The workspace
     // index retains its flags so physical withholding is never a worker patch.
     if(omitted.length) {
-      const removed=await gitAsyncInput(dir,['update-index','--force-remove','-z','--stdin'],env,Buffer.from(omitted.join('\0')+'\0'));
+      const removed=await gitAsyncInput(dir,['update-index','--force-remove','-z','--stdin'],env,Buffer.from(omitted.join('\0')+'\0'),remaining(60000));
+      remaining();
       if(removed.status!==0) return {sha256:null,reason:'withheld_index_removal_failed'};
     }
-    const deleted=await gitAsync2(dir,['ls-files','--deleted','-z'],env,left());
+    const deleted=await run(['ls-files','--deleted','-z'],env);
     if(deleted.status!==0) return {sha256:null,reason:deleted.status===null?'git_timeout_or_error':`git_could_not_read_a_file: ${deleted.stderr.split('\n')[0].slice(0,160)}`};
     for(const file of deleted.stdout.split('\0').filter(Boolean)) {
+      remaining();
       try{fs.lstatSync(path.join(dir,file));}catch(error){if(error.code==='ENOENT'||error.code==='ENOTDIR') continue;return {sha256:null,reason:`unreadable_path: ${error.code||'error'}`};}
     }
     for(const args of [['add','-u','--ignore-errors'],['add','-A','--',':/',...GENERATED_EXCLUDES]]) {
-      const r=await gitAsync2(dir,args,env,left());
+      const r=await run(args,env);
       // git only warns about an untracked directory it cannot open and exits 0: that is a partial view, not a clean one.
       if(r.status===0&&/could not open directory|Permission denied/i.test(r.stderr)) return {sha256:null,reason:'partial_unreadable_untracked'};
       if(r.status!==0) return {sha256:null,reason:r.status===null?`git_timeout_or_error: ${r.stderr.split('\n')[0].slice(0,160)}`:`git_could_not_read_a_file: ${r.stderr.split('\n')[0].slice(0,160)}`};
     }
-    const tree=await gitAsync2(dir,['write-tree'],env,left());
-    fs.rmSync(index,{force:true});
+    const tree=await run(['write-tree'],env);
     return tree.status===0?{sha256:tree.stdout.trim(),reason:null,scratch}:{sha256:null,reason:'git_write_tree_failed'};
-  } finally { if(own) fs.rmSync(scratch,{recursive:true,force:true}); }
+  } catch(error) {
+    if(error===deadlineExceeded) return {sha256:null,reason:deadlineExceeded.message};
+    throw error;
+  } finally {
+    if(own) fs.rmSync(scratch,{recursive:true,force:true});
+    else if(index) fs.rmSync(index,{force:true});
+  }
 }
 // Paths that differ between two tree ids made by treeDigest in the same scratch directory (or a tree of the mirror). Null when unknown.
 async function treePathsChanged(dir,scratch,common,a,b) {
