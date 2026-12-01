@@ -353,6 +353,30 @@ test('P1a redactOutput masks bare values under credential-named fields',() => {
   assert(!text.includes('hunter2'),text);
 });
 
+test('redactOutput masks the whole value of a structured credential field', () => {
+  assert.deepEqual(redactOutput({
+    credentials: { label: 'sample one', parts: ['sample two'] },
+    cookies: [{ name: 'fixture', value: 'sample three' }],
+    tokens: 12,
+  }), { credentials: '[redacted secret]', cookies: '[redacted secret]', tokens: 12 });
+});
+
+test('JSON sink masks credential arrays and preserves identifier arrays', () => {
+  const data = { credentials: ['sample one', 'sample two'], request_ids: ['req-fixture-a', 'req-fixture-b'] };
+  assert.deepEqual(JSON.parse(redactSinkText(JSON.stringify(data))), { ...data, credentials: '[redacted secret]' });
+});
+
+test('JSON sink withholds a subtree outside its structural scan limit', () => {
+  for (const depth of [110, 9000]) {
+    const input = '{"status":"completed","nested":' + '{"more":'.repeat(depth) + '{"label":"sample leaf"}' + '}'.repeat(depth + 1);
+    const output = JSON.parse(redactSinkText(input));
+    assert.equal(output.status, 'completed');
+    let subtree = output.nested;
+    while (subtree && typeof subtree === 'object') subtree = subtree.more;
+    assert.equal(subtree, '[depth]');
+  }
+});
+
 test('P1a normal tool result shapes pass redactOutput unchanged',() => {
   const shapes=[
     {claim_id:'clm_0123456789abcdef0123',request_id:'req-0123456789abcdef0123',status:'claimed',worker:'worker-a',count:3,idempotency_key:'idem-0123456789abcdef0123456789',schema_hash:'fedcba9876543210'.repeat(4),public_key:'MCowBQYDK2VwAyEA'+'A'.repeat(20),cache_key:'cache-0123456789abcdef0123456789'},
