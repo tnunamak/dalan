@@ -182,11 +182,13 @@ const many = Array.from({ length: 300 }, (_, i) => `big/d${i}/auth-token.json`).
 assert.throws(() => narrowScope(['big'], many, many.filter(f => f.endsWith('auth-token.json'))), /would need \d+ scope entries.*submit a narrower scope/s);
 // at submit, a scope too sprawling to narrow is refused, not kept broad: an exact-path exclusion can miss a case alias on macOS
 assert.throws(() => validateSubmission(task(['big']), { scanInput: () => ({ files: many, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "big".*submit a narrower scope/s);
+const manyRootFiles = Array.from({ length: 250 }, (_, i) => [`d${i}/auth_token.json`, `d${i}/ok.js`]).flat();
+assert.throws(() => validateSubmission(task(['.']), { scanInput: () => ({ files: manyRootFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "\.".*submit a narrower scope/s);
 // a symlink in a directory scope is dropped (the workspace never follows it) under excludeSensitive; refused without it
-{ const linkScan = () => ({ files: ['web/a.js', 'web/link'], diffFiles: [], diff: '', symlinks: ['web/link'] });
+{ const linkScan = () => ({ files: ['web/a.js', 'web/Link'], diffFiles: [], diff: '', symlinks: ['web/Link'] });
   const r = validateSubmission(task(['web']), { scanInput: linkScan, excludeSensitive: true });
-  assert.deepEqual(r.scope_paths, ['web/a.js']); assert.match(r.scope_excluded[0].reason, /symlink/);
-  assert.throws(() => validateSubmission(task(['web']), { scanInput: linkScan }), /symlink in repository scope: web\/link/); }
+  assert.deepEqual(r.scope_paths, ['web/a.js']); assert.equal(r.scope_excluded[0].path, 'web/Link'); assert.match(r.scope_excluded[0].reason, /symlink/);
+  assert.throws(() => validateSubmission(task(['web']), { scanInput: linkScan }), /symlink in repository scope: web\/Link/); }
 console.log('PASS scope narrowing: sensitive files drop from a directory scope with reasons; named paths and empty scopes still refuse; a sprawling scope is refused');
 
 // ---- e2e through the server and CLI, on a fixture repository: the flag, the recorded reason, a retry of the same request
