@@ -514,6 +514,36 @@ test('a live lock reports a stable busy code and owner pid', async t => {
   } finally { lock.release(); }
 });
 
+test('a lock held by a live process reports session_busy with reason holder_live', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acpkit-busy-reason-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  const lock = await acquireLock(file);
+  try {
+    await assert.rejects(acquireLock(file), error => {
+      assert.ok(error instanceof LockBusyError);
+      assert.equal(error.code, 'session_busy');
+      assert.equal(error.reason, 'holder_live');
+      return true;
+    });
+  } finally { lock.release(); }
+});
+
+test('a stale lock whose takeover wait runs out reports session_busy with reason takeover_timeout', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acpkit-takeover-timeout-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  plant(file, { pid: await deadPid(), start_time: 'x' });
+  // A live taker holds the takeover guard for this stale generation, so the wait runs out.
+  plant(`${file}.takeover.${'ab'.repeat(8)}.0`, { pid: process.pid });
+  await assert.rejects(acquireLock(file, { attempts: 1, guardWaitMs: 50 }), error => {
+    assert.ok(error instanceof LockBusyError);
+    assert.equal(error.code, 'session_busy');
+    assert.equal(error.reason, 'takeover_timeout');
+    return true;
+  });
+});
+
 test('a fresh truncated lock is protected, then recoverable after the grace window', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-lock-truncated-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

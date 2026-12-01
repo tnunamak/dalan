@@ -28,11 +28,12 @@ import path from 'node:path';
 export const UNREADABLE_GRACE_MS = 3000;
 
 export class LockBusyError extends Error {
-  constructor(owner) {
+  constructor(owner, reason = 'holder_live') {
     super(`this session is active in another adapter (pid ${owner?.pid ?? 'unknown'})`);
     this.name = 'LockBusyError';
     this.code = 'session_busy';
     this.pid = owner?.pid ?? null;
+    this.reason = reason;
   }
 }
 
@@ -135,7 +136,9 @@ function cleanupGuards(file, key) {
   }
 }
 
-// Acquire the lock at `file`. Resolves { token, release } or rejects with LockBusyError while a live owner holds it.
+// Acquire the lock at `file`. Resolves { token, release } or rejects with LockBusyError (code session_busy).
+// The error's `reason` is 'holder_live' when a live owner holds the lock and 'takeover_timeout' when a
+// stale lock could not be taken over within the wait/attempt budget.
 export async function acquireLock(file, { attempts = 8, guardWaitMs = 2000 } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const token = randomBytes(16).toString('hex');
@@ -159,9 +162,9 @@ export async function acquireLock(file, { attempts = 8, guardWaitMs = 2000 } = {
     const seen = inspect(file);
     if (!seen) continue; // removed between our create and read: try again
     lastOwner = seen.record;
-    if (!seen.stale) throw new LockBusyError(seen.record);
-    if (!(await takeOver(file, seen, guardWaitMs))) throw new LockBusyError(seen.record);
+    if (!seen.stale) throw new LockBusyError(seen.record, 'holder_live');
+    if (!(await takeOver(file, seen, guardWaitMs))) throw new LockBusyError(seen.record, 'takeover_timeout');
     cleanupGuards(file, seen.key);
   }
-  throw new LockBusyError(lastOwner);
+  throw new LockBusyError(lastOwner, 'takeover_timeout');
 }
