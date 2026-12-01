@@ -4,6 +4,7 @@
 // and the server only to cut the connection at a chosen point and to record the exact bytes in each direction; the
 // relay never answers for the server.
 import assert from 'node:assert/strict';
+import { test } from 'node:test';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -97,10 +98,67 @@ const revisionOf = id => adapter.q('SELECT revision FROM claim_command_revisions
 // content must be identical; the key order is the server's own and is the only byte difference.
 const sortKeys = value => Array.isArray(value) ? value.map(sortKeys) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sortKeys(value[k])])) : value;
 const canonicalJson = value => JSON.stringify(sortKeys(value));
+const textDigest = text => createHash('sha256').update(JSON.stringify(text)).digest('hex');
 const sameReply = (replay, original) => { assert.equal(canonicalJson(JSON.parse(replay)), canonicalJson(JSON.parse(original)), 'the replay returns the original receipt'); assert.equal(replay, canonicalJson(JSON.parse(replay)), 'a replay is served as canonical JSON'); };
 const sameBytes = (a, b, why) => assert.equal(Buffer.compare(Buffer.from(a), Buffer.from(b)), 0, why);
 
 try {
+  await test('a failed journal flush removes only its staging file', async () => {
+    const job = 'req_stage_failure', questionId = 'Q';
+    const answerDir = path.dirname(journalPath(unitDir, job, questionId));
+    fs.mkdirSync(answerDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(answerDir, 'keep'), 'unrelated');
+    const io = { ...fs, fsyncSync: () => { throw new Error('fixture flush failure'); } };
+    await assert.rejects(prepare(job, questionId, 'private answer', { receiptsDir: unitDir, io, readRevision: async () => 1 }), /fixture flush failure/);
+    assert.deepEqual(fs.readdirSync(answerDir), ['keep']);
+  });
+
+  await test('committed journal keeps a digest and resumes only for the same answer text', async () => {
+    const job = 'req_compact_answer', text = 'private answer';
+    const deps = { receiptsDir: unitDir, readRevision: async () => 1 };
+    const prepared = await prepare(job, 'Q', text, deps);
+    const original = { answered: true, extra: 'server reply' };
+    assert.deepEqual(await send(prepared, { post: async () => original }), original);
+    const committed = JSON.parse(fs.readFileSync(prepared.file, 'utf8'));
+    assert.equal(committed.text, undefined);
+    assert.match(committed.text_sha256, /^[0-9a-f]{64}$/);
+    const depsWithoutServer = { receiptsDir: unitDir, readRevision: async () => assert.fail('already saved') };
+    assert.deepEqual(await send(await prepare(job, 'Q', text, depsWithoutServer), {}),
+      { request_id: job, question_id: 'Q', answered: true, journal: 'committed' });
+    await assert.rejects(prepare(job, 'Q', 'different', depsWithoutServer), { code: 'answer_text_mismatch' });
+
+    const { text_sha256, ...legacy } = committed;
+    fs.writeFileSync(prepared.file, JSON.stringify({ ...legacy, v: 1, text }));
+    assert.equal((await prepare(job, 'Q', text, depsWithoutServer)).entry.state, 'committed');
+    assert.deepEqual(JSON.parse(fs.readFileSync(prepared.file, 'utf8')), committed);
+  });
+
+  await test('late authority loss cannot unset a committed answer', async () => {
+    const job = 'req_answer_race', deps = { receiptsDir: unitDir, readRevision: async () => 1 };
+    const first = await prepare(job, 'Q', 'answer', deps);
+    const stale = await prepare(job, 'Q', 'answer', deps);
+    await send(first, { post: async () => ({ answered: true }) });
+    try {
+      await send(stale, { post: async () => { throw new Error('unauthorized'); } });
+    } catch (error) { assert.equal(error.code, 'answer_state_unknown'); }
+    assert.equal((await reconcile(job, 'Q', { ...deps, readQuestion: async () => undefined })).state, 'committed');
+  });
+
+  for (const unsafe of ['permissions', 'size']) await test(`a journal with invalid ${unsafe} fails closed`, async () => {
+    const job = `req_bad_${unsafe}`, deps = { receiptsDir: unitDir, readRevision: async () => 1 };
+    const prepared = await prepare(job, 'Q', 'answer', deps);
+    if (unsafe === 'permissions') fs.chmodSync(prepared.file, 0o644);
+    else fs.appendFileSync(prepared.file, ' '.repeat(32769));
+    const before = fs.readFileSync(prepared.file);
+    await assert.rejects(prepare(job, 'Q', 'answer', deps), { code: 'answer_journal_corrupt' });
+    assert.deepEqual(fs.readFileSync(prepared.file), before);
+  });
+
+  await test('the answer send contract describes all successful reply shapes', () => {
+    const source = fs.readFileSync(new URL('../src/answer-journal.mjs', import.meta.url), 'utf8');
+    assert.match(source, /send\(prepared, deps\).+server reply.*local replay.*read-back/);
+  });
+
   await adapter.init(); await adapter.reset();
   await new Promise(resolve => relay.listen(relayPath, resolve));
 
@@ -111,7 +169,7 @@ try {
     const first = await runCli([job.id, 'Q', text]);
     assert.equal(first.code, 0, first.stderr);
     assert.equal(parse(first.stdout).answered, true);
-    assert.deepEqual(journal(job.id), { v: 1, job: job.id, question_id: 'Q', key: 'answer:Q', text, expected_revision: job.revision, state: 'committed' });
+    assert.deepEqual(journal(job.id), { v: 2, job: job.id, question_id: 'Q', key: 'answer:Q', text_sha256: textDigest(text), expected_revision: job.revision, state: 'committed' });
     assert.equal(fs.statSync(journalFile(job.id)).mode & 0o777, 0o600);
     assert.equal(fs.statSync(path.dirname(journalFile(job.id))).mode & 0o777, 0o700);
     // The owner-authenticated /get carries the revision the CLI needs; it is the same number the server checks.
@@ -128,7 +186,7 @@ try {
     const changed = await runCli([job.id, 'Q', 'a different answer']);
     assert.notEqual(changed.code, 0); assert.equal(changed.calls.length, 0, 'different text under a journal makes no network call');
     assert.equal(parse(changed.stderr).error.includes('different text'), true);
-    assert.equal(answerOf(job.id), text); assert.equal(journal(job.id).text, text);
+    assert.equal(answerOf(job.id), text); assert.equal(journal(job.id).text_sha256, textDigest(text));
     console.log('PASS happy path: journal written 0600 with the frozen envelope; same text resumes locally; different text refuses with no network');
 
     // The server treats a changed text or a changed expected revision under the same key as a conflict.
@@ -247,7 +305,7 @@ try {
     // command_conflict: a receipt exists under this key for another envelope; the stored answer equals ours.
     const keyed = await protocolJob('key_conflict');
     await adapter.admin('POST', '/answer', { id: keyed.id, question_id: 'Q', text: 'same text', command_key: 'answer:Q', expected_revision: keyed.revision }, keyed.cap);
-    fs.mkdirSync(path.dirname(journalFile(keyed.id)), { recursive: true });
+    fs.mkdirSync(path.dirname(journalFile(keyed.id)), { recursive: true, mode: 0o700 });
     fs.writeFileSync(journalFile(keyed.id), JSON.stringify({ v: 1, job: keyed.id, question_id: 'Q', key: 'answer:Q', text: 'same text', expected_revision: keyed.revision + 5, state: 'prepared' }) + '\n', { mode: 0o600 });
     const viaKey = await runCli([keyed.id, 'Q', 'same text']);
     assert.equal(viaKey.code, 0, viaKey.stderr); assert.equal(parse(viaKey.stdout).confirmed, true);
@@ -394,7 +452,8 @@ try {
       existsSync: p => fs.existsSync(p),
       mkdirSync: (p, o) => { events.push(['mkdir', p]); return fs.mkdirSync(p, o); },
       openSync: (p, ...rest) => { const fd = fs.openSync(p, ...rest); fdPath.set(fd, p); return fd; },
-      writeSync: (fd, ...rest) => fs.writeSync(fd, ...rest),
+      fchmodSync: (fd, mode) => fs.fchmodSync(fd, mode),
+      writeFileSync: (fd, ...rest) => fs.writeFileSync(fd, ...rest),
       fsyncSync: fd => { events.push(['fsync', fdPath.get(fd)]); return fs.fsyncSync(fd); },
       closeSync: fd => { fdPath.delete(fd); return fs.closeSync(fd); },
       linkSync: (a, b) => { events.push(['link', b]); return fs.linkSync(a, b); },

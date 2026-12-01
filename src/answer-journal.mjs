@@ -11,7 +11,9 @@
 //       throws answer_text_mismatch with no network call. A new attempt reads the revision once (deps.readRevision)
 //       and saves {key, expected_revision, text} before anything is sent. Throws invalid_answer for a blank answer,
 //       an invalid question ID, or text over 4096 UTF-8 BYTES (the server counts bytes, not characters). It never truncates.
-//   send(prepared, deps)                  -> reply
+//   send(prepared, deps)                  -> server reply, local replay acknowledgment, or read-back acknowledgment
+//       Local replay adds {journal: "committed"} and read-back adds {confirmed: true} to
+//       {request_id, question_id, answered: true}. The first successful post returns the server reply unchanged.
 //       Send the saved envelope (deps.post). A lost reply or timeout re-sends the identical envelope, original key and
 //       original expected revision, never a refreshed one. command_conflict, revision_conflict and ALREADY_ANSWERED
 //       are settled by reading the question back (deps.readQuestion): equal text is confirmed; anything else throws
@@ -28,15 +30,19 @@
 //
 // File: <receipts>/<job>.answers/<question>.json, mode 0600, fsync on file and directory.
 //   {v:1, job, question_id, key:"answer:<question_id>", text, expected_revision, state}
+//   On commitment, v:2 replaces text with text_sha256, a digest of the exact JSON string.
 // state: "prepared" (envelope saved, outcome not known) | "committed" (the server applied it or holds the same
 // answer) | "unknown" (the server cannot be asked: retention or authority loss).
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_ANSWER_BYTES = 4096;
+// A JSON string can use six bytes per input byte. Leave room for the journal metadata.
+const MAX_JOURNAL_BYTES = 32 * 1024;
 const STATES = new Set(['prepared', 'committed', 'unknown']);
 const READBACK = /command_conflict|revision_conflict|ALREADY_ANSWERED/;
 const STATE_LOST = /TOMBSTONE|invalid owner capability|unauthorized|no job ".*" in this bridge home|owner capability/i;
@@ -59,20 +65,60 @@ function fsyncDir(dir, io = fs) {
 function stage(file, entry, io = fs) {
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   const fd = io.openSync(tmp, 'wx', 0o600);
-  try { io.writeSync(fd, JSON.stringify(entry) + '\n'); io.fsyncSync(fd); } finally { io.closeSync(fd); }
-  return tmp;
+  try {
+    try {
+      io.fchmodSync(fd, 0o600);
+      io.writeFileSync(fd, JSON.stringify(entry) + '\n');
+      io.fsyncSync(fd);
+    } finally { io.closeSync(fd); }
+    return tmp;
+  } catch (error) {
+    try { io.rmSync(tmp, { force: true }); } catch { /* Preserve the staging failure. */ }
+    throw error;
+  }
 }
 
+const corrupt = file => new AnswerJournalError('answer_journal_corrupt',
+  `the answer journal ${file} is unreadable. It is the only record of an answer that may already be sent, so it was left as it is`,
+  ['read GET /questions with `dalan questions REQUEST_ID` to see whether the question has an answer', 'remove the journal file only after you have checked']);
+const owned = stat => typeof process.getuid !== 'function' || stat.uid === process.getuid();
+const answerDigest = text => createHash('sha256').update(JSON.stringify(text)).digest('hex');
+const entryDigest = entry => entry.v === 2 ? entry.text_sha256 : answerDigest(entry.text);
+
 export function readJournal(file, job, questionId) {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let fd;
+  try {
+    const dir = path.dirname(file);
+    for (const parent of [path.dirname(dir), dir]) {
+      const stat = fs.lstatSync(parent);
+      if (!stat.isDirectory() || !owned(stat) || (stat.mode & 0o022) !== 0) throw corrupt(file);
+    }
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (error.code === 'ELOOP') throw corrupt(file);
+    throw error;
+  }
   let entry;
-  try { entry = JSON.parse(text); } catch { entry = null; }
-  const ok = entry && entry.v === 1 && entry.job === job && entry.question_id === questionId && entry.key === `answer:${questionId}`
-    && typeof entry.text === 'string' && STATES.has(entry.state)
-    && (entry.expected_revision === null || Number.isSafeInteger(entry.expected_revision) && entry.expected_revision >= 0);
-  if (!ok) throw new AnswerJournalError('answer_journal_corrupt', `the answer journal ${file} is unreadable. It is the only record of an answer that may already be sent, so it was left as it is`,
-    ['read GET /questions with `dalan questions REQUEST_ID` to see whether the question has an answer', 'remove the journal file only after you have checked']);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || !owned(stat) || (stat.mode & 0o777) !== 0o600 || stat.size > MAX_JOURNAL_BYTES) throw corrupt(file);
+    const bytes = Buffer.alloc(MAX_JOURNAL_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const read = fs.readSync(fd, bytes, length, bytes.length - length);
+      if (!read) break;
+      length += read;
+    }
+    if (length > MAX_JOURNAL_BYTES) throw corrupt(file);
+    try { entry = JSON.parse(bytes.toString('utf8', 0, length)); } catch { throw corrupt(file); }
+  } finally { fs.closeSync(fd); }
+  const ok = entry && entry.job === job && entry.question_id === questionId && entry.key === `answer:${questionId}`
+    && (entry.expected_revision === null || Number.isSafeInteger(entry.expected_revision) && entry.expected_revision >= 0)
+    && (entry.v === 1 && typeof entry.text === 'string' && Buffer.byteLength(entry.text) <= MAX_ANSWER_BYTES && STATES.has(entry.state)
+      || entry.v === 2 && entry.state === 'committed' && !Object.hasOwn(entry, 'text')
+        && typeof entry.text_sha256 === 'string' && /^[a-f0-9]{64}$/.test(entry.text_sha256));
+  if (!ok) throw corrupt(file);
   return entry;
 }
 
@@ -101,13 +147,31 @@ function createJournal(file, entry, io) {
   } finally { io.rmSync(tmp, { force: true }); }
 }
 function setState(file, entry, state) {
-  if (entry.state === state) return;
-  const tmp = stage(file, {...entry, state});
+  // Lock the receipts directory's state writers without adding files to any
+  // per-job journal directory, which retention removes as a unit.
+  const lock = path.join(path.dirname(path.dirname(file)), '.answer-journal.lock.sqlite');
+  const release = acquirePrivateLock(lock, 'another answer journal update is in progress; retry the same answer', 5000);
   try {
-    fs.renameSync(tmp, file);
-    fsyncDir(path.dirname(file));
-    entry.state = state;
-  } finally { fs.rmSync(tmp, {force: true}); }
+    const current = readJournal(file, entry.job, entry.question_id);
+    if (!current || current.expected_revision !== entry.expected_revision || entryDigest(current) !== entryDigest(entry)) throw corrupt(file);
+    const nextState = current.state === 'committed' ? 'committed' : state;
+    let next = current;
+    if (nextState === 'committed' && current.v === 1) {
+      const { text, ...saved } = current;
+      next = { ...saved, v: 2, state: 'committed', text_sha256: answerDigest(text) };
+    } else if (current.state !== nextState) next = { ...current, state: nextState };
+
+    if (next !== current) {
+      const tmp = stage(file, next);
+      try {
+        fs.renameSync(tmp, file);
+        fsyncDir(path.dirname(file));
+      } finally { fs.rmSync(tmp, { force: true }); }
+    }
+    Object.assign(entry, next);
+    if (next.v === 2) delete entry.text;
+    return next.state;
+  } finally { release(); }
 }
 
 function classify(error) {
@@ -144,9 +208,10 @@ export async function prepare(job, questionId, text, { receiptsDir, readRevision
     if (createJournal(file, fresh, io)) entry = fresh;
     else { entry = readJournal(file, job, questionId); if (!entry) throw new AnswerJournalError('answer_journal_corrupt', 'answer journal vanished while it was created'); }
   }
-  if (entry.text !== text) throw new AnswerJournalError('answer_text_mismatch',
+  if (entry.v === 2 ? entry.text_sha256 !== answerDigest(text) : entry.text !== text) throw new AnswerJournalError('answer_text_mismatch',
     `question ${questionId} on ${job} already has a saved answer attempt with different text. Nothing was sent. Run the same command with the saved text to finish that attempt`,
     [`the saved attempt is in ${file}`]);
+  if (entry.v === 1 && entry.state === 'committed') setState(file, entry, 'committed');
   return { job, questionId, file, entry };
 }
 
@@ -155,7 +220,10 @@ async function settle(prepared, readQuestion, cause) {
   const { job, questionId, file, entry } = prepared;
   let question;
   try { question = await readQuestion(); } catch (error) {
-    if (classify(error) === 'unknown') { setState(file, entry, 'unknown'); throw unknownError(job, questionId, file, error); }
+    if (classify(error) === 'unknown') {
+      if (setState(file, entry, 'unknown') === 'committed') return { state: 'committed' };
+      throw unknownError(job, questionId, file, error);
+    }
     throw error;
   }
   if (question && question.answer === entry.text) { setState(file, entry, 'committed'); return { state: 'confirmed' }; }
@@ -177,10 +245,14 @@ export async function send(prepared, { post, readQuestion, attempts = 3, retryDe
       const kind = classify(error);
       if (kind === 'transport' && attempt < attempts) { await sleep(retryDelayMs * attempt); continue; }
       if (kind === 'transport') throw Object.assign(error, { fix: [`the answer may or may not have been applied; run the same answer command again to re-send the saved attempt (${file})`] });
-      if (kind === 'unknown') { setState(file, entry, 'unknown'); throw unknownError(job, questionId, file, error); }
+      if (kind === 'unknown') {
+        if (setState(file, entry, 'unknown') === 'committed') return answered(job, questionId, { journal: 'committed' });
+        throw unknownError(job, questionId, file, error);
+      }
       if (kind !== 'readback') throw error;
       const settled = await settle(prepared, readQuestion, error);
       if (settled.state === 'confirmed') return answered(job, questionId, { confirmed: true });
+      if (settled.state === 'committed') return answered(job, questionId, { journal: 'committed' });
       const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the server did not apply this answer and its state has moved on';
       throw new AnswerJournalError('answer_conflict', `answer to ${questionId} on ${job} was refused (${error.message}): ${holder}. The saved attempt was left unchanged`, [`the saved attempt is in ${file}`]);
     }
