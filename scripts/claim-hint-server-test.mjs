@@ -10,6 +10,25 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 
+// BEGIN capacity hint wording fixture
+{
+  const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function batchCapacityReply(');
+  const end=source.indexOf('// Result guidance only',start);
+  assert.ok(start>=0&&end>start);
+  const capacity=(free,hint,recent,queued=4)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
+    batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    store:{laneState:()=>({free_lanes:free}),listPending:()=>Array.from({length:queued},()=>({})),
+      claimHint:()=>hint,recentClaimCount:()=>recent,paused:()=>false},
+  });
+  assert.match(capacity(3,1,1),/Lanes are free.*hint is full.*claim again/);
+  assert.equal(capacity(0,1,1),'Continue held work and finish one before claiming more.');
+  assert.equal(capacity(3,3,1),'claim with next=2 now');
+  assert.match(capacity(3,1,1,0),/No ready queued work/);
+  console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
+}
+// END capacity hint wording fixture
+
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
 const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));
