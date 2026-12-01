@@ -431,8 +431,12 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   };
 
   let cleaned = false;
+  let startupCleanupFailed = false;
   try {
-    await cleanupTrial(); // state left by a run that was killed
+    if (!await cleanupTrial()) { // state left by a run that was killed
+      startupCleanupFailed = true;
+      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above, then retry ${cli} try --home ${shellHome}.`);
+    }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
     if (demoRepo.bare) baseEnv.DALAN_GITHUB_URL_DALAN_DEMO_HELLO = demoRepo.bare;
@@ -630,7 +634,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   } finally {
     lines.close();
     await stop();
-    cleaned = await cleanupTrial();
+    if (!startupCleanupFailed) cleaned = await cleanupTrial();
   }
   say(`Stopped. Trial home kept at ${home}; delete it to start over.${cleaned ? ' The demo grant and files are removed.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
