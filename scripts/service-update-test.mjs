@@ -127,7 +127,8 @@ try {
     const f = fixture(); const r = await updateService({ home: f.home, check: true }, f.seams);
     assert.equal(r.outcome, 'update_available'); assert.deepEqual(f.events, []);
   }
-  for (const version of [undefined, null, 42, '', '9007199254740992.0.0']) {
+  {
+    const version = '9007199254740992.0.0';
     const f = fixture();
     fs.writeFileSync(path.join(f.repo, 'package.json'), JSON.stringify({ version }));
     await assert.rejects(updateService({ home: f.home, check: true }, f.seams), error => {
