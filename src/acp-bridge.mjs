@@ -217,9 +217,11 @@ export function namedRepoInputs(text, allowedRepos = []) {
   if (!match) return null;
   const [, pullRepo, pullNumber, shaRepo, revision] = match;
   const repo = pullRepo ?? shaRepo;
-  const allowed = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name]));
-  if (!allowed.has(repo.toLowerCase())) return { refused: 'repo_not_allowed', repo };
-  const githubRepo = allowed.get(repo.toLowerCase());
+  // allowedRepos is a list of names or a function that returns the canonical name of an allowed repository, or null.
+  let githubRepo;
+  if (typeof allowedRepos === 'function') githubRepo = allowedRepos(repo);
+  else githubRepo = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name])).get(repo.toLowerCase());
+  if (!githubRepo) return { refused: 'repo_not_allowed', repo };
   if (pullRepo) {
     const pr = Number(pullNumber);
     return Number.isSafeInteger(pr) ? { needs_head: true, repo: githubRepo, pr } : null;
@@ -292,7 +294,9 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
-  const named = namedRepoInputs(request.brief, options?.allowedRepos);
+  // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
+  // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
+  const named = namedRepoInputs(request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
   const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
   const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
   if (named?.refused) {

@@ -65,6 +65,18 @@ try {
     await assert.rejects(prepareAssignment({ ...request, brief }, namedOptions),
       error => error.code === code && error.message.includes('File it as a backlog row instead, or name owner/repo@FULL_SHA'));
   }
+  // Production passes no allowedRepos: a named repository is allowed when its owner is configured and no exclusion covers it.
+  const cfg = join(root, 'producer.json');
+  fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: ['acme/secrets'] }, deny_path_terms: ['secret'] }));
+  const env = { DALAN_ACP_BUILD_OWNERS: 'acme,Example-Org', DALAN_ACP_REPO_CONFIG: cfg };
+  const viaOwners = await prepareAssignment({ ...request, brief: `Review Example-Org/data-connectors@${namedSha}` }, options, env);
+  assert.deepEqual(viaOwners.inputs, [{ github_repo: 'Example-Org/data-connectors', base_sha: namedSha, head_sha: namedSha }]);
+  for (const brief of [`Review other-owner/repo@${namedSha}`, `Review acme/secrets@${namedSha}`]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, options, env), error => error.code === 'repo_not_allowed');
+  }
+  await assert.rejects(prepareAssignment({ ...request, brief: `Review acme/packer@${namedSha}` }, options, { DALAN_ACP_REPO_CONFIG: cfg }),
+    error => error.code === 'repo_not_allowed', 'no configured owners allows nothing');
+  pass('a named repository is allowed by the configured owners and exclusions when no list is given');
   const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
   assert.deepEqual(none.inputs, []);
   assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
