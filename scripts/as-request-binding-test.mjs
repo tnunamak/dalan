@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
+import { AsStore } from '../src/as-store.mjs';
 import { createAs } from '../src/as.mjs';
 
 const temp = new URL('../.test-home/', import.meta.url);
@@ -28,6 +29,22 @@ const hit = async (url, jar, options = {}) => {
   return res;
 };
 try {
+// BEGIN pairing transaction check
+{
+  const file = path.join(home, 'window-fixture.sqlite3');
+  const db = new AsStore(file, {now: () => 10000});
+  try {
+    const read = db.window.bind(db);
+    db.window = () => {
+      assert.equal(db.db.isTransaction, true, 'the admission read must be inside the write transaction');
+      return read();
+    };
+    assert.equal(db.openWindow('worker-a', 1).worker, 'worker-a');
+    assert.throws(() => db.openWindow('worker-b', 1), /stop it first/);
+    assert.equal(read().worker, 'worker-a');
+  } finally { db.close(); }
+}
+// END pairing transaction check
   initAsFiles(home, { publicUrl: pub, allowHttp: true });
   as = createAs({ dir: home, resource, allowHttp: true, workerNames: () => ['lark'] });
   as.ops.allowCallback({ pattern: callback }); as.ops.start({ worker: 'lark', minutes: 5 });
