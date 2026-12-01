@@ -135,6 +135,39 @@ function submitIntentDigest(identity,delivery,environmentId,review,priority,meta
 }
 const defaultRedeliveryLimits={intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
+const MINUTE=60000;
+export function countReserveIdleMinutes(start,now,capacity,claimIntervals,waitIntervals) {
+  const buckets=Math.max(0,Math.floor((now-start)/MINUTE));
+  if(!buckets) return 0;
+  const events=[];
+  const add=(intervals,kind)=>{
+    for(const [from,to] of intervals) {
+      // Bucket k samples start+k*MINUTE, so [from,to) covers these bucket indices.
+      const first=Math.max(0,Math.min(buckets,Math.ceil((from-start)/MINUTE)));
+      const afterLast=Math.max(0,Math.min(buckets,Math.ceil((to-start)/MINUTE)));
+      if(first<afterLast) {
+        events.push([first,kind,1],[afterLast,kind,-1]);
+      }
+    }
+  };
+  add(claimIntervals,0);
+  add(waitIntervals,1);
+  events.sort((a,b)=>a[0]-b[0]);
+  // Apply every endpoint at an index before counting the buckets that follow it.
+  let idle=0,live=0,waiting=0,cursor=0;
+  for(let i=0;i<events.length;) {
+    const at=events[i][0];
+    if(cursor<at&&live<capacity&&waiting===0) idle+=at-cursor;
+    while(i<events.length&&events[i][0]===at) {
+      if(events[i][1]===0) live+=events[i][2];
+      else waiting+=events[i][2];
+      i++;
+    }
+    cursor=at;
+  }
+  if(cursor<buckets&&live<capacity&&waiting===0) idle+=buckets-cursor;
+  return idle;
+}
 export const QUEUE_WINDOW=Object.freeze({minSamples:5,factor:3,minMs:15*60000,maxMs:12*HOUR});
 const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
 export const breakNoticeText=ids=>`the worker is on a usage break; do this yourself with a cheap model if it is urgent, or leave it queued (requests: ${ids.slice(0,20).join(', ')}${ids.length>20?` and ${ids.length-20} more`:''})`;
@@ -372,6 +405,7 @@ export class Store {
       this.monotonicForWallDeadline=deadline=>Number(elapsed+BigInt(deadline-epoch)*1000000n)/1e6;
     }
     this.capacity=options.capacity??6;
+    this.reserveIdleMinutesCache=new Map();
     this.backgroundMaxInFlight=options.backgroundMaxInFlight??4;
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.skipExpireMs=options.skipExpireMs??6*3600000;
@@ -3815,18 +3849,29 @@ export class Store {
     if(!(reserve>0)) return null;
     const cap=this.callerCapacity(worker,limits,capacity);
     const now=this.nowMs(), windowStart=now-24*HOUR;
+    const cached=this.reserveIdleMinutesCache.get(worker);
+    if(cached&&now>=cached.at&&now-cached.at<MINUTE) return cached.value;
+    const remember=value=>{this.reserveIdleMinutesCache.set(worker,{at:now,value});return value;};
     // History can only start at the worker's first recorded event: a claim the worker held, or the first job
     // ever queued for the worker.
     const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
       this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
       this.db.prepare('SELECT min(claimed_at) first FROM claims WHERE worker=?').get(worker)?.first]
       .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
-    if(!firsts.length) return 0;
+    if(!firsts.length) return remember(0);
     const start=Math.max(windowStart,Math.min(...firsts));
     const buckets=Math.max(0,Math.floor((now-start)/60000));
-    if(!buckets) return 0;
-    const lookback=iso(start-7*24*HOUR);
-    const starts=this.db.prepare("SELECT id,request_id,claim_id,at FROM lifecycle_events WHERE worker=? AND type='claimed' AND at>=? ORDER BY at,id").all(worker,lookback);
+    if(!buckets) return remember(0);
+    const lookback=iso(now-7*24*HOUR), startText=iso(start), nowText=iso(now);
+    const starts=this.db.prepare(`SELECT s.id,s.request_id,s.claim_id,s.at FROM lifecycle_events s
+      WHERE s.worker=? AND s.type='claimed' AND s.at>=? AND
+        (s.at>=? OR NOT EXISTS (
+          SELECT 1 FROM lifecycle_events e WHERE e.request_id=s.request_id
+            AND (e.at>s.at OR (e.at=s.at AND e.id>s.id))
+            AND (e.type IN ('completed','abandoned','detach','cancelled') OR
+              (e.type='claimed' AND e.claim_id IS NOT NULL AND e.claim_id IS NOT s.claim_id))
+            AND e.at<=?
+        )) ORDER BY s.at,s.id`).all(worker,lookback,startText,nowText);
     const seen=new Set(), claimStarts=[];
     for(const s of starts) {
       const key=s.claim_id??`event:${s.id}`;
@@ -3881,16 +3926,7 @@ export class Store {
         }
       }
     }
-    let idle=0;
-    for(let k=0;k<buckets;k++) {
-      const t=start+k*60000;
-      let live=0;
-      for(const [s,e] of claimIntervals) if(s<=t&&t<e&&++live>=cap) break;
-      if(live>=cap) continue;
-      if(waitIntervals.some(([s,e])=>s<=t&&t<e)) continue;
-      idle++;
-    }
-    return idle;
+    return remember(countReserveIdleMinutes(start,now,cap,claimIntervals,waitIntervals));
   }
   workerCapacityEvidence(worker,subscriptions,limits,capacity) {
     const byPrincipal=[...new Map(subscriptions.map(sub=>[sub.principal,sub])).values()];

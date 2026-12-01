@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store, loadRedeliveryLimits } from '../src/store.mjs';
+import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 
 const MIN=60000, LEASE=60*MIN, CAP=2, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-capacity-'));
@@ -15,6 +15,43 @@ const payload=id=>({schema_version:1,request_id:id,brief:`capacity ${id}`,inputs
 const submit=(s,...ids)=>{for(const id of ids){s.submit(payload(id),'thread_fake','env_fake','owner');s.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id=?").run(id);}};
 const klass=(s,id)=>s.liveness().items.find(i=>i.request_id===id)?.class;
 const pass=message=>console.log(`PASS ${message}`);
+
+// Keep the previous bucket scan as an oracle for randomized interval histories.
+const oldIdleMinutes=(start,now,cap,claims,waits)=>{
+  let idle=0;
+  for(let k=0;k<Math.max(0,Math.floor((now-start)/MIN));k++) {
+    const t=start+k*MIN;
+    let live=0;
+    for(const [s,e] of claims) if(s<=t&&t<e&&++live>=cap) break;
+    if(live>=cap||waits.some(([s,e])=>s<=t&&t<e)) continue;
+    idle++;
+  }
+  return idle;
+};
+{
+  let seed=0x71c0ffee;
+  const random=()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/0x100000000;};
+  for(let test=0;test<200;test++) {
+    const start=Date.parse('2026-10-08T00:00:00.000Z')+Math.floor(random()*MIN);
+    const now=start+Math.floor(random()*181)*MIN+Math.floor(random()*MIN);
+    const intervals=()=>Array.from({length:Math.floor(random()*61)},()=>{
+      const a=start-MIN+Math.floor(random()*((now-start)+2*MIN));
+      const b=a+Math.floor(random()*121)*MIN;
+      return [a,b];
+    });
+    const claims=intervals(), waits=intervals(), cap=1+Math.floor(random()*12);
+    assert.equal(countReserveIdleMinutes(start,now,cap,claims,waits),oldIdleMinutes(start,now,cap,claims,waits),`randomized interval case ${test}`);
+  }
+  pass('interval sweep matches the old bucket scan for 200 fixed-seed cases');
+
+  const claims=Array.from({length:20000},(_,i)=>[i*1000,i*1000+45000]);
+  const waits=Array.from({length:400},(_,i)=>[i*50000,i*50000+10000]);
+  const started=performance.now();
+  countReserveIdleMinutes(0,24*60*MIN,8,claims,waits);
+  const elapsed=performance.now()-started;
+  assert.ok(elapsed<300,`20,000 intervals took ${elapsed.toFixed(1)} ms, expected under 300 ms`);
+  pass(`20,000 claim intervals sweep in ${elapsed.toFixed(1)} ms`);
+}
 
 try {
   {
@@ -221,6 +258,22 @@ try {
       return {s,worker,grant:id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run'),
         idle:()=>s.status().by_worker[worker].capacity.reserve_idle_minutes_24h};
     };
+    {
+      const {s,worker,grant}=reserveIdle('reserve-idle-cache',2);
+      try {
+        submit(s,'cache');grant('cache');
+        const prepare=s.db.prepare.bind(s.db);let prepares=0;
+        s.db.prepare=(...args)=>{prepares++;return prepare(...args);};
+        s.reserveIdleMinutes24h(worker);
+        assert.ok(prepares>0,'first reserve-idle call must read history');
+        prepares=0;
+        s.reserveIdleMinutes24h(worker);
+        assert.equal(prepares,0,'cached reserve-idle call must issue no queries');
+        now+=61*1000;prepares=0;
+        s.reserveIdleMinutes24h(worker);
+        assert.ok(prepares>0,'reserve-idle call after 61 seconds must recompute');
+      } finally { s.db.close(); }
+    }
     {
       const {s,grant,idle}=reserveIdle('reserve-idle',2);
       try {
