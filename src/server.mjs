@@ -13,6 +13,7 @@ import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
 import fs from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
@@ -323,7 +324,12 @@ async function readBody(req, outcome) {
     if (size > 1024 * 1024) { if(outcome)outcome.error_type='body_too_large';throw new Error('body too large'); }
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  const bytes = Buffer.concat(chunks);
+  if (!isUtf8(bytes)) {
+    if (outcome) outcome.error_type = 'invalid_utf8';
+    throw new Error('Parse error');
+  }
+  return bytes.toString('utf8');
 }
 function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } }; }
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
@@ -1314,7 +1320,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
-  } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
+  } catch(e) { const errorType=outcome?.state.error_type??(req.aborted?'request_aborted':'request_error');if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
 });
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
@@ -1897,7 +1903,11 @@ if(workspace) {
   const cleanup=()=>workspace.cleanupExpired({log}).then(s=>{if(s.artifacts_removed||s.workspaces_removed||s.errors)log({kind:'workspace_cleanup',...s});},error=>log({kind:'artifact_cleanup_error',request_id:error.request_id,reason:error.message}));
   Promise.all([adminListening,publicListening]).then(()=>{setTimeout(cleanup,1000).unref();setInterval(cleanup,3600000).unref();});
 }
-setInterval(()=>{if(t3PostHandler.hasHeld())t3PostHandler.flushDue().catch(()=>{});},60000).unref();
+const flushHeldPosts=async()=>{
+  try { if(t3PostHandler.hasHeld()) await t3PostHandler.flushDue(); }
+  catch(error) { log({kind:'held_post_flush_error',reason:safeDiagnostic(error?.message??error,300)}); }
+};
+setInterval(flushHeldPosts,60000).unref();
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).

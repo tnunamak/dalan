@@ -51,13 +51,31 @@ const token = (claims = {}) => {
   return `${input}.${sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
 };
 const bearer = token();
-let child, origin, endpoint, secret;
+// Inject a failure before any attempt to contact a delivery destination.
+const heldRetryFixture = `
+  import { DatabaseSync } from 'node:sqlite';
+  const prepare = DatabaseSync.prototype.prepare;
+  let retries = 0;
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    if (sql.startsWith('SELECT 1 FROM tool_outbox WHERE sent_at IS NULL')) return { get: () => retries < 2 ? {} : undefined };
+    if (sql.startsWith('SELECT tool, worker, thread_id FROM tool_outbox')) {
+      if (++retries === 1) throw new Error('fixture held storage failure ' + 'x'.repeat(500));
+      console.log('fixture held retry resumed');
+      return { all: () => [] };
+    }
+    return prepare.call(this, sql, ...args);
+  };
+  const schedule = globalThis.setInterval;
+  globalThis.setInterval = (callback, delay, ...args) => schedule(callback,
+    callback.toString().includes('t3PostHandler.hasHeld()') ? 25 : delay, ...args);
+`;
+let child, origin, endpoint, secret, heldRetried = false;
 async function start() {
   let output = '', errors = '';
-  child = spawn(process.execPath, ['src/server.mjs'], { cwd: root,
+  child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(heldRetryFixture), 'src/server.mjs'], { cwd: root,
     env: { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_LOG_MAX_BYTES: '2048', DOT_BRIDGE_LOG_KEEP: '32', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '', DOT_BRIDGE_T3_DRY_RUN: '1' },
     stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.on('data', chunk => { output += chunk; });
+  child.stdout.on('data', chunk => { output += chunk; heldRetried = output.includes('fixture held retry resumed'); });
   child.stderr.on('data', chunk => { errors += chunk; });
   await waitFor(() => output.includes('MCP listening') || child.exitCode !== null);
   assert.equal(child.exitCode, null, errors);
@@ -169,6 +187,19 @@ try {
   const malformed = await request('{');
   assert.equal(malformed.response.status, 400);
   assert.equal(malformed.outcome.rpc_error_code, -32700);
+  const malformedUtf8 = Buffer.concat([Buffer.from('{"jsonrpc":"2.0","method":"ping","id":"'), Buffer.from([0xc3]), Buffer.from('"}')]);
+  const badEncoding = await request(malformedUtf8);
+  await waitFor(() => heldRetried);
+  const flushError = logs().find(row => row.kind === 'held_post_flush_error');
+  assert.deepEqual({
+    invalidUtf8: [badEncoding.response.status, badEncoding.outcome.rpc_error_code, badEncoding.outcome.error_type],
+    loggedRetryFailure: !!flushError,
+  }, { invalidUtf8: [400, -32700, 'invalid_utf8'], loggedRetryFailure: true });
+  assert.deepEqual(badEncoding.json, malformed.json, 'invalid encoding and invalid JSON use the same response');
+  const validUtf8 = await request(Buffer.from('{"jsonrpc":"2.0","method":"ping","id":"café"}'));
+  assert.equal(validUtf8.json.id, 'café');
+  assert.match(flushError.reason, /^fixture held storage failure/);
+  assert.ok(flushError.reason.length < 330, 'retry diagnostics are bounded');
   const invalid = await request('null');
   assert.equal(invalid.outcome.rpc_error_code, -32600);
   const notification = await request(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
