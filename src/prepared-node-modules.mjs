@@ -284,7 +284,7 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
   const running = inFlight.get(key);
   if (running) return running;
   const cli = fileURLToPath(new URL('../bin/dot-worker.mjs', import.meta.url));
-  const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => /^(PATH|HOME|LANG|TMPDIR|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|(npm|pnpm)_config_.*|GOPROXY|GOSUMDB|(https?|no)_proxy)$/i.test(name)));
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => /^(PATH|HOME|LANG|TMPDIR|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|DALAN_PNPM_BIN|(npm|pnpm)_config_.*|GOPROXY|GOSUMDB|(https?|no)_proxy)$/i.test(name)));
   const done = new Promise((resolve, reject) => {
     // Own process group: npm runs under the CLI's synchronous spawn, so killing the CLI alone would leave npm installing.
     const child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });

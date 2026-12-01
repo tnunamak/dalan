@@ -410,7 +410,7 @@ test('fetch and install run with hooks and scripts off, copy import, and only an
   put(bin, 'pnpm', `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 12.0.0; exit 0; fi\necho "ARGS $*" >> '${log}'\nenv | grep -E '^(npm|pnpm)_config_ignore_scripts=|^SECRET_TOKEN=|^npm_config_userconfig=' | sed 's/^/ENV /' >> '${log}'\n[ "$1" = install ] && mkdir -p node_modules\nexit 0\n`);
   fs.chmodSync(path.join(bin, 'pnpm'), 0o755);
   const cacheDir = cacheOf('cache-fake');
-  preparePnpm(dir, { cacheDir, env: { PATH: `${bin}:${process.env.PATH}`, HOME: process.env.HOME, SECRET_TOKEN: 'leak' } });
+  preparePnpm(dir, { cacheDir, env: { PATH: `${bin}:${process.env.PATH}`, HOME: process.env.HOME, DALAN_PNPM_BIN: path.join(bin, 'pnpm'), SECRET_TOKEN: 'leak' } });
   const lines = fs.readFileSync(log, 'utf8').split('\n');
   const args = name => lines.find(line => line.startsWith(`ARGS ${name} `)) ?? '';
   for (const flag of ['--ignore-pnpmfile', '--package-import-method=copy']) { assert(args('fetch').includes(flag), `fetch ${flag}`); assert(args('install').includes(flag), `install ${flag}`); }
@@ -436,4 +436,126 @@ test('prune ranks by last use: an entry a check resolved lately outlives newer i
   const result = pruneNodeStore({ cacheDir: base, keep: 3, now });
   assert(fs.existsSync(entries[0]), 'the recently used entry is kept');
   assert.deepEqual(result.renamed, [entries[1]], 'the least recently used goes');
+});
+
+function inertPnpm(script = '') {
+  const dir = cacheOf(`inert-${crypto.randomUUID()}`);
+  const cacheDir = path.join(dir, 'cache'), bin = path.join(dir, 'bin');
+  const executable = path.join(bin, 'pnpm');
+  const manifest = { name: 'fixture', packageManager: 'pnpm@12.0.0' };
+  put(dir, 'package.json', manifest);
+  put(dir, 'pnpm-lock.yaml', lockText(['.']));
+  put(bin, 'pnpm', `#!/bin/sh\n${script}\n[ "$1" != --version ] || echo 12.0.0\n`);
+  fs.chmodSync(executable, 0o755);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DALAN_PNPM_BIN: executable };
+  return { dir, cacheDir, executable, env, lookup: options => resolvePreparedPnpm(dir, {cacheDir, env, ...options}),
+    prepare: options => preparePnpm(dir, {cacheDir, env, ...options}) };
+}
+
+test('failed pnpm probe expires even after wall clock rollback', t => {
+  const fixture = inertPnpm('exit 1');
+  const wall = Date.now();
+  const clock = t.mock.method(performance, 'now', () => 0);
+  const date = t.mock.method(Date, 'now', () => wall);
+  assert.match(pnpmUnsupported(readFrom(fixture.dir), fixture.env), /missing/);
+  fs.writeFileSync(fixture.executable, '#!/bin/sh\necho 12.0.0\n');
+  clock.mock.mockImplementation(() => 60_001);
+  date.mock.mockImplementation(() => wall - 60_000);
+  assert.equal(pnpmUnsupported(readFrom(fixture.dir), fixture.env), null);
+});
+
+test('pnpm lookup honors its version timeout', () => {
+  const fixture = inertPnpm('[ "$1" != --version ] || /bin/sleep 0.2');
+  assert.throws(() => fixture.lookup({versionTimeoutMs: 30}), {code: 'dependencies_unsupported'});
+  assert.throws(() => fixture.lookup({versionTimeoutMs: 1000}), {code: 'dependencies_unprepared'});
+});
+
+test('owner-selected pnpm is used instead of PATH for probe and install', () => {
+  const fixture = inertPnpm();
+  const marker = path.join(fixture.dir, 'path-pnpm-ran');
+  const fake = path.join(fixture.dir, 'path', 'pnpm');
+  put(path.dirname(fake), 'pnpm', `#!/bin/sh\n: > '${marker}'\nexit 1\n`);
+  fs.chmodSync(fake, 0o755);
+  fixture.env.PATH = `${path.dirname(fake)}:${fixture.env.PATH}`;
+  assert(fixture.prepare().treePath);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('pnpm version probe cache evicts old positive entries', () => {
+  const fixture = inertPnpm();
+  assert.equal(pnpmUnsupported(readFrom(fixture.dir), fixture.env), null);
+  fs.writeFileSync(fixture.executable, '#!/bin/sh\nexit 1\n');
+  for (let n = 0; n < 65; n++) {
+    const env = {...fixture.env, HOME: path.join(fixture.dir, String(n)), PATH: `${fixture.env.PATH}:${n}`};
+    assert.match(pnpmUnsupported(readFrom(fixture.dir), env), /missing/);
+  }
+  assert.match(pnpmUnsupported(readFrom(fixture.dir), fixture.env) ?? '', /missing/);
+});
+
+test('missing and invalid pnpm preparations have distinct diagnostics', t => {
+  const fixture = inertPnpm();
+  assert.throws(() => fixture.lookup(), /missing preparation/);
+  const {treePath} = fixture.prepare();
+  const metadata = path.join(path.dirname(treePath), 'metadata.json');
+  fs.unlinkSync(metadata);
+  fs.writeFileSync(metadata, '{{', {mode: 0o400});
+  assert.throws(() => fixture.lookup(), /invalid preparation \(metadata\)/);
+  const open = fs.openSync.bind(fs);
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === metadata) throw Object.assign(new Error('private path content'), {code:'EACCES'});
+    return open(file, ...args);
+  });
+  assert.throws(() => fixture.lookup(), error => /unreadable preparation/.test(error.message) && !error.message.includes('private path content'));
+});
+
+function invalidPnpmEntry() {
+  const fixture = inertPnpm();
+  const destination = path.dirname(fixture.prepare().treePath);
+  fs.unlinkSync(path.join(destination, 'metadata.json'));
+  return {...fixture, destination};
+}
+
+test('failed pnpm replacement restores the previous entry', t => {
+  const fixture = invalidPnpmEntry();
+  const before = fs.statSync(fixture.destination).ino;
+  const rename = fs.renameSync.bind(fs);
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === fixture.destination && !path.basename(from).startsWith('.replaced-')) throw new Error('publication failed');
+    rename(from, to);
+  });
+  assert.throws(() => fixture.prepare({replaceInvalid:true}), /publication failed/);
+  assert.equal(fs.statSync(fixture.destination).ino, before);
+});
+
+test('pnpm replacement cannot displace a parallel repair', t => {
+  const fixture = invalidPnpmEntry();
+  const rename = fs.renameSync.bind(fs);
+  let competing;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === fixture.destination && !competing) {
+      competing = true;
+      assert.throws(() => fixture.prepare({replaceInvalid:true}), /publication is already running/);
+    }
+    rename(from, to);
+  });
+  assert(fixture.prepare({replaceInvalid:true}).treePath);
+  assert.equal(competing, true);
+});
+
+test('pnpm can resume publication after an interrupted replacement', () => {
+  const fixture = invalidPnpmEntry();
+  const {dir, cacheDir, env, destination} = fixture;
+  const child = `import fs from 'node:fs';
+    import { preparePnpm } from './src/prepared-pnpm.mjs';
+    const rename = fs.renameSync.bind(fs);
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (from === ${JSON.stringify(destination)}) process.exit(17);
+    };
+    preparePnpm(${JSON.stringify(dir)}, { cacheDir: ${JSON.stringify(cacheDir)}, replaceInvalid: true });`;
+  const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', child], {env, encoding:'utf8'});
+  assert.equal(crashed.status, 17, crashed.stderr);
+  assert.equal(fs.existsSync(destination), false);
+  fs.writeFileSync(fixture.executable, '#!/bin/sh\n[ "$1" = --version ] || exit 1\necho 12.0.0\n');
+  assert(fixture.prepare({replaceInvalid:true}).treePath);
 });

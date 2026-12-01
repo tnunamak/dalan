@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { hash, failure, markUsed, addScratchMountpoints, repairScratchMountpoints, readRegular, checkDirectory, checkParents, validateTree, freezeTree, thawTree, shellQuote, prepareInChild, preparedNodeStore } from './prepared-node-modules.mjs';
 
 // A pnpm repository's dependencies are prepared on the host (with network) from its lock alone, then mounted read-only like an npm
@@ -90,19 +91,32 @@ function workspaceDirectories(root, globs) {
 
 const manager = manifest => { const match = /^pnpm@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+.*)?$/.exec(String(JSON.parse(manifest).packageManager ?? '')); return match ? match[1] : null; };
 const safeEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) => /^(PATH|HOME|LANG|TMPDIR|XDG_.*|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|(npm|pnpm)_config_(registry|fetch_retries|fetch_retry_.*)|(https?|no)_proxy)$/i.test(name)));
-const versions = new Map(), FAILED_VERSION_TTL_MS = 60e3;
-// The version `pnpm` reports for a package.json that pins `packageManager` (pnpm switches to the pinned release when it has it). Run in a
-// scratch directory, not the repository, so no repository setting is read. null when pnpm is missing or reports another version.
-function hostPnpmVersion(pinned, env, timeout = 5000) {
-  const key = `${pinned}\0${env.PATH ?? ''}`;
+const versions = new Map(), FAILED_VERSION_TTL_MS = 60e3, MAX_VERSION_ENTRIES = 64;
+// The owner can select an absolute launcher. By default use the pnpm installed beside the running Node.
+function pnpmExecutable(env) {
+  const file = env.DALAN_PNPM_BIN ?? path.join(path.dirname(process.execPath), 'pnpm');
+  if (!path.isAbsolute(file)) throw failure('dependencies_unsupported', 'DALAN_PNPM_BIN must be an absolute path');
+  try { return fs.realpathSync(file); }
+  catch (error) { if (error.code === 'ENOENT') return file; throw error; }
+}
+
+// Probe under a scratch manifest so the launcher can select the pinned release without reading repository settings.
+function hostPnpmVersion(executable, pinned, env, timeout = 5000) {
+  const childEnv = { ...safeEnv(env), COREPACK_ENABLE_AUTO_PIN: '0' };
+  const key = hash(JSON.stringify([executable, pinned, childEnv]));
   const known = versions.get(key);
-  if (known && (known.reported !== null || Date.now() - known.at < FAILED_VERSION_TTL_MS)) return known.reported;
+  versions.delete(key);
+  if (known && (known.reported === pinned || (known.timeout >= timeout && performance.now() - known.at < FAILED_VERSION_TTL_MS))) {
+    versions.set(key, known);
+    return known.reported;
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-pnpm-version-'));
   try {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'v', packageManager: `pnpm@${pinned}` }));
-    const run = spawnSync('pnpm', ['--version'], { cwd: dir, env: { ...safeEnv(env), COREPACK_ENABLE_AUTO_PIN: '0' }, encoding: 'utf8', timeout }); // callers on the claim path keep the 5 s default (spawnSync blocks the bridge); `dalan prepare-deps` allows a download. A failure is remembered for a minute only
+    const run = spawnSync(executable, ['--version'], { cwd: dir, env: childEnv, encoding: 'utf8', timeout });
     const reported = run.status === 0 ? run.stdout.trim() : null;
-    versions.set(key, { reported, at: Date.now() });
+    if (versions.size >= MAX_VERSION_ENTRIES) versions.delete(versions.keys().next().value);
+    versions.set(key, { reported, at: performance.now(), timeout });
     return reported;
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
@@ -141,7 +155,7 @@ export function pnpmUnsupported(read, env = process.env) {
   const reason = pnpmUnsupportedReason(read);
   if (reason || !read('pnpm-lock.yaml')) return reason;
   const pinned = manager(read('package.json'));
-  const reported = hostPnpmVersion(pinned, env);
+  const reported = hostPnpmVersion(pnpmExecutable(env), pinned, env);
   return reported === pinned ? null : `the host's pnpm (${reported ?? 'missing'}) is not the pinned packageManager pnpm@${pinned}`;
 }
 // Repository-relative files that must equal the pinned base for a lock to be prepared from it (pnpm-workspace.yaml is optional).
@@ -160,7 +174,8 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   if (unsupported) throw failure('dependencies_unsupported', unsupported);
   const manifest = readRegular(path.join(root, 'package.json')), workspaceYaml = read('pnpm-workspace.yaml') ?? Buffer.alloc(0);
   const pinned = manager(manifest);
-  const reported = hostPnpmVersion(pinned, env, versionTimeoutMs);
+  const executable = pnpmExecutable(env);
+  const reported = hostPnpmVersion(executable, pinned, env, versionTimeoutMs);
   if (reported !== pinned) throw failure('dependencies_unsupported', `the host's pnpm (${reported ?? 'missing'}) is not the pinned packageManager pnpm@${pinned}`);
   const importers = parseLock(lock.toString('utf8')).importers.filter(name => name !== '.').sort();
   const files = new Map();
@@ -174,31 +189,80 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const runtime = { node: process.version, pnpm: pinned, platform: process.platform, arch: process.arch };
   const identity = { kind: 'pnpm', lock_sha256: hash(lock), manifest_sha256: hash(manifest), workspace_yaml_sha256: hash(workspaceYaml), workspaces: Object.fromEntries(importers.map(name => [name, hash(files.get(name))])), runtime };
   const key = hash(JSON.stringify({ kind: 'pnpm', runtime, manifest_sha256: identity.manifest_sha256, workspace_yaml_sha256: identity.workspace_yaml_sha256, workspaces: identity.workspaces }));
-  return { root, lock, manifest, workspaceYaml, hasWorkspaceYaml: read('pnpm-workspace.yaml') !== null, files, importers, linkable, identity, key, pinned };
+  return { root, lock, manifest, workspaceYaml, hasWorkspaceYaml: read('pnpm-workspace.yaml') !== null, files, importers, linkable, identity, key, executable };
 }
 const entryPath = (base, input) => path.join(base, input.identity.lock_sha256, input.key);
 const placeFor = (input, dir) => ({ dir, workspaces: input.linkable, treeDirs: ['node_modules', ...input.importers.map(name => `${name}/node_modules`)] });
-function lookup(input, base) {
-  const entry = entryPath(base, input);
+function lookup(input, base, entry = entryPath(base, input)) {
+  let phase = 'store directory';
   try {
     checkParents(base); checkDirectory(base, true); checkDirectory(path.dirname(entry), true); checkDirectory(entry, true);
-    const metaPath = path.join(entry, 'metadata.json'), st = fs.lstatSync(metaPath);
-    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o222)) throw new Error('bad metadata');
-    const metadata = JSON.parse(readRegular(metaPath));
+    phase = 'metadata';
+    const metaPath = path.join(entry, 'metadata.json');
+    const fd = fs.openSync(metaPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let metadata;
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o222)) throw new Error('bad metadata');
+      metadata = JSON.parse(fs.readFileSync(fd));
+    } finally { fs.closeSync(fd); }
     if (JSON.stringify(metadata.identity) !== JSON.stringify(input.identity)) throw new Error('identity mismatch');
     const places = [{ dir: '', treePath: path.join(entry, 'node_modules') }, ...(metadata.trees ?? []).map(name => ({ dir: name, treePath: path.join(entry, 'workspaces', name, 'node_modules') }))];
     if (places.slice(1).some(place => !input.importers.includes(place.dir))) throw new Error('unexpected workspace tree');
+    phase = 'dependency tree';
     for (const place of places) validateTree(place.treePath, placeFor(input, place.dir));
     repairScratchMountpoints(places.map(place => place.treePath));
     markUsed(entry);
     return { treePath: places[0].treePath, workspaceTrees: places.slice(1).map(({ dir, treePath }) => ({ path: dir, treePath })), ...input.identity };
-  } catch {
-    throw failure('dependencies_unprepared', `missing or invalid preparation; owner recovery: ${recovery(input.root)} --replace-invalid`);
+  } catch (error) {
+    const reason = error.code === 'ENOENT' && phase === 'store directory' ? 'missing preparation'
+      : ['EACCES', 'EPERM', 'EIO'].includes(error.code) ? `unreadable preparation (${phase})`
+      : `invalid preparation (${phase})`;
+    throw failure('dependencies_unprepared', `${reason}; owner recovery: ${recovery(input.root)} --replace-invalid`);
   }
 }
 export function resolvePreparedPnpm(sourceDir, options = {}) {
-  const input = inputs(sourceDir, options.env ?? process.env);
+  const input = inputs(sourceDir, options.env ?? process.env, options.versionTimeoutMs);
   return input ? lookup(input, preparedNodeStore(options)) : null;
+}
+
+function existingEntry(input, base, destination, replaceInvalid) {
+  try { fs.lstatSync(destination); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  try { return lookup(input, base); }
+  catch (error) { if (!replaceInvalid) throw error; return null; }
+}
+
+function removeStage(stage) {
+  thawTree(stage);
+  fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+// Stage the verified candidate at a recoverable name before moving the old entry.
+function publish(input, base, pending, replaceInvalid, stage) {
+  const unlock = acquirePrivateLock(path.join(base, '.pnpm-publish.sqlite'), 'pnpm publication is already running');
+  const destination = entryPath(base, input);
+  try {
+    const existing = existingEntry(input, base, destination, replaceInvalid);
+    if (existing) return existing;
+    if (fs.existsSync(pending)) lookup(input, base, pending);
+    else if (stage) fs.renameSync(stage, pending);
+    else return null;
+
+    let backup;
+    if (fs.existsSync(destination)) {
+      // Keep the old inodes for any running read-only mount.
+      backup = path.join(base, '.replaced-' + randomUUID());
+      fs.renameSync(destination, backup);
+    }
+    try { fs.renameSync(pending, destination); }
+    catch (error) {
+      if (backup) fs.renameSync(backup, destination);
+      if (fs.existsSync(pending)) removeStage(pending);
+      throw error;
+    }
+    return lookup(input, base);
+  } finally { unlock(); }
 }
 
 export function preparePnpm(sourceDir, options = {}) {
@@ -210,10 +274,11 @@ export function preparePnpm(sourceDir, options = {}) {
   checkParents(base); checkDirectory(base, true);
   fs.mkdirSync(path.join(base, input.identity.lock_sha256), { mode: 0o700, recursive: true }); checkDirectory(path.join(base, input.identity.lock_sha256), true);
   const destination = entryPath(base, input);
-  if (fs.existsSync(destination)) {
-    try { return lookup(input, base); }
-    catch (error) { if (!options.replaceInvalid) throw error; }
-  }
+  const pending = path.join(base, `.pending-pnpm-${input.identity.lock_sha256}-${input.key}`);
+  const existing = fs.existsSync(pending)
+    ? publish(input, base, pending, options.replaceInvalid)
+    : existingEntry(input, base, destination, options.replaceInvalid);
+  if (existing) return existing;
   const stage = fs.mkdtempSync(path.join(base, `.stage-${process.pid}-`));
   try {
     const work = path.join(stage, 'work'), store = path.join(stage, 'store'), cache = path.join(stage, 'cache');
@@ -229,7 +294,7 @@ export function preparePnpm(sourceDir, options = {}) {
       // `pnpm fetch` has no --ignore-scripts flag; a lifecycle or prepare script must not run on the host during fetch either.
       npm_config_ignore_scripts: 'true', pnpm_config_ignore_scripts: 'true' };
     const run = (args, label) => {
-      const result = spawnSync('pnpm', args, { cwd: work, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 20, timeout: options.timeoutMs ?? 600000, env: childEnv });
+      const result = spawnSync(input.executable, args, { cwd: work, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 20, timeout: options.timeoutMs ?? 600000, env: childEnv });
       if (result.error || result.status !== 0) {
         const exit = result.error ? `error: ${result.error.message}` : result.signal ? `signal ${result.signal}` : `exit status ${result.status}`;
         const detail = String(result.stderr ?? '').trim().split('\n').slice(-3).join(' ').slice(0, 300);
@@ -252,19 +317,9 @@ export function preparePnpm(sourceDir, options = {}) {
     fs.rmSync(empty, { force: true });
     for (const [dir, tree] of [['', path.join(stage, 'node_modules')], ...trees.map(name => [name, path.join(stage, 'workspaces', name, 'node_modules')])]) { addScratchMountpoints(tree); freezeTree(tree); validateTree(tree, placeFor(input, dir)); }
     fs.writeFileSync(path.join(stage, 'metadata.json'), JSON.stringify({ identity: input.identity, trees }) + '\n', { mode: 0o400 });
-    if (fs.existsSync(destination)) {
-      try { return lookup(input, base); }
-      catch (error) { if (!options.replaceInvalid) throw error; }
-      // Keep the old inodes for any running read-only mount; the new bytes go to a new path.
-      fs.renameSync(destination, path.join(base, '.replaced-' + randomUUID()));
-    }
-    try { fs.renameSync(stage, destination); }
-    catch (error) { // another publisher won the race: reuse its entry when it is valid, otherwise report the original failure
-      try { return lookup(input, base); } catch { throw error; }
-    }
-    return lookup(input, base);
+    return publish(input, base, pending, options.replaceInvalid, stage);
   } finally {
-    if (fs.existsSync(stage)) { thawTree(stage); fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    if (fs.existsSync(stage)) removeStage(stage);
   }
 }
 
