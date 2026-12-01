@@ -1,6 +1,6 @@
 // Single-owner session lock that works on Linux and macOS without flock.
 //
-// The lock is a file created with O_EXCL (open 'wx', mode 0600) that holds JSON { pid, start_time, token, host }.
+// The lock is a complete mode-0600 file published with an exclusive hard link that holds JSON { pid, start_time, token, host }.
 //   start_time  an opaque string for the owner process's start (Linux: boot id + /proc/<pid>/stat field 22;
 //               macOS: `ps -o lstart=`). Two processes with one pid have different start_time values.
 //   token       random; release removes the file only while it still holds our token.
@@ -10,14 +10,14 @@
 // left by the earlier flock-based adapter).
 //
 // Race-safe takeover. Naive "unlink the stale file, then create" lets a slow taker unlink a lock that a fast taker just
-// created. So a taker first creates a guard file `<lock>.takeover.<key>.<n>` with O_EXCL, where <key> names the stale
+// created. So a taker first publishes a guard file `<lock>.takeover.<key>.<n>` exclusively, where <key> names the stale
 // generation it saw (the stale record's token). Under the guard it re-reads the lock; it unlinks only if the file is still
-// that same stale generation. Then it creates the lock with O_EXCL. Why this holds:
-//  - Only a guard holder deletes a stale lock, and a guard name is created by one process at a time (O_EXCL); a guard is
+// that same stale generation. Then it creates the lock exclusively. Why this holds:
+//  - Only a guard holder deletes a stale lock, and a guard name is published by one process at a time; a guard is
 //    removed only by its creator when done, so two takers are never inside the section for one (key, n).
 //  - A guard whose creator is dead is never removed by others; takers move on to n+1. A late taker that reuses a name after
 //    the first taker finished re-reads the lock, sees a different generation and backs off.
-//  - Lock creation is always O_EXCL, so if a third process creates the lock first, the taker loses and reports busy.
+//  - Lock publication never overwrites an existing name, so if a third process creates the lock first, the taker loses and reports busy.
 //  - A live owner is never stale, so nobody deletes a live owner's lock; the owner's own release checks the token.
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -28,11 +28,12 @@ import path from 'node:path';
 export const UNREADABLE_GRACE_MS = 3000;
 
 export class LockBusyError extends Error {
-  constructor(owner) {
+  constructor(owner, reason = 'holder_live') {
     super(`this session is active in another adapter (pid ${owner?.pid ?? 'unknown'})`);
     this.name = 'LockBusyError';
     this.code = 'session_busy';
     this.pid = owner?.pid ?? null;
+    this.reason = reason;
   }
 }
 
@@ -86,10 +87,24 @@ const held = new Set();
 process.once('exit', () => { for (const release of [...held]) release(); });
 
 function createExclusive(file, record) {
-  let fd;
-  try { fd = fs.openSync(file, 'wx', 0o600); } catch (error) { if (error.code === 'EEXIST') return false; throw error; }
-  try { fs.writeSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
-  return true;
+  const staged = `${file}.write-${randomBytes(12).toString('hex')}`;
+  const fd = fs.openSync(staged, 'wx', 0o600);
+  try {
+    try {
+      const text = JSON.stringify(record);
+      if (fs.writeSync(fd, text) !== Buffer.byteLength(text)) throw new Error('short lock record write');
+    } finally { fs.closeSync(fd); }
+    // Link publishes a complete record and can never replace a different owner.
+    try { fs.linkSync(staged, file); }
+    catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+    return true;
+  } catch (error) {
+    throw new Error(`could not publish lock record: ${error.message}`, { cause: error });
+  } finally {
+    // Always remove this call's private name, never the shared lock path.
+    try { fs.rmSync(staged, { force: true }); }
+    catch { console.warn('could not remove private lock staging file'); }
+  }
 }
 
 // Returns true when we removed the stale generation `seen`; false when it changed or a live taker is working on it.
@@ -135,7 +150,9 @@ function cleanupGuards(file, key) {
   }
 }
 
-// Acquire the lock at `file`. Resolves { token, release } or rejects with LockBusyError while a live owner holds it.
+// Acquire the lock at `file`. Resolves { token, release } or rejects with LockBusyError (code session_busy).
+// The error's `reason` is 'holder_live' when a live owner holds the lock and 'takeover_timeout' when a
+// stale lock could not be taken over within the wait/attempt budget.
 export async function acquireLock(file, { attempts = 8, guardWaitMs = 2000 } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const token = randomBytes(16).toString('hex');
@@ -159,9 +176,9 @@ export async function acquireLock(file, { attempts = 8, guardWaitMs = 2000 } = {
     const seen = inspect(file);
     if (!seen) continue; // removed between our create and read: try again
     lastOwner = seen.record;
-    if (!seen.stale) throw new LockBusyError(seen.record);
-    if (!(await takeOver(file, seen, guardWaitMs))) throw new LockBusyError(seen.record);
+    if (!seen.stale) throw new LockBusyError(seen.record, 'holder_live');
+    if (!(await takeOver(file, seen, guardWaitMs))) throw new LockBusyError(seen.record, 'takeover_timeout');
     cleanupGuards(file, seen.key);
   }
-  throw new LockBusyError(lastOwner);
+  throw new LockBusyError(lastOwner, 'takeover_timeout');
 }

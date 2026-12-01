@@ -128,6 +128,7 @@ async function readRow(rid, signal) {
 async function acquire(s, parsed, ctl) {
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
+  let conflictExhausted = false;
   const preparedByAttempt=new Map();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
@@ -136,9 +137,12 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
-      if (row.status === 'cancelled') continue;
+      if (row.status === 'cancelled' && !conflictExhausted) continue;
+      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
+    // On the last conflict still reread once: the same brief may already exist.
+    if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     const status = await call('/status', null);
     const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
@@ -178,7 +182,11 @@ async function acquire(s, parsed, ctl) {
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
     catch (e) {
-      if (e.message === 'request_id conflict') { attempt--; continue; } // lost a race: re-read the row
+      if (e.message === 'request_id conflict') {
+        if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
+        else submitRetries++;
+        attempt--; continue;
+      }
       if(e.verdict) {
         // A first explicit admission refusal did not create work. After an ambiguous
         // send, even a later refusal cannot prove the original submit did not land.
@@ -402,6 +410,7 @@ async function waitLoop(s, ctl, say, client) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
         if (error instanceof acp.RequestError) throw error;
         const message = String(error?.message ?? error);
         if (ctl.lastQuestionError !== message) {
@@ -451,8 +460,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
     return row.claim && (q.epoch !== row.claim.epoch || q.claim_id !== row.claim.claim_id) ? null : q;
   };
   const questions = await listQuestions();
+  if (ctl.cancelled) return;
   for (const listed of questions) {
     const q = await live(listed.question_id);
+    if (ctl.cancelled) return;
     if (!q) continue;
     const purpose = q.purpose ?? 'clarification';
     const expectedRespondent = purpose === 'clarification' ? 'parent_agent' : 'human_owner';
@@ -487,7 +498,9 @@ async function handleQuestions(s, ctl, say, client, notice) {
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
       }
-      if (!await live(q.question_id)) {
+      const stillOpen = await live(q.question_id);
+      if (ctl.cancelled) return;
+      if (!stillOpen) {
         await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} was answered or closed while you decided, so your answer was not sent.\n\n`);
         continue;
       }
@@ -497,8 +510,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
       post:payload => call('/answer',rid,{method:'POST',payload}),
       readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+    if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
+  if (ctl.cancelled) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);

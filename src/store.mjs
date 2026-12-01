@@ -3798,12 +3798,108 @@ export class Store {
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
     return {held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
   }
+  // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
+  // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
+  // jobs may hold at most capacity minus reserve lanes, so a lane free while claims are below capacity is a
+  // free reserved lane. The count is an approximation by 1-minute buckets: a minute counts when a reserved
+  // lane is free and no caller job is waiting at the start of that minute. History comes from the append-only
+  // lifecycle events, never from the claims table, whose row is rewritten when a claim resumes: a claim runs
+  // from its 'claimed' event to the next terminal event for that claim ('completed', 'abandoned', 'detach',
+  // 'cancelled') or to a later 'claimed' event for the same job under a new claim, and a caller job waits from
+  // its 'queued' event to its 'claimed' or 'cancelled' event. Claim starts are read back 7 days, the longest
+  // a lease can run, so a start older than that cannot still hold a lane. Time before the worker's first
+  // recorded event is unknown and is not counted, so a fresh worker reports only the minutes since its first
+  // activity.
+  reserveIdleMinutes24h(worker,limits=this.limits,capacity=this.capacity) {
+    const reserve=this.callerReserve(worker,limits,capacity);
+    if(!(reserve>0)) return null;
+    const cap=this.callerCapacity(worker,limits,capacity);
+    const now=this.nowMs(), windowStart=now-24*HOUR;
+    // History can only start at the worker's first recorded event: a claim the worker held, or the first job
+    // ever queued for the worker.
+    const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
+      this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
+      this.db.prepare('SELECT min(claimed_at) first FROM claims WHERE worker=?').get(worker)?.first]
+      .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
+    if(!firsts.length) return 0;
+    const start=Math.max(windowStart,Math.min(...firsts));
+    const buckets=Math.max(0,Math.floor((now-start)/60000));
+    if(!buckets) return 0;
+    const lookback=iso(start-7*24*HOUR);
+    const starts=this.db.prepare("SELECT id,request_id,claim_id,at FROM lifecycle_events WHERE worker=? AND type='claimed' AND at>=? ORDER BY at,id").all(worker,lookback);
+    const seen=new Set(), claimStarts=[];
+    for(const s of starts) {
+      const key=s.claim_id??`event:${s.id}`;
+      if(seen.has(key)) continue;
+      seen.add(key);
+      claimStarts.push(s);
+    }
+    const requestIds=[...new Set(claimStarts.map(s=>s.request_id))];
+    const events=[];
+    for(let i=0;i<requestIds.length;i+=400) {
+      const chunk=requestIds.slice(i,i+400);
+      events.push(...this.db.prepare(`SELECT request_id,claim_id,type,at,id FROM lifecycle_events WHERE request_id IN (${chunk.map(()=>'?').join(',')}) AND type IN ('claimed','completed','abandoned','detach','cancelled') AND at>=? ORDER BY at,id`).all(...chunk,lookback));
+    }
+    const byRequest=new Map();
+    for(const e of events) {
+      if(!byRequest.has(e.request_id)) byRequest.set(e.request_id,[]);
+      byRequest.get(e.request_id).push(e);
+    }
+    const claimIntervals=claimStarts.map(s=>{
+      const later=(byRequest.get(s.request_id)??[]).find(e=>(e.at>s.at||(e.at===s.at&&e.id>s.id))&&
+        (e.type!=='claimed'||(e.claim_id!=null&&e.claim_id!==s.claim_id)));
+      return [Date.parse(s.at),later?Date.parse(later.at):now];
+    });
+    const waitingRows=this.db.prepare('SELECT request_id,created_at FROM assignments WHERE caller_waiting=1 AND target_worker=?').all(worker);
+    const waitIntervals=[];
+    if(waitingRows.length) {
+      const waitingIds=waitingRows.map(r=>r.request_id), waitEvents=[];
+      for(let i=0;i<waitingIds.length;i+=400) {
+        const chunk=waitingIds.slice(i,i+400);
+        waitEvents.push(...this.db.prepare(`SELECT request_id,type,at,id FROM lifecycle_events WHERE request_id IN (${chunk.map(()=>'?').join(',')}) AND type IN ('queued','claimed','cancelled') AND at>=? ORDER BY at,id`).all(...chunk,lookback));
+      }
+      const waitByRequest=new Map();
+      for(const e of waitEvents) {
+        if(!waitByRequest.has(e.request_id)) waitByRequest.set(e.request_id,[]);
+        waitByRequest.get(e.request_id).push(e);
+      }
+      for(const row of waitingRows) {
+        const evs=waitByRequest.get(row.request_id)??[], created=Date.parse(row.created_at);
+        let open=null;
+        for(const e of evs) {
+          if(e.type==='queued') { if(open===null) open=Date.parse(e.at); }
+          else {
+            if(open===null) open=created;
+            waitIntervals.push([open,Date.parse(e.at)]);
+            open=null;
+          }
+        }
+        if(open!==null) waitIntervals.push([open,now]);
+        else if(!evs.length) {
+          const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(row.request_id);
+          if(a?.status==='queued') waitIntervals.push([created,now]);
+        }
+      }
+    }
+    let idle=0;
+    for(let k=0;k<buckets;k++) {
+      const t=start+k*60000;
+      let live=0;
+      for(const [s,e] of claimIntervals) if(s<=t&&t<e&&++live>=cap) break;
+      if(live>=cap) continue;
+      if(waitIntervals.some(([s,e])=>s<=t&&t<e)) continue;
+      idle++;
+    }
+    return idle;
+  }
   workerCapacityEvidence(worker,subscriptions,limits,capacity) {
     const byPrincipal=[...new Map(subscriptions.map(sub=>[sub.principal,sub])).values()];
     const scope=this.workers.laneScope==='worker'?'worker':'principal';
     const max=this.workerMaxClaims(worker,limits);
     const liveClaims=this.liveWorkerClaims(worker);
+    const reserveIdle=this.reserveIdleMinutes24h(worker,limits,capacity);
     const workerCap={caller_reserve:this.callerReserve(worker,limits,capacity),
+      ...(reserveIdle===null?{}:{reserve_idle_minutes_24h:reserveIdle}),
       free_lanes_for_callers:Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims),
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};
     const unknown=reason=>({...workerCap,state:'unknown',scope,source:null,free_lanes:null,unknown_reason:reason});

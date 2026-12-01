@@ -5,13 +5,13 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import readline from 'node:readline';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
+export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
 const WAIT_DEFAULT = 120, WAIT_MAX = 300;
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
@@ -249,10 +249,45 @@ export async function handleFrame(message) {
   }
 }
 
-export async function main({ input = process.stdin, output = process.stdout } = {}) {
+// One reusable bounded byte buffer; don't decode a frame that exceeded the
+// limit. The extra byte admits CRLF without charging the CR to the JSON body.
+async function* inputFrames(input, limit) {
+  const frame = Buffer.allocUnsafe(limit + 1);
+  let used = 0, discard = false;
+  const read = () => {
+    const size = used && frame[used - 1] === 13 ? used - 1 : used;
+    return discard || size > limit ? null : frame.subarray(0, size).toString('utf8');
+  };
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    for (let offset = 0; offset < bytes.length;) {
+      const newline = bytes.indexOf(10, offset);
+      const end = newline === -1 ? bytes.length : newline;
+      if (!discard) {
+        if (end - offset > frame.length - used) discard = true;
+        else {
+          bytes.copy(frame, used, offset, end);
+          used += end - offset;
+        }
+      }
+      if (newline === -1) break;
+      yield read();
+      used = 0;
+      discard = false;
+      offset = newline + 1;
+    }
+  }
+  if (used || discard) yield read();
+}
+
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
+    throw new RangeError('invalid stdio frame limit');
+  }
   const inflight = new Set();
   const write = frame => output.write(`${JSON.stringify(frame)}\n`);
-  for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
+  for await (const line of inputFrames(input, maxFrameBytes)) {
+    if (line === null) { write(rpcError(null, -32600, 'request frame exceeds byte limit')); continue; }
     if (!line.trim()) continue;
     let message;
     try { message = JSON.parse(line); }

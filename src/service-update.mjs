@@ -59,8 +59,9 @@ function catalogsEqual(a, b, workers) {
 const hasCatalogs = catalogs => !!catalogs && Object.keys(catalogs).length > 0;
 function releaseVersion(r, current) {
   if (!r || r.name !== PACKAGE || typeof r.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.version) || typeof r.dist?.integrity !== 'string' || !r.dist.integrity.startsWith('sha512-')) fail('registry returned invalid stable release metadata');
+  if (typeof current !== 'string' || !/^\d+\.\d+\.\d+$/.test(current)) fail('installed service version is not a stable semantic version');
   const parts = s => s.split('.').map(Number), a = parts(r.version), b = parts(current);
-  if (!/^\d+\.\d+\.\d+$/.test(current) || a.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
+  if (a.some(n => !Number.isSafeInteger(n)) || b.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
   return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] > b[2]);
 }
 function atomic(file, text) {
@@ -290,15 +291,35 @@ function actualWorkers(home) {
   return workers;
 }
 // update-result.json is an optional record. If it cannot be written the outcome stands; the failure is reported as a warning.
-function recordResult(file, result) {
-  try { atomic(file, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
+// Each write carries the started-at stamp of the operation that produced it, and a write whose stamp is older than
+// the stamp already in the file is refused: it is a stale result from an operation that started before a newer one
+// finished. Callers must hold the update lock while calling this, so the stamp read and the write cannot interleave
+// with another writer.
+function readResultStamp(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return typeof value?.started_at_ms === 'number' && Number.isFinite(value.started_at_ms) ? value.started_at_ms : null;
+  } catch { return null; }
+}
+function recordResult(file, result, startedAtMs) {
+  try {
+    if (typeof startedAtMs === 'number') {
+      const existing = readResultStamp(file);
+      if (existing !== null && existing >= startedAtMs) return false;
+    }
+    atomic(file, JSON.stringify({ ...result, started_at_ms: startedAtMs, timestamp: new Date().toISOString() }));
+    return true;
+  }
   catch {
     const warning = 'could not write the optional update-result.json record';
     console.error(`dalan: ${warning}`);
     (result.warnings ??= []).push(warning);
+    return false;
   }
 }
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
+  // The stamp this operation started at orders its status write against a newer operation's.
+  const startedAtMs = Date.now();
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
@@ -320,7 +341,20 @@ export async function updateService({ home, check = false, yes = false, retry = 
       checked = { outcome: error.updateOutcome ?? 'failed', error: error.message };
       throw error;
     } finally {
-      if (checked) recordResult(checkFile, checked);
+      if (checked) {
+        // The check holds no lock while it waits on the registry, so an update may finish first. Take the
+        // update lock for this write, so the stamp read and the write cannot interleave with the update's write.
+        // When an update is already running, its own result supersedes this check, so the write is skipped.
+        let releaseCheckLock = null;
+        try { releaseCheckLock = acquireUpdateLock(home); } catch (error) {
+          if (!/already running/.test(error.message) && !/active in another/.test(error.message) && error.code !== 'session_busy') {
+            console.error('dalan: could not write the optional update-result.json record');
+            (checked.warnings ??= []).push('could not write the optional update-result.json record');
+          }
+        }
+        try { if (releaseCheckLock) recordResult(checkFile, checked, startedAtMs); }
+        finally { releaseCheckLock?.(); }
+      }
     }
   }
   privateDir(home);
@@ -440,7 +474,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     throw error;
   } finally {
-    try { if (result) recordResult(resultFile, result); }
+    try { if (result) recordResult(resultFile, result, startedAtMs); }
     finally { releaseLock(); }
   }
 }
