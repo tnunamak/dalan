@@ -58,3 +58,12 @@ test('a read that timed out is repeated, and the budget ends the retrying', asyn
   await assert.rejects(adminRequestThroughRestart(path.join(scratch, 'nobody.sock'), '/status'), e => ['ENOENT', 'ECONNREFUSED'].includes(e.code) || /ENOENT|ECONNREFUSED/.test(e.message));
   assert.ok(Date.now() - started >= 250 && Date.now() - started < 2000, 'gave up when the budget ended');
 });
+
+test('the default admin deadline allows a busy host: a 6 s answer is not a deadline error', async () => {
+  delete process.env.DOT_ACP_HTTP_TIMEOUT_MS;
+  process.env.DOT_ACP_RESTART_RETRY_MS = '0';
+  const socket = path.join(scratch, 'd.sock');
+  const server = await listen(socket, (req, res) => { req.resume(); setTimeout(() => json(res, 200, { ok: 1 }), 5500); });
+  try { assert.deepEqual(await adminRequestThroughRestart(socket, '/status'), { ok: 1 }); }
+  finally { await closeServer(server); }
+});

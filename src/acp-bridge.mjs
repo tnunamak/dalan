@@ -40,7 +40,7 @@ export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
-  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 5000);
+  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
   const url = new URL(route, 'http://localhost');
   const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
