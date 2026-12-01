@@ -223,26 +223,48 @@ try {
     const grant=id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
     try {
       submit(s,'f1','f2','f3','f4','f5','f6','f7','f8');
-      const holds=['f1','f2','f3','f4','f5','f6'].map(grant);
       const ids=()=>s.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id);
-      assert.ok(!ids().includes('f7'),'filler cannot fill the caller reserve');
-      assert.throws(()=>grant('f7'),/caller reserve/);
       const cap=()=>s.status().by_worker[worker].capacity;
-      assert.equal(cap().free_lanes_for_callers,2);
+      // No waiting caller queued: the reserve holds nothing back, so all 8 lanes are claimable by normal jobs.
       assert.equal(cap().caller_reserve,2);
-      submit(s,'c1','c2');
-      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c1','c2')").run();
-      assert.deepEqual(ids().slice(0,2),['c1','c2']);
-      grant('c1');
-      grant('c2');
-      assert.equal(cap().free_lanes_for_callers,0);
-      s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
-      assert.ok(ids().includes('f7'));
+      const holds=['f1','f2','f3','f4','f5','f6'].map(grant);
+      assert.ok(ids().includes('f7')&&ids().includes('f8'),'with no waiting caller, normal jobs may take the reserved lanes');
       grant('f7');
-      s.finish('f2',holds[1].claim_id,'completed','done','done','fixture-subject');
-      s.limits.workerCallerReserve={[worker]:0};
-      assert.ok(ids().includes('f8'));
       grant('f8');
+      assert.equal(cap().free_lanes_for_callers,0);
+      // A waiting caller queued while every lane is busy: no normal job may take the next lane that frees; the caller gets it.
+      submit(s,'c1','f9','f10');
+      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='c1'").run();
+      assert.deepEqual(ids().slice(0,1),['c1'],'the waiting caller is listed first');
+      s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
+      assert.ok(!ids().includes('f9'),'the freed lane is held for the waiting caller');
+      assert.throws(()=>grant('f9'),/caller reserve/);
+      grant('c1');
+      // The caller is served: no waiting caller is left, so the next free lane goes to a normal job again.
+      s.finish('f2',holds[1].claim_id,'completed','done','done','fixture-subject');
+      assert.ok(ids().includes('f9'));
+      grant('f9');
+      // Two waiting callers hold two lanes (the reserve), not more.
+      submit(s,'c2','c3');
+      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c2','c3')").run();
+      s.finish('f3',holds[2].claim_id,'completed','done','done','fixture-subject');
+      assert.throws(()=>grant('f10'),/caller reserve/);
+      grant('c2');
+      // A caller that is already running holds a lane too: with it running and every lane busy, a second waiting caller still gets the next freed lane.
+      const t=new Store(join(dir,`caller-reserve-running-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+      try {
+        const [w2]=t.workers.workers.keys();
+        t.limits={...t.limits,workerCallerReserve:{[w2]:2},...(named?{workerMaxClaims:{[w2]:8}}:{})};
+        const g=id=>t.claim(id,'fixture-worker','fixture-subject',8,null,w2,'fixture-run');
+        submit(t,'rc1','rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8','rc2');
+        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc1'").run();
+        g('rc1');
+        const rn=['rn1','rn2','rn3','rn4','rn5','rn6','rn7'].map(g);
+        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc2'").run();
+        t.finish('rn1',rn[0].claim_id,'completed','done','done','fixture-subject');
+        assert.throws(()=>g('rn8'),/caller reserve/,'a running caller holds a lane: the freed lane is not a normal job\'s');
+        g('rc2');
+      } finally {t.db.close();}
     } finally {s.db.close();}
   }
   // END caller reserve fixture
