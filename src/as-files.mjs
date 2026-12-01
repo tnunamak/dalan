@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPairSync, randomBytes, randomUUID, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 
@@ -28,10 +29,15 @@ export const DEFAULT_CALLBACKS = Object.freeze([
 ]);
 
 const fail = message => { throw new Error(`as: ${message}`); };
+const ioCode = error => /^E[A-Z0-9]+$/.test(error?.code ?? '') ? error.code : 'I/O error';
 
 export function assertPrivateDir(dir) {
   let stat;
-  try { stat = fs.statSync(dir); } catch { fail(`directory ${dir} is missing`); }
+  try { stat = fs.statSync(dir); }
+  catch (error) {
+    if (error.code === 'ENOENT') fail(`directory ${dir} is missing`);
+    fail(`cannot access directory ${dir} (${ioCode(error)})`);
+  }
   if (!stat.isDirectory()) fail(`${dir} is not a directory`);
   if ((stat.mode & 0o077) !== 0) fail(`directory ${dir} must be mode 0700`);
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) fail(`directory ${dir} must belong to the bridge user`);
@@ -42,24 +48,34 @@ export function writeAtomic(file, text) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    fs.writeSync(fd, text);
-    fs.fsyncSync(fd);
-  } catch (error) {
+    try {
+      fs.writeSync(fd, text);
+      fs.fsyncSync(fd);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* Preserve the write error. */ }
+      throw error;
+    }
     fs.closeSync(fd);
-    fs.rmSync(temp, { force: true });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch { /* Preserve the publication error. */ }
     throw error;
   }
-  fs.closeSync(fd);
-  fs.renameSync(temp, file);
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }
 
 function readPrivateJson(file, what) {
   let stat;
-  try { stat = fs.statSync(file); } catch { fail(`${what} is missing (${file}); run dalan as-init`); }
+  const readFailed = error => {
+    if (error.code === 'ENOENT') fail(`${what} is missing (${file}); run dalan as-init`);
+    fail(`cannot read ${what} (${ioCode(error)})`);
+  };
+  try { stat = fs.statSync(file); } catch (error) { readFailed(error); }
   if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) fail(`${what} must be a regular file with mode 0600`);
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { fail(`${what} is not valid JSON`); }
+  let contents;
+  try { contents = fs.readFileSync(file, 'utf8'); } catch (error) { readFailed(error); }
+  try { return JSON.parse(contents); } catch { fail(`${what} is not valid JSON`); }
 }
 
 // ---- callback patterns -------------------------------------------------------------------------------------------
@@ -178,6 +194,7 @@ function assertWorkingEcKey(key) {
   } catch (error) { fail(`as-jwks.json key ${JSON.stringify(String(key.kid))} is not a working ES256 key (${error.message})`); }
 }
 const MAX_KEYS = 8;
+const BOOT_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 // The one validation for as-jwks.json contents. loadKeys and rotateKeys both use it, so a rotation can never write what a load rejects.
 function validateJwks(jwks) {
   if (!jwks || typeof jwks !== 'object' || !Array.isArray(jwks.keys) || !jwks.keys.length || jwks.keys.length > MAX_KEYS) fail(`as-jwks.json must hold 1 to ${MAX_KEYS} keys`);
@@ -192,6 +209,13 @@ function validateJwks(jwks) {
   if (!jwks.retired || typeof jwks.retired !== 'object' || Array.isArray(jwks.retired)) fail('as-jwks.json retired must be an object');
   for (const kid of kids) if (kid !== jwks.signing_kid && !Object.hasOwn(jwks.retired, kid)) fail('as-jwks.json holds a key that is neither signing nor retired');
   for (const [kid, at] of Object.entries(jwks.retired)) if (!kids.has(kid) || kid === jwks.signing_kid || !(at === null || Number.isSafeInteger(at))) fail('as-jwks.json retired list is damaged');
+  if (jwks.retirement_clock !== undefined) {
+    const { boot_id, since } = jwks.retirement_clock ?? {};
+    if (typeof boot_id !== 'string' || !BOOT_ID.test(boot_id) || !since || typeof since !== 'object' || Array.isArray(since)) fail('as-jwks.json retirement clock is damaged');
+    for (const [kid, elapsed] of Object.entries(since)) {
+      if (!Object.hasOwn(jwks.retired, kid) || !Number.isSafeInteger(elapsed) || elapsed < 0) fail('as-jwks.json retirement clock is damaged');
+    }
+  }
   return jwks;
 }
 function validateCookies(file) {
@@ -256,11 +280,46 @@ export function acquireAsOwner(dir) {
   };
 }
 
-// Drop retired entries whose stamp is past the retention window. Pure: returns new contents.
-const prunedJwks = (jwks, now) => {
-  const retired = Object.fromEntries(Object.entries(jwks.retired).filter(([, at]) => at === null || at + JWKS_RETAIN_MS > now));
-  return { ...jwks, retired, keys: jwks.keys.filter(k => k.kid === jwks.signing_kid || Object.hasOwn(retired, k.kid)) };
-};
+function signingKeyClock() {
+  let boot;
+  try {
+    if (process.platform === 'linux') boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (process.platform === 'darwin') {
+      const result = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 1000 });
+      if (result.status === 0) boot = result.stdout.trim();
+    }
+  } catch { /* Retain keys if the running boot cannot be identified. */ }
+  return boot && BOOT_ID.test(boot)
+    ? { boot_id: boot.toLowerCase(), elapsed: Number(process.hrtime.bigint() / 1_000_000n) }
+    : null;
+}
+
+// The wall stamp preserves the expiry deadline. A same-boot elapsed clock
+// prevents a wall-time step from consuming the overlap while a verifier still needs it.
+function prunedJwks(jwks, now, clock) {
+  if (!clock) return jwks;
+  const previous = jwks.retirement_clock?.boot_id === clock.boot_id ? jwks.retirement_clock.since : {};
+  const retained = [], tracking = [];
+  let changed = false;
+  for (const [kid, at] of Object.entries(jwks.retired)) {
+    if (at === null) { retained.push([kid, at]); continue; }
+    const known = Object.hasOwn(previous, kid) && previous[kid] <= clock.elapsed;
+    const since = known ? previous[kid] : clock.elapsed;
+    if (at + JWKS_RETAIN_MS <= now && clock.elapsed - since >= JWKS_RETAIN_MS) {
+      changed = true;
+      continue;
+    }
+    changed ||= !known;
+    retained.push([kid, at]);
+    tracking.push([kid, since]);
+  }
+  if (!changed) return jwks;
+  const retired = Object.fromEntries(retained);
+  return {
+    ...jwks, retired, retirement_clock: { boot_id: clock.boot_id, since: Object.fromEntries(tracking) },
+    keys: jwks.keys.filter(k => k.kid === jwks.signing_kid || Object.hasOwn(retired, k.kid)),
+  };
+}
 const prunedCookies = (file, now) => ({ keys: file.keys.filter((e, i) => i === 0 || e.retired_at === null || e.retired_at + COOKIE_RETAIN_MS > now) });
 const sameKeys = (a, b) => a.keys.length === b.keys.length;
 const legacyKeys = (entries, label) => {
@@ -281,10 +340,17 @@ export function rotateKeys(dir, { jwks = true, cookies = true } = {}, now) {
     loadKeys(dir); // Validate both existing files before planning any write.
     const out = {}, writes = [];
     if (jwks) {
-      const current = prunedJwks(readJwks(dir), now);
+      const clock = signingKeyClock();
+      const current = prunedJwks(readJwks(dir), now, clock);
       const key = newEcKey();
       assertWorkingEcKey(key);
       const next = { signing_kid: key.kid, retired: { ...current.retired, [current.signing_kid]: now }, keys: [key, ...current.keys] };
+      if (clock) {
+        const since = current.retirement_clock?.boot_id === clock.boot_id ? current.retirement_clock.since : {};
+        next.retirement_clock = { boot_id: clock.boot_id, since: { ...since, [current.signing_kid]: clock.elapsed } };
+      } else if (current.retirement_clock) {
+        next.retirement_clock = current.retirement_clock;
+      }
       if (next.keys.length > MAX_KEYS) fail(`too many retained signing keys; wait until ${freeAt(Object.values(current.retired), JWKS_RETAIN_MS) ?? 'no timed expiry'}${legacyKeys(Object.entries(current.retired), 'signing kids')}`);
       validateJwks(next);
       writes.push([files.jwks, next]); out.signing_kid = key.kid;
@@ -306,8 +372,8 @@ export function rotateKeys(dir, { jwks = true, cookies = true } = {}, now) {
 function pruneKeys(dir, now) {
   const files = asFiles(dir);
   const jwks = readJwks(dir), cookies = readCookies(dir), changed = { pruned: 0 };
-  const j = prunedJwks(jwks, now), c = prunedCookies(cookies, now);
-  if (!sameKeys(j, jwks)) { writeAtomic(files.jwks, JSON.stringify(validateJwks(j), null, 2) + '\n'); changed.pruned += jwks.keys.length - j.keys.length; }
+  const j = prunedJwks(jwks, now, signingKeyClock()), c = prunedCookies(cookies, now);
+  if (j !== jwks) { writeAtomic(files.jwks, JSON.stringify(validateJwks(j), null, 2) + '\n'); changed.pruned += jwks.keys.length - j.keys.length; }
   if (!sameKeys(c, cookies)) { writeAtomic(files.cookies, JSON.stringify(validateCookies(c), null, 2) + '\n'); changed.pruned += cookies.keys.length - c.keys.length; }
   return changed;
 }

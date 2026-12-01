@@ -225,17 +225,23 @@ if (process.argv[2] === 'child') {
     });
     await check('O6', 'retention starts at rotation and prunes exactly at each full lifetime plus skew', async () => {
       const dir = init('retention'), old = files.loadKeys(dir), at = Date.now();
+      const realElapsed = process.hrtime.bigint;
+      const elapsedAt = realElapsed();
+      process.hrtime.bigint = () => elapsedAt;
       files.rotateKeys(dir, {}, at);
       const j = JSON.parse(fs.readFileSync(files.asFiles(dir).jwks)), c = JSON.parse(fs.readFileSync(files.asFiles(dir).cookies));
       assert.equal(j.retired[old.signingKid], at); assert.equal(c.keys[1].retired_at, at);
       const owner = acquire(dir);
       try {
-        const prune = now => owner.pruneKeys(now);
+        const prune = now => {
+          process.hrtime.bigint = () => elapsedAt + BigInt(now - at) * 1_000_000n;
+          return owner.pruneKeys(now);
+        };
         prune(at + files.JWKS_RETAIN_MS - 1); assert.equal(files.loadKeys(dir).jwks.keys.length, 2);
         prune(at + files.JWKS_RETAIN_MS); assert.equal(files.loadKeys(dir).jwks.keys.length, 1); assert.equal(files.loadKeys(dir).cookieKeys.length, 2);
         prune(at + files.COOKIE_RETAIN_MS - 1); assert.equal(files.loadKeys(dir).cookieKeys.length, 2);
         prune(at + files.COOKIE_RETAIN_MS); assert.equal(files.loadKeys(dir).cookieKeys.length, 1);
-      } finally { owner.release(); }
+      } finally { process.hrtime.bigint = realElapsed; owner.release(); }
     });
   } finally { for (const c of [...children]) await stop(c); fs.rmSync(root, { recursive: true, force: true }); }
   console.log(`RESULT ${JSON.stringify({ PASS: passed, FAIL: failures.length })}`);
