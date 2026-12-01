@@ -72,10 +72,20 @@ const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-
 const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 function refuseUnknownOptions(name,{flags=[],values=[]}) {
+  const positionals=[];
   for(let i=0;i<args.length;i++) {
-    if(values.includes(args[i])) { i++; continue; }
+    if(values.includes(args[i])) {
+      const value=args[i+1];
+      if(value===undefined||/^--[\w-]+(?:=|$)/.test(value)) {
+        if(args[i]==='--brief') throw new Error('--brief needs the text of the job, and it is empty or missing');
+        throw new Error(`${args[i]} requires a value`);
+      }
+      i++; continue;
+    }
+    if(!args[i].startsWith('-')) positionals.push(args[i]);
     if(args[i].startsWith('-')&&!flags.includes(args[i])) throw new Error(`${name}: unknown option ${JSON.stringify(args[i])}. See the options with: dalan ${name} --help`);
   }
+  return positionals;
 }
 // Whether a bridge listens on the admin socket. Only connects; sends nothing.
 function socketListening(file) {
@@ -120,7 +130,27 @@ function download(id,output,ownerHeaders) {
     const socketPathError=adminSocketPathError(socket);
     if(socketPathError) return reject(socketPathError);
     if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
-    const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+    const headers=ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token};
+    // Server-generated patches may be larger than the 8 MiB upload limit.
+    const maxBytes=64*1024*1024, timeoutMs=30000;
+    let scratch, fd, settled=false;
+    const finish=(error,result)=>{
+      if(settled) return;
+      settled=true;
+      clearTimeout(timer);
+      try {
+        if(fd!==undefined) fs.closeSync(fd);
+      } catch(e) { error??=e; }
+      try {
+        if(scratch) fs.unlinkSync(scratch);
+      } catch(e) { error??=e; }
+      if(error) { req.destroy(); reject(error); }
+      else resolve(result);
+    };
+    const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers},res=>{
+      if(settled) return;
+      res.on('error',finish);
+      res.on('aborted',()=>finish(new Error('artifact response aborted')));
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -131,21 +161,37 @@ function download(id,output,ownerHeaders) {
         res.on('end',()=>{
           let error;
           try { error=JSON.parse(body)?.error; } catch { /* status fallback */ }
-          reject(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
+          finish(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
         });
         return;
       }
-      const bytes=[];
-      res.on('data',b=>bytes.push(b));
+      if(Number(res.headers['content-length'])>maxBytes) return finish(new Error('artifact too large'));
+      const candidate=path.join(path.dirname(output),`.dalan-artifact-${randomUUID()}.tmp`);
+      try { fd=fs.openSync(candidate,'wx',0o600); scratch=candidate; }
+      catch(error) { return finish(error); }
+      const hash=createHash('sha256');
+      let bytes=0;
+      res.on('data',chunk=>{
+        if(settled) return;
+        bytes+=chunk.length;
+        if(bytes>maxBytes) return finish(new Error('artifact too large'));
+        try { fs.writeFileSync(fd,chunk); hash.update(chunk); }
+        catch(error) { finish(error); }
+      });
       res.on('end',()=>{
-        const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
-        if(digest!==res.headers['x-artifact-sha256']) return reject(new Error('artifact digest mismatch'));
-        try { fs.writeFileSync(output,data,{flag:'wx',mode:0o600}); }
-        catch (error) { return reject(error); }
-        resolve({artifact_id:id,output,bytes:data.length,sha256:digest});
+        if(settled) return;
+        const digest=hash.digest('hex');
+        if(digest!==res.headers['x-artifact-sha256']) return finish(new Error('artifact digest mismatch'));
+        try {
+          const staged=fd; fd=undefined; fs.closeSync(staged);
+          fs.linkSync(scratch,output);
+        }
+        catch(error) { return finish(error); }
+        finish(null,{artifact_id:id,output,bytes,sha256:digest});
       });
     });
-    req.on('error',reject);
+    const timer=setTimeout(()=>finish(new Error(`artifact download timed out after ${timeoutMs} ms`)),timeoutMs);
+    req.on('error',finish);
     req.end();
   });
 }
@@ -153,9 +199,19 @@ const artifactIdPattern=/^art_[-\w]{8,128}$/;
 function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
 function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
 function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return path.join(receipts,createHash('sha256').update(id).digest('hex')+'.json'); }
+function readPrivateReceipt(file) {
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const stat=fs.fstatSync(fd,{bigint:true});
+    if(!stat.isFile()||(stat.mode&0o777n)!==0o600n||stat.uid!==BigInt(process.getuid())) {
+      throw new Error('receipt must be a private regular file owned by the current user (mode 0600)');
+    }
+    return fs.readFileSync(fd,'utf8');
+  } finally { fs.closeSync(fd); }
+}
 function receipt(id) {
   let text;
-  try { text=fs.readFileSync(receiptPath(id),'utf8'); }
+  try { text=readPrivateReceipt(receiptPath(id)); }
   catch(e) { if(e.code!=='ENOENT') throw e; const acp=acpReceipt(id); if(acp) return acp;
     // Every job this home submitted has a receipt, so a missing one means the ID is mistyped or the job came from another home.
     throw Object.assign(new Error(`no job "${id}" in this bridge home: ${home} has no receipt for it`),{code:'ENOENT',local_code:'unknown_request',fix:[`check the ID and DALAN_HOME, or list your jobs with: ${cli} inbox --all`]}); }
@@ -173,11 +229,13 @@ function acpReceipt(id) {
 function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
+  const scratch=path.join(receipts,`.receipt-${randomUUID()}.tmp`);
+  const fd=fs.openSync(scratch,'wx',0o600);
   try {
-    const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeFileSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-  } catch(e) { if(e.code!=='EEXIST') throw e; }
+    try { fs.linkSync(scratch,file); } catch(e) { if(e.code!=='EEXIST') throw e; }
+  } finally { fs.unlinkSync(scratch); }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
@@ -249,21 +307,36 @@ function producerId() {
 }
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
-// Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
+// Receipts are published atomically, but a repaired receipt can replace the file.
 function producerReceipts(producer,cache) {
-  let names=[]; try { names=fs.readdirSync(receipts); } catch {}
-  for(const name of names) if(!cache.has(name)) {
-    let r; try { r=JSON.parse(fs.readFileSync(path.join(receipts,name),'utf8')); } catch { continue; }
-    cache.set(name,r&&typeof r==='object'&&(producer===null||r.producer===producer||r.thread===producer)?{id:r.request_id,token:r.token}:null);
+  let names;
+  try { names=fs.readdirSync(receipts); }
+  catch(error) { if(error.code!=='ENOENT') throw error; names=[]; }
+  const current=new Map();
+  for(const name of names) {
+    if(!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const file=path.join(receipts,name);
+    try {
+      const stat=fs.lstatSync(file,{bigint:true});
+      const identity=`${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+      const cached=cache.get(name);
+      if(cached?.identity===identity) { current.set(name,cached); continue; }
+      const r=JSON.parse(readPrivateReceipt(file));
+      const item=r&&typeof r==='object'&&(producer===null||r.producer===producer||r.thread===producer)?{id:r.request_id,token:r.token}:null;
+      current.set(name,{identity,item});
+    } catch { /* Read a replacement on the next poll. */ }
   }
-  return [...cache.values()].filter(Boolean);
+  cache.clear();
+  for(const [name,entry] of current) cache.set(name,entry);
+  return [...current.values()].map(({item})=>item).filter(Boolean);
 }
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
 async function ownerStates(items,legacy) {
-  if(!legacy.on) try {
+  legacy.on=false;
+  try {
     let out=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
       const part=await request('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
@@ -342,7 +415,7 @@ async function waitDrained() {
   process.once('exit',release);
   for(const signal of ['SIGTERM','SIGINT','SIGHUP']) process.once(signal,()=>{ release(); process.exit(128+({SIGTERM:15,SIGINT:2,SIGHUP:1})[signal]); });
   const cache=new Map(), memo={baseline:new Map(),startTerminal:new Set(),lastHeld:undefined}, legacy={on:false}, done=new Map();
-  const deadline=Date.now()+seconds*1000;
+  const deadline=performance.now()+seconds*1000;
   let failingSince=null;
   for(;;) {
     let read=null;
@@ -350,8 +423,8 @@ async function waitDrained() {
     catch(e) {
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};
-      failingSince??=Date.now();
-      if(Date.now()-failingSince>=unreachableMs) return {status:'bridge_unreachable',producer,error:e.message};
+      failingSince??=performance.now();
+      if(performance.now()-failingSince>=unreachableMs) return {status:'bridge_unreachable',producer,error:e.message};
     }
     if(read) {
       // Terminal tasks stay terminal; they are never read from the bridge again.
@@ -363,9 +436,9 @@ async function waitDrained() {
       if(outcome?.status==='drained'&&unknown.length&&!outcome.finished.length&&!states.some(s=>!terminal.has(s.status))) outcome=null;
       const extra={producer,...(unknown.length?{unknown}:{}),...(legacy.on?{legacy_reads:true}:{})};
       if(outcome) return {...outcome,...extra};
-      if(Date.now()>=deadline) return {status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
-    } else if(Date.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
-    await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-Date.now()))));
+      if(performance.now()>=deadline) return {status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
+    } else if(performance.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
+    await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-performance.now()))));
   }
 }
 async function main() {
@@ -624,7 +697,18 @@ async function main() {
       break;
     }
     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']}); if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; } const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+    case 'wait': {
+      const drainOnly=['--producer-thread','--max-claimed','--max-queued'];
+      const ids=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout',...drainOnly]});
+      if(args.includes('--drained')) {
+        if(ids.length) throw new Error('wait --drained does not accept a request ID');
+        result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break;
+      }
+      const drainFlag=drainOnly.find(flag=>args.includes(flag));
+      if(drainFlag) throw new Error(`${drainFlag} requires --drained`);
+      const id=args[0];
+      if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`);
+      result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||ids[0].startsWith('-')) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');

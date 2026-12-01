@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'ai-')), root=path.join(home,'.local/share/dot-bridge'), receipts=path.join(root,'receipts');
 const requestId='req_artifactindex01', good='art_goodartifact01', bad=['../../escape','a/b','art_short'];
 fs.mkdirSync(receipts,{recursive:true,mode:0o700});
-fs.writeFileSync(path.join(receipts,createHash('sha256').update(requestId).digest('hex')+'.json'),JSON.stringify({request_id:requestId,token:'t'.repeat(32),body:'x',delivery:'none'})+'\n');
+fs.writeFileSync(path.join(receipts,createHash('sha256').update(requestId).digest('hex')+'.json'),JSON.stringify({request_id:requestId,token:'t'.repeat(32),body:'x',delivery:'none'})+'\n',{mode:0o600});
 const result={status:'finished',artifacts:[{id:bad[0]},{id:good}],artifact_ids:[bad[1]],checks:[{output_artifact_id:bad[2]}],
   report:{workspace_evidence:{patch_artifact:{artifact_id:'../patch'},artifacts:[{id:'x/../../y'}],checks:[{output_artifact_id:'a\\b'}]}}};
 const server=http.createServer((req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(result));});
