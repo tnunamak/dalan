@@ -177,7 +177,7 @@ export async function inspectMetadata(threadId, invoke=callT3) {
 }
 export async function inspectThread(threadId, environmentId) {
   const data=await inspectMetadata(threadId);
-  if (!data?.thread || data.thread.id!==threadId || data.thread.deletedAt ||
+  if (!data?.thread || data.thread.id!==threadId ||
       !environmentId || !data.runtime?.environmentId || data.runtime.environmentId!==environmentId) return {state:'unavailable'};
   return {...classifyThread(data.thread),generation:threadGeneration(data.thread,data.runtime.environmentId)};
 }
