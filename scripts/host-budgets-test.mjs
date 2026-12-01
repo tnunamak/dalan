@@ -11,7 +11,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
-import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
+import { HOST_BUDGET_CEILINGS, parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'host-budget-'));
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -218,6 +218,23 @@ test('supervisor killed mid-check stops detached descendants and collects its un
   assert.deepEqual(marked(),[],'no marked payload remains');
   const good = await runHostBudget({ dir: home, budgets, enabled: true, phases: [{ name: 'check', argv: ['/usr/bin/true'] }] });
   assert.equal(good.exit.code, 0, JSON.stringify(good));
+});
+
+test("host process allowance accepts 192 without changing other budget ceilings", () => {
+  const max = { ...HOST_BUDGET_CEILINGS, processes: 192 };
+  assert.equal(HOST_BUDGET_CEILINGS.processes, 192);
+  assert.equal(parseHostBudget({ ...budgets, processes: 129 }).processes, 129);
+  assert.deepEqual(parseHostBudget(max), max);
+  assert.equal(parseHostBudget({ ...budgets, processes: 16 }).processes, 16);
+  assert.throws(() => parseHostBudget({ ...budgets, processes: 15 }), /invalid host_budget\.processes/);
+  assert.throws(() => parseHostBudget({ ...budgets, processes: 193 }), /invalid host_budget\.processes/);
+  const otherCeilings = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3,
+    disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 };
+  for (const [name, limit] of Object.entries(otherCeilings)) {
+    assert.equal(HOST_BUDGET_CEILINGS[name], limit);
+    const excess = name === "memory_bytes" || name === "disk_write_bytes" ? 4096 : 1;
+    assert.throws(() => parseHostBudget({ ...budgets, [name]: limit + excess }), /invalid host_budget/);
+  }
 });
 
 test('default off and all six finite integer budgets are mandatory', async () => {
