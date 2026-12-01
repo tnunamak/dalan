@@ -425,6 +425,23 @@ try {
     assert(events.some(e => e[0] === 'fsync' && e[1] === answersDir));
     console.log('PASS durable creation: each new directory level and its parent are fsynced before prepare returns, the file is fsynced before it is linked in, and the directory after');
   }
+  // BEGIN isolated answer publish check
+  {
+    const job = 'publish-fixture';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'answer-publish-'));
+    try {
+      const prepared = await prepare(job, 'Q1', 'fixture', {receiptsDir: dir, readRevision: async () => 1});
+      const deps = {post: async () => ({answered: true})};
+      const rename = fs.renameSync;
+      fs.renameSync = () => { throw Object.assign(new Error('synthetic rename refusal'), {code: 'EIO'}); };
+      try { await assert.rejects(send(prepared, deps), /synthetic rename refusal/); }
+      finally { fs.renameSync = rename; }
+      assert.equal(JSON.parse(fs.readFileSync(prepared.file)).state, 'prepared');
+      await send(prepared, deps);
+      assert.equal(JSON.parse(fs.readFileSync(prepared.file)).state, 'committed');
+    } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+  }
+  // END isolated answer publish check
   console.log('answer-journal-e2e ok');
 } finally {
   relay.closeAllConnections(); await new Promise(resolve => relay.close(resolve));
