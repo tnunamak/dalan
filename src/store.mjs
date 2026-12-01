@@ -393,6 +393,10 @@ export class Store {
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS assignments (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', created_at TEXT NOT NULL, cancelled_at TEXT);
         CREATE TABLE IF NOT EXISTS claims (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claimant TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, claimed_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS patch_attempts (
+          request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+          claim_id TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0,
+          last_rejection TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id));
         CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, request_id TEXT NOT NULL REFERENCES assignments(request_id), note TEXT NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reports (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claim_id TEXT NOT NULL, outcome TEXT NOT NULL, summary TEXT NOT NULL, result TEXT NOT NULL, receipt_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, late INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, principal TEXT NOT NULL, url TEXT NOT NULL, args TEXT NOT NULL, secret TEXT NOT NULL, expires_at TEXT NOT NULL, verified_at TEXT NOT NULL);
@@ -3201,9 +3205,39 @@ export class Store {
     this.assertProtocolAvailable(id);
     return claim;
   }
+  recordPatchAttempt(id,claimId,attempt,reason,subject,worker,connectionId=null) {
+    if(attempt!=='applied'&&attempt!=='rejected')throw new TypeError('invalid patch attempt outcome');
+    return this.transaction(()=>{
+      const claim=this.assertClaim(id,claimId,subject,worker);
+      this.assertMutationConnection(id,claim,connectionId);
+      if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id))
+        throw new Error('patch attempt requires a current claim');
+      const rejected=attempt==='rejected';
+      const safe=rejected?String(redactOutput(String(reason||'patch refused'))).replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,200):null;
+      this.db.prepare(`INSERT INTO patch_attempts(request_id,claim_id,applied,rejected,last_rejection,updated_at)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(request_id,claim_id) DO UPDATE SET
+        applied=patch_attempts.applied+excluded.applied,rejected=patch_attempts.rejected+excluded.rejected,
+        last_rejection=COALESCE(excluded.last_rejection,patch_attempts.last_rejection),updated_at=excluded.updated_at`)
+        .run(id,claimId,rejected?0:1,rejected?1:0,safe,this.stamp());
+    });
+  }
+  patchAttemptSummary(id,claimId) {
+    return this.db.prepare('SELECT applied,rejected,last_rejection FROM patch_attempts WHERE request_id=? AND claim_id=?')
+      .get(id,claimId)??{applied:0,rejected:0,last_rejection:null};
+  }
+  finishPatchOutcome(id,claimId,outcome,summary) {
+    if(outcome!=='completed'||!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status<>'cancelled' AND json_extract(payload,'$.execution_scope')='implementation'").get(id))
+      return {outcome,summary};
+    const attempts=this.patchAttemptSummary(id,claimId);
+    if(attempts.applied||!attempts.rejected)return {outcome,summary};
+    // Preserve submitted text as an exact replay binding; the stored result remains untouched.
+    return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
+  }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
+    const submittedOutcome=outcome;
+    ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); return {receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
     const a=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
@@ -3217,7 +3251,7 @@ export class Store {
       }
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full)};
     }
-    this.assertQuestionsResolved(id,claimId,outcome);
+    this.assertQuestionsResolved(id,claimId,submittedOutcome);
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
     const receipt=`report_${randomUUID()}`;
