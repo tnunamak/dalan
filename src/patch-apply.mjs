@@ -5,9 +5,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const git = (dir, args, input, env, encoding = "utf8") => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env });
 
+const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
@@ -55,13 +57,18 @@ export function materializeDecision(grant, repo, requestId) {
 }
 
 
+function reportCleanupFailure(outcome, location, error) {
+  outcome.cleanup_warning={path:location,message:error.message};
+  if(outcome instanceof Error) outcome.message += `; cleanup failed at ${location}: ${error.message}`;
+}
+
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false}) {
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
-  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
@@ -69,10 +76,13 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const decision=materializeDecision(grant,repo,id);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
+  if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-'));
+  let failure;
   try {
-    const body=Buffer.from(await download(art));
-    if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
+    const downloaded=await download(art);
+    const body=Buffer.isBuffer(downloaded)?downloaded:Buffer.from(downloaded);
+    if(body.length!==art.size||createHash('sha256').update(body).digest('hex')!==art.sha256) throw new Error('materialize patch does not match the report');
     result.files=listPatchFiles(temp,body);
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
@@ -91,7 +101,16 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     }
     result.published=!!result.pr_url;
     return result;
-  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+  } catch(error) {
+    failure=error;
+    throw error;
+  } finally {
+    const outcome=failure??result;
+    if(!outcome.cleanup_warning) {
+      try { fs.rmSync(temp,{recursive:true,force:true}); }
+      catch(error) { reportCleanupFailure(outcome,temp,error); }
+    }
+  }
 }
 
 // Only a matching GitHub push URL is eligible. Match the exact path, not a substring
@@ -134,7 +153,7 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify repository default branch');
   const worktree = path.join(temp,'checkout');
   gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
-  let failure;
+  let failure,published;
   try {
     applyPatch({dir:worktree, patch:body, sha256, baseSha});
     gitCmd(worktree,['add','-A','--','.'],'stage patch');
@@ -174,13 +193,14 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     } catch(error) {
       throw new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message);
     }
-    return {branch,pr_url};
+    published={branch,pr_url};
+    return published;
   } catch(error) {
     failure=error;
     throw error;
   } finally {
     try {gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree');}
-    catch(error) { if(!failure) throw error; }
+    catch(error) { reportCleanupFailure(failure??published,worktree,error); }
   }
 }
 
@@ -190,17 +210,49 @@ export function worktreeRoot(dir, env) {
   return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
 }
 
+function statIfPresent(file) {
+  try { return fs.lstatSync(file); }
+  catch(error) { if(error.code==='ENOENT') return null; throw error; }
+}
+
+function syncDirectory(dir) {
+  const fd=fs.openSync(dir,'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+// Keep original bytes as ordinary private files, plus a manifest for paths, modes and links.
+function writeUndoSnapshot(journal, root, snapshot) {
+  const pending=journal+'.pending';
+  fs.rmSync(pending,{recursive:true,force:true});
+  fs.mkdirSync(pending,{mode:0o700});
+  try {
+    const entries=snapshot.entries.map(({target,data,...entry},index)=>{
+      const record={path:path.relative(root,target),...entry};
+      if(data) {
+        record.backup=`original-${index}`;
+        fs.writeFileSync(path.join(pending,record.backup),data,{mode:0o600,flush:true});
+      }
+      return record;
+    });
+    fs.writeFileSync(path.join(pending,'manifest.json'),JSON.stringify({
+      entries,newDirs:snapshot.newDirs.map(dir=>path.relative(root,dir)),
+    },null,2)+'\n',{mode:0o600,flush:true});
+    syncDirectory(pending);
+    fs.renameSync(pending,journal);
+    syncDirectory(path.dirname(journal));
+  } finally { fs.rmSync(pending,{recursive:true,force:true}); }
+}
+
 // What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
 // directories that do not exist yet (a new file may create them).
 function snapshot(root, files) {
   const entries = [], newDirs = new Set();
   for (const file of new Set(files)) {
     const target = path.join(root, file);
-    let stat = null;
-    try { stat = fs.lstatSync(target); } catch {}
+    const stat = statIfPresent(target);
     if (!stat) {
       entries.push({ target, absent: true });
-      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !fs.existsSync(parent); parent = path.dirname(parent)) newDirs.add(parent);
+      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !statIfPresent(parent); parent = path.dirname(parent)) newDirs.add(parent);
     } else if (stat.isSymbolicLink()) entries.push({ target, link: fs.readlinkSync(target) });
     else if (stat.isFile()) entries.push({ target, data: fs.readFileSync(target), mode: stat.mode & 0o7777 });
     else entries.push({ target, opaque: true });
@@ -214,9 +266,8 @@ function restore(snap) {
   const failed = [];
   for (const entry of snap.entries) {
     try {
-      let now = null;
-      try { now = fs.lstatSync(entry.target); } catch {}
-      if (entry.absent) { if (now) fs.rmSync(entry.target, { recursive: true, force: true }); }
+      const now = statIfPresent(entry.target);
+      if (entry.absent) { if (now?.isDirectory()) fs.rmdirSync(entry.target); else if (now) fs.unlinkSync(entry.target); }
       else if (entry.link !== undefined) {
         if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) continue;
         if (now) fs.rmSync(entry.target, { force: true });
@@ -289,25 +340,46 @@ export function listPatchFiles(dir, body, env) {
 export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false }) {
   const body = Buffer.from(patch);
   if (sha256 && createHash('sha256').update(body).digest('hex') !== sha256) throw new Error('patch sha256 does not match the recorded evidence; not applied');
+  if (checkOnly) return checkPatch(dir, body, baseSha, env);
+  const root = worktreeRoot(dir, env);
+  if (!root) throw new Error(`not applied: ${baseProblem(dir, baseSha, env) ?? 'could not resolve the repository worktree top level'}`);
+  const admin = git(root, ['rev-parse', '--absolute-git-dir'], undefined, env, 'buffer');
+  if (admin.status !== 0) throw new Error('not applied: could not resolve the worktree Git directory');
+  const gitDir = decodePatchPathOutput(admin.stdout).replace(/\r?\n$/, '');
+  const unlock = acquirePrivateLock(path.join(gitDir,'dalan-apply-lock.sqlite'),'another patch apply is already running');
+  const journal = path.join(gitDir,'dalan-apply-undo');
+  try {
+    if (statIfPresent(journal)) throw new Error(`not applied: an interrupted apply has an undo snapshot at ${journal}; review it before removing it or applying again`);
+    const files = checkPatch(root, body, baseSha, env, root);
+    const before = snapshot(root, files);
+    writeUndoSnapshot(journal, root, before);
+    // Git checks all hunks before it starts, then writes file by file.
+    const run = git(root, ['apply', '-'], body, env);
+    if (run.status !== 0) {
+      const failed = restore(before), reason = (run.stderr || run.error?.message || '').trim().slice(0, 300);
+      if(failed.length) throw new Error(`git apply failed after a clean check, and ${failed.join(', ')} could not be restored; undo snapshot retained at ${journal}: ${reason}`);
+      clearUndoSnapshot(journal);
+      throw new Error(`git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
+    }
+    clearUndoSnapshot(journal);
+    return files;
+  } finally { unlock(); }
+}
+
+function checkPatch(dir, body, baseSha, env, root = worktreeRoot(dir, env)) {
   const problem = baseProblem(dir, baseSha, env);
   if (problem) throw new Error(`not applied: ${problem}`);
-  dir = worktreeRoot(dir, env);
-  if (!dir) throw new Error('not applied: could not resolve the repository worktree top level');
-  const check = git(dir, ['apply', '--check', '-'], body, env);
+  if (!root) throw new Error('not applied: could not resolve the repository worktree top level');
+  const check = git(root, ['apply', '--check', '-'], body, env);
   if (check.status !== 0) throw new Error(`not applied: git apply --check failed: ${(check.stderr || '').trim().slice(0, 300)}`);
-  const files = listPatchFiles(dir, body, env);
-  if (checkOnly) return files;
-  // git apply checks everything first but writes file by file, so a write error can leave some files changed. Keep what it
-  // may touch and put it back on any failure: the tree is the one it was, or the error names what could not be restored.
-  const before = snapshot(dir, files);
-  const run = git(dir, ['apply', '-'], body, env);
-  if (run.status !== 0) {
-    const failed = restore(before), reason = (run.stderr || run.error?.message || '').trim().slice(0, 300);
-    throw new Error(failed.length
-      ? `git apply failed after a clean check, and ${failed.join(', ')} could not be restored; the checkout is partially changed: ${reason}`
-      : `git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
-  }
-  return files;
+  return listPatchFiles(root, body, env);
+}
+
+function clearUndoSnapshot(journal) {
+  const pending=journal+'.pending';
+  fs.renameSync(journal,pending);
+  syncDirectory(path.dirname(journal));
+  fs.rmSync(pending,{recursive:true});
 }
 
 // Read-only reverse-applicability check. A match does not establish who applied
