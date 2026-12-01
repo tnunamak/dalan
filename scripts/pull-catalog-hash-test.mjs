@@ -16,14 +16,19 @@ const hashes={
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };
-for(const profile of ['stable','questions-v1','protocol-v0','legacy-v46'])for(const t3 of ['0','1']) {
+// Qualification reads one observed fingerprint and supplies its own expected value.
+const observedKey=process.argv[2];
+if(observedKey!==undefined)assert(Object.hasOwn(hashes,observedKey),'unknown catalog profile and T3 key');
+for(const key of observedKey===undefined?Object.keys(hashes):[observedKey]) {
+  const [profile,t3]=key.split('/t3-');
   const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:profile,DOT_BRIDGE_ENABLE_T3_TOOLS:t3}});
   try {
     await adapter.init();await adapter.reset();
     const response=await fetch(`http://127.0.0.1:${adapter.port}/${adapter.secret}/mcp`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${adapter.token('W1')}`},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}})});
     const reply=await response.json();assert.ok(!reply.error,JSON.stringify(reply.error));
-    const hash=createHash('sha256').update(JSON.stringify(reply.result.tools)).digest('hex'),key=`${profile}/t3-${t3}`;
-    assert.equal(hash,hashes[key],`advertised catalog changed: ${key}`);
+    const hash=createHash('sha256').update(JSON.stringify(reply.result.tools)).digest('hex');
+    if(observedKey!==undefined)console.log(hash);
+    else assert.equal(hash,hashes[key],`advertised catalog changed: ${key}`);
   } finally {await adapter.close();}
 }
-console.log('PASS advertised tools/list SHA256 pinned for every catalog profile with T3 off/on');
+if(observedKey===undefined)console.log('PASS advertised tools/list SHA256 pinned for every catalog profile with T3 off/on');
