@@ -39,6 +39,7 @@ export class BridgeError extends Error {
 export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
 const MAX_ADMIN_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_BUILD_ARTIFACT_BYTES = 64 * 1024 * 1024;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
 const timerDelay = (value, fallback) => Math.min(MAX_TIMER_MS, Math.max(1, positive(value, fallback)));
@@ -112,8 +113,9 @@ export async function adminRequestThroughRestart(socket, route, options = {}) {
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, { sha256: expectedDigest, timeoutMs = 5000 } = {}) {
-  if (!/^[a-f0-9]{64}$/.test(expectedDigest ?? '')) return Promise.resolve(null);
+export function adminArtifact(socket, artifactId, token, { sha256: expectedDigest, size: expectedSize, timeoutMs = 5000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(expectedDigest ?? '') ||
+      !Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > MAX_BUILD_ARTIFACT_BYTES) return Promise.resolve(null);
   return new Promise(resolve => {
     let timer, settled = false;
     const finish = value => {
@@ -135,13 +137,14 @@ export function adminArtifact(socket, artifactId, token, { sha256: expectedDiges
       res.on('data', chunk => {
         if (settled) return;
         size += chunk.length;
-        if (size > MAX_ADMIN_RESPONSE_BYTES) {
+        if (size > expectedSize) {
           finish(null);
           req.destroy();
         } else chunks.push(chunk);
       });
       res.on('end', () => {
         if (settled) return;
+        if (size !== expectedSize) return finish(null);
         const data = Buffer.concat(chunks, size);
         finish(sha256(data) === expectedDigest ? data : null);
       });

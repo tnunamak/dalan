@@ -40,7 +40,7 @@ test('admin JSON does not wrap an out-of-range deadline to one millisecond', asy
 test('artifact bytes must match the independently recorded digest', async t => {
   const data = Buffer.from('other bytes');
   const res = response(t, { 'x-artifact-sha256': sha256(data) });
-  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: sha256('sealed bytes') });
+  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: sha256('sealed bytes'), size: data.length });
   res.emit('data', data);
   res.emit('end');
   assert.ok((await pending) === null);
@@ -51,7 +51,7 @@ test('artifact deadline expires while chunks continue to arrive', async t => {
   const data = Buffer.from('artifact');
   const digest = sha256(data);
   const res = response(t, { 'x-artifact-sha256': digest });
-  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: digest, timeoutMs: 100 });
+  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: digest, size: data.length, timeoutMs: 100 });
   t.mock.timers.tick(60);
   res.emit('data', data.subarray(0, 3));
   t.mock.timers.tick(40);
@@ -60,12 +60,23 @@ test('artifact deadline expires while chunks continue to arrive', async t => {
   assert.ok((await pending) === null);
 });
 
-test('artifact download rejects an oversized body', async t => {
-  const data = Buffer.alloc(17 * 1024 * 1024);
+test('artifact download rejects a body larger than its sealed size', async t => {
+  const data = Buffer.from('extra bytes');
   const digest = sha256(data);
   const res = response(t, { 'x-artifact-sha256': digest });
-  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: digest });
+  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: digest, size: data.length - 1 });
   res.emit('data', data);
   res.emit('end');
   assert.ok((await pending) === null);
+});
+
+test('a verified workspace patch above the JSON response cap can be downloaded', async t => {
+  const data = Buffer.alloc(24 * 1024 * 1024);
+  const digest = sha256(data);
+  const res = response(t, { 'x-artifact-sha256': digest });
+  const pending = adminArtifact('/tmp/dalan-fixture.sock', 'fixture', 'token', { sha256: digest, size: data.length });
+  res.emit('data', data);
+  res.emit('end');
+  const patch = await pending;
+  assert.equal(patch?.length, data.length);
 });

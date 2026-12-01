@@ -215,7 +215,7 @@ async function resultText(row, s) {
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
   if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) return `${text}\n\n${decideHint(row.request_id)}`;
   const art = r?.workspace_evidence?.patch_artifact;
-  const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id), { sha256: art.sha256 }) : null;
+  const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id), { sha256: art.sha256, size: art.size }) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
   return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
     getCurrent:()=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id)});
@@ -229,20 +229,19 @@ const MAX_TRACKED_BUILDS = 5;
 function trackBuild(s, row) {
   const art = row.report?.workspace_evidence?.patch_artifact;
   if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
-  s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, sha256: art.sha256, observed: false }].slice(-MAX_TRACKED_BUILDS);
+  s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, sha256: art.sha256, size: art.size, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
 async function reportPresentPatches(s, say) {
   const observed = await detectPresentPatches(s.builds ?? [], s.cwd, {
     fetchPatch: async b => {
-      let digest = b.sha256;
-      if (!digest) {
-        // Older saved sessions stored only the artifact ID. Get its digest from the report.
+      let evidence = b;
+      if (!b.sha256 || !Number.isSafeInteger(b.size)) {
+        // Older saved sessions stored only the artifact ID. Get its evidence from the report.
         const row = await call('/get?id='+encodeURIComponent(b.rid)+'&peek=1', b.rid);
-        const art = row.report?.workspace_evidence?.patch_artifact;
-        if (art?.artifact_id !== b.artifact_id) return null;
-        digest = art.sha256;
+        evidence = row.report?.workspace_evidence?.patch_artifact;
+        if (evidence?.artifact_id !== b.artifact_id) return null;
       }
-      return adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid), { sha256: digest });
+      return adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid), { sha256: evidence.sha256, size: evidence.size });
     },
     onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
   });
