@@ -127,17 +127,32 @@ try {
     const f = fixture(); const r = await updateService({ home: f.home, check: true }, f.seams);
     assert.equal(r.outcome, 'update_available'); assert.deepEqual(f.events, []);
   }
-  for (const version of [undefined, null, 42, '', '9007199254740992.0.0']) {
-    const f = fixture();
-    fs.writeFileSync(path.join(f.repo, 'package.json'), JSON.stringify({ version }));
-    await assert.rejects(updateService({ home: f.home, check: true }, f.seams), error => {
-      assert(!(error instanceof TypeError), `version ${String(version)} must not produce a TypeError`);
-      assert.equal(error.message, 'installed service version is not a stable semantic version');
-      return true;
-    });
-    assert.equal(serviceStatus({ home: f.home }).last_result?.error,
-      'installed service version is not a stable semantic version');
-    assert.deepEqual(f.events, []);
+  // These values distinguish the two installed-version guards from the prior comparator.
+  // Empty strings have always received the same diagnostic and are not a regression case.
+  for (const [label, version] of [
+    ['missing', undefined],
+    ['null', null],
+    ['numeric', 42],
+    ['unsafe integer segment', '9007199254740992.0.0'],
+  ]) {
+    for (const check of [true, false]) {
+      let registryReads = 0;
+      const f = fixture({ latestRelease: async () => { registryReads++; return release; } });
+      const operation = `${check ? 'check' : 'update'} with ${label} installed version`;
+      const manifest = path.join(f.repo, 'package.json');
+      fs.writeFileSync(manifest, JSON.stringify({ version }));
+      await assert.rejects(updateService({ home: f.home, check }, f.seams), error => {
+        assert(!(error instanceof TypeError), `${operation} must not produce a TypeError`);
+        assert.equal(error.message, 'installed service version is not a stable semantic version', operation);
+        return true;
+      });
+      assert.equal(registryReads, 1, operation);
+      assert.equal(serviceStatus({ home: f.home }).last_result?.error,
+        'installed service version is not a stable semantic version', operation);
+      assert.deepEqual(f.events, [], operation);
+      assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo, operation);
+      assert.equal(JSON.parse(fs.readFileSync(manifest, 'utf8')).version, version, operation);
+    }
   }
   {
     const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });
