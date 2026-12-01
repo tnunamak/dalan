@@ -292,7 +292,6 @@ function prepareProbeConfig(from, to) {
   }
   const origin = JSON.parse(fs.readFileSync(path.join(source, 'as.json'), 'utf8'));
   initAsFiles(target, { publicUrl: origin.public_url });
-  fs.writeFileSync(path.join(target, 'as.json'), JSON.stringify({ ...origin, public_url: origin.public_url }), { mode: 0o600 });
   fs.writeFileSync(path.join(target, 'operator.key'), `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 }
 
