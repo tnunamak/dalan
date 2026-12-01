@@ -280,7 +280,7 @@ cases.set(8, async () => fixture(async f => {
   }
   let waits = 0;
   f.hook(async ({ url }) => { if (url.pathname === '/wait') { waits++; return true; } return false; });
-  const a = await f.adapter({ DOT_ACP_OUTAGE_MS: '100', DOT_ACP_HTTP_TIMEOUT_MS: '50', DOT_ACP_HTTP_GRACE_MS: '50' });
+  const a = await f.adapter({ DOT_ACP_OUTAGE_MS: '100', DOT_ACP_RESTART_RETRY_MS: '0', DOT_ACP_HTTP_TIMEOUT_MS: '50', DOT_ACP_HTTP_GRACE_MS: '50' });
   const sid = (await a.newSession(f.cwd)).sessionId;
   const start = Date.now(), p = a.prompt(sid, '[dot-decision:review_stalled_wait]\nbridge accepts but never responds');
   const result = await bounded(p, 4000);

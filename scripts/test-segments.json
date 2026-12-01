@@ -280,6 +280,7 @@
   "node scripts/narrow-supersede-test.mjs",
   "node scripts/acp-e2e.mjs",
   "node scripts/acp-review-test.mjs",
+  "node scripts/admin-restart-retry-test.mjs",
   "node scripts/acp-settings-test.mjs",
   "node scripts/acp-robustness-e2e.mjs",
   "node scripts/acp-packer-test.mjs",

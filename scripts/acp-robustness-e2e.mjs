@@ -182,7 +182,7 @@ const thoughts = (a, id) => frames(a, id, 'agent_thought_chunk').map(n => n.upda
 async function adapter(cap) {
   const a = startAdapter({ ...env, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: secretFile,
     DOT_ACP_STATE_DIR: stateDir, DOT_ACP_INFLIGHT_CAP: cap === undefined ? '' : String(cap),
-    DOT_ACP_HEARTBEAT_MS: '250' }, noGit);
+    DOT_ACP_HEARTBEAT_MS: '250', DOT_ACP_RESTART_RETRY_MS: '0' }, noGit);
   adapters.push(a);
   // Keep session IDs for cross-talk assertions; the shared raw client's updates array drops them.
   a.notifications = [];

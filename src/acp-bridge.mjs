@@ -40,7 +40,7 @@ export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
-  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 5000);
+  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
   const url = new URL(route, 'http://localhost');
   const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
@@ -69,6 +69,28 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
     timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
     req.end(bytes);
   });
+}
+
+// A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
+// Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
+// listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
+// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
+// sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
+export async function adminRequestThroughRestart(socket, route, options = {}) {
+  const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
+  const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
+  const until = Date.now() + budgetMs;
+  const read = (options.method ?? 'GET') === 'GET';
+  for (;;) {
+    try { return await adminRequest(socket, route, options); }
+    catch (e) {
+      const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
+      const quiescing = /bridge_quiescing/.test(e.message ?? '');
+      const retry = unsent || quiescing || (read && e.kind === 'transport');
+      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+  }
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
