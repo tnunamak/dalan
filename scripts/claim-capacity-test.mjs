@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { test } from 'node:test';
 import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
-import { parseWorkers } from '../src/workers.mjs';
+import { destinationDisclosure, parseWorkers } from '../src/workers.mjs';
 
 const MIN=60000, LEASE=60*MIN, CAP=2, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-capacity-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
@@ -248,8 +249,13 @@ try {
       submit(s,'c2','c3');
       s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c2','c3')").run();
       s.finish('f3',holds[2].claim_id,'completed','done','done','fixture-subject');
+      s.finish('f4',holds[3].claim_id,'completed','done','done','fixture-subject');
+      assert.equal(s.freeLanes('fixture-subject',worker,8,8),2);
+      assert.deepEqual(ids(),['c2','c3']);
       assert.throws(()=>grant('f10'),/caller reserve/);
       grant('c2');
+      assert.throws(()=>grant('f10'),/caller reserve/);
+      grant('c3');
       // A caller that is already running holds a lane too: with it running and every lane busy, a second waiting caller still gets the next freed lane.
       const t=new Store(join(dir,`caller-reserve-running-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
       try {
@@ -268,6 +274,66 @@ try {
     } finally {s.db.close();}
   }
   // END caller reserve fixture
+
+  for(const scenario of ['blocked','skipped','resume']) await test(`caller reserve with a ${scenario} assignment`,async()=>{
+    const worker='fixture';
+    const profile=provider=>parseWorkers({default_execution:'worker',workers:{[worker]:{
+      connections:[{issuer:'https://issuer.test',subject:'fixture-subject',client_id:'fixture'}],
+      destination:{operator:'Fixture',provider,data_categories:['assignment'],retention:'test',training:'none',terms:'v1'}
+    }}});
+    let current=profile('First provider');
+    // The worker has two live lanes. The separate claim cap leaves room to retain the expired row.
+    const claimCapacity=CAP+1;
+    const s=new Store(join(dir,`reserve-${scenario}.db`),{now:()=>now,capacity:claimCapacity,resumeIdleMs:1,
+      workers:current,destinationProfile:()=>current,
+      limits:{...limits,workerMaxClaims:{[worker]:CAP},workerCallerReserve:{[worker]:1}}});
+    const enqueue=(id,waiting=false)=>{
+      const job=payload(id);
+      const revision=destinationDisclosure(current,worker,'worker',job).revision;
+      s.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,
+        worker,'worker','worker',null,null,null,null,revision,null,null,null,null,null,waiting);
+    };
+    const grant=(id,acquisitionId,leaseMs=LEASE,batchMode=null)=>
+      s.claim(id,'fixture-worker','fixture-subject',claimCapacity,null,worker,acquisitionId,leaseMs,null,null,batchMode);
+    try {
+      if(scenario==='resume') {
+        enqueue('expired',true);
+        const prior=grant('expired','original',10);
+        now+=11;
+        assert.equal(s.listPending(worker)[0].resume,true);
+        enqueue('occupying');
+        grant('occupying','occupying');
+        enqueue('waiting',true);
+        assert.throws(()=>grant('expired','resume'),/caller reserve/);
+        assert.throws(()=>s.resume('expired','fixture-subject'),/caller reserve/);
+        assert.equal(s.get('expired').claim.claim_id,prior.claim_id);
+        assert.equal(s.listPending(worker)[0].request_id,'waiting');
+        const waiting=grant('waiting','waiting');
+        s.finish('waiting',waiting.claim_id,'completed','done','done','fixture-subject',null,worker);
+        assert.equal(grant('expired','resume').resumed,true);
+      } else {
+        enqueue('waiting',true);
+        if(scenario==='blocked') {
+          current=profile('Second provider');
+          assert.throws(()=>grant('waiting','blocked'),err=>err.destination?.error==='destination_changed');
+          assert.equal(s.listPending(worker).find(item=>item.request_id==='waiting').blocked,true);
+        } else {
+          s.db.prepare("UPDATE assignments SET skipped_at=? WHERE request_id='waiting'").run(s.stamp());
+        }
+        enqueue('occupying');
+        grant('occupying','occupying');
+        enqueue('normal');
+        if(scenario==='blocked') {
+          assert.equal(s.listPending(worker)[0].request_id,'normal');
+          assert.ok(grant('normal','normal').claim_id);
+        } else {
+          const result=await s.claimBatch({next:1,available:1,worker,subject:'fixture-subject',
+            claimant:'fixture-worker',acquisitionId:'batch'},(id,key,mode)=>grant(id,key,LEASE,mode));
+          assert.deepEqual(result.claims.map(claim=>claim.request_id),['normal']);
+        }
+      }
+    } finally { s.db.close(); }
+  });
 
   // BEGIN reserve idle minutes fixture
   {
@@ -346,6 +412,6 @@ try {
   }
   // END reserve idle minutes fixture
 
-  console.log('PASS claim capacity test');
+  pass('legacy claim capacity fixtures');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }

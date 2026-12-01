@@ -2758,7 +2758,25 @@ export class Store {
   }
 
   listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
-    // Recheck historical refusals against one lazily loaded configuration per listing.
+    const blocked=this.pendingDestinationBlockCheck();
+    const rows=this.queuedAssignments(worker,blocked,{batch});
+    const reserve=this.callerReserve(worker);
+    const held=reserve>0?Math.min(reserve,this.reserveCallers(rows).length):0;
+    const room=held>0?this.fillerRoom(worker,held):Infinity;
+    let filler=room;
+    const assignments=rows.sort((a,b)=>Number(a.blocked)-Number(b.blocked))
+      .filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
+      .filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50)
+      .map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
+    if(batch||handoffExclusions!==null) return assignments;
+    const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    const resumes=(room>0?this.idleClaims(worker):[]).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
+      ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
+      note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+    return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)).slice(0,50);
+  }
+  pendingDestinationBlockCheck() {
+    // Recheck historical refusals against one lazily loaded configuration per queue read.
     // Listing is read-only: it neither deletes audit evidence nor grants approval.
     let loaded=false,failed=false,profile,loadError;
     const fail=error=>{ failed=true; loadError=error??new Error('destination configuration could not be loaded'); };
@@ -2774,8 +2792,8 @@ export class Store {
       if(failed)throw loadError;
       return profile;
     };
-    const blocked=id=>{
-      if(failed)return true; // a failed load is reported once per listing, whatever it threw or returned
+    return id=>{
+      if(failed)return true; // a failed load is reported once per queue read, whatever it threw or returned
       const row=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
       const approval=this.destinationApproval(id);
       try {
@@ -2783,14 +2801,20 @@ export class Store {
         return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
       } catch { return true; }
     };
-    let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
-    if(batch||handoffExclusions!==null) return assignments;
-    const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
-    const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
-      ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
-      note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
-    return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)).slice(0,50);
+  }
+  isBatchAssignment(a) {
+    return a.skipped_at===null&&!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id);
+  }
+  queuedAssignments(worker,blocked,{batch=false,callersOnly=false}={}) {
+    const callers=callersOnly?' AND caller_waiting=1':'';
+    return this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,skipped_at,cancelled_at,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked
+      FROM assignments WHERE status='queued' AND target_worker=? AND ${live(this.nowMs())}${callers} ORDER BY ${LIST_ORDER}`).all(worker)
+      .filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||this.isBatchAssignment(a)))
+      .map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)}));
+  }
+  reserveCallers(rows) {
+    return rows.filter(a=>a.caller_waiting===1&&a.cancelled_at===null&&!a.blocked&&this.isBatchAssignment(a));
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
@@ -3051,8 +3075,12 @@ export class Store {
     const max=this.workerMaxClaims(worker);
     if(max!==null&&this.liveWorkerClaims(worker,id)>=max)
       throw new Error(JSON.stringify({error:'capacity_full',message:`Worker ${worker} already holds its ${max} live claims`,worker}));
-    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
-      this.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(id)?.caller_waiting!==1&&this.fillerRoom(worker,id)<=0)
+    if(!((this.limits?.workerCallerReserve?.[worker]??0)>0))return;
+    const reserve=this.callerReserve(worker);
+    if(!(reserve>0))return;
+    const waiting=this.reserveCallers(this.queuedAssignments(worker,this.pendingDestinationBlockCheck(),{callersOnly:true}));
+    const held=Math.min(reserve,waiting.length);
+    if(held>0&&!waiting.some(a=>a.request_id===id)&&this.fillerRoom(worker,held,id)<=0)
       throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
@@ -3063,20 +3091,9 @@ export class Store {
     const requested=Object.hasOwn(reserve,worker)?reserve[worker]:0;
     return Math.min(requested,Math.max(0,this.callerCapacity(worker,limits,capacity)-1));
   }
-  // The reserve is work-conserving: a lane is held back only for a caller that is waiting now. With no waiting caller queued every
-  // lane is open to normal jobs; with n waiting callers queued, up to n lanes (never more than the reserve) are held for them. A
-  // running job is never stopped for this: the held lane is the next one that frees.
-  activeCallerReserve(worker) {
-    const reserve=this.callerReserve(worker);
-    if(!(reserve>0)) return 0;
-    const waiting=this.db.prepare(`SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND caller_waiting=1 AND ${live(this.nowMs())}`).get(worker).n;
-    return Math.min(reserve,waiting);
-  }
-  fillerRoom(worker,exceptId=null) {
-    // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
-    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)).length;
-    return this.callerCapacity(worker)-this.activeCallerReserve(worker)-occupied;
+  // Every live claim occupies a lane. Hold the next free lanes for callers the worker can claim now.
+  fillerRoom(worker,held,exceptId=null) {
+    return this.callerCapacity(worker)-held-this.liveWorkerClaims(worker,exceptId);
   }
   workerMaxClaims(worker,limits=this.limits) {
     const caps=limits.workerMaxClaims??{};
