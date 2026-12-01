@@ -56,23 +56,24 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
     return outcome.identity;
   };
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
+  // Out of time, say what the last completed check found; only a run that never got an answer reports the deadline.
+  const overdue = () => ({ ready: false, last: last === 'no answer yet' ? 'public readiness deadline exceeded' : last });
   for (;;) {
     signal?.throwIfAborted();
-    if (expired()) return { ready: false, last: 'public readiness deadline exceeded' };
+    if (expired()) return overdue();
     try {
       const observed = await check();
       signal?.throwIfAborted();
-      if (expired()) return { ready: false, last: 'public readiness deadline exceeded' };
-      if (observed && typeof observed === 'object') return { ready: true, identity: observed };
-      last = observed;
+      if (observed && typeof observed === 'object' && !expired()) return { ready: true, identity: observed };
+      if (typeof observed === 'string') last = observed;
     } catch (error) {
       if (signal?.aborted) throw error;
-      last = safeDiagnostic(error.cause?.code ?? error.message, 120);
+      if (!expired()) last = safeDiagnostic(error.cause?.code ?? error.message, 120);
     }
-    if (expired()) return { ready: false, last };
+    if (expired()) return overdue();
     if (clock.now() >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
     try { await raceSignal(clock.sleep(Math.min(2000, Math.max(0, end - clock.now()))), shared); }
-    catch (error) { if (signal?.aborted) throw error; if (expired()) return { ready: false, last }; throw error; }
+    catch (error) { if (signal?.aborted) throw error; if (expired()) return overdue(); throw error; }
   }
 }
 
