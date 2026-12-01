@@ -279,7 +279,7 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: Date.now, sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
+export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
   const interactive = hosted.interactive ?? Boolean(input.isTTY && out.isTTY);
