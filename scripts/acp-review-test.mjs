@@ -820,6 +820,20 @@ cases.set(36, async () => fixture(async f => {
   f.finish(rid, 'HUMAN RESULT');
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
+cases.set(38, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const result = await bounded(a.prompt(sid, 'Conflicting request test fixture'), 2500);
+  assert.equal(result.error?.code, -32000);
+  assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

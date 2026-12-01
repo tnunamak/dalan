@@ -128,6 +128,7 @@ async function readRow(rid, signal) {
 async function acquire(s, parsed, ctl) {
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
+  let conflictExhausted = false;
   const preparedByAttempt=new Map();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
@@ -136,9 +137,12 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
-      if (row.status === 'cancelled') continue;
+      if (row.status === 'cancelled' && !conflictExhausted) continue;
+      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
+    // On the last conflict still reread once: the same brief may already exist.
+    if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     const status = await call('/status', null);
     const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
@@ -178,7 +182,11 @@ async function acquire(s, parsed, ctl) {
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
     catch (e) {
-      if (e.message === 'request_id conflict') { attempt--; continue; } // lost a race: re-read the row
+      if (e.message === 'request_id conflict') {
+        if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
+        else submitRetries++;
+        attempt--; continue;
+      }
       if(e.verdict) {
         // A first explicit admission refusal did not create work. After an ambiguous
         // send, even a later refusal cannot prove the original submit did not land.
