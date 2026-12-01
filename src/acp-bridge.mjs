@@ -93,20 +93,43 @@ export async function adminRequestThroughRestart(socket, route, options = {}) {
   }
 }
 
-// Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
+const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
+// Raw artifact bytes are best-effort evidence. A failed or oversized read returns null.
+export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, {maxBytes = MAX_ARTIFACT_BYTES} = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return Promise.resolve(null);
+  const limit = Math.min(maxBytes, MAX_ARTIFACT_BYTES);
   return new Promise(resolve => {
+    let timer, settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const abort = () => { finish(null); req.destroy(); };
     const req = http.request({ socketPath: socket, path: `/artifact?id=${encodeURIComponent(artifactId)}`, headers: { 'x-owner-capability': token } }, res => {
-      const chunks = [];
-      res.on('data', b => chunks.push(b));
-      res.on('error', () => resolve(null));
+      if (res.statusCode !== 200 || Number(res.headers['content-length']) > limit) {
+        abort();
+        return;
+      }
+      const chunks = [], digest = createHash('sha256');
+      let received = 0;
+      res.on('data', chunk => {
+        if (settled) return;
+        received += chunk.length;
+        if (received > limit) { abort(); return; }
+        digest.update(chunk);
+        chunks.push(chunk);
+      });
+      res.on('error', () => finish(null));
+      res.on('aborted', () => finish(null));
       res.on('end', () => {
-        const data = Buffer.concat(chunks);
-        resolve(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
+        if (settled) return;
+        finish(digest.digest('hex') === res.headers['x-artifact-sha256'] ? Buffer.concat(chunks, received) : null);
       });
     });
-    req.on('error', () => resolve(null));
-    req.setTimeout(timeoutMs, () => req.destroy());
+    req.on('error', () => finish(null));
+    if (timeoutMs > 0) timer = setTimeout(abort, timeoutMs);
     req.end();
   });
 }
