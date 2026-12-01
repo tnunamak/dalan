@@ -188,11 +188,11 @@ try {
       const order=rank.queuedRows().map(row=>row.request_id);
       assert.deepEqual(order,['rank_same_before','rank_subject','rank_same_after','rank_older_skipped']);
       for(const createdBefore of [null,iso(at)]) {
-        const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
+        const result=rank.admissionAnswer('dot','review','normal',{subjectId:'rank_subject',createdBefore});
         assert.deepEqual(result.ahead,{count:1,oldest_age_ms:0});
       }
       assert.equal(rank.admissionAnswer('dot','review','background').ahead.count,4);
-      assert.equal(rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_older_skipped']}).ahead.count,3);
+      assert.equal(rank.admissionAnswer('dot','review','normal',{subjectId:'rank_older_skipped'}).ahead.count,3);
     } finally {rank.db.close();}
   }
 
@@ -214,7 +214,7 @@ try {
       assert.equal(normal.worker_state,'no_live_subscription');
       assert.deepEqual(normal.latency,snapshot.admissionEvidence('dot','review'));
       assert.deepEqual(snapshot.admissionAnswer('dot','review','background').ahead,{count:2,oldest_age_ms:3000});
-      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_normal']}).ahead,{count:0,oldest_age_ms:null});
+      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal',{subjectId:'answer_normal'}).ahead,{count:0,oldest_age_ms:null});
       // A job submitted in the same millisecond is ahead; a job the worker passed over is behind a new job of its class
       // but still ahead of any background job.
       add('answer_same','normal');
@@ -222,7 +222,7 @@ try {
       snapshot.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'answer_normal');
       assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:1,oldest_age_ms:0});
       assert.equal(snapshot.admissionAnswer('dot','review','background').ahead.count,3);
-      assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,0);
+      assert.equal(snapshot.admissionAnswer('dot','review','normal',{supersededId:'answer_x',subjectId:'answer_same'}).ahead.count,0);
       snapshot.setPause('fixture pause');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').worker_state,'paused');
     } finally { snapshot.db.close(); }

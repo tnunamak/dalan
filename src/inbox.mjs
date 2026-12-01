@@ -6,16 +6,18 @@ export const inboxGroups=['finished_unread','question','undecided','cancelled_un
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
-// One owner-states row to an inbox item, or null when the owner has nothing to do for it. A wake held because the parent
-// stopped is not owner work: it marks the item the request already has, and only a request with no other item gets its own
-// held_wake line, so the owner can see why a result or question did not reach the parent.
+// A held wake marks the request's existing inbox item, or gets its own line if the request has no other item.
 export function inboxItem(state) {
   const v=state.inbox;
   if(!v||state.error) return null;
   const item=ownerItem(state,v), held=v.held_wake;
   if(!held) return item;
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
-  if(item) return {...item,wake_held};
+  if(item) {
+    const since=Date.parse(held.since), updated=Date.parse(item.updated_at);
+    const updated_at=Number.isFinite(since)&&(!Number.isFinite(updated)||since>updated)?held.since:item.updated_at;
+    return {...item,wake_held,updated_at};
+  }
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
 }
 function ownerItem(state,v) {
@@ -56,7 +58,7 @@ export function formatInbox(inbox) {
   if(!inbox.total) return hidden?`inbox empty\n${hidden}`:'inbox empty';
   const lines=[];
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
-    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
+    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }

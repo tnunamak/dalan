@@ -717,7 +717,7 @@ cases.set(31, async () => fixture(async f => {
     const expected = ['later_waiting', 'older_backlog', 'background_last'];
     assert.deepEqual(store.listPending().map(x => x.request_id), expected);
     assert.deepEqual(store.queuedRows().map(x => x.request_id), expected);
-    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 0);
+    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {subjectId:'later_waiting'}).ahead.count, 0);
     const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
       (id, acquisitionId) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId));
     assert.deepEqual(claimed.claims.map(x => x.request_id), expected);

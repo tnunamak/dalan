@@ -127,8 +127,7 @@ try {
     s.cancelIfQueued('earlier-cancelled');
     now+=5*MIN;
     const sameTime=s.stamp();
-    submit(s,'ready-z','ready-a');
-    s.db.prepare("UPDATE assignments SET created_at=? WHERE request_id IN ('ready-a','ready-z')").run(sameTime);
+    for(const id of ['ready-z','ready-a']) s.submit(payload(id),'t','e','owner');
     now+=MIN;
     let status=dispatch(s);
     for (const state of [status,status.by_worker.dot]) {

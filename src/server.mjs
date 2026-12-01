@@ -1064,7 +1064,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
-      const {free_lanes,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const {free_lanes,free_lanes_for_filler,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
       store.recordListed(assignments,free_lanes,worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
@@ -1075,7 +1075,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
       const claims_accepted=!quiescing&&!store.paused();
       const next=claims_accepted?store.nextQueued(free_lanes,null,worker):{};
       const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(free_lanes_for_filler===undefined?{}:{free_lanes_for_filler}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
@@ -1408,7 +1408,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const kind=meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown');
         return store.admissionAnswer(storedTarget??target??'dot',kind,priority,
           // The job a supersede replaces leaves the queue when this one is stored, so it is not ahead.
-          {excludeIds:[payload.request_id,supersedes?.target_id??null],createdBefore:existingRequest?.created_at??null,callerWaiting:body.caller_waiting===true});
+          {subjectId:payload.request_id,supersededId:supersedes?.target_id??null,createdBefore:existingRequest?.created_at??null,callerWaiting:body.caller_waiting===true});
       };
       // A retry of an older row is not judged again; only a new submission has to prove the source it claims.
       if(!store.hasAssignment(payload.request_id)) {const refused=unprovenSource({request_id:payload.request_id,payload,meta},body.background===true?'background':'normal'); if(refused) throw new Error(refused);}
@@ -1683,9 +1683,10 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      // Read before the cancel: the scope text depends on whether a worker held the job.
-      const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
-      const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
+      const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+      // An earlier grant can leave worker compute running after cancellation, even on a retry.
+      const wasClaimed=store.db.prepare('SELECT 1 FROM claims WHERE request_id=?').get(requestId)!==undefined;
+      const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);

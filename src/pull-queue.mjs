@@ -73,7 +73,7 @@ export class PullQueue {
       target_worker:null,execution:options.execution,delivery_mode:options.delivery.mode==='t3'?`t3:${options.delivery.threadId}`:'none',
       thread_id:options.delivery.threadId??null,environment_id:options.environmentId??null,
       valid_until:routing.deadline_at,cancelled_at:row.cancelled_at,cancelled_reason:row.cancelled_reason??(expired?'expired':null),
-      claim:null,report:null,progress:[],owner_notes:[],delivery:[],lifecycle_events:[],required_capabilities:[]};
+      claim:null,report:null,progress:[],owner_notes:[],delivery:[],lifecycle_events:this.store.lifecycleEvents(row.request_id),required_capabilities:[]};
   }
   submit(payload,identity,options,routing,approvals,ownerToken,{dryRun=false}={}) {
     const ownerHash=createHash('sha256').update(ownerToken).digest('hex');
@@ -142,17 +142,18 @@ export class PullQueue {
       return receipt;
     });
   }
-  cancel(id,reason=null) {
+  cancel(id,reason=null,actor='owner') {
     return this.store.inTransaction(()=>{
       const row=this.row(id);if(!row||row.child_request_id) return null;
       this.db.prepare("UPDATE policy_work_orders SET state='cancelled',cancelled_at=COALESCE(cancelled_at,?),cancelled_reason=COALESCE(cancelled_reason,?) WHERE request_id=?").run(this.store.stamp(),reason,id);
+      if(row.state!=='cancelled'&&actor==='owner') this.store.lifecycle(id,'withdraw_work','owner',reason,undefined,{scope:`job:${id}`,outcome:'done'});
       return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false};
     });
   }
   sweepExpired(limit=100) {
     return this.store.inTransaction(()=>{
       const rows=this.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued' AND json_extract(routing,'$.deadline_at')<=? ORDER BY json_extract(routing,'$.deadline_at'),rowid LIMIT ?").all(this.store.stamp(),limit);
-      for(const row of rows)this.cancel(row.request_id,'expired');
+      for(const row of rows)this.cancel(row.request_id,'expired','system');
       return rows.map(row=>row.request_id);
     });
   }

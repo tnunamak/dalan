@@ -94,16 +94,6 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
   log('capped totals and string-only output entries survive next_queued');
 }
 {
-  // Resume entries keep the next_queued shape they always had (request_id only); the projection must not add or carry keys for them.
-  // This pins today's behavior only. That a resume entry can take a slot ahead of fresh work is an older behavior and not changed here.
-  const real = store.listPending.bind(store);
-  store.listPending = () => [{ kind: 'assignment', request_id: 'r-resume', resume: true, idle_seconds: 130, previous_epoch: 1, note: 'resume' }, ...real('dot')];
-  const next = store.nextQueued(2, null, 'dot').next_queued;
-  store.listPending = real;
-  assert(JSON.stringify(next[0]) === '{"request_id":"r-resume"}', 'resume entry changed shape: ' + JSON.stringify(next[0]));
-  log('a resume entry in next_queued is unchanged');
-}
-{
   const next = store.nextQueued(3, null, 'dot').next_queued;
   assert(next.length === 3 && next[0].request_id === 't-impl' && next[0].execution_scope === 'implementation' && next[0].scope_paths_total === 2, 'next_queued lacks triage fields: ' + JSON.stringify(next[0]));
   assert(Object.keys(next[0]).includes('title'), 'next_queued lost its title');

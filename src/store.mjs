@@ -117,11 +117,22 @@ function canonical(value) {
 // Only successful live claim/progress receipts may use this guidance. request_action is about this
 // request; next_action stays the queued-work hint from nextQueued.
 export function nonterminalOutcome(id,receipt) {
+  const progress=receipt.progress_due_at?`Send progress by ${receipt.progress_due_at}.`:'Send progress about every minute.';
   const next=receipt.blocker_forwarded
     ? `Request ${id} remains open. Resolve the blocker within scope or call finish with outcome blocked; progress is not finish.`
-    : `Keep working on request ${id}. Send progress about every minute. Call finish when done; progress is not finish.`;
+    : `Keep working on request ${id}. ${progress} Call finish when done; progress is not finish.`;
   return {...receipt,terminal:false,request_action:next};
 }
+function wakeHoldReason(detail) {
+  if (/^thread held: latest run (interrupted|cancelled|canceled)$/.test(detail)) return 'parent_stopped';
+  if (/^thread held: latest run status /.test(detail)) return 'parent_status_unknown';
+  if (/^parent (thread or environment changed|runs went back) since submit/.test(detail)) return 'parent_generation_changed';
+  return 'unknown';
+}
+// Old databases can still contain a quiet watch whose assignment already ended.
+const heldNoticeRows=`FROM notifications n JOIN assignments a USING (request_id)
+  WHERE n.held_kind IS NOT NULL AND n.state IN ('pending','quiet')
+  AND a.status<>'cancelled' AND (n.held_kind<>'watch' OR a.status<>'finished')`;
 const stamp = () => new Date().toISOString();
 const hash = value => createHash('sha256').update(value).digest('hex');
 function validateSubmitKey(key) {
@@ -182,7 +193,7 @@ export const pausedClaimMessage='bridge paused (temporary): new claims are refus
 const TRIAGE_PATHS_SHOWN=10,TRIAGE_KEYS=['execution_scope','repos','scope_paths','scope_paths_total','output_paths','output_paths_total','priority','review'];
 const triageFields=(payload,row)=>{
   const repos=(Array.isArray(payload.inputs)?payload.inputs:[]).filter(i=>i&&typeof i.github_repo==='string').map(i=>({github_repo:i.github_repo,...(typeof i.base_sha==='string'?{base_sha:i.base_sha}:{})}));
-  // Only string paths are projected; a total above the shown list means the shown part is not the whole scope.
+  // For either read or write scope, a missing list, a root path, or a total beyond the shown list cannot establish disjoint work.
   const paths=(name,list)=>{const all=Array.isArray(list)?list.filter(x=>typeof x==='string'):[];return all.length?{[name]:all.slice(0,TRIAGE_PATHS_SHOWN),[`${name}_total`]:all.length}:{};};
   return {execution_scope:typeof payload.execution_scope==='string'?payload.execution_scope:null,...(repos.length?{repos}:{}),...paths('scope_paths',payload.scope_paths),...paths('output_paths',payload.output_paths),priority:row.priority==='background'?'background':'normal',review:row.review===1||row.review===true};
 };
@@ -459,6 +470,9 @@ export class Store {
     const epoch=claim?.claim_id&&claim.epoch==null?this.db.prepare('SELECT epoch FROM claims WHERE claim_id=?').get(claim.claim_id)?.epoch??this.db.prepare('SELECT epoch FROM lifecycle_events WHERE claim_id=? AND epoch IS NOT NULL LIMIT 1').get(claim.claim_id)?.epoch??null:claim?.epoch??null;
     const worker=claim?.worker??(claim?.claim_id?this.db.prepare('SELECT worker FROM claims WHERE claim_id=?').get(claim.claim_id)?.worker??this.db.prepare('SELECT worker FROM lifecycle_events WHERE claim_id=? LIMIT 1').get(claim.claim_id)?.worker:null)??'unknown';
     this.db.prepare("INSERT INTO lifecycle_events(request_id,claim_id,epoch,type,at,actor,source,reason,worker,scope,outcome) VALUES(?,?,?,?,?,?,'live',?,?,?,?)").run(id,claim?.claim_id??null,epoch,type,this.stamp(),actor,reason,worker,extra.scope??null,extra.outcome??null);
+  }
+  lifecycleEvents(id) {
+    return this.db.prepare('SELECT type,at,actor,reason,scope,outcome FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id);
   }
   // Record a control request (detach, interrupt_foreground, withdraw_work, revoke_grant) with the scope it named.
   // The outcome is 'unknown' unless the caller holds an observation (confirmed). A denial is a request that did not take
@@ -1285,10 +1299,8 @@ export class Store {
     observed.sort((a,b)=>a-b);
     return {waits_ms:observed,expired_lower_bounds:expiredLowerBounds,samples:observed.length,window_days:days,worker,kind};
   }
-  // Use persisted worker progress for the start proxy. A reclaim resets the
-  // first workspace call on the single current claim row, so mixing that time
-  // in would make a job's measured first start change as it is reclaimed. Notes the bridge writes itself (the resume note)
-  // start with `[bridge] ` and are not a start. A finished job with no worker note did start, at an unobserved time.
+  // The first working event is a start proxy. Questions, blockers and resume notes do not write working events.
+  // A finished job without a working event started at an unobserved time.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1303,10 +1315,11 @@ export class Store {
         GROUP BY a.request_id
       ) SELECT a.created_at,a.status,a.cancelled_reason,l.claimed,l.system_expiry,
         c.lease_deadline_at,c.lease_deadline_monotonic_ms,c.lease_boot_id,c.request_id has_claim,
-        (SELECT p.created_at FROM progress p INDEXED BY progress_request WHERE p.request_id=a.request_id
-          AND (p.worker IS NULL OR p.worker=a.target_worker)
-          AND p.note NOT LIKE '[bridge] %'
-          ORDER BY p.id LIMIT 1) started
+        (SELECT min(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request
+          WHERE e.request_id=a.request_id AND e.type='working' AND e.at>=l.claimed
+          AND (e.worker=a.target_worker OR e.source='backfill' AND e.worker='unknown')
+          AND (e.source='live' OR EXISTS(SELECT 1 FROM progress p INDEXED BY progress_request
+            WHERE p.request_id=a.request_id AND p.created_at=e.at AND p.note NOT LIKE '[bridge] %'))) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
       LEFT JOIN claims c ON c.request_id=a.request_id`).all(since,worker,kind);
     const claimed=[], started=[], censored={expired_unclaimed:0,cancelled_unclaimed:0,claimed_not_started:0,finished_unobserved_start:0};
@@ -1335,11 +1348,11 @@ export class Store {
     return {worker,kind,window_days:days,min_samples:QUEUE_WINDOW.minSamples,claimed:summary(claimed),started:summary(started),censored};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
-  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false}={}) {
-    const now=this.nowMs(), at=iso(now), [first=null,second=null]=excludeIds;
-    const anchor=first===null?null:this.db.prepare(
+  admissionAnswer(worker,kind,priority,{subjectId=null,supersededId=null,createdBefore=null,callerWaiting=false}={}) {
+    const now=this.nowMs(), at=iso(now);
+    const anchor=subjectId===null?null:this.db.prepare(
       'SELECT priority,caller_waiting,skipped_at,created_at,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?'
-    ).get(first,worker);
+    ).get(subjectId,worker);
     const rankPriority=(anchor?.priority??priority)==='background'?2:(anchor?anchor.caller_waiting===1:callerWaiting)?0:1;
     const rankSkipped=anchor?.skipped_at!=null?1:0;
     const rankCreated=anchor?.created_at??createdBefore??at;
@@ -1347,7 +1360,7 @@ export class Store {
     const {count,oldest}=this.db.prepare(`SELECT count(*) count,min(created_at) oldest FROM assignments
       WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND request_id IS NOT ? AND ${live(now)}
       AND (${LIST_ORDER}) < (?, ?, ?, CAST(? AS INTEGER))`)
-      .get(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
+      .get(worker,subjectId,supersededId,rankPriority,rankSkipped,rankCreated,rankRow);
     const workerBreak=worker==='dot'?this.holdingBreak():null;
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
@@ -1516,13 +1529,17 @@ export class Store {
       if(revises.withdraw_prior&&commandKey===null) throw new Error('withdraw_prior requires command_key');
       if(supersedes) throw new Error('revises_and_supersedes: a correction does not cancel its prior job; send one of them');
       if(revises.prior_id===payload.request_id) throw new Error('revises_cycle');
-      const prior=this.db.prepare('SELECT revision,status FROM assignments WHERE request_id=?').get(revises.prior_id);
+      const prior=this.db.prepare('SELECT revision,status,payload FROM assignments WHERE request_id=?').get(revises.prior_id);
       if(!prior) throw new Error('revises_prior_not_found');
       this.owner(revises.prior_id,revises.prior_token);
       if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
         throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
-      if(m.revision!==null&&prior.revision!==null&&canonicalMetaValue('revision',prior.revision)===canonicalMetaValue('revision',m.revision)) throw new Error('revises_same_revision: a correction must carry a different --revision (meta.revision) from the job it revises');
+      const sameRevision=m.revision!==null&&prior.revision!==null&&canonicalMetaValue('revision',prior.revision)===canonicalMetaValue('revision',m.revision);
+      // Some callers submit corrected assignment text without a revision label.
+      const identicalUnversioned=!old&&!revises.withdraw_prior&&m.revision===null&&
+        JSON.stringify(canonical({...payload,request_id:revises.prior_id}))===JSON.stringify(canonical(JSON.parse(prior.payload)));
+      if(sameRevision||identicalUnversioned) throw new Error('revises_same_revision: a correction must change the assignment or carry a new --revision (meta.revision)');
     }
     const priorId=revises?.prior_id??null;
     if(follows!==null) {
@@ -1794,7 +1811,7 @@ export class Store {
         this.protocolEventInTransaction(id,'renewed',{lease_ms:leaseMs,lease_deadline_at:iso(leaseUntil)},claim.epoch);
         return {request_id:id,claim_id:claimId,epoch:claim.epoch,lease_expires_at:iso(leaseUntil)};
       },connectionId);
-      return {...receipt.value,revision:receipt.revision,leaseUntil:receipt.leaseUntil};
+      return {...receipt.value,revision:receipt.revision,leaseUntil:receipt.leaseUntil,...this.heartbeatForHeldClaim(id,claimId,worker)};
     });
   }
   protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx,connectionId=null) {
@@ -2467,7 +2484,7 @@ export class Store {
     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.lifecycleEvents(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   recordPrPreflight(id,phase,assignment,evidence,replace=false) {
     assertPreflight(assignment,evidence,this.nowMs());
@@ -2592,7 +2609,7 @@ export class Store {
   // as they were. An exhausted note budget skips only the note: the link alone makes the result stale.
   announceRevisionInTransaction(priorId,successorId,inputRevision) {
     if(!['queued','claimed'].includes(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId).status)) return;
-    const text=`This job was revised by ${successorId}, a corrected revision of the same work${inputRevision?` (input revision ${inputRevision})`:''}. Stop work on it and finish with a short report of where you stopped. The report is kept as evidence and cannot be accepted or applied.`;
+    const text=`This job was revised by ${successorId}, a corrected revision of the same work${inputRevision?` (input revision ${inputRevision})`:''}. This request remains open. Finish it with a report of the work you completed. The report is kept as evidence and cannot be accepted or applied.`;
     try { validateOwnerNote(text,this.ownerNotes(priorId)); } catch { return; }
     this.noteInTransaction(priorId,text);
   }
@@ -2665,8 +2682,8 @@ export class Store {
   workerHeartbeatFields(worker,claim) {
     const ms=this.workerHeartbeatMs(worker);
     if(ms===null||!claim) return {};
-    const activity=Date.parse(claim.last_claim_activity_at??claim.claimed_at);
-    return {progress_due_at:iso(Math.min(activity+ms,Date.parse(this.leaseExpiresAt(claim))))};
+    const progress=Date.parse(claim.last_progress_at??claim.claimed_at);
+    return {progress_due_at:iso(Math.min(progress+ms,Date.parse(this.leaseExpiresAt(claim))))};
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;
@@ -2757,7 +2774,7 @@ export class Store {
       .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
   }
 
-  listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
+  listPending(worker='dot',{batch=false,queuedOnly=false,handoffExclusions=null}={}) {
     // Recheck historical refusals against one lazily loaded configuration per listing.
     // Listing is read-only: it neither deletes audit evidence nor grants approval.
     let loaded=false,failed=false,profile,loadError;
@@ -2785,7 +2802,7 @@ export class Store {
     };
     let filler=this.callerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
-    if(batch||handoffExclusions!==null) return assignments;
+    if(batch||queuedOnly||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
@@ -3016,11 +3033,13 @@ export class Store {
     this.laneFreed();
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
   }); }
-  // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
-  // count never invites a claim that capacity_full would refuse.
+  // Free lanes are available to caller jobs. Filler jobs are also limited by the worker's caller reserve.
   laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
     const max=this.workerMaxClaims(worker);
-    return {...(max===null?{}:{worker_max_claims:max}),free_lanes:this.freeLanes(subject,worker,laneCapacity,claimCapacity),queued:this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked).length};
+    const free=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
+    const reserve=this.callerReserve(worker);
+    const filler=reserve>0?Math.max(0,Math.min(free,this.fillerRoom(worker))):free;
+    return {...(max===null?{}:{worker_max_claims:max}),free_lanes:free,...(reserve>0?{free_lanes_for_filler:filler}:{}),queued:this.listPending(worker,{queuedOnly:true}).filter(x=>!x.blocked).length};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
   laneFreed() { this.dispatchWake=true; }
@@ -3038,7 +3057,7 @@ export class Store {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
     if(hint!==null) free=Math.min(free,Math.max(0,hint-this.recentClaimCount(worker)));
     if(free<=0) return {};
-    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
+    const all=this.listPending(worker,{queuedOnly:true,handoffExclusions}).filter(x=>!x.blocked&&x.request_id!==exceptId);
     if(!all.length) return {};
     const next=all.slice(0,free).map(x=>Object.fromEntries(['request_id','title',...TRIAGE_KEYS].filter(k=>x[k]!==undefined).map(k=>[k,x[k]])));
     const lanes=free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
@@ -3177,7 +3196,8 @@ export class Store {
       return {...receipt.value,revision:receipt.revision};
     });
     // Decorate after replay validation too, including receipts stored before this field existed.
-    return question?result:nonterminalOutcome(id,{...result,...this.heartbeatForHeldClaim(id,claimId,worker)});
+    const withHeartbeat={...result,...this.heartbeatForHeldClaim(id,claimId,worker)};
+    return question?withHeartbeat:nonterminalOutcome(id,withHeartbeat);
   }
   progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null) {
     if(!this.db.isTransaction) throw new Error('progress requires a caller-owned transaction');
@@ -3295,7 +3315,7 @@ export class Store {
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
     this.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
-    this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND state IN ('pending','failed')").run(id);
+    this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND (state IN ('pending','failed') OR state='quiet' AND held_kind='watch')").run(id);
     this.suppressFinishedQuestions(id);
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
     this.laneFreed();
@@ -3314,7 +3334,7 @@ export class Store {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(this.stamp(),reason,id);
       this.lifecycle(id,'withdraw_work','owner',reason,undefined,{scope:`job:${id}`,outcome:'done'});
       this.lifecycle(id,'cancelled','owner',reason);
-      this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
+      this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND (state IN ('pending','failed','waiting') OR state='quiet' AND kind='watch' AND held_kind='watch')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     }
     return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false};
@@ -3332,7 +3352,7 @@ export class Store {
     this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=? AND status='queued'").run(this.stamp(),id);
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');
-    this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
+    this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND (state IN ('pending','failed','waiting') OR state='quiet' AND kind='watch' AND held_kind='watch')").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     return {request_id:id,status:'cancelled',cancelled:true};
   }); }
@@ -3381,7 +3401,7 @@ export class Store {
       }
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=? AND status='queued'").run(at,row.request_id);
       this.lifecycle(row.request_id,'cancelled','system','expired',null);
-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(row.request_id);
+      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE request_id=? AND (state IN ('pending','failed','waiting') OR state='quiet' AND kind='watch' AND held_kind='watch')").run(row.request_id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,row.request_id);
       cancelled.push(row.request_id);
     }
@@ -3399,7 +3419,7 @@ export class Store {
     for(const id of ids) {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='skipped_by_worker' WHERE request_id=? AND status='queued'").run(at,id);
       this.lifecycle(id,'cancelled','system','skipped_by_worker',null);
-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='skipped by worker' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
+      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='skipped by worker' WHERE request_id=? AND (state IN ('pending','failed','waiting') OR state='quiet' AND kind='watch' AND held_kind='watch')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,id);
     }
     return ids;
@@ -3449,16 +3469,16 @@ export class Store {
       const held=this.db.prepare("UPDATE notifications SET held_kind=kind WHERE id=? AND kind IN ('t3','blocker','watch','break') AND state IN ('pending','failed','sending')").run(id).changes===1;
       this.quietDelivery(id,reason);
       const request=held&&this.db.prepare('SELECT request_id FROM notifications WHERE id=?').get(id)?.request_id;
-      if(request) this.lifecycle(request,'wake_held','system','parent_stopped',undefined,{scope:`wake:${id}`,outcome:'unknown'});
+      if(request) this.lifecycle(request,'wake_held','system',wakeHoldReason(reason),undefined,{scope:`wake:${id}`,outcome:'unknown'});
     });
   }
   // Oldest first. `after` is the {created_at,id} of the last row a caller saw, so a caller can page past rows it has already
   // inspected instead of reading the same oldest rows on every call.
   heldDeliveries(limit=20,after=null) {
-    const base="SELECT * FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')";
+    const base=`SELECT n.* ${heldNoticeRows}`;
     return after
-      ? this.db.prepare(`${base} AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?`).all(after.created_at,after.id,limit)
-      : this.db.prepare(`${base} ORDER BY created_at,id LIMIT ?`).all(limit);
+      ? this.db.prepare(`${base} AND (n.created_at,n.id)>(?,?) ORDER BY n.created_at,n.id LIMIT ?`).all(after.created_at,after.id,limit)
+      : this.db.prepare(`${base} ORDER BY n.created_at,n.id LIMIT ?`).all(limit);
   }
   // Back to the original kind, pending and due now. A waiter that already took the row (state 'waiting') is not touched.
   releaseHeld(id) {
@@ -3474,20 +3494,22 @@ export class Store {
   // Claims reopening restarts the skip clock: time claims were refused is not time the worker passed a job over.
   restartSkipClock() { this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE status='queued'").run(); }
   setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
-  suppressStaleQuestion(row) {
-    if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return false;
-    let body;try{body=JSON.parse(row.body);}catch{return false;}
-    if(typeof body.note!=='string'||!Number.isInteger(body.epoch)||!Number.isInteger(body.owner_note_seq)) return false;
+  staleQuestionReason(row) {
+    if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return null;
+    let body;try{body=JSON.parse(row.body);}catch{return null;}
+    if(typeof body.note!=='string'||!Number.isInteger(body.epoch)||!Number.isInteger(body.owner_note_seq)) return null;
     if(body.question_id!==undefined) {
       const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(row.request_id,body.question_id);
       let current=false;
       if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
-      if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting')").run(row.id).changes===1;
-      return false;
+      return current?null:'structured question no longer current';
     }
     const claim=this.db.prepare('SELECT epoch FROM claims WHERE request_id=?').get(row.request_id);
-    if(!claim||body.epoch>=claim.epoch) return false;
-    return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='claim epoch superseded question' WHERE id=? AND state IN ('pending','failed','waiting')").run(row.id).changes===1;
+    return claim&&body.epoch<claim.epoch?'claim epoch superseded question':null;
+  }
+  suppressStaleQuestion(row) {
+    const reason=this.staleQuestionReason(row);
+    return !!reason&&this.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE id=? AND state IN ('pending','failed','waiting')").run(reason,row.id).changes===1;
   }
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
@@ -3567,10 +3589,11 @@ export class Store {
   }
   // The oldest wake still held for this request, with the typed reason its wake_held event recorded. Reads only.
   heldWake(id) {
-    const row=this.db.prepare("SELECT id,held_kind,last_error FROM notifications WHERE request_id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet') ORDER BY created_at,id LIMIT 1").get(id);
+    const row=this.db.prepare(`SELECT n.id,n.held_kind,n.last_error ${heldNoticeRows}
+      AND n.request_id=? ORDER BY n.created_at,n.id LIMIT 1`).get(id);
     if(!row) return null;
     const event=this.db.prepare("SELECT at,reason FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND scope=? ORDER BY id DESC LIMIT 1").get(id,`wake:${row.id}`);
-    return {kind:row.held_kind,reason:event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
+    return {kind:row.held_kind,reason:event?.reason==='parent_stopped'?wakeHoldReason(row.last_error):event?.reason??'unknown',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
   markInboxRead(id,via) { return this.transaction(() => {
@@ -3793,11 +3816,13 @@ export class Store {
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
     const queuedByWorker=new Map(this.db.prepare(`WITH live_queue AS (
-      SELECT target_worker worker,request_id,created_at,
-        count(*) OVER (PARTITION BY target_worker) n,
-        row_number() OVER (PARTITION BY target_worker ORDER BY created_at,request_id) rank
-      FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND skipped_at IS NULL AND ${live(this.nowMs())})
-      SELECT worker,n,created_at oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
+      SELECT target_worker worker,request_id,${queuedAt} queued_at
+      FROM assignments a WHERE status='queued' AND cancelled_at IS NULL AND skipped_at IS NULL AND ${live(this.nowMs())}
+    ), ranked AS (
+      SELECT worker,request_id,queued_at,count(*) OVER (PARTITION BY worker) n,
+        row_number() OVER (PARTITION BY worker ORDER BY queued_at,request_id) rank
+      FROM live_queue)
+      SELECT worker,n,queued_at oldest,request_id FROM ranked WHERE rank=1`).all().map(r=>[r.worker,r]));
     const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
     const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR ${live(this.nowMs())})`).get(priority,status).n]))]));
@@ -3809,9 +3834,10 @@ export class Store {
     const dotCapacity=this.workerCapacityEvidence('dot',active,limits,capacity);
     const freeLanes=dotCapacity.free_lanes;
     const legacyScope=this.workers.legacy===true||this.workers.workers.has('dot')?'dot':'none';
-    const dispatchState=(free,first)=>({
+    const dispatchNow=this.nowMs(), dispatchBreaks=this.breakIntervals();
+    const dispatchState=(free,first,worker='dot')=>({
       state:pause.paused_at?'paused':free===null?'unknown':free<=0?'full':(first?.n??0)>0?'dispatch_gap':'supply_gap',
-      free_lanes:free,queued_live:first?.n??0,oldest_unclaimed_age_ms:first?.oldest?this.nowMs()-Date.parse(first.oldest):null,
+      free_lanes:free,queued_live:first?.n??0,oldest_unclaimed_age_ms:first?.oldest?this.queuedAgeMs(first.oldest,dispatchNow,worker==='dot'?dispatchBreaks:[]):null,
       oldest_unclaimed_request_id:first?.request_id??null
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
@@ -3827,10 +3853,10 @@ export class Store {
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
-      return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
+      return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker),worker),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.by_principal?{by_principal:evidence.by_principal}:{}),...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
+    return {held_wakes:this.db.prepare(`SELECT count(*) n ${heldNoticeRows}`).get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
@@ -3934,7 +3960,10 @@ export class Store {
     const max=this.workerMaxClaims(worker,limits);
     const liveClaims=this.liveWorkerClaims(worker);
     const reserveIdle=this.reserveIdleMinutes24h(worker,limits,capacity);
-    const workerCap={caller_reserve:this.callerReserve(worker,limits,capacity),
+    const reserve=this.callerReserve(worker,limits,capacity);
+    const requested=limits.workerCallerReserve?.[worker]??0;
+    const workerCap={caller_reserve:reserve,
+      ...(requested>reserve?{caller_reserve_requested:requested}:{}),
       ...(reserveIdle===null?{}:{reserve_idle_minutes_24h:reserveIdle}),
       free_lanes_for_callers:Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims),
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};

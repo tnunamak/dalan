@@ -71,7 +71,7 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
       let state='failed',reason='',sendStarted=false;
       try {
         const row=store.get(item.request_id);
-        if(resolved(row,item)||moot(item)) {state='suppressed';reason='request resolved';}
+        if(resolved(row,item)||moot(item)||store.staleQuestionReason?.(item)) {state='suppressed';reason='request resolved';}
         else {
           const message=messageFor(item,row);
           if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,argv,message}); }
@@ -79,7 +79,9 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
             const target=await inspectThread(row.thread_id,row.environment_id);
             const current=store.get(item.request_id);
             const currentQuietReason=quiet(current);
-            if(currentQuietReason) { quietItem(item,currentQuietReason); state='pending'; }
+            const currentQuestionStale=store.staleQuestionReason?.(item);
+            if(currentQuestionStale) { state='suppressed'; reason=currentQuestionStale; }
+            else if(currentQuietReason) { quietItem(item,currentQuietReason); state='pending'; }
             else if(store.paused()) { state='pending'; reason='bridge paused before send'; }
             else if(resolvedBeforeSend(current,item)||moot(item)) { state='suppressed'; reason='request resolved before send'; }
             else if(heldReason(target,current)) { holdItem(item,heldReason(target,current)); state='pending'; }
@@ -88,7 +90,9 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
               const latest=await inspectThread(row.thread_id,row.environment_id);
               const final=store.get(item.request_id);
               const finalQuietReason=quiet(final);
-              if(finalQuietReason) { quietItem(item,finalQuietReason); state='pending'; }
+              const finalQuestionStale=store.staleQuestionReason?.(item);
+              if(finalQuestionStale) { state='suppressed'; reason=finalQuestionStale; }
+              else if(finalQuietReason) { quietItem(item,finalQuietReason); state='pending'; }
               else if(store.paused()) { state='pending'; reason='bridge paused before send'; }
               else if(resolvedBeforeSend(final,item)||moot(item)) { state='suppressed'; reason='request resolved before send'; }
               else if(final.thread_id!==row.thread_id||final.environment_id!==row.environment_id||final.target_worker!==row.target_worker||final.delivery_mode!==row.delivery_mode) { state='pending'; reason='T3 destination binding changed before send'; }
