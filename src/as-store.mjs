@@ -362,12 +362,14 @@ export class AsStore {
 
   // ---- pairing window --------------------------------------------------------------------------------------------
   openWindow(worker, minutes) {
-    const now = this.now(), open = this.window();
-    if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
-    if (open) this.db.prepare('UPDATE windows SET expires_at=? WHERE id=1').run(now + minutes * 60000);
-    else this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
-      .run(worker, now, now + minutes * 60000, randomUUID());
-    return this.window();
+    return this.tx(() => {
+      const now = this.now(), open = this.window();
+      if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
+      if (open) this.db.prepare('UPDATE windows SET expires_at=? WHERE id=1').run(now + minutes * 60000);
+      else this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
+        .run(worker, now, now + minutes * 60000, randomUUID());
+      return this.window();
+    });
   }
   window() {
     const row = this.db.prepare('SELECT * FROM windows WHERE id=1').get();

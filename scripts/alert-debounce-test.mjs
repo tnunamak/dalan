@@ -17,7 +17,7 @@ async function fixture(run) {
   const attempts=[],accepted=[],logged=[];
   globalThis.fetch=async(url,options)=>{
     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
-    const notice={title:options.headers.Title,body:options.body};attempts.push(notice);
+    const notice={title:options.headers.Title,body:options.body,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
     if(mode==='fail')return {ok:false,status:503};
     accepted.push(notice);return {ok:true,status:200};
@@ -54,6 +54,16 @@ async function fixture(run) {
     await rm(root,{recursive:true,force:true});
   }
 }
+
+await test('lost attention response reuses the durable episode key across restart',()=>fixture(async h=>{
+  h.skip(1);await h.tick();h.advance(30*MIN);h.publisher('lost');
+  await assert.rejects(h.tick(), /publisher reply lost/);
+  h.reopen();h.publisher('ok');await h.tick();
+  assert.equal(h.attempts.length,2);
+  assert.ok(h.attempts[0].key,'attention must carry an idempotency key');
+  assert.equal(h.attempts[0].key,h.attempts[1].key);
+  assert.ok(h.row().attention_sent_at);
+}));
 
 await test('five-minute skipped episode sends neither attention nor recovery',()=>fixture(async h=>{
   h.skip(1);await h.tick();h.advance(5*MIN);await h.tick();

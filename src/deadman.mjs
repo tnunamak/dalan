@@ -303,11 +303,14 @@ export class Deadman {
     });
   }
 
-  async close() {
-    if (this.timer) clearInterval(this.timer);
-    if (this.server) await new Promise(resolve => this.server.close(resolve));
-    await this.tickPromise;
-    this.db.close();
+  close() {
+    this.closePromise ??= (async () => {
+      if (this.timer) clearInterval(this.timer);
+      if (this.server) await new Promise(resolve => this.server.close(resolve));
+      await this.tickPromise;
+      this.db.close();
+    })();
+    return this.closePromise;
   }
 }
 
