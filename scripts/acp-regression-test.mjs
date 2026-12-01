@@ -209,7 +209,7 @@ try {
     assert.equal(reply.stopReason,'end_turn');
     assert.equal(newTurns,0,'continue must not create a new turn');
     assert.deepEqual(messages,['saved answer']);
-    assert.equal(saves,1);
+    assert.equal(saves,2);
     assert.equal(state.cwd,join(work,'new-location'));
   });
 

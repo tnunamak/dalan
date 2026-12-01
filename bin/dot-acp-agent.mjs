@@ -41,8 +41,14 @@ const LABEL = process.env.DOT_ACP_LABEL || (WORKER ? `Dalan worker: ${WORKER}` :
 const P = paths();
 const log = (...a) => console.error('[dot-acp]', ...a);
 const sleep = (ms, signal) => new Promise(resolve => {
-  const t = setTimeout(resolve, ms);
-  signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  if (signal?.aborted) return resolve();
+  const done = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', done);
+    resolve();
+  };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done, { once: true });
 });
 
 // ---------------------------------------------------------------- durable session state
@@ -362,8 +368,8 @@ async function waitLoop(s, ctl, say, client) {
     } catch (e) {
       if (ctl.cancelled) return { cancelled: true };
       if (waiting && e.http_status === 409) {
-        outageSince ??= Date.now();
-        if (Date.now() - outageSince > OUTAGE_MS) throw refuse('worker bridge unreachable: previous waiter still attached',{failure_type:'transport_error',failure_type_source:'dot_acp_transport'});
+        outageSince ??= performance.now();
+        if (performance.now() - outageSince > OUTAGE_MS) throw refuse('worker bridge unreachable: previous waiter still attached',{failure_type:'transport_error',failure_type_source:'dot_acp_transport'});
         if (!reportedWaiterConflict) {
           reportedWaiterConflict = true;
           await say('agent_thought_chunk', 'previous waiter still attached; retrying\n');
@@ -373,8 +379,8 @@ async function waitLoop(s, ctl, say, client) {
       }
       if (e instanceof acp.RequestError || e instanceof Refusal) throw e;
       if (!transient(e)) throw refuse(`worker bridge error: ${e.message}`,{failure_type:'adapter_error',failure_type_source:'dot_acp_bridge_response'});
-      outageSince ??= Date.now();
-      if (Date.now() - outageSince > OUTAGE_MS) throw refuse(`worker bridge unreachable for ${Math.round(OUTAGE_MS / 60000)} min: ${e.message}`,{failure_type:'transport_error',failure_type_source:'dot_acp_transport'});
+      outageSince ??= performance.now();
+      if (performance.now() - outageSince > OUTAGE_MS) throw refuse(`worker bridge unreachable for ${Math.round(OUTAGE_MS / 60000)} min: ${e.message}`,{failure_type:'transport_error',failure_type_source:'dot_acp_transport'});
       await say('agent_thought_chunk', `bridge unreachable (${e.message}); retrying\n`);
       await sleep(Math.min(2000, HEARTBEAT_MS), signal);
       continue;
@@ -388,8 +394,8 @@ async function waitLoop(s, ctl, say, client) {
     const isStalled = (r.status === 'timeout' && queued) ||
       (isBreak && (queued || row.status === 'claimed'));
     if (isStalled) {
-      stalledSince ??= Date.now();
-      if (Date.now() - stalledSince >= BREAK_WAIT_MS) {
+      stalledSince ??= performance.now();
+      if (performance.now() - stalledSince >= BREAK_WAIT_MS) {
         const rid = ctl.pending.rid;
         const until = r.until ?? r.expected_end;
         const reason = isBreak
@@ -412,6 +418,10 @@ async function waitLoop(s, ctl, say, client) {
       catch (error) {
         if (ctl.cancelled) return { cancelled: true };
         if (error instanceof acp.RequestError) throw error;
+        if (!ctl.pending.question_delivery_unknown) {
+          ctl.pending.question_delivery_unknown = true;
+          publishPending(s, ctl);
+        }
         const message = String(error?.message ?? error);
         if (ctl.lastQuestionError !== message) {
           ctl.lastQuestionError = message;
@@ -427,7 +437,8 @@ async function waitLoop(s, ctl, say, client) {
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
       ctl.pending.terminal_event_id = terminal?.id ?? row.report?.receipt_id ?? null;
-      ctl.pending.terminal = { text, report_receipt_id: row.report?.receipt_id ?? null };
+      ctl.pending.terminal = { text, report_receipt_id: row.report?.receipt_id ?? null,
+        ...(ctl.pending.question_delivery_unknown ? { question_delivery_unknown: true } : {}) };
       publishPending(s, ctl);
       return { text };
     }
@@ -445,9 +456,13 @@ async function waitLoop(s, ctl, say, client) {
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
   const progress = row.progress ?? [];
-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
-  ctl.pending.progress_count = progress.length;
-  publishPending(s, ctl);
+  const pending = ctl.pending;
+  for (let index = pending.progress_count ?? 0; index < progress.length; index++) {
+    const sent = await say('agent_message_chunk', `${progress[index].note}\n\n`, { required: true });
+    if (sent === false || ctl.pending !== pending) return;
+    pending.progress_count = index + 1;
+    publishPending(s, ctl);
+  }
 }
 async function handleQuestions(s, ctl, say, client, notice) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
@@ -565,7 +580,16 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     if (!s) throw acp.RequestError.invalidParams(null, `unknown session ${params.sessionId}`);
     if (s.ctl) throw acp.RequestError.invalidRequest(null, 'prompt already active');
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
+    const say = async (type, text, { required = false } = {}) => {
+      if (!currentTurn(s, ctl)) return false;
+      try {
+        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } });
+        return true;
+      } catch (error) {
+        if (required) throw error;
+        return false;
+      }
+    };
     let lock;
     try {
       lock = await lockSession(s.id);
@@ -580,7 +604,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
         const completed = await withdrawSavedCancellation(s, ctl);
         if (completed?.terminal) {
-          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+          await sendCompleted(s, completed, say);
           return { stopReason: 'end_turn' };
         }
         if (!ctl.pending || ctl.pending.cancel_requested) {
@@ -604,8 +628,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
         if (requestId !== replay.original_prompt_request_id && !replay.later_prompt_request_ids.includes(requestId)) replay.later_prompt_request_ids.push(requestId);
         saveSession(s);
-        // Replay what the first delivery sent, notes included.
-        await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+        await sendCompleted(s, replay, say);
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
@@ -640,13 +663,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         await say('agent_message_chunk', outcome.text);
         return { stopReason: 'end_turn' };
       }
-      const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
-      // Record completion before sending: a crash between the two then replays the saved result once on
-      // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.
-      s.completed.push(ctl.pending);
+      // A notification has no client acknowledgment. Keep uncertain sends available for an explicit replay.
+      const completed = ctl.pending;
+      completed.terminal.delivery = 'unknown';
+      s.completed.push(completed);
       ctl.pending = null;
       publishPending(s, ctl);
-      await say('agent_message_chunk', outcome.text + notes);
+      await sendCompleted(s, completed, say);
       return { stopReason: 'end_turn' };
     } finally {
       if (currentTurn(s, ctl)) {
@@ -673,6 +696,22 @@ function completedReplay(s, text) {
   return s.completed.findLast(item => text.includes(item.work_id)) ??
     (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
+async function sendCompleted(s, completed, say) {
+  const notes = (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('');
+  const questionNote = completed.terminal.question_delivery_unknown ? '\n\nThe adapter could not confirm delivery of a worker question answer.' : '';
+  try {
+    const sent = await say('agent_message_chunk', completed.terminal.text + notes + questionNote, { required: true });
+    if (sent === false) return;
+  } catch (error) {
+    log(`result notification failed for ${completed.work_id}: ${error.message}`);
+    return;
+  }
+  if (completed.terminal.delivery !== 'sent') {
+    completed.terminal.delivery = 'sent';
+    saveSession(s);
+  }
+}
+
 async function cancelYieldedSession(s) {
   const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
   // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
@@ -735,7 +774,8 @@ async function cancelPending(s, ctl) {
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
       const completed = {...pending,work_id:pending.work_id ?? pending.rid,preserved_on_cancel:true,
         terminal_event_id:terminal?.id ?? row.report?.receipt_id ?? null,
-        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null}};
+        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null,delivery:'unknown',
+          ...(pending.question_delivery_unknown ? {question_delivery_unknown:true} : {})}};
       s.completed ??= [];
       if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);
       s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
