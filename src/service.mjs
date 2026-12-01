@@ -198,7 +198,11 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
       `ListenStream=${o.target.host}:${o.target.port}`, 'FreeBind=true', '', '[Install]', 'WantedBy=sockets.target', '',
     ].join('\n');
     base[`${name}-target.service`] = [
-      '[Unit]', 'Description=Forward Gozar target to the Dalan bridge', `Requires=${name}.service`, `After=${name}.service`, '', '[Service]',
+      // PartOf stops this proxy with the bridge but never starts the bridge (Requires would start the old one in the middle of a
+      // deploy). The socket unit stays bound while the bridge restarts; a call that arrives meanwhile activates this unit, which waits
+      // for the bridge port, so the caller waits instead of getting a 502.
+      '[Unit]', 'Description=Forward Gozar target to the Dalan bridge', `After=${name}.service`, `PartOf=${name}.service`, '', '[Service]',
+      `ExecStartPre=/usr/bin/timeout 170 /bin/bash -c 'until exec 3<>/dev/tcp/127.0.0.1/${o.port}; do sleep 0.5; done'`, 'TimeoutStartSec=180',
       `ExecStart=${proxy} 127.0.0.1:${o.port}`, 'Restart=on-failure', '',
     ].join('\n');
     enable.push(`${name}-target.socket`);

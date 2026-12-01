@@ -209,6 +209,7 @@
   "node scripts/claim-metadata-redaction-test.mjs",
   "node scripts/claims-admin-e2e.mjs",
   "node scripts/claim-capacity-test.mjs",
+  "node --test scripts/target-holds-listener-test.mjs",
   "node scripts/claim-hint-test.mjs",
   "node scripts/claim-hint-server-test.mjs",
   "node scripts/full-lanes-server-test.mjs",
