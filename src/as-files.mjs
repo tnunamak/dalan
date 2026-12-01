@@ -50,7 +50,8 @@ export function writeAtomic(file, text) {
     throw error;
   }
   fs.closeSync(fd);
-  fs.renameSync(temp, file);
+  try { fs.renameSync(temp, file); }
+  catch (error) { fs.rmSync(temp, { force: true }); throw error; }
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }
