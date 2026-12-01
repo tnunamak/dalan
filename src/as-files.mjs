@@ -42,24 +42,43 @@ export function writeAtomic(file, text) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    fs.writeSync(fd, text);
-    fs.fsyncSync(fd);
-  } catch (error) {
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* preserve the write error */ }
+      throw error;
+    }
     fs.closeSync(fd);
-    fs.rmSync(temp, { force: true });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch { /* preserve the publication error */ }
     throw error;
   }
-  fs.closeSync(fd);
-  fs.renameSync(temp, file);
-  const dirFd = fs.openSync(path.dirname(file), 'r');
+  syncDir(path.dirname(file));
+}
+
+function syncDir(dir) {
+  const dirFd = fs.openSync(dir, 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }
 
-function readPrivateJson(file, what) {
-  let stat;
-  try { stat = fs.statSync(file); } catch { fail(`${what} is missing (${file}); run dalan as-init`); }
-  if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) fail(`${what} must be a regular file with mode 0600`);
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { fail(`${what} is not valid JSON`); }
+function readPrivateJson(file, what, { optional = false } = {}) {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error.code === 'ELOOP') fail(`${what} must be a regular file with mode 0600`);
+    if (error.code !== 'ENOENT') throw error;
+    if (optional) return undefined;
+    fail(`${what} is missing (${file}); run dalan as-init`);
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) fail(`${what} must be a regular file with mode 0600`);
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) fail(`${what} must belong to the bridge user`);
+    try { return JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { fail(`${what} is not valid JSON`); }
+  } finally { fs.closeSync(fd); }
 }
 
 // ---- callback patterns -------------------------------------------------------------------------------------------
@@ -150,7 +169,10 @@ export function loadAsConfig(dir, opts) {
 export function saveAsCallbacks(dir, callbacks) {
   const file = asFiles(dir).config;
   const current = readPrivateJson(file, 'as.json');
-  writeAtomic(file, JSON.stringify({ ...current, callbacks }, null, 2) + '\n');
+  const next = { ...current, callbacks };
+  // Existing HTTP test origins and legacy stored callbacks must stay editable.
+  parseAsConfig(next, { allowHttp: true, stored: true });
+  writeAtomic(file, JSON.stringify(next, null, 2) + '\n');
 }
 
 // ---- keys --------------------------------------------------------------------------------------------------------
@@ -205,8 +227,36 @@ function validateCookies(file) {
 }
 const readJwks = dir => validateJwks(readPrivateJson(asFiles(dir).jwks, 'as-jwks.json'));
 const readCookies = dir => validateCookies(readPrivateJson(asFiles(dir).cookies, 'as-cookie-keys.json'));
+const keyJournal = dir => path.join(dir, 'as-key-update.json');
+
+function pendingKeyUpdate(dir) {
+  const update = readPrivateJson(keyJournal(dir), 'as-key-update.json', { optional: true });
+  if (update === undefined) return;
+  if (update?.operation !== 'init' && update?.operation !== 'rotate') fail('as-key-update.json has an invalid operation');
+  return update;
+}
+
+function requireFinishedKeyUpdate(dir) {
+  const pending = pendingKeyUpdate(dir);
+  if (pending) fail(`unfinished key update; retry ${pending.operation === 'init' ? 'dalan as-init' : 'the combined key rotation'}`);
+}
+
+// Only the owner publishes a pair. Keep the exact desired keys on disk until both replacements are durable.
+function publishKeyPair(dir, update, { resume = false } = {}) {
+  const { jwks, cookies } = asFiles(dir);
+  validateJwks(update.jwks);
+  for (const key of update.jwks.keys) assertWorkingEcKey(key);
+  validateCookies(update.cookies);
+  if (!resume) writeAtomic(keyJournal(dir), JSON.stringify(update) + '\n');
+  writeAtomic(jwks, JSON.stringify(update.jwks, null, 2) + '\n');
+  writeAtomic(cookies, JSON.stringify(update.cookies, null, 2) + '\n');
+  fs.unlinkSync(keyJournal(dir));
+  syncDir(dir);
+}
+
 export function loadKeys(dir) {
   assertPrivateDir(dir);
+  requireFinishedKeyUpdate(dir);
   const jwks = readJwks(dir), cookies = readCookies(dir);
   for (const key of jwks.keys) assertWorkingEcKey(key);
   // The provider signs with the first key. The signing kid is chosen explicitly and put first.
@@ -277,6 +327,12 @@ export function rotateKeys(dir, { jwks = true, cookies = true } = {}, now) {
   const files = asFiles(dir);
   const owner = acquireAsOwner(dir);
   try {
+    const pending = pendingKeyUpdate(dir);
+    if (pending) {
+      if (pending.operation !== 'rotate' || !jwks || !cookies) fail('retry the interrupted key update with its original command');
+      publishKeyPair(dir, pending, { resume: true });
+      return { signing_kid: pending.jwks.signing_kid, cookie_key_rotated: true };
+    }
     now ??= Date.now(); // Sample only after ownership; this command may have been paused before it acquired the lock.
     loadKeys(dir); // Validate both existing files before planning any write.
     const out = {}, writes = [];
@@ -297,13 +353,18 @@ export function rotateKeys(dir, { jwks = true, cookies = true } = {}, now) {
       validateCookies(next);
       writes.push([files.cookies, next]); out.cookie_key_rotated = true;
     }
-    for (const [file, contents] of writes) writeAtomic(file, JSON.stringify(contents, null, 2) + '\n');
+    if (writes.length === 2) {
+      publishKeyPair(dir, { operation: 'rotate', jwks: writes[0][1], cookies: writes[1][1] });
+    } else {
+      for (const [file, contents] of writes) writeAtomic(file, JSON.stringify(contents, null, 2) + '\n');
+    }
     loadKeys(dir);
     return out;
   } finally { owner.release(); }
 }
 // Only the lifetime lock owner can prune, before loading the provider's signing keys.
 function pruneKeys(dir, now) {
+  requireFinishedKeyUpdate(dir);
   const files = asFiles(dir);
   const jwks = readJwks(dir), cookies = readCookies(dir), changed = { pruned: 0 };
   const j = prunedJwks(jwks, now), c = prunedCookies(cookies, now);
@@ -320,7 +381,7 @@ export function initAsFiles(dir, { publicUrl, allowHttp = false, loopback = fals
   const files = asFiles(dir);
   const wanted = parseAsConfig({ version: 1, public_url: publicUrl, callbacks: [...DEFAULT_CALLBACKS] }, { allowHttp, loopback });
   // Reinitializing complete state is read-only. Any creation must own the same lock as a server or rotation.
-  const complete = [files.config, files.jwks, files.cookies].every(file => fs.existsSync(file));
+  const complete = [files.config, files.jwks, files.cookies].every(file => fs.existsSync(file)) && !pendingKeyUpdate(dir);
   const owner = complete ? null : acquireAsOwner(dir);
   try {
     const created = [];
@@ -331,13 +392,27 @@ export function initAsFiles(dir, { publicUrl, allowHttp = false, loopback = fals
       writeAtomic(files.config, JSON.stringify({ version: 1, public_url: wanted.public_url, callbacks: wanted.callbacks }, null, 2) + '\n');
       created.push('as.json');
     }
-    const hasJwks = fs.existsSync(files.jwks), hasCookies = fs.existsSync(files.cookies);
-    if (hasJwks !== hasCookies) fail('one key file exists and the other is missing; refusing to guess. Fix or remove both');
-    if (!hasJwks) {
-      const jwk = newEcKey();
-      writeAtomic(files.jwks, JSON.stringify({ signing_kid: jwk.kid, retired: {}, keys: [jwk] }, null, 2) + '\n');
-      writeAtomic(files.cookies, JSON.stringify({ keys: [{ key: randomBytes(32).toString('base64url') }] }, null, 2) + '\n');
-      created.push('as-jwks.json', 'as-cookie-keys.json');
+    if (owner) {
+      const pending = pendingKeyUpdate(dir);
+      const hasJwks = fs.existsSync(files.jwks), hasCookies = fs.existsSync(files.cookies);
+      if (pending) {
+        if (pending.operation !== 'init') fail('retry the interrupted combined key rotation');
+        publishKeyPair(dir, pending, { resume: true });
+        if (!hasJwks) created.push('as-jwks.json');
+        if (!hasCookies) created.push('as-cookie-keys.json');
+      } else {
+        if (hasJwks !== hasCookies) fail('one key file exists and the other is missing; refusing to guess. Fix or remove both');
+        if (!hasJwks) {
+          if (fs.existsSync(files.db)) fail('keys are missing for an existing authorization server; restore the key files');
+          const jwk = newEcKey();
+          publishKeyPair(dir, {
+            operation: 'init',
+            jwks: { signing_kid: jwk.kid, retired: {}, keys: [jwk] },
+            cookies: { keys: [{ key: randomBytes(32).toString('base64url') }] },
+          });
+          created.push('as-jwks.json', 'as-cookie-keys.json');
+        }
+      }
     }
     loadKeys(dir); // read back what was written
     return { dir, public_url: wanted.public_url, created };
