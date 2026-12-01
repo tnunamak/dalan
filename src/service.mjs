@@ -656,7 +656,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const view = observed.view;
     const subject = view?.handle ?? { operationId: pending.operationId };
     if (!confirmRouteStop || !await confirmRouteStop(subject)) fail('The saved route or pending operation requires explicit approval.');
-    if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed')) {
+    if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
       const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
       if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
     }
