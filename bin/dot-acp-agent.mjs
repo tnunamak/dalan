@@ -402,6 +402,7 @@ async function waitLoop(s, ctl, say, client) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
         if (error instanceof acp.RequestError) throw error;
         const message = String(error?.message ?? error);
         if (ctl.lastQuestionError !== message) {
@@ -451,8 +452,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
     return row.claim && (q.epoch !== row.claim.epoch || q.claim_id !== row.claim.claim_id) ? null : q;
   };
   const questions = await listQuestions();
+  if (ctl.cancelled) return;
   for (const listed of questions) {
     const q = await live(listed.question_id);
+    if (ctl.cancelled) return;
     if (!q) continue;
     const purpose = q.purpose ?? 'clarification';
     const expectedRespondent = purpose === 'clarification' ? 'parent_agent' : 'human_owner';
@@ -487,7 +490,9 @@ async function handleQuestions(s, ctl, say, client, notice) {
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
       }
-      if (!await live(q.question_id)) {
+      const stillOpen = await live(q.question_id);
+      if (ctl.cancelled) return;
+      if (!stillOpen) {
         await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} was answered or closed while you decided, so your answer was not sent.\n\n`);
         continue;
       }
@@ -497,8 +502,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
       post:payload => call('/answer',rid,{method:'POST',payload}),
       readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+    if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
+  if (ctl.cancelled) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);

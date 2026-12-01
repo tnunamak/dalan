@@ -788,6 +788,9 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     await waitFor(() => hint().length || result(12), 'fallback instruction or premature stop');
     assert.equal(result(12), undefined, 'unsupported elicitation must not end the turn');
     assert.equal(hint().length, 1);
+    const wording = JSON.stringify(hint()[0]);
+    if (code === -32601) assert.match(wording, /this client cannot ask question/);
+    else assert.match(wording, /asking failed \(Internal error\)/);
     assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
     await sleep(150);
     assert.equal(questions.length, 1);
@@ -819,6 +822,46 @@ cases.set(36, async () => fixture(async f => {
   assert.equal(settled, false);
   f.finish(rid, 'HUMAN RESULT');
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
+}));
+cases.set(38, async () => fixture(async f => {
+  const rid = 'review_cancel_question_failure';
+  const entered = deferred(), cancelled = deferred(), finishCancel = deferred();
+  let failures = 0;
+  f.hook(async ({url, res, json}) => {
+    if (url.pathname === '/wait' && f.rows.has(rid)) {
+      json(res, {status:'question'}); return true;
+    }
+    if (url.pathname === '/questions') {
+      if (++failures === 1) {
+        entered.resolve();
+        await cancelled.promise;
+        json(res, {error:'temporary question failure'}, 503);
+      } else json(res, {questions:[]});
+      return true;
+    }
+    if (url.pathname === '/cancel') {
+      cancelled.resolve();
+      await finishCancel.promise;
+      return false;
+    }
+    return false;
+  });
+  const a = await f.adapter({DOT_ACP_CANCEL_BUDGET_MS:'1000'});
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const pending = a.prompt(sid, `[dot-decision:${rid}]\nCancel during a question read`);
+  try {
+    await bounded(entered.promise);
+    a.cancel(sid);
+    await bounded(cancelled.promise);
+    // Keep cancellation cleanup pending while the earlier question read rejects.
+    const outcome = await bounded(pending);
+    assert.equal(outcome.result?.stopReason, 'cancelled');
+    assert.equal(failures, 1);
+    assert.doesNotMatch(a.rawText('agent_message_chunk'), /could not be handled/);
+  } finally {
+    cancelled.resolve();
+    finishCancel.resolve();
+  }
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
