@@ -18,8 +18,9 @@ creating the disposable `.fetch-lock` directory and its private bare repository.
 The directory's `owner.json` is diagnostic only. Existing refs and an object alternate let
 the attempt negotiate incrementally against the full mirror. The remote URL is
 passed only to Git, never written to config. The attempt fetches full objects.
-On success, complete loose objects and finalized packs are linked into the mirror
-before one compare-and-swap ref transaction publishes the fetched refs. A full-ref fetch also prunes
+On success, complete loose objects and finalized packs are linked and synced in
+the mirror before one compare-and-swap ref transaction publishes the fetched refs.
+Object publication and the start of the ref transaction also use the fetch deadline. A full-ref fetch also prunes
 deleted refs; a pinned-revision fetch keeps existing refs and updates only the requested pins. Existing object files are never removed or replaced. A publication
 failure can leave extra finalized objects but cannot make refs depend on the
 attempt directory.
@@ -40,7 +41,7 @@ its live PID still pins the PGID. This also works when Node and the guardian die
 together. The permanent sibling `.fetch-writers` lock is held by the anchor and
 inherited by actual Git as stderr. Node must acquire this independent barrier
 before cleanup; a new guardian checks it before removing a crashed attempt.
-These locks are never unlinked. The fetch error is the bounded stderr tail.
+These locks are never unlinked. Dalan reports a classified error without copying Git or Python diagnostics.
 
 The macOS guardian also gives Node a private session for synchronous Git commands.
 It observes Node's exit with `kqueue NOTE_EXIT`, signals the group before reaping
@@ -56,17 +57,15 @@ cleanup. Missing or corrupt durable receipts with an existing attempt fail safe
 with a bounded diagnostic and leave that attempt untouched. Legacy lock directories
 without the new ownership receipt are also left untouched. Ordinary crashes under
 this protocol need no operator recovery. If a child is stuck in unkillable kernel
-I/O, the guardian reports delayed settlement and holds the lock until it settles;
-there is no universal hard wall-clock bound for that case.
+I/O, the caller can time out while the guardian continues to hold the lock.
+A subsequent fetch refuses to start while the writers are still active.
 
 Before each fetch, and under the same kernel lock, the attempt checks the object of
 every mirror ref. A ref whose object is missing makes Git fail the fetch's
 connectivity check with `bad object refs/...`, so every later fetch of that
 repository fails. The repair deletes only direct refs with missing objects, with an
 expected-old-value check. Symbolic refs under `refs/` are left untouched by the
-repair; this does not redesign alias staging or publication. Repair stderr logs
-the deleted count, at most the first 20 `mirror repair: deleted missing-object ref "REF"`
-lines, and `... and N more` when names were omitted. It then fetches as usual, with the same single
+repair. Repair diagnostics show the number of refs deleted. The mirror then fetches as usual, with the same single
 `--refetch` fallback. A pin that the job needs is fetched and verified; a pin the
 source cannot supply is still refused. Refs whose objects exist are not changed.
 

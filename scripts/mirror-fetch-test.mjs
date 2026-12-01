@@ -157,7 +157,7 @@ const timer=setInterval(()=>{
   process.env.PATH = bin + ':' + process.env.PATH;
   process.env.FETCH_FAULT = 'exit';
   for (let i = 0; i < 3; i++) {
-    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /injected interrupted index-pack/);
+    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /mirror fetch failed/);
     console.log('CAUSAL', fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8'));
     assert.deepEqual(packs(mirror), ['tmp_pack_unrelated'], 'failed fetch leaked newly created Git tmp_pack');
     assertRetained();
@@ -184,7 +184,7 @@ const timer=setInterval(()=>{
   process.env.FETCH_FAULT = 'corrupt';
   // Both injected failures share one deadline, including setup and settlement.
   // This positive retry case needs headroom; timeout cases stay at 400ms.
-  assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 5000), /interrupted index-pack/);
+  assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 5000), /mirror fetch failed/);
   assertRetained();
   process.env.FETCH_FAULT = 'corrupt-timeout';
   assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 400), /timed out/);

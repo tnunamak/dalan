@@ -64,10 +64,9 @@ try {
   const remaining = git('-C', mirror, 'for-each-ref', '--format=%(refname)').split('\n');
   for (const ref of lost.refs) {
     assert(!remaining.includes(ref), 'dangling ref survived: ' + ref);
-    assert(notices.includes('mirror repair: deleted missing-object ref ' + JSON.stringify(ref)), 'missing deletion notice: ' + ref);
   }
   for (const ref of kept) assert(git('-C', mirror, 'rev-parse', ref) === b, 'healthy ref changed: ' + ref);
-  for (const ref of kept) assert(!notices.some(line => line.includes(JSON.stringify(ref))), 'healthy ref was reported as deleted: ' + ref);
+  assert(notices.length === 1 && notices[0] === 'mirror repair: deleted 6 missing-object refs', 'repair logs only a count');
   assert(git('-C', mirror, 'rev-parse', pin(a)) === a, 'needed pin not restored exactly');
   assert(git('-C', mirror, 'cat-file', '-t', a) === 'commit', 'needed commit not refetched');
   verifyFetchedCommit(mirror, a, 'base'); verifyFetchedCommit(mirror, b, 'head');
@@ -90,7 +89,7 @@ try {
   // Healthy-alias staging/publication semantics are deliberately outside this repair test.
   git('-C', mirror, 'symbolic-ref', '--delete', alias);
 
-  // Parent code logs all 128 names; repair must emit only 20 plus count and remainder.
+  // Large repairs log a count without printing private branch names.
   const many = Array.from({ length: 128 }, (_, i) => 'refs/heads/many-' + String(i).padStart(3, '0'));
   for (const ref of many) writeFileSync(join(mirror, ref), lost.oid + '\n');
   notices.length = 0;
@@ -98,11 +97,7 @@ try {
   try { prepareGithubRepo({ github_repo: 'owner/repo', base_sha: a, head_sha: b }); }
   finally { console.error = oldError; }
   assert(notices.includes('mirror repair: deleted 128 missing-object refs'), 'missing repair count');
-  const names = notices.filter(line => line.startsWith('mirror repair: deleted missing-object ref '));
-  assert(names.length === 20, 'repair log must contain exactly 20 ref names');
-  for (let i = 0; i < 20; i++) assert(names[i] === 'mirror repair: deleted missing-object ref ' + JSON.stringify(many[i]), 'wrong logged ref');
-  assert(notices.includes('mirror repair: ... and 108 more'), 'missing repair remainder');
-  assert(notices.length === 22, 'repair log was not capped');
+  assert(notices.length === 1, 'repair should not log ref names');
   const afterMany = git('-C', mirror, 'for-each-ref', '--format=%(refname)').split('\n');
   for (const ref of many) assert(!afterMany.includes(ref), 'bulk dangling ref survived');
   verifyFetchedCommit(mirror, a, 'base');
