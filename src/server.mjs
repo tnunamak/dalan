@@ -1210,8 +1210,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
         throw error;
       }
       const rejected=patchResult?.error||patchResult?.ok===false;
-      store.recordPatchAttempt(requestId,claimId,rejected?'rejected':'applied',
-        rejected?String(patchResult.error||'patch refused'):null,subject,worker,connectionId);
+      // The patch is already applied (or refused). If authority changed while it ran, the record is refused; never turn that into an error for a patch that did apply.
+      try {
+        store.recordPatchAttempt(requestId,claimId,rejected?'rejected':'applied',
+          rejected?String(patchResult.error||'patch refused'):null,subject,worker,connectionId);
+      } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
       return patchResult;
     }
     case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
