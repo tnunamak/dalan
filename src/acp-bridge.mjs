@@ -220,14 +220,15 @@ export function githubRepoOf(url) {
   const m = /^(?:https?:\/\/(?:[^/@]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(url || '');
   return m ? `${m[1]}/${m[2]}` : null;
 }
-// A clean, pushed GitHub checkout gives the worker that commit. Local work can be packed against an origin branch's
-// pushed ancestor; without one, the worker gets text only, so it never reviews a revision the requester has moved past.
+// A clean GitHub checkout known to the local origin-tracking refs selects a commit for the worker to fetch.
+// Local changes can be packed against a locally known origin ancestor. Remote reachability is checked when fetching.
 // Refusing instead would cost the parent a wake and a re-route for work that may need no code at all.
 // repoOf is injectable for local bare-repo tests; production accepts only GitHub origins.
 export const NO_REPO_NOTE = "No repository access: the requester's checkout has unpushed or uncommitted work. Answer from this brief alone; if you need code that is not quoted here, finish with BLOCKED: and name what is missing.";
-// Added when the checkout differs from its pushed HEAD only by untracked files: the worker reads HEAD, not those files.
-export const UNTRACKED_NOTE = 'Untracked local files in the requester\'s checkout are not included: the repository is the pushed commit, without them. If you need one, finish with BLOCKED: and name it.';
-const NOTES = [NO_REPO_NOTE, UNTRACKED_NOTE];
+// Added when the checkout differs from its locally known origin HEAD only by untracked files.
+export const UNTRACKED_NOTE = 'Untracked local files in the requester’s checkout are excluded. Dalan selected the commit from local origin-tracking refs. The worker’s fetch can fail if the remote history changed. If you need an untracked file, finish with BLOCKED: and name it.';
+const LEGACY_UNTRACKED_NOTE = 'Untracked local files in the requester\'s checkout are not included: the repository is the pushed commit, without them. If you need one, finish with BLOCKED: and name it.';
+const NOTES = [NO_REPO_NOTE, UNTRACKED_NOTE, LEGACY_UNTRACKED_NOTE];
 export const withoutNote = brief => {
   const note = NOTES.find(n => brief.startsWith(`${n}\n\n`));
   return stripPacked(note ? brief.slice(note.length + 2) : brief);
@@ -256,7 +257,7 @@ export function namedRepoInputs(text, allowedRepos = []) {
 export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   if (!cwd || !fs.existsSync(cwd)) return { inputs: [] };
   if (!(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return { inputs: [] };
-  // Untracked, non-ignored files do not change the pushed commit, so only tracked changes make the checkout dirty.
+  // Only tracked changes affect the commit and patch sent to the worker.
   // An unreadable or commit-less checkout never refuses the job: a text-only job needs no repository, and a build
   // is refused later for having no pinned input.
   const status = await git(cwd, ['status', '--porcelain']);
@@ -266,7 +267,7 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   const untracked = lines.some(line => line.startsWith('?? '));
   const head = await git(cwd, ['rev-parse', 'HEAD']);
   if (!head.ok) return { inputs: [], note: NO_REPO_NOTE };
-  // Containment is checked on origin only: a commit that exists only under another remote must not be sent as origin evidence.
+  // Only cached origin-tracking refs count. This does not contact the remote.
   const remote = await git(cwd, ['for-each-ref', '--contains', head.out, '--format=%(refname) %(symref)', 'refs/remotes/origin/']);
   const onOrigin = remote.ok && remote.out.split('\n').some(line => /^refs\/remotes\/origin\/(?!HEAD(?:\s|$))\S+\s*$/.test(line));
   const repo = repoOf((await git(cwd, ['remote', 'get-url', 'origin'])).out);
@@ -497,6 +498,67 @@ function descendantPids(rootPid) {
   while (queue.length) for (const pid of kids.get(queue.pop()) ?? []) { found.push(pid); queue.push(pid); }
   return found;
 }
+const flock = '/usr/bin/flock';
+const checkerPidFile = '.checker-pid';
+const cleanupHoldFile = '.cleanup-hold';
+const leaseProgram = `
+  test -d "$HOME" || exit 125
+  (umask 077; printf '%s\n' "$$" > "$HOME/${checkerPidFile}") || exit 125
+  exec /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR" "LANG=$LANG" "LC_ALL=$LC_ALL" "TZ=$TZ" "$@"
+`;
+
+function processGone(pid) {
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+// Runs under the same lock as launch. A checker that lost its parent can
+// still have ordinary subprocesses in its group even after releasing the lock.
+const cleanupProgram = `
+  import fs from 'node:fs';
+  import path from 'node:path';
+  const home = process.argv[1];
+  const pidFile = path.join(home, '${checkerPidFile}');
+  let pidStat;
+  try { pidStat = fs.lstatSync(pidFile); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (pidStat) {
+    if (!pidStat.isFile() || pidStat.size > 24) process.exit(0);
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    if (!Number.isSafeInteger(pid) || pid < 1 || !(${processGone})(-pid)) process.exit(0);
+  }
+  fs.rmSync(home, { recursive: true, force: true });
+`;
+
+function leasedProseHome() {
+  if (process.platform !== 'linux' || !fs.existsSync(flock)) return null;
+  // Only sweep homes in this PID namespace, even if the temp directory is shared.
+  const owner = process.getuid();
+  let namespace;
+  try { namespace = fs.statSync('/proc/self/ns/pid').ino; } catch { return null; }
+  const root = path.join(os.tmpdir(), `prose-check-homes-${owner}-${namespace}`);
+  try { fs.mkdirSync(root, { mode: 0o700 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const rootStat = fs.lstatSync(root);
+  if (!rootStat.isDirectory() || rootStat.uid !== owner || (rootStat.mode & 0o777) !== 0o700) {
+    throw new Error('invalid prose checker home directory');
+  }
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const ownerPid = Number(/^prose-check-([1-9]\d*)-[A-Za-z0-9]{6}$/.exec(entry.name)?.[1]);
+    if (!entry.isDirectory() || !Number.isSafeInteger(ownerPid) || !processGone(ownerPid)) continue;
+    const home = path.join(root, entry.name);
+    try {
+      const stat = fs.lstatSync(home);
+      if (!stat.isDirectory() || stat.uid !== owner || (stat.mode & 0o777) !== 0o700 || fs.existsSync(path.join(home, cleanupHoldFile))) continue;
+      // If cleanup wins the lock before launch, the wrapper exits without starting the checker.
+      execFileSync(flock, ['-Fxn', home, process.execPath, '--input-type=module', '-e', cleanupProgram, home],
+        { env: checkerEnv(home), stdio: 'ignore', timeout: 2000 });
+    } catch { /* live, ambiguous or already removed by another adapter */ }
+  }
+  return fs.mkdtempSync(path.join(root, `prose-check-${process.pid}-`));
+}
+
 // Optional prose check of a build patch: pipes the added prose lines to an owner-configured linter command.
 export function runBuildProseCheck(repo, patch, env = process.env, { refusal = hostCheckRefusal, timeoutMs = 30000, descendants = descendantPids } = {}) {
   const ownersName = 'DALAN_ACP_PROSE_CHECK_OWNERS';
@@ -510,8 +572,12 @@ export function runBuildProseCheck(repo, patch, env = process.env, { refusal = h
   if (refused) return Promise.resolve({ status: 'ERROR', detail: `skipped: host checks refused (${clip(refused, 160)})` });
   const prose = addedProse(Buffer.from(patch).toString('utf8'));
   return new Promise(resolve => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prose-check-'));
-    const child = spawn(command, ['check', '--stdin', '--kind', 'doc', '--json'], { env: checkerEnv(home), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const leased = leasedProseHome();
+    const home = leased ?? fs.mkdtempSync(path.join(os.tmpdir(), 'prose-check-'));
+    const args = ['check', '--stdin', '--kind', 'doc', '--json'];
+    const child = spawn(leased ? flock : command,
+      leased ? ['-Fxn', home, '/bin/sh', '-c', leaseProgram, '--', command, ...args] : args,
+      { env: checkerEnv(home), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const killTree = () => {
       let tracked;
       try { tracked = descendants(child.pid); } catch { tracked = null; }
@@ -524,7 +590,17 @@ export function runBuildProseCheck(repo, patch, env = process.env, { refusal = h
       if (settled) return;
       settled = true; clearTimeout(timer);
       if (killTree()) fs.rmSync(home, { recursive: true, force: true });
-      else result = { ...result, status: 'ERROR', detail: `process inspection failed; temporary files retained at ${home}`, cleanupHome: home };
+      else {
+        if (leased) {
+          // Rename the existing record so retaining an ambiguous home does not need a new inode.
+          try { fs.renameSync(path.join(home, checkerPidFile), path.join(home, cleanupHoldFile)); }
+          catch {
+            try { fs.writeFileSync(path.join(home, cleanupHoldFile), '', { mode: 0o600 }); }
+            catch { /* the caller still receives the retained path */ }
+          }
+        }
+        result = { ...result, status: 'ERROR', detail: `process inspection failed; temporary files retained at ${home}`, cleanupHome: home };
+      }
       resolve(result);
     };
     const timer = setTimeout(() => finish({ status: 'ERROR', detail: 'timed out' }), timeoutMs);
@@ -534,7 +610,7 @@ export function runBuildProseCheck(repo, patch, env = process.env, { refusal = h
     child.on('close', code => {
       let result;
       try { result = JSON.parse(stdout); }
-      catch { finish({ status: 'ERROR', detail: `invalid JSON output${stderr.trim() ? ' (checker stderr withheld: the shared redactor does not recognize every opaque credential shape)' : ''}` }); return; }
+      catch { finish({ status: 'ERROR', detail: leased && code === 127 ? 'command not found' : `invalid JSON output${stderr.trim() ? ' (checker stderr withheld: the shared redactor does not recognize every opaque credential shape)' : ''}` }); return; }
       const findings = Array.isArray(result.findings) ? result.findings : [];
       finish({ status: code === 0 ? 'PASS' : 'FAIL', findings: findings.slice(0, 3).map(sanitizeFinding), detail: code === 0 ? null : `exit ${code}` });
     });

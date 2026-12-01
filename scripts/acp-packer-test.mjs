@@ -5,11 +5,15 @@ import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, withoutNote, NO_REPO_NOTE, UNTRACKED_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
+// Local tracking refs select a commit but do not guarantee it is still fetchable.
+assert.match(UNTRACKED_NOTE, /local origin-tracking refs/);
+assert.match(UNTRACKED_NOTE, /fetch can fail/);
+
 
 const namedSha = 'a'.repeat(40), namedAllowed = new Set(['acme/packer', 'acme/other']);
 const namedPinned = { inputs: [{ github_repo: 'acme/packer', base_sha: namedSha, head_sha: namedSha }] };
