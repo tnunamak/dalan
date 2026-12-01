@@ -3,6 +3,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -462,6 +463,99 @@ test('a port that is in use stops try with a clear message', async () => {
   }
 });
 
+test('local trial rejects conflicting singleton flags and empty values', () => {
+  assert.throws(() => parseTryArgs(['--home', '/one', '--home', '/two']), /conflicting --home/);
+  assert.throws(() => parseTryArgs(['--home', '']), /--home needs a value/);
+});
+
+test('an empty route cannot select public mode', () => {
+  assert.throws(() => parseTryArgs(['--route', '']), /--route needs a value/);
+});
+
+function inertLocalTrial(name, options = {}) {
+  const home = path.join(tmp, name);
+  fs.mkdirSync(home, { mode: 0o700 });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  const config = defaultPath(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'workers.json'), '{}');
+  return { home, args: {
+    argv: ['--home', home], env: cleanEnv(), input: new PassThrough(), out: { write() {} },
+    pickPort: async () => 9876, ...options,
+  } };
+}
+
+function inertChild() {
+  return Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+}
+
+test('local trial still cleans files when stopping the child throws', { timeout: 20_000 }, async () => {
+  const lines = [];
+  const { home, args } = inertLocalTrial('stop-error', {
+    out: { write: text => lines.push(text) },
+    spawnServer() {
+      const child = inertChild();
+      child.kill = () => { throw new Error('fixture stop failure'); };
+      queueMicrotask(() => child.stdout.write('MCP listening\n'));
+      return child;
+    },
+  });
+  await assert.rejects(runTry(args), /ENOENT.*env/);
+  assert.match(lines.join(''), /Could not confirm the trial bridge stopped/);
+  assert.equal(fs.existsSync(path.join(home, 'demo')), false);
+});
+
+test('local trial refuses startup if stale demo cleanup failed', async t => {
+  const { home, args } = inertLocalTrial('cleanup-error', {
+    pickPort: async () => assert.fail('port selection starts a new trial'),
+  });
+  const remove = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(home, 'demo')) throw new Error('fixture cleanup failure');
+    return remove(file, ...args);
+  });
+  await assert.rejects(runTry(args), /previous trial could not be cleaned up/);
+});
+
+test('local trial holds its home while awaiting port selection', { timeout: 20_000 }, async () => {
+  const entered = Promise.withResolvers(), end = Promise.withResolvers();
+  const { home, args } = inertLocalTrial('concurrent-trials', {
+    pickPort: async () => { entered.resolve(); return end.promise; },
+  });
+  const first = assert.rejects(runTry(args), /end of first fixture/);
+  try {
+    await entered.promise;
+    await assert.rejects(runTry({ ...args, input: new PassThrough(), pickPort: async () => assert.fail('second trial reached port selection') }), /already running/);
+    assert.ok(fs.existsSync(path.join(home, 'demo', 'hello.git')));
+  } finally {
+    end.reject(new Error('end of first fixture'));
+    await first;
+  }
+});
+
+test('local trial determines startup from the streams without rereading its log', { timeout: 20_000 }, async t => {
+  const { home, args } = inertLocalTrial('streamed-startup', {
+    spawnServer() {
+      const child = inertChild();
+      queueMicrotask(() => {
+        child.stdout.write('MCP list');
+        child.stdout.write('ening\n');
+      });
+      child.kill = () => child.emit('close');
+      return child;
+    },
+  });
+  const read = fs.readFileSync;
+  const log = path.join(home, 'server.log');
+  let logReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === log) logReads++;
+    return read(file, ...args);
+  });
+  await assert.rejects(runTry(args), /ENOENT.*env/);
+  assert.equal(logReads, 0);
+});
+
 test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_000 }, async () => {
   const picks = [];
   const ports = [await reservedPort(), await reservedPort(), await reservedPort()];
@@ -470,7 +564,7 @@ test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_
     argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
     pickPort: async () => { const port = ports[picks.length]; picks.push(port); return port; },
     spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('previous diagnostic mentioned EADDRINUSE'); process.exitCode = 1;"], options),
-  }), error => error.tryKind === 'startup' && error.message.includes('previous diagnostic mentioned EADDRINUSE'));
+  }), error => error.tryKind === 'startup' && !error.message.includes('previous diagnostic mentioned EADDRINUSE'));
   assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
 });
 
@@ -813,6 +907,7 @@ test('a worker that never connects gets bounded diagnostics with the exact comma
     while (virtual < 1_800_000) await sleepMs(100); // half an hour of virtual time
     run.input.end();
     await run.finished;
+    assert.match(run.fullOut, /Self-check passed in 0\.0 s:/, 'elapsed time uses the trial clock');
     assert.equal(run.out.match(/Still waiting for your worker/g).length, 3, 'a bounded number of reminders');
     const shellHome = `DALAN_HOME=${run.home}`;
     const cli = ['node', path.resolve(dalanBin)];
@@ -999,7 +1094,7 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
     assert.equal(reset.status, 0, reset.stderr);
     run.input.write('y\n');
     await run.until(/no longer current/);
-    await run.until(/No newer attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
+    await run.until(/No newer attempt is waiting\. Start the sign-in again in your worker\. Its new code appears here\./);
     assert.doesNotMatch(run.out, /Looking for the newest/);
     assert.equal(await Promise.race([run.finished, sleepMs(500).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = '';
@@ -1034,9 +1129,8 @@ async function approveRaceRun(name, change) {
   return { run, url, jobId, second };
 }
 
-test('an approval answered after the attempt expired says it expired and names the command to start a new one', { timeout: 120_000 }, async () => {
-  let offset = 0;
-  const clock = { now: () => Date.now() + offset, sleep: ms => sleepMs(Math.min(ms, 200)) };
+test('an approval answered after the attempt expired names the command to start a new one', { timeout: 120_000 }, async () => {
+  const clock = { now: () => performance.now(), sleep: ms => sleepMs(Math.min(ms, 200)) };
   let hook = null;
   const run = await liveTry('expired-approval', { clock, beforeCommand: async args => { if (args[1] === 'approve' && hook) { const fire = hook; hook = null; await fire(); } } });
   try {
@@ -1046,17 +1140,15 @@ test('an approval answered after the attempt expired says it expired and names t
     const first = await beginPairing(url, { redirect: 'http://localhost:43201/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);
-    // Ten minutes pass: the bridge drops the attempt and the owner's clock moves on with it.
+    // Only the bridge expires the attempt. The owner's elapsed clock stays unchanged.
     hook = () => {
       const found = spawnSync('find', [run.home, '-name', 'as.sqlite'], { encoding: 'utf8' }).stdout.trim().split('\n')[0];
       const db = new DatabaseSync(found);
       db.prepare('UPDATE pairings SET expires_at=?').run(Date.now() - 1000);
       db.close();
-      offset += 11 * 60_000;
     };
     run.input.write('y\n');
-    await run.until(/That attempt expired after 10 minutes\./);
-    assert.doesNotMatch(run.out, /no longer current/, 'an expired attempt is not called stale');
+    await run.until(/That attempt is no longer current\. Attempts expire after 10 minutes\./);
     await run.until(/connect start --worker local/);
     assert.match(run.out, /Start the sign-in again in your worker/);
   } finally { await run.close(); }
