@@ -1,4 +1,5 @@
 import { defaultPath } from './paths.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -244,25 +245,36 @@ export function prepareNodeModules(sourceDir, options = {}) {
     fs.rmSync(work, { recursive: true, force: true });
     for (const [dir, tree] of [['', path.join(stage, 'node_modules')], ...trees.map(name => [name, path.join(stage, 'workspaces', name, 'node_modules')])]) { addScratchMountpoints(tree); freezeTree(tree); validateTree(tree, { dir, workspaces }); }
     fs.writeFileSync(path.join(stage, 'metadata.json'), JSON.stringify({ identity: input.identity, trees }) + '\n', { mode: 0o400 });
-    if(fs.existsSync(destination)) {
-      // Recheck after npm: a concurrent owner preparation may have finished.
-      try { return lookup(input, base); }
-      catch(error) { if(!options.replaceInvalid)throw error; }
-      // Preserve old inodes for any active read-only mount. An explicit owner
-      // repair publishes new bytes without modifying a running check's input.
-      fs.renameSync(destination,path.join(base,'.replaced-'+randomUUID()));
-    }
-    // The private publication directory remains owner-writable for explicit recovery.
-    try { fs.renameSync(stage, destination); }
-    catch(error) {
-      if(error?.code!=='EEXIST'&&error?.code!=='ENOTEMPTY') throw error;
-      // Another publisher won after the last probe. Use only a fully verified entry.
-      return lookup(input, base);
-    }
-    return lookup(input, base);
+    return publishNodeModules({ input, base, destination, stage, replaceInvalid: options.replaceInvalid });
   } finally { if (fs.existsSync(stage)) {
     thawTree(stage); fs.rmSync(stage, { recursive: true, force: true });
   } }
+}
+
+function publishNodeModules({ input, base, destination, stage, replaceInvalid }) {
+  // Staging can run in parallel. All npm publishers serialize the final check and renames.
+  const busy = 'Another dependency preparation is publishing. Retry preparation.';
+  let release;
+  try { release = acquirePrivateLock(path.join(base, '.npm-publish.sqlite'), busy); }
+  catch (error) {
+    if (error.message !== busy) throw error;
+    try { return lookup(input, base); }
+    catch { throw failure('dependencies_install_failed', busy); }
+  }
+  try {
+    if (fs.existsSync(destination)) {
+      try { return lookup(input, base); }
+      catch (error) { if (!replaceInvalid) throw error; }
+      // Keep the invalid entry's inodes for any active read-only mount.
+      fs.renameSync(destination, path.join(base, '.replaced-' + randomUUID()));
+    }
+    try { fs.renameSync(stage, destination); }
+    catch (error) {
+      if (error?.code !== 'EEXIST' && error?.code !== 'ENOTEMPTY') throw error;
+      // A publisher from an older build may have won without taking the lock.
+    }
+    return lookup(input, base);
+  } finally { release(); }
 }
 
 // Prepare in a child process so a minutes-long `npm ci` does not stop the bridge's event loop. The child is the same
