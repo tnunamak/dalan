@@ -741,7 +741,7 @@ cases.set(34, async () => fixture(async f => {
   let store = new Store(file);
   try {
     store.submit(...waitingArgs('old_row', false));
-    store.db.exec('ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
+    store.db.exec('DROP INDEX IF EXISTS assignments_worker_list; ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
     store.db.close(); store = new Store(file);
     assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
     assert.equal(store.status().by_worker.dot.queued_waiting, 0);

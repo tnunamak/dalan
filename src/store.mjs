@@ -186,7 +186,10 @@ const triageFields=(payload,row)=>{
   const paths=(name,list)=>{const all=Array.isArray(list)?list.filter(x=>typeof x==='string'):[];return all.length?{[name]:all.slice(0,TRIAGE_PATHS_SHOWN),[`${name}_total`]:all.length}:{};};
   return {execution_scope:typeof payload.execution_scope==='string'?payload.execution_scope:null,...(repos.length?{repos}:{}),...paths('scope_paths',payload.scope_paths),...paths('output_paths',payload.output_paths),priority:row.priority==='background'?'background':'normal',review:row.review===1||row.review===true};
 };
-const LIST_ORDER="CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,skipped_at IS NOT NULL,created_at,rowid";
+const LIST_PRIORITY="CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END";
+const LIST_SKIPPED='skipped_at IS NOT NULL';
+const LIST_ORDER=`${LIST_PRIORITY},${LIST_SKIPPED},created_at,rowid`;
+const HANDOFF_PAGE_SIZE=64;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
 //    PASSED_SEEN_MS. This detects items repeatedly pushed behind newer work before they enter the claimable window.
@@ -477,7 +480,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS notifications_due_live ON notifications(state,next_at) WHERE kind IN ('event','t3','blocker','watch','break');
       CREATE INDEX IF NOT EXISTS notifications_held ON notifications(state) WHERE held_kind IS NOT NULL;
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
-      CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);`);
+      CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
+      CREATE INDEX IF NOT EXISTS assignments_worker_list ON assignments(target_worker,(${LIST_PRIORITY}),(${LIST_SKIPPED}),created_at) WHERE status='queued' AND cancelled_at IS NULL;`);
   }
   migrate() {
     this.transaction(() => {
@@ -2757,7 +2761,7 @@ export class Store {
       .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
   }
 
-  listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
+  pendingBlockCheck() {
     // Recheck historical refusals against one lazily loaded configuration per listing.
     // Listing is read-only: it neither deletes audit evidence nor grants approval.
     let loaded=false,failed=false,profile,loadError;
@@ -2774,7 +2778,7 @@ export class Store {
       if(failed)throw loadError;
       return profile;
     };
-    const blocked=id=>{
+    return id=>{
       if(failed)return true; // a failed load is reported once per listing, whatever it threw or returned
       const row=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
       const approval=this.destinationApproval(id);
@@ -2783,14 +2787,81 @@ export class Store {
         return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
       } catch { return true; }
     };
+  }
+  listPending(worker='dot',{batch=false}={}) {
+    if(!canSee(this.workers,worker,worker))return [];
+    const blocked=this.pendingBlockCheck();
     let filler=this.callerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
-    if(batch||handoffExclusions!==null) return assignments;
+    const candidates=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked
+      FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND target_worker=? AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).iterate(worker);
+    const available=[],blockedRows=[];
+    let blockedCallers=0,blockedFillers=0;
+    for(const row of candidates) {
+      if(!this.protocolListingLive(row.request_id)||batch&&(this.isProtocolJob(row.request_id)||this.pullQueue.row(row.request_id))) continue;
+      if(row.caller_waiting!==1&&filler<=0) continue;
+      if(row.blocked&&blocked(row.request_id)) {
+        // At most 50 of either kind can fit after the available jobs have consumed their filler lanes.
+        if(row.caller_waiting===1?blockedCallers++<50:blockedFillers++<50) blockedRows.push(row);
+        continue;
+      }
+      available.push({...row,blocked:false});
+      if(row.caller_waiting!==1) filler--;
+      if(available.length===50) break;
+    }
+    for(const row of blockedRows) {
+      if(available.length===50)break;
+      if(row.caller_waiting===1||filler-- > 0) available.push(row);
+    }
+    const assignments=available.map(row=>{
+      const payload=JSON.parse(row.payload);
+      return {kind:'assignment',request_id:row.request_id,title:payload.brief.slice(0,160),created_at:row.created_at,
+        ...(row.blocked?{blocked:true}:triageFields(payload,row))};
+    });
+    if(batch) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
     return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)).slice(0,50);
+  }
+  // A handoff only needs one usable job. Read a fixed page in each priority class
+  // and yield between pages so cancellation and unrelated requests can run.
+  async nextHandoffCandidate(worker, exclusions, { stop, onlyCheckQueued=false }) {
+    let sawQueued=false;
+    if(!canSee(this.workers,worker,worker)) return {sawQueued};
+    const blocked=this.pendingBlockCheck();
+    const filler=this.callerReserve(worker)>0?this.fillerRoom(worker):Infinity;
+    const select=`SELECT request_id,created_at,rowid,caller_waiting,
+      ${expired(this.nowMs())} expired,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked
+      FROM assignments INDEXED BY assignments_worker_list
+      WHERE status='queued' AND target_worker=? AND cancelled_at IS NULL AND (${LIST_PRIORITY})=? AND (${LIST_SKIPPED})=?`;
+    // Equality on created_at lets SQLite use the index's implicit rowid
+    // tie-breaker as a seek, even when all the jobs share one timestamp.
+    const sameTime=this.db.prepare(`${select} AND created_at=? AND rowid>? ORDER BY created_at,rowid LIMIT ?`);
+    const later=this.db.prepare(`${select} AND created_at>? ORDER BY created_at,rowid LIMIT ?`);
+    for(const priority of [0,1,2]) for(const skipped of [0,1]) {
+      let cursor=null;
+      for(;;) {
+        if(stop()) return {sawQueued,incomplete:true};
+        const prefix=[worker,priority,skipped];
+        const rows=cursor?sameTime.all(...prefix,cursor.created_at,cursor.rowid,HANDOFF_PAGE_SIZE):[];
+        if(rows.length<HANDOFF_PAGE_SIZE) rows.push(...later.all(...prefix,cursor?.created_at??'',HANDOFF_PAGE_SIZE-rows.length));
+        for(const row of rows) {
+          if(stop()) return {sawQueued,incomplete:true};
+          if(row.expired||!this.protocolListingLive(row.request_id)) continue;
+          sawQueued=true;
+          if(onlyCheckQueued) return {sawQueued};
+          if(row.caller_waiting!==1&&filler<=0||exclusions.has(row.request_id)||
+              this.handoffLapsed(row.request_id,worker)||row.blocked&&blocked(row.request_id)) continue;
+          return {requestId:row.request_id,sawQueued};
+        }
+        if(rows.length<HANDOFF_PAGE_SIZE) break;
+        cursor=rows.at(-1);
+        await new Promise(resolve=>setImmediate(resolve));
+      }
+    }
+    return {sawQueued};
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
@@ -2892,6 +2963,10 @@ export class Store {
     }));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
+  assertClaimInputsLive(a) {
+    if(this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(a.request_id))
+      throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
+  }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
@@ -2900,7 +2975,7 @@ export class Store {
     if (this.paused()) throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
-    if(a.status==='queued'&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
+    if(a.status==='queued') this.assertClaimInputsLive(a);
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
     this.assertLiveConnection(id,worker,connectionId);
@@ -2912,7 +2987,10 @@ export class Store {
       this.touchHeldClaim(id,old.claim_id,subject,worker); this.markNotesSeen(id,subject,worker);
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker),...this.destinationClaimFields(id)};
     }
-    if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
+    if(old && (old.state!=='active' || this.leaseExpired(old))) {
+      this.assertRegrantReady(old);
+      if(a.status!=='queued') this.assertClaimInputsLive(a);
+    }
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
       return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId);
@@ -2981,6 +3059,7 @@ export class Store {
     if(!old||old.subject!==subject||a.status!=='claimed') throw new Error('no active claim for this subject');
     this.assertLiveConnection(id,old.worker,connectionId);
     this.assertRegrantReady(old);
+    this.assertClaimInputsLive(a);
     this.assertWorkerClaimSlot(old.worker,id);
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
@@ -3033,12 +3112,11 @@ export class Store {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker)
       .filter(c=>Date.parse(c.last_claim_activity_at??c.claimed_at)>=since).length;
   }
-  // `applyHint:false` is for the bridge's own picks (a finish handoff), which must see every eligible row: the hint only shapes what a worker is told.
-  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null}={}) {
+  nextQueued(free,exceptId=null,worker='dot',{applyHint=true}={}) {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
     if(hint!==null) free=Math.min(free,Math.max(0,hint-this.recentClaimCount(worker)));
     if(free<=0) return {};
-    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
+    const all=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
     if(!all.length) return {};
     const next=all.slice(0,free).map(x=>Object.fromEntries(['request_id','title',...TRIAGE_KEYS].filter(k=>x[k]!==undefined).map(k=>[k,x[k]])));
     const lanes=free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;

@@ -54,7 +54,7 @@ try {
   fs.chmodSync(`${copy}.secrets/storage.key`,0o600);
   const legacy=new DatabaseSync(copy);
   preWorkerFixture({db:legacy});
-  legacy.exec('DROP INDEX assignments_pending_priority; ALTER TABLE assignments DROP COLUMN priority; PRAGMA user_version=18;');
+  legacy.exec('DROP INDEX assignments_pending_priority; DROP INDEX IF EXISTS assignments_worker_list; ALTER TABLE assignments DROP COLUMN priority; PRAGMA user_version=18;');
   legacy.close();
   const migrated=new Store(copy);
   assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,75);

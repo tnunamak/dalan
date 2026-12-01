@@ -113,8 +113,8 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
     assert.equal(store.listPending('dot').length, 50);
     assert.equal(store.listPending('dot').some(row => row.request_id === tail), false);
-    const picked = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: excluded });
-    assert.equal(picked.next_queued?.[0]?.request_id, tail);
+    const picked = await store.nextHandoffCandidate('dot', excluded, { stop: () => false });
+    assert.equal(picked.requestId, tail);
   } finally { store.db.close(); }
 }
 
