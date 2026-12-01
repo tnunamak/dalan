@@ -72,11 +72,11 @@ test('install phase inherits all seven syscall denials', { skip: !linux && 'Linu
 });
 
 test('failed watch command explains the denied inotify calls', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
-  const code='import ctypes,errno,sys; c=ctypes.CDLL(None,use_errno=True); r=c.inotify_init1(0); print("Operation not permitted",file=sys.stderr); sys.exit(1 if r == -1 and ctypes.get_errno() == errno.EPERM else 9)';
+  const code='import ctypes,errno,sys; c=ctypes.CDLL(None,use_errno=True); r=c.inotify_init1(0); print("inotify_init1: Operation not permitted",file=sys.stderr); sys.exit(1 if r == -1 and ctypes.get_errno() == errno.EPERM else 9)';
   const r=await runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/python3','-c',code]}]});
   assert.equal(r.exit.code,1,JSON.stringify(r));
   assert.match(r.bytes.toString(),/inotify_init1/);
-  assert.match(r.bytes.toString(),/inotify_init/);
+  assert.match(r.bytes.toString(),/seccomp denies inotify_init and inotify_init1/);
 });
 
 test('seccomp installation failure refuses to launch', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
