@@ -90,8 +90,12 @@ export function checkoutWorktreeWithoutFilters(checkoutDir,sha,env) {
 function worktree(repoDir,sha,root,env,label) {
   const dir=path.join(root,`${label}-${randomUUID()}`);
   git(repoDir,['worktree','add','--no-checkout','--detach',dir,sha],{env});
-  const checkoutEnv=checkoutWorktreeWithoutFilters(dir,sha,env);
-  return {dir,env:checkoutEnv};
+  try { return {dir,env:checkoutWorktreeWithoutFilters(dir,sha,env)}; }
+  catch(error) {
+    try { git(repoDir,['worktree','remove','--force',dir],{env}); }
+    catch(cleanupError) { throw new AggregateError([error,cleanupError],`${error.message}. ${cleanupError.message}`); }
+    throw error;
+  }
 }
 
 function candidateId(requestId,patchDigest,baseSha,targetSha) {
@@ -220,13 +224,15 @@ function failedCheck(id,error,issuer='dot-bridge') {
 
 function defaultEvidencePlan(repoName,repoDir,baseSha,scratchRoot,env) {
   const metadataCheckout=worktree(repoDir,baseSha,scratchRoot,env,'assignment-checks').dir;
-  const ids=availableChecks(repoName,metadataCheckout);
-  const checks=ids.map(id=>{
-    const resolved=detectCheckWithOrigin(repoName,metadataCheckout,id);
-    if(!resolved?.spec) throw new Error(`assignment check ${id} could not be resolved at ${baseSha}`);
-    return {id,argv:resolved.spec.argv,install_argv:resolved.spec.install_argv,issuer:resolved.from==='owner_config'?'owner-config':resolved.from==='workspace_file'?'repository-config':`repository:${resolved.from}`,trust_profile:TRUST.bridge};
-  });
-  return {schema_version:1,checks};
+  try {
+    const ids=availableChecks(repoName,metadataCheckout);
+    const checks=ids.map(id=>{
+      const resolved=detectCheckWithOrigin(repoName,metadataCheckout,id);
+      if(!resolved?.spec) throw new Error(`assignment check ${id} could not be resolved at ${baseSha}`);
+      return {id,argv:resolved.spec.argv,install_argv:resolved.spec.install_argv,issuer:resolved.from==='owner_config'?'owner-config':resolved.from==='workspace_file'?'repository-config':`repository:${resolved.from}`,trust_profile:TRUST.bridge};
+    });
+    return {schema_version:1,checks};
+  } finally { git(repoDir,['worktree','remove','--force',metadataCheckout],{env}); }
 }
 
 function changedCheckInputs(files,plan) {
@@ -254,8 +260,10 @@ export async function verifySealedResult({store,sealedResult,repoDir,targetBaseR
   const input=assignment.inputs?.find(item=>item.github_repo);
   const repoName=sealedResult.github_repo??input?.github_repo;
   if(typeof repoName!=='string'||!repoName) throw new Error('sealed result has no repository identity');
-  const patch=Buffer.from(sealedResult.patch??[]),patchDigest=sealedResult.patch_sha256,patchBaseSha=sealedResult.patch_base_sha;
-  if(patch.length>MAX_INTEGRATION_PATCH_BYTES) throw new Error(`sealed patch too large (maximum ${MAX_INTEGRATION_PATCH_BYTES} bytes)`);
+  const source=sealedResult.patch;
+  if(!(source instanceof Uint8Array)) throw new Error('sealed patch must contain bytes');
+  if(source.byteLength>MAX_INTEGRATION_PATCH_BYTES) throw new Error(`sealed patch too large (maximum ${MAX_INTEGRATION_PATCH_BYTES} bytes)`);
+  const patch=Buffer.from(source),patchDigest=sealedResult.patch_sha256,patchBaseSha=sealedResult.patch_base_sha;
   if(!patch.length||!fullSha.test(patchBaseSha??'')||!/^[a-f0-9]{64}$/.test(patchDigest??'')||digest(patch)!==patchDigest) throw new Error('sealed patch digest or recorded base SHA is invalid');
   const scratch=withinBuildScratch(scratchRoot);
   fs.mkdirSync(scratch,{recursive:true,mode:0o700});
@@ -296,11 +304,12 @@ export async function verifySealedResult({store,sealedResult,repoDir,targetBaseR
     else if(checks.length===0) checks=[failedCheck('integration',error)];
   }
   const record={candidate_id:currentId,patch_digest:patchDigest,patch_base_sha:patchBaseSha,target_sha:targetSha,target_ref:targetBaseRef,status,checks,error};
-  let stored=null,recordingError=null;
+  let stored=null;
   try { stored=store.recordIntegrationVerification(record); }
-  catch(caught) { recordingError=String(caught?.message??caught); }
-  const verification=stored?{...stored,checks}:{...record,verification_id:null,recorded:false,recording_error:recordingError};
-  return {status,candidate,original_candidate_id:original.candidate_id,verification,verification_recorded:!!stored,scratch_dir:checkoutDir};
+  catch { /* Storage diagnostics can contain private paths. Return a stable code. */ }
+  const verification=stored?{...stored,checks}:{...record,verification_id:null,recorded:false,recording_error:'verification_recording_failed'};
+  // The caller owns the returned candidate checkout and can keep it to inspect the patch.
+  return {status:stored?status:'failed',candidate,original_candidate_id:original.candidate_id,verification,verification_recorded:!!stored,scratch_dir:checkoutDir};
 }
 
 async function confinedCheckRunner() {

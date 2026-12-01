@@ -12,6 +12,7 @@ await import('./require-integrator-host-budget.mjs');
 const scratch=path.join(os.homedir(),'.tmp','dalan-integrator');
 fs.mkdirSync(scratch,{recursive:true,mode:0o700});
 const fixture=fs.mkdtempSync(path.join(scratch,'integrator-attempt-trace-'));
+process.on('exit',()=>fs.rmSync(fixture,{recursive:true,force:true}));
 const repo=path.join(fixture,'repo');
 fs.mkdirSync(repo);
 const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=attempt trace test','-c','user.email=attempt@example.invalid',...args],{encoding:'utf8'}).trim();
@@ -64,11 +65,12 @@ failedWriteStore.recordIntegrationVerification=verification=>{
 };
 const inMemory=await verifySealedResult({store:failedWriteStore,sealedResult:sealedResult('req_record_failure'),repoDir:repo,targetBaseRef:'main',
   scratchRoot:path.join(fixture,'record-scratch')});
-assert.equal(inMemory.status,'verified');
+assert.equal(inMemory.status,'failed');
+assert.equal(inMemory.verification.status,'verified','the in-memory outcome reflects the checks');
 assert.equal(inMemory.verification_recorded,false,'final persistence failure must be explicit in the returned outcome');
 assert.equal(inMemory.verification.checks[0].status,'passed','the in-memory checks must survive a final persistence failure');
 assert.equal(failedWriteStore.integrationVerifications(inMemory.candidate.candidate_id).length,1,
   'the durable interrupted attempt must remain when the final record cannot be written');
-assert.match(inMemory.verification.recording_error,/simulated final verification record failure/);
+assert.equal(inMemory.verification.recording_error,'verification_recording_failed');
 failedWriteStore.db.close();
 console.log('integrator-attempt-trace-test: interrupted attempts persist and final write errors preserve results');
