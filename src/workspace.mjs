@@ -1,6 +1,6 @@
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
-import {gitEnv} from './git-env.mjs';
+import {gitEnv,gitEnvWithoutFilters} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -319,8 +319,9 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
     for(const file of deleted.stdout.split('\0').filter(Boolean)) {
       try{fs.lstatSync(path.join(dir,file));}catch(error){if(error.code==='ENOENT'||error.code==='ENOTDIR') continue;return {sha256:null,reason:`unreadable_path: ${error.code||'error'}`};}
     }
+    const stagingEnv=gitEnvWithoutFilters(dir,env);
     for(const args of [['add','-u','--ignore-errors'],['add','-A','--',':/',...GENERATED_EXCLUDES]]) {
-      const r=await gitAsync2(dir,args,env,left());
+      const r=await gitAsync2(dir,args,stagingEnv,left());
       // git only warns about an untracked directory it cannot open and exits 0: that is a partial view, not a clean one.
       if(r.status===0&&/could not open directory|Permission denied/i.test(r.stderr)) return {sha256:null,reason:'partial_unreadable_untracked'};
       if(r.status!==0) return {sha256:null,reason:r.status===null?`git_timeout_or_error: ${r.stderr.split('\n')[0].slice(0,160)}`:`git_could_not_read_a_file: ${r.stderr.split('\n')[0].slice(0,160)}`};
