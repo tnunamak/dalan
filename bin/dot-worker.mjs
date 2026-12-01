@@ -41,6 +41,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal } from '../src/answer-journal.mjs';
+import { acquirePrivateLock } from '../src/service-update-lock.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -92,12 +93,12 @@ function bridgeNotRunning(error) {
   if(selected) return Object.assign(error,{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]});
   return Object.assign(error,{message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]});
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, signal) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const transportFailure=error=>reject(Object.assign(error.syscall==='connect'&&['ENOENT','ECONNREFUSED'].includes(error.code)?bridgeNotRunning(error):error,{kind:'transport'}));
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
-    const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
+    const req = http.request({ socketPath: socket, path: route, method, signal, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
       let out = '';
       res.on('data', b => out += b);
       res.on('error',transportFailure);
@@ -170,15 +171,28 @@ function acpReceipt(id) {
   if(secret.length<32) return null;
   return {request_id:id,token:createHmac('sha256',secret).update(id).digest('hex'),acp:true};
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null) {
+function lockSubmit(id) {
+  const dir=path.join(root,'receipt-locks');
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  return acquirePrivateLock(path.join(dir,path.basename(receiptPath(id))+'.sqlite'),'submission for this request is already running');
+}
+
+function writeReceipt(id, value, {replace=false}={}) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
+  const tmp=path.join(receipts,`.receipt-${randomUUID()}.tmp`);
+  const fd=fs.openSync(tmp,'wx',0o600);
   try {
-    const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeFileSync(fd,JSON.stringify(value)+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-  } catch(e) { if(e.code!=='EEXIST') throw e; }
-  const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+    if(replace) fs.renameSync(tmp,file);
+    else {
+      try { fs.linkSync(tmp,file); }
+      catch(error) { if(error.code!=='EEXIST') throw error; }
+    }
+    const dir=fs.openSync(receipts,'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  } finally { fs.rmSync(tmp,{force:true}); }
   return receipt(id);
 }
 function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); return fs.readFileSync(file,'utf8').trim(); }
@@ -249,31 +263,48 @@ function producerId() {
 }
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
-// Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
+// Cache only readable receipts. An incomplete scan cannot prove the producer queue is drained.
 function producerReceipts(producer,cache) {
-  let names=[]; try { names=fs.readdirSync(receipts); } catch {}
-  for(const name of names) if(!cache.has(name)) {
-    let r; try { r=JSON.parse(fs.readFileSync(path.join(receipts,name),'utf8')); } catch { continue; }
-    cache.set(name,r&&typeof r==='object'&&(producer===null||r.producer===producer||r.thread===producer)?{id:r.request_id,token:r.token}:null);
+  let names;
+  try { names=fs.readdirSync(receipts); }
+  catch(error) {
+    if(error.code!=='ENOENT') return {items:[],unknown:['receipt directory']};
+    return {items:[],unknown:[]};
   }
-  return [...cache.values()].filter(Boolean);
+  const items=[], unknown=[];
+  for(const name of names) {
+    if(!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+    if(!cache.has(name)) {
+      try {
+        const r=JSON.parse(fs.readFileSync(path.join(receipts,name),'utf8'));
+        if(typeof r?.request_id!=='string'||path.basename(receiptPath(r.request_id))!==name||typeof r.token!=='string'||!r.token) throw new Error('invalid receipt');
+        cache.set(name,producer===null||r.producer===producer||r.thread===producer?{id:r.request_id,token:r.token}:null);
+      } catch(error) {
+        if(error.code!=='ENOENT') unknown.push(name);
+        continue;
+      }
+    }
+    const item=cache.get(name);
+    if(item) items.push(item);
+  }
+  return {items,unknown};
 }
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
-async function ownerStates(items,legacy) {
+async function ownerStates(items,legacy,signal) {
   if(!legacy.on) try {
     let out=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
-      const part=await request('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
+      const part=await request('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))},{},30000,signal);
       out=out?{...part,states:[...out.states,...part.states]}:part;
     }
     return out;
   }
   catch(e) { if(e.http_status!==404) throw e; legacy.on=true; }
   const states=items.map(x=>({request_id:x.id,error:'unreadable'}));
-  const s=await request('/status');
+  const s=await request('/status','GET',null,{},30000,signal);
   // Only evidence holds refill: a pause or an owner-confirmed break (not an inferred break, not an estimated limit).
   const held=s.paused?'paused':s.worker_break?.active&&s.worker_break.source==='owner'?'worker_break':null;
   return {states,refill:{held}};
@@ -296,7 +327,7 @@ async function inbox() {
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
-  const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
+  const legacy={on:false}, {items:receiptsInScope}=producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
@@ -318,7 +349,15 @@ async function markInboxRead(items) {
   }
   return {marked,requested:items.length,...(unknown.length?{unknown}:{})};
 }
-async function waitDrained() {
+async function waitDrained({
+  now=()=>performance.now(),
+  sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),
+  readBatch=async (legacy,cache,done,remaining,producer)=>{
+    const {items,unknown}=producerReceipts(producer,cache);
+    const read=await ownerStates(items.filter(x=>!done.has(x.id)),legacy,AbortSignal.timeout(Math.ceil(remaining)));
+    return {...read,unknown};
+  },
+}={}) {
   const producer=producerId();
   if(!producer) throw new Error('wait --drained needs --producer-thread ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)');
   const seconds=option('--timeout')===null?1740:Number(option('--timeout'));
@@ -342,31 +381,35 @@ async function waitDrained() {
   process.once('exit',release);
   for(const signal of ['SIGTERM','SIGINT','SIGHUP']) process.once(signal,()=>{ release(); process.exit(128+({SIGTERM:15,SIGINT:2,SIGHUP:1})[signal]); });
   const cache=new Map(), memo={baseline:new Map(),startTerminal:new Set(),lastHeld:undefined}, legacy={on:false}, done=new Map();
-  const deadline=Date.now()+seconds*1000;
-  let failingSince=null;
-  for(;;) {
+  const deadline=now()+seconds*1000;
+  let failingSince=null, observation=null;
+  for(let remaining=deadline-now(); remaining>0; remaining=deadline-now()) {
     let read=null;
-    try { read=await ownerStates(producerReceipts(producer,cache).filter(x=>!done.has(x.id)),legacy); failingSince=null; }
+    try { read=await readBatch(legacy,cache,done,remaining,producer); failingSince=null; }
     catch(e) {
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};
-      failingSince??=Date.now();
-      if(Date.now()-failingSince>=unreachableMs) return {status:'bridge_unreachable',producer,error:e.message};
+      failingSince??=now();
+      if(now()-failingSince>=unreachableMs) return {status:'bridge_unreachable',producer,error:e.message};
     }
     if(read) {
       // Terminal tasks stay terminal; they are never read from the bridge again.
       for(const s of read.states) if(terminal.has(s.status)) done.set(s.request_id,s.status);
-      const unknown=read.states.filter(s=>s.error).map(s=>s.request_id);
-      const states=[...read.states.filter(s=>!s.error&&!terminal.has(s.status)),...[...done].map(([id,status])=>({request_id:id,status,blocker_count:0,last_blocker:null}))];
-      let outcome=decideDrained(states,read.refill,memo,limits);
-      // Nothing readable and nothing finished (e.g. the bridge lost these requests): not a refill signal; hold to the timeout.
-      if(outcome?.status==='drained'&&unknown.length&&!outcome.finished.length&&!states.some(s=>!terminal.has(s.status))) outcome=null;
+      const unknown=[...(read.unknown??[]),...read.states.filter(s=>s.error).map(s=>s.request_id)];
+      const live=read.states.filter(s=>!s.error&&!terminal.has(s.status));
+      const states=[...live,...[...done].map(([id,status])=>({request_id:id,status,blocker_count:0,last_blocker:null}))];
+      const outcome=decideDrained(states,read.refill,memo,limits);
       const extra={producer,...(unknown.length?{unknown}:{}),...(legacy.on?{legacy_reads:true}:{})};
-      if(outcome) return {...outcome,...extra};
-      if(Date.now()>=deadline) return {status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
-    } else if(Date.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
-    await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-Date.now()))));
+      const finished=states.filter(s=>terminal.has(s.status)&&!memo.startTerminal.has(s.request_id))
+        .map(({request_id,status})=>({request_id,status}));
+      observation={in_flight:{queued:live.filter(s=>s.status==='queued').length,claimed:live.filter(s=>s.status==='claimed').length},
+        ...(finished.length?{finished}:{}),...extra};
+      if(now()<deadline&&outcome&&(outcome.status!=='drained'||!unknown.length)) return {...outcome,...extra};
+    }
+    const delay=Math.min(intervalMs,deadline-now());
+    if(delay>0) await sleep(delay);
   }
+  return {status:'timeout',...(observation??{producer,error:'bridge unreachable'})};
 }
 async function main() {
   let result, waitOutput=false, plainOutput=false, earlyId=false;
@@ -502,74 +545,85 @@ async function main() {
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
-      // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
-      // workers.json, so a stale CLI profile cannot authorize an assignment.
-      if(!dryRun&&!fs.existsSync(receiptPath(id))) {
-        const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
-        const targets=routing?.allowed_workers??[submitTarget(policy,worker??undefined)??'dot'],inputs=body.inputs;
-        for(const target of targets) {
-          if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
-          if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
-            const repoName=inputs[0]?.github_repo;
-            if(inputs.length!==1) throw new Error('one repository input per job; submit separate jobs for multiple repositories');
-            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) throw new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`);
-          }
-        }
-      }
-      const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven);
+      // Serialize local writers through the admission check and the submit response.
+      const unlock=dryRun?null:lockSubmit(id);
       let saved;
-      if(dryRun) {
-        try { saved=receipt(id); }
-        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
-      } else saved=write();
-      if(!routing&&saved.routing) {routing=saved.routing;destinationRevisions=saved.destination_revisions??{};}
-      let fresh=!dryRun&&saved.token===token;
-      // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
-      const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
-      const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
-      const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
-      // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
-      if(dryRun&&conflicts()) throw conflict();
-      if(!dryRun&&conflicts()) {
-        const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
-        if(admission?.exists!==false) throw conflict();
-        fs.unlinkSync(receiptPath(id));saved=write();fresh=saved.token===token;
-        if(conflicts()) throw conflict();
-      }
-      // A retry inherits what the receipt recorded for any flag it omits, so replaying a drainer request by hand stays one request.
-      const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
-      const revisesId=revisesGiven??saved.revises??null;
-      const followsId=followsGiven??saved.follows??null;
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
       try {
-        try { result=await send(); }
-        catch(error) {
-          // Default: refuse with the exact scope fix. The bridge's suggested_scope_paths (brief files outside scope_paths added, unknown
-          // scope paths dropped) are applied and the submit retried once only with --allow-scope-prune (--fix-scope is its old spelling).
-          // The refused first submit stored nothing, so the same request_id and receipt stay valid.
-          if(!(error.kind==='http'&&error.http_status===400&&error.suggested_scope_paths)) throw error;
-          const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
-          const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
-          if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
-            error.fix=[...(added.length?[`add these to scope_paths: ${added.join(', ')} (the brief names them; or remove the mentions from the brief)`]:[]),
-              ...(removed.length?[`remove these from scope_paths: ${removed.join(', ')} (not in the repository tree at the pinned revision; to have the job CREATE a new file, list it in output_paths instead)`]:[]),
-              `corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}`,
-              'or rerun with --allow-scope-prune to let submit apply this scope change and retry once'];
-            throw error;
+        // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
+        // workers.json, so a stale CLI profile cannot authorize an assignment.
+        if(!dryRun&&!fs.existsSync(receiptPath(id))) {
+          const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
+          const targets=routing?.allowed_workers??[submitTarget(policy,worker??undefined)??'dot'],inputs=body.inputs;
+          for(const target of targets) {
+            if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
+            if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
+              const repoName=inputs[0]?.github_repo;
+              if(inputs.length!==1) throw new Error('one repository input per job; submit separate jobs for multiple repositories');
+              if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) throw new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`);
+            }
           }
-          body.scope_paths=error.suggested_scope_paths;
-          console.error(`dalan: --allow-scope-prune: changed scope_paths (${change}) and retried once`);
-          result=await send();
         }
-      } catch(error) {
-        if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
-        if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
-        // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
-        throw error;
-      }
+        const token=randomBytes(32).toString('hex');
+        const makeReceipt=(ownerToken,producer)=>({request_id:id,token:ownerToken,body:JSON.stringify(body),delivery,
+          ...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),
+          ...(background?{background:true}:{}),meta:{...given,source:given.source??'agent'},...(producer?{producer}:{}),
+          ...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(revisesGiven?{revises:revisesGiven}:{}),
+          ...(followsGiven?{follows:followsGiven}:{})});
+        if(dryRun) {
+          try { saved=receipt(id); }
+          catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
+        } else {
+          saved=fs.existsSync(receiptPath(id))?receipt(id):writeReceipt(id,makeReceipt(token,producerId()));
+        }
+        if(!routing&&saved.routing) {routing=saved.routing;destinationRevisions=saved.destination_revisions??{};}
+        const fresh=!dryRun&&saved.token===token;
+        // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
+        const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
+        const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
+          return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
+        const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
+        // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
+        if(dryRun&&conflicts()) throw conflict();
+        if(!dryRun&&conflicts()) {
+          const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
+          if(admission?.exists!==false) throw conflict();
+          saved=writeReceipt(id,makeReceipt(saved.token,saved.producer),{replace:true});
+          if(conflicts()) throw conflict();
+        }
+        // A retry inherits what the receipt recorded for any flag it omits, so replaying a drainer request by hand stays one request.
+        const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
+        const revisesId=revisesGiven??saved.revises??null;
+        const followsId=followsGiven??saved.follows??null;
+        const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
+        try {
+          try { result=await send(); }
+          catch(error) {
+            // Default: refuse with the exact scope fix. The bridge's suggested_scope_paths (brief files outside scope_paths added, unknown
+            // scope paths dropped) are applied and the submit retried once only with --allow-scope-prune (--fix-scope is its old spelling).
+            // The refused first submit stored nothing, so keep the owner token and record the corrected scope before sending it.
+            if(!(error.kind==='http'&&error.http_status===400&&error.suggested_scope_paths)) throw error;
+            const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
+            const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
+            if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
+              error.fix=[...(added.length?[`add these to scope_paths: ${added.join(', ')} (the brief names them; or remove the mentions from the brief)`]:[]),
+                ...(removed.length?[`remove these from scope_paths: ${removed.join(', ')} (not in the repository tree at the pinned revision; to have the job CREATE a new file, list it in output_paths instead)`]:[]),
+                `corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}`,
+                'or rerun with --allow-scope-prune to let submit apply this scope change and retry once'];
+              throw error;
+            }
+            body.scope_paths=error.suggested_scope_paths;
+            if(!dryRun) saved=writeReceipt(id,{...saved,body:JSON.stringify(body)},{replace:true});
+            console.error(`dalan: --allow-scope-prune: changed scope_paths (${change}) and retried once`);
+            result=await send();
+          }
+        } catch(error) {
+          if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
+          if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
+          // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
+          if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
+          throw error;
+        }
+      } finally { unlock?.(); }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.

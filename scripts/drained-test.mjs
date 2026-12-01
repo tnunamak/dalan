@@ -11,7 +11,7 @@ const free={held:null};
 // An invalid interval must fail before creating the slot, sending a request or setting a timer.
 {
   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('async function waitDrained()');
+  const start = source.indexOf('async function waitDrained(');
   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
   const wait = runInNewContext(source.slice(start, boundary) + '\nfs.mkdirSync();\n}\nwaitDrained', {
     producerId: () => 'fixture-producer', option: () => null,
@@ -24,7 +24,7 @@ const free={held:null};
 // An invalid unreachable allowance must fail before the first side effect.
 {
   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('async function waitDrained()');
+  const start = source.indexOf('async function waitDrained(');
   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
   const makeWait = (env, body) => runInNewContext(source.slice(start, boundary) +
     '\n' + body + '\n}\nwaitDrained', {

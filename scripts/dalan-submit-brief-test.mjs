@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -23,7 +24,7 @@ const run = (args, home, extra, input) => new Promise(resolve => {
 const WORKER_PROMPT = id => `Send your worker: Request ${id} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
 
 // Answers /submit and /submit-preview, keeping every request body.
-async function bridge(home) {
+async function bridge(home, respond) {
   const init = spawnSync(process.execPath, ['bin/dalan.mjs', 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { env: env(fresh('init'), { DALAN_HOME: home, DALAN_LOOPBACK: '1' }), encoding: 'utf8' });
   assert.equal(init.status, 0, init.stderr);
   const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env: env(fresh('paths'), { DALAN_HOME: home }), encoding: 'utf8' }).stdout.trim();
@@ -33,6 +34,7 @@ async function bridge(home) {
     let body = ''; req.on('data', b => { body += b; });
     req.on('end', () => {
       res.setHeader('content-type', 'application/json');
+      if (respond?.(req, res, body)) return;
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
         return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
@@ -41,7 +43,7 @@ async function bridge(home) {
     });
   });
   await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
-  return { seen, close: () => new Promise(resolve => server.close(resolve)) };
+  return { root, seen, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
 test('submit --brief sends a repository-free job with the text byte for byte', async () => {
@@ -161,4 +163,137 @@ test('submit without a job names --brief among the choices', async () => {
   const out = await run(['submit'], fresh('real'), { DALAN_HOME: fresh('none') });
   assert.equal(out.code, 1, out.stderr);
   assert.match(out.stderr, /--file PATH, --stdin or --brief TEXT/);
+});
+
+const job = (request_id, fields = {}) => ({
+  schema_version: 1, request_id, inputs: [], brief: 'fixture',
+  expected_output: 'text', execution_scope: 'read-only', ...fields,
+});
+const submit = (home, assignment, flags = [], extra = {}) =>
+  run(['submit', '--stdin', '--json', ...flags], home, {DALAN_HOME:home, ...extra}, JSON.stringify(assignment));
+const receiptFile = (root, id) => path.join(root, 'receipts', createHash('sha256').update(id).digest('hex') + '.json');
+
+test('a concurrent correction cannot replace a receipt while submission is pending', async () => {
+  const home = fresh('receipt-race'), assignment = job('race-receipt');
+  let firstResponse;
+  let received;
+  const arrived = new Promise(resolve => { received = resolve; });
+  const b = await bridge(home, (req, res) => {
+    if (req.url.startsWith('/admission?')) { res.end('{"exists":false}'); return true; }
+    if (!firstResponse) { firstResponse = res; received(); return true; }
+    return false;
+  });
+  const first = submit(home, assignment);
+  try {
+    await arrived;
+    const conflicting = await submit(home, {...assignment, brief:'a different brief'});
+    assert.match(conflicting.stderr, /submission for this request is already running/);
+  } finally {
+    firstResponse?.end('{"status":"queued"}');
+    await first;
+    await b.close();
+  }
+});
+
+test('a scope correction survives a lost submit reply', async () => {
+  const home = fresh('receipt-scope'), assignment = job('scope-receipt', {scope_paths:['old']});
+  let admittedToken, admissions = 0;
+  const b = await bridge(home, (req, res, data) => {
+    if (req.url.startsWith('/admission?')) { admissions++; res.end('{"exists":true}'); return true; }
+    const sent = JSON.parse(data);
+    if (sent.assignment.scope_paths[0] === 'old') {
+      res.statusCode = 400;
+      res.end('{"error":"correct scope","suggested_scope_paths":["new"]}');
+    } else if (!admittedToken) {
+      admittedToken = sent.owner_token;
+      req.socket.destroy();
+    } else {
+      assert.equal(sent.owner_token, admittedToken);
+      res.end('{"status":"queued"}');
+    }
+    return true;
+  });
+  try {
+    assert.notEqual((await submit(home, assignment, ['--allow-scope-prune'])).code, 0);
+    assert.equal((await submit(home, {...assignment, scope_paths:['new']})).code, 0);
+    assert.equal(admissions, 0);
+  } finally { await b.close(); }
+});
+
+test('a failed receipt write does not publish a partial receipt', async () => {
+  const home = fresh('receipt-write'), assignment = job('write-receipt');
+  const b = await bridge(home);
+  const preload = 'data:text/javascript,' + encodeURIComponent(`import fs from 'node:fs';
+    fs.fsyncSync = fd => {
+      fs.ftruncateSync(fd, 0);
+      throw Object.assign(new Error('injected write failure'), { code: 'ENOSPC' });
+    };`);
+  try {
+    const failed = await submit(home, assignment, [], {NODE_OPTIONS:`--import=${preload}`});
+    assert.match(failed.stderr, /injected write failure/);
+    assert.equal(fs.existsSync(receiptFile(b.root, assignment.request_id)), false);
+    assert.equal(b.seen.length, 0);
+    assert.equal((await submit(home, assignment)).code, 0);
+  } finally { await b.close(); }
+});
+
+const producer = 'fixture-producer';
+const drained = home => run(['wait', '--drained', '--json', '--timeout', '1', '--producer-thread', producer], home,
+  {DALAN_HOME:home, DOT_DRAINED_INTERVAL_MS:'25'});
+function writeWaitReceipt(root, id, receipt) {
+  const file = receiptFile(root, id);
+  fs.mkdirSync(path.dirname(file), {recursive:true});
+  fs.writeFileSync(file, receipt);
+}
+
+test('an unreadable owner state prevents drained but preserves a newly finished job', async () => {
+  const home = fresh('drained-mixed'), known = 'known-receipt', unknown = 'unknown-receipt';
+  let polls = 0;
+  const b = await bridge(home, (req, res) => {
+    if (req.url !== '/owner-states') return false;
+    const status = ++polls === 1 ? 'claimed' : 'finished';
+    res.end(JSON.stringify({states:[{request_id:known,status,blocker_count:0},{request_id:unknown,error:'unreadable'}],refill:{}}));
+    return true;
+  });
+  try {
+    for (const request_id of [known,unknown]) writeWaitReceipt(b.root, request_id, JSON.stringify({request_id,producer,token:'fixture'}));
+    const result = await drained(home);
+    assert.equal(result.code, 124, result.stdout || result.stderr);
+    const value = JSON.parse(result.stdout);
+    assert.deepEqual(value.unknown, [unknown]);
+    assert.deepEqual(value.finished, [{request_id:known,status:'finished'}]);
+  } finally { await b.close(); }
+});
+
+test('corrupt receipts and receipt directory read failures prevent drained', async () => {
+  for (const corrupt of ['file', 'directory']) {
+    const home = fresh(`bad-${corrupt}`);
+    const b = await bridge(home, (req,res) => {
+      if (req.url !== '/owner-states') return false;
+      res.end('{"states":[],"refill":{}}');
+      return true;
+    });
+    try {
+      if (corrupt === 'file') writeWaitReceipt(b.root, 'corrupt-receipt', '{');
+      else fs.writeFileSync(path.join(b.root, 'receipts'), '');
+      const result = await drained(home);
+      assert.equal(result.code, 124, result.stdout || result.stderr);
+      assert.equal(JSON.parse(result.stdout).unknown.length, 1);
+    } finally { await b.close(); }
+  }
+});
+
+test('drained deadline bounds a stalled owner-state request', async () => {
+  const home = fresh('d-limit');
+  const b = await bridge(home, (req,res) => {
+    if (req.url !== '/owner-states') return false;
+    const timer = setTimeout(() => res.end('{"states":[],"refill":{}}'), 1500);
+    res.on('close', () => clearTimeout(timer));
+    return true;
+  });
+  try {
+    const result = await drained(home);
+    assert.equal(result.code, 124, result.stdout || result.stderr);
+    assert.equal(JSON.parse(result.stdout).status, 'timeout');
+  } finally { await b.close(); }
 });

@@ -109,3 +109,29 @@ test('download rejects an exclusive output collision without throwing from respo
   assert.equal(written[2].flag,'wx');
   assert.equal(written[2].mode,0o600);
 });
+
+test('drained production loop takes a clock, sleep and batch reader', async () => {
+  const {decideDrained,terminal} = await import('../src/drained.mjs');
+  const start = source.indexOf('\nasync function waitDrained(');
+  const excerpt = source.slice(start,source.indexOf('\nasync function main(',start));
+  let clock=0;
+  const budgets=[];
+  const wait=runInNewContext(excerpt+'\nwaitDrained',{
+    producerId:()=> 'fixture', option:name=>name==='--timeout'?'1':null,
+    process:{env:{DOT_DRAINED_INTERVAL_MS:'600'},pid:1,once(){}},
+    fs:{mkdirSync(){}},drainedDir:'fixture',drainedPidfile:()=> 'fixture',
+    randomBytes:()=>Buffer.from('fixture'),takeSlot:()=>null,releaseSlot(){},liveWaiter(){},
+    ownerStates:async()=>({states:[],refill:{}}),producerReceipts:()=>[],
+    decideDrained,terminal,performance,AbortSignal,
+  });
+  const result=await wait({
+    now:()=>clock, sleep:async ms=>{clock+=ms;},
+    readBatch:async (_legacy, _cache, _done, remaining)=>{
+      budgets.push(remaining);
+      return {states:[{request_id:'fixture',status:'claimed',blocker_count:0}],refill:{}};
+    },
+  });
+  assert.equal(result.status,'timeout');
+  assert.deepEqual(budgets,[1000,400]);
+  assert.equal(clock,1000);
+});
