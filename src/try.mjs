@@ -216,8 +216,10 @@ function realPathThroughAncestors(target) {
 function prepareHome(candidate, realHome) {
   const home = path.resolve(candidate);
   if (realPathThroughAncestors(home) === realHome) throw new Error('refusing to use your real home as the trial home; choose another with --home DIR');
-  if (fs.existsSync(home)) {
-    if (!fs.statSync(home).isDirectory()) throw new Error(`${home} is not a directory; choose another with --home DIR`);
+  const existing = fs.lstatSync(home, { throwIfNoEntry: false });
+  if (existing?.isSymbolicLink()) throw new Error(`${home}: the trial home is a symbolic link; choose another with --home DIR`);
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error(`${home} is not a directory; choose another with --home DIR`);
     if (!fs.existsSync(path.join(home, MARKER)) && fs.readdirSync(home).length) {
       throw new Error(`${home} already holds files that a trial did not create (it could be a real Dalan home); choose a new or empty directory with --home DIR`);
     }
