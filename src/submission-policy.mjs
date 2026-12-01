@@ -215,7 +215,7 @@ function pathTokens(text) {
 // spelling so a token inside $CONFIG_DIR/client.toml cannot become a repo path.
 function externalPathMentions(text) {
   const pattern=/(?<![A-Za-z0-9_./:@)\]}<-])((?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})[\/\\]|[A-Za-z]:[\/\\]|\\\\)[^\s`"'<>;,!?]*)/g;
-  // Only variable, drive and UNC spellings are external. Plain absolute and home paths (/etc/hosts, ~/.tmp/x.txt) keep their existing refusal: submission-policy-e2e and submission-lint-test pin it.
+  // Capture variable, drive and UNC spellings before splitting ordinary path tokens.
   return [...text.matchAll(pattern)];
 }
 function mentionedPaths(text,knownPaths=[]) {
@@ -227,11 +227,14 @@ function mentionedPaths(text,knownPaths=[]) {
   const hostMentions=externalPathMentions(text);
   const tokens=[...hostMentions,...pathTokens(text).filter(m=>!hostMentions.some(h=>m.index>=h.index&&m.index<h.index+h[0].length))];
   const candidates=tokens.map(m=>{
-    const outside=hostMentions.includes(m),file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
-    if(file!==null) {
-      if(outside) external.add(file);
-      if(m[1].includes('/')) explicit.add(file);
-    }
+    const outside=hostMentions.includes(m);
+    let file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
+    if(file===null) return null;
+    // HOME is a known host location. Keep it out of the warning-only variable path set.
+    const homePrefix=outside&&/^\$(?:HOME|\{HOME\})[/\\]/.exec(file);
+    if(homePrefix) file='$HOME/'+file.slice(homePrefix[0].length).replaceAll('\\','/');
+    else if(outside) external.add(file);
+    if(homePrefix||m[1].includes('/')) explicit.add(file);
     return file;
   });
   function normalize(m) {
@@ -484,9 +487,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
   // a well-formed, actually sensitive name from instruction references.
   // Only a standalone quoted path is a display note. It cannot grant access.
-  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$HOME\/|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(line,quote,file)=>{
-    if(!file.startsWith('/')&&!file.startsWith('~/')&&!file.startsWith('$HOME/')&&!file.startsWith('../')) return line;
-    inspectPath(file);
+  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
+    inspectPath(file.replaceAll('\\','/'));
     return 'note: [external path, not an input]';
   });
   const instructionBrief=scopedBrief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
@@ -553,6 +555,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);
         continue;
       }
+      if(file.startsWith('$HOME/')) inspectPath(file);
       const bare=bareToken(file)&&!treePass.explicit.has(file);
       if(bare&&bareWord(file)&&!hardPath.test(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
@@ -570,8 +573,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), or remove the mention`);
         continue;
       }
-      if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
-      if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      if(!hostPath.test(file)) {
+        if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
+        if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
