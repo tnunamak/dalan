@@ -27,7 +27,7 @@ import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
 // BEGIN isolated owner check error
-await test('invalid owner check is an error while an absent check is not', () => {
+test('invalid owner check is an error while an absent check is not', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-check-error-'));
   const previous = process.env.DALAN_CHECKS_FILE;
   try {
