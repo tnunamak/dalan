@@ -82,6 +82,7 @@ async function waitForHostAdmission(until, cancelled) {
 }
 
 const busyBeforeStart = Symbol('busyBeforeStart');
+const NOTIFICATION_DEADLINE_MS = 5000;
 
 export async function runHostBudget(options) {
   let spawned=false, waitStarted, busyRetries=0;
@@ -155,11 +156,31 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const child = spawn('/usr/bin/systemd-run', args, { stdio: ['pipe', 'pipe', 'pipe'] });
   onSpawned();
   child.stdin.write(serialized+'\n');
-  let buffer = '', message = null, stopped = null, pid = null, diagnostic = '', callbackError = null, cancellationSent = false, cpuExceeded = false;
+  let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
+  let callbackError = null, cancellationSent = false, cpuExceeded = false, childClosed = false;
+  const pendingNotifications = new Set();
   const launched = [];
   const partial = new Map();
   let partialUsage = null;
-  const cancel = () => { if(!cancellationSent){cancellationSent=true;child.stdin.write('cancel\n');} };
+  const cancel = () => { if (!childClosed && !cancellationSent) { cancellationSent = true; child.stdin.write('cancel\n'); } };
+  const notify = (kind, callback, phase) => {
+    if (!callback) return;
+    const event = { pid, unit, phase };
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`host ${kind} notification timed out`)), NOTIFICATION_DEADLINE_MS);
+    });
+    const invoke = async () => callback(event);
+    const notification = Promise.race([invoke(), deadline])
+      .catch(error => {
+        callbackError ??= error instanceof Error ? error : new Error(`host ${kind} notification failed`, { cause: error });
+        cancel();
+      }).finally(() => {
+        clearTimeout(timer);
+        pendingNotifications.delete(notification);
+      });
+    pendingNotifications.add(notification);
+  };
   // Trusted supervisor messages only: guest stdout/stderr never reach this pipe
   // directly. Still cap transport before parsing, including a broken supervisor.
   // Output appears once in partial frames and once in the final receipt; the
@@ -179,9 +200,9 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
         if (event.event === 'pid') pid = event.pid;
         if (event.event === 'started' && phases.some(p => p.name === event.phase)) {
           launched.push(event.phase);
-          if (onStarted) Promise.resolve(onStarted({ pid, unit, phase: event.phase })).catch(e => { callbackError = e; cancel(); });
+          notify('start', onStarted, event.phase);
         }
-        if (event.event === 'output_started' && onOutputStarted) Promise.resolve(onOutputStarted({ pid, unit, phase: event.phase })).catch(e => { callbackError = e; cancel(); });
+        if (event.event === 'output_started') notify('output', onOutputStarted, event.phase);
         if (event.event === 'partial' && launched.includes(event.phase)) {
           const chunks = partial.get(event.phase) ?? [];
           chunks.push(Buffer.from(event.output, 'base64'));
@@ -194,15 +215,20 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
           message = event.result;
         }
         if (event.event === 'stopped') stopped = event.stop;
-      } catch { diagnostic = 'invalid supervisor response'; }
+      } catch { invalidResponse = true; }
     }
   });
-  child.stderr.on('data', chunk => { if (diagnostic.length < 8192) diagnostic += chunk.toString('utf8').slice(0, 8192 - diagnostic.length); });
+  child.stderr.on('data', chunk => { if (stderr.length < 8192) stderr += chunk.toString('utf8').slice(0, 8192 - stderr.length); });
   child.stdin.on('error', () => {});
   const poll = setInterval(() => { if (cancelled()) cancel(); }, 50);
-  const exit = await new Promise(resolve => { child.once('error', e => resolve({ code: null, error: e.message })); child.once('close', (code, signal) => resolve({ code, signal })); });
+  const exit = await new Promise(resolve => {
+    const finish = result => { childClosed = true; resolve(result); };
+    child.once('error', e => finish({ code: null, error: e.message }));
+    child.once('close', (code, signal) => finish({ code, signal }));
+  });
   clearInterval(poll);
   child.stdin.end();
+  await Promise.all(pendingNotifications);
   if (callbackError) throw callbackError;
   // ExecStopPost runs after systemd has killed/reaped every process in the unit,
   // even on OOM, RuntimeMaxSec, or loss of the main supervisor. No PID sweep or
@@ -210,11 +236,21 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const stopEvidence=resolveHostStopEvidence(receipts,stopped);
   const stop = { verified: stopEvidence?.verified === true, reason: stopEvidence?.verified ? 'systemd_control_group_stopped' : 'service_stop_not_observed', service_result: stopped?.result ?? null, invocation_id: stopEvidence?.invocationId ?? stopped?.invocation_id ?? null, remaining_pids: stopEvidence?.remaining_pids ?? stopped?.remaining_pids ?? null, oom_kill: stopped?.oom_kill ?? null };
   if ((stopped?.oom_kill ?? 0) > 0 || stopped?.result === 'oom-kill') markOomKilledReservation(oomKey, now());
+  // Recognize only the systemd admission refusal, with no supervisor bytes or stop evidence.
+  // Never use this diagnosis to mark a started check stopped or retry it.
+  const busy = Number.isInteger(exit.code) && exit.code !== 0 && !exit.signal && received === 0 && !stopEvidence &&
+    stderr.includes('Failed to start transient service unit:') && stderr.includes('already loaded or has a fragment file');
   let error = cpuExceeded ? 'budget exceeded: cpu' : message?.error ?? null;
   if (stopped?.oom_kill > 0 || stopped?.result === 'oom-kill') error = 'budget exceeded: memory';
   else if (stopped?.result === 'timeout') error = 'budget exceeded: wall';
-  else if (stopped && !message) error = stopped.result === 'signal' ? 'supervisor interrupted' : `host preparation failed: ${diagnostic.trim() || stopped.exit_status || 'supervisor exited without a receipt'}`;
-  else if (!stopped) error = pid ? 'host budget stop unverified: no service stop receipt' : `host budget admission failed: ${diagnostic.trim() || exit.error || 'service unavailable or busy'}`;
+  else if (stopped && !message) {
+    error = stopped.result === 'signal' ? 'supervisor interrupted' :
+      `host preparation failed: ${invalidResponse ? 'invalid supervisor response' : 'supervisor exited without a receipt'}`;
+  } else if (!stopped) {
+    const admissionReason = busy ? 'transient service unit already loaded or has a fragment file' :
+      exit.error ? 'could not launch the service manager' : 'service unavailable';
+    error = pid ? 'host budget stop unverified: no service stop receipt' : `host budget admission failed: ${admissionReason}`;
+  }
   if (stopped && !stop.verified) error = 'host budget stop unverified';
   const phaseResults = launched.map(name => {
     const p = (message?.phases ?? []).find(result => result.name === name);
@@ -223,9 +259,5 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const bytes = Buffer.concat(phaseResults.map(p => p.bytes)).subarray(0, budgets.output_bytes);
   const notStarted=provesHostNotStarted({spawnError:exit.error,pid,stopped}); // stderr is not trusted for this decision.
   const usage = message?.usage ? { ...partialUsage, ...message.usage } : partialUsage;
-  // Recognize only the systemd admission refusal, with no supervisor bytes or stop evidence.
-  // Never use this diagnosis to mark a started check stopped or retry it.
-  const busy = Number.isInteger(exit.code) && exit.code !== 0 && !exit.signal && received === 0 && !stopEvidence &&
-    diagnostic.includes('Failed to start transient service unit:') && diagnostic.includes('already loaded or has a fragment file');
   return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
 }
