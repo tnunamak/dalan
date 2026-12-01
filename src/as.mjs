@@ -49,7 +49,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   owner.pruneKeys(now());
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
-  const store = new AsStore(files.db, { now, limits: config.limits });
+  const store = new AsStore(files.db, { now, limits: config.limits, workerNames });
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
   if (!/^\/[^/]+\/mcp$/.test(resourceUrl.pathname) || resourceUrl.search || resourceUrl.hash) throw new Error('as: resource needs a secret path prefix and /mcp');

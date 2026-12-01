@@ -17,6 +17,17 @@ const CLOCK_TOLERANCE_S = 15; // the provider's default clockTolerance; consumed
 export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
 const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+const STORAGE_VERSION = 'v1';
+const MIGRATION_BATCH_ROWS = 128;
+
+function* migrationRows(first, next, cursor) {
+  let rows = first.all();
+  while (rows.length) {
+    yield* rows;
+    if (rows.length < MIGRATION_BATCH_ROWS) return;
+    rows = next.all(...cursor(rows.at(-1)));
+  }
+}
 
 import { normalizeCode } from './as-files.mjs';
 export { normalizeCode } from './as-files.mjs';
@@ -26,7 +37,7 @@ const showCode = code => `${code.slice(0, 4)}-${code.slice(4)}`;
 export function openAsValue(key, value, context) {
   try {
     const [version, nonce, tag, data, extra] = value.split('.');
-    if (version !== 'v1' || extra !== undefined || !nonce || !tag || data === undefined) throw new Error();
+    if (version !== STORAGE_VERSION || extra !== undefined || !nonce || !tag || data === undefined) throw new Error();
     const iv = Buffer.from(nonce, 'base64url'), auth = Buffer.from(tag, 'base64url');
     if (iv.length !== 12 || auth.length !== 16) throw new Error();
     const cipher = createDecipheriv('aes-256-gcm', key, iv); cipher.setAuthTag(auth); cipher.setAAD(Buffer.from(context));
@@ -34,49 +45,55 @@ export function openAsValue(key, value, context) {
   } catch { throw new Error('as: encrypted storage is damaged or its key is invalid'); }
 }
 export class AsStore {
-  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 } } = {}) {
+  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 }, workerNames } = {}) {
     this.now = now;
     this.file = file;
     this.limits = limits;
+    this.workerNames = workerNames;
     this.admission = new AsyncLocalStorage();
     this.refreshExchange = new AsyncLocalStorage();
     // Create the file with mode 0600 before SQLite sees it; WAL and shared-memory files copy the mode of the main file.
     fs.closeSync(fs.openSync(file, 'a', 0o600));
     fs.chmodSync(file, 0o600);
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS oidc(
-        model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
-        consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS refresh_receipts(
-        grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS refresh_heads(
-        grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS connections(
-        connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
-        revoked_at INTEGER, revoked_reason TEXT);
-      CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
-      CREATE TABLE IF NOT EXISTS pairings(
-        code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
-        grant_id TEXT, connection_id TEXT);
-      CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-    `);
-    const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
-    if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
-    if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
-    const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
-    if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
-    if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
-    try { this.#initializeCodec(); } catch { this.db.close(); throw new Error('as: encrypted storage could not be opened'); }
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS oidc(
+          model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
+          consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS refresh_receipts(
+          grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS refresh_heads(
+          grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS connections(
+          connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+          revoked_at INTEGER, revoked_reason TEXT);
+        CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
+        CREATE TABLE IF NOT EXISTS pairings(
+          code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
+          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
+          grant_id TEXT, connection_id TEXT);
+        CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      `);
+      const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
+      if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
+      const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
+      if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
+      if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
+      try { this.#initializeCodec(); } catch { throw new Error('as: encrypted storage could not be opened'); }
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     this.onGrantRevoked = () => {};
     const self = this;
     // oidc-provider builds one adapter object for each model name.
@@ -136,10 +153,15 @@ export class AsStore {
         try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
       } finally { fs.rmSync(temp, { force: true }); }
     }
-    const stat = fs.lstatSync(keyFile);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || (dirStat.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && (stat.uid !== process.getuid() || dirStat.uid !== process.getuid()))) throw new Error('as: storage key or directory permissions are invalid');
-    this.key = fs.readFileSync(keyFile);
-    if (this.key.length !== 32) throw new Error('as: storage key is invalid');
+    const keyFd = fs.openSync(keyFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(keyFd);
+      if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) throw new Error('as: storage key permissions are invalid');
+      if (stat.size !== 32) throw new Error('as: storage key is invalid');
+      const key = Buffer.alloc(32);
+      if (fs.readSync(keyFd, key, 0, key.length, 0) !== key.length) throw new Error('as: storage key is invalid');
+      this.key = key;
+    } finally { fs.closeSync(keyFd); }
     // Recovery may see a complete link whose publication was interrupted before fsync.
     // Make that directory entry durable before committing any encrypted state.
     const keyDir = fs.openSync(path.dirname(keyFile), 'r');
@@ -149,22 +171,42 @@ export class AsStore {
       if (!['cleanup', 'ready'].includes(marker.state)) throw new Error('as: storage state is invalid');
     } else {
       this.tx(() => {
-        for (const row of this.db.prepare('SELECT model,id,payload,uid,user_code FROM oidc').all()) {
+        // Changing the primary key can move a migrated row into a later batch. The
+        // encrypted prefix cannot appear at the start of a valid legacy JSON value.
+        const sealed = `payload GLOB '${STORAGE_VERSION}.*'`;
+        if (this.db.prepare(`SELECT 1 FROM oidc WHERE ${sealed} LIMIT 1`).get()) throw new Error('as: storage marker is missing');
+        const select = 'SELECT model,id,payload,uid,user_code FROM oidc';
+        const limit = `ORDER BY model,id LIMIT ${MIGRATION_BATCH_ROWS}`;
+        const rows = migrationRows(
+          this.db.prepare(`${select} WHERE NOT (${sealed}) ${limit}`),
+          this.db.prepare(`${select} WHERE (model,id) > (?,?) AND NOT (${sealed}) ${limit}`),
+          row => [row.model, row.id],
+        );
+        const update = this.db.prepare('UPDATE oidc SET id=?,payload=?,uid=?,user_code=? WHERE model=? AND id=?');
+        for (const row of rows) {
           JSON.parse(row.payload);
-          this.db.prepare('UPDATE oidc SET id=?,payload=?,uid=?,user_code=? WHERE model=? AND id=?').run(this.#id(row.model, row.id), this.#seal(row.payload, `oidc:${row.model}:${this.#id(row.model, row.id)}`), this.#lookup('uid', row.uid), this.#lookup('user_code', row.user_code), row.model, row.id);
+          const id = this.#id(row.model, row.id);
+          update.run(id, this.#seal(row.payload, `oidc:${row.model}:${id}`), this.#lookup('uid', row.uid), this.#lookup('user_code', row.user_code), row.model, row.id);
         }
-        for (const table of ['connections', 'pairings']) {
-          const key = table === 'connections' ? 'connection_id' : 'code';
-          for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).all()) this.db.prepare(`UPDATE ${table} SET resource=? WHERE ${key}=?`).run(this.#seal(row.resource, `${table}:${row.id}`), row.id);
+        for (const [table, key] of [['connections', 'connection_id'], ['pairings', 'code']]) {
+          const select = `SELECT ${key} AS id,resource FROM ${table}`;
+          const limit = `ORDER BY ${key} LIMIT ${MIGRATION_BATCH_ROWS}`;
+          const rows = migrationRows(
+            this.db.prepare(`${select} ${limit}`),
+            this.db.prepare(`${select} WHERE ${key}>? ${limit}`),
+            row => [row.id],
+          );
+          const update = this.db.prepare(`UPDATE ${table} SET resource=? WHERE ${key}=?`);
+          for (const row of rows) update.run(this.#seal(row.resource, `${table}:${row.id}`), row.id);
         }
         this.db.prepare("INSERT INTO as_storage_meta VALUES(1,'cleanup',?)").run(this.#seal('dot-bridge storage v1', 'verifier'));
       });
     }
     // Validate all ciphertext at startup, even rows that are not currently in use.
-    for (const row of this.db.prepare('SELECT model,id,payload FROM oidc').all()) JSON.parse(this.#open(row.payload, `oidc:${row.model}:${row.id}`));
+    for (const row of this.db.prepare('SELECT model,id,payload FROM oidc').iterate()) JSON.parse(this.#open(row.payload, `oidc:${row.model}:${row.id}`));
     for (const table of ['connections', 'pairings']) {
       const key = table === 'connections' ? 'connection_id' : 'code';
-      for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).all()) this.#open(row.resource, `${table}:${row.id}`);
+      for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).iterate()) this.#open(row.resource, `${table}:${row.id}`);
     }
     if (!marker || marker.state === 'cleanup') {
       this.#checkpoint();
@@ -182,7 +224,7 @@ export class AsStore {
     const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', this.key, iv);
     cipher.setAAD(Buffer.from(context));
     const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
+    return [STORAGE_VERSION, iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
   }
   #open(value, context) { return openAsValue(this.key, value, context); }
   #lookup(domain, value) { return value == null ? null : createHmac('sha256', this.key).update(domain).update('\0').update(value).digest('base64url'); }
@@ -362,6 +404,8 @@ export class AsStore {
 
   // ---- pairing window --------------------------------------------------------------------------------------------
   openWindow(worker, minutes) {
+    if (typeof worker !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(worker) || (this.workerNames && !this.workerNames().includes(worker))) throw new Error('unknown worker');
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('minutes must be an integer from 1 to 60');
     return this.tx(() => {
       const now = this.now(), open = this.window();
       if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
@@ -456,6 +500,9 @@ export class AsStore {
   commitApproval({ code, worker, grantId, snapshot, replace }) {
     return this.tx(() => {
       const now = this.now();
+      const reserved = this.db.prepare("SELECT expires_at FROM pairings WHERE code=? AND state='approving'").get(code);
+      if (!reserved) throw new Error('pairing is no longer being approved');
+      if (reserved.expires_at <= now) throw new Error('pairing code expired');
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
