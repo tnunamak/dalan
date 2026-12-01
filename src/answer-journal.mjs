@@ -46,7 +46,10 @@ export class AnswerJournalError extends Error {
 }
 
 // One file name per question ID, injective, with no path separators and no name made only of periods.
-const fileStem = questionId => questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+const fileStem = questionId => {
+  const legacy = questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+  return legacy.length + '.json'.length <= 255 ? legacy : `~${Buffer.from(questionId, 'utf8').toString('base64url')}`;
+};
 export function journalPath(receiptsDir, job, questionId) {
   return path.join(receiptsDir, `${job}.answers`, `${fileStem(questionId)}.json`);
 }
