@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { request } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+
+test('ideal Dalan group c: run receipts, publication grant, session length', async t => {
+  const root=path.join(os.homedir(),'.tmp');
+  mkdirSync(root,{recursive:true});
+  const home=mkdtempSync(path.join(root,'ideal-c-'));
+  const child=spawn(process.execPath,['src/server.mjs'],{
+    cwd:new URL('..',import.meta.url),
+    env:fixtureEnv(home,{DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',DALAN_LOOPBACK_PROBE_MS:'0',DALAN_DEV_ALLOW_UNAUTHENTICATED:'1'}),
+    stdio:['ignore','pipe','pipe'],
+  });
+  const closed=once(child,'close');
+  t.after(async()=>{child.kill(); await closed; rmSync(home,{recursive:true,force:true});});
+  let diagnostics='';
+  child.stderr.on('data',chunk=>{diagnostics=(diagnostics+chunk).slice(-2000);});
+  const {socket,port}=await new Promise((resolve,reject)=>{
+    let output='';
+    const timer=setTimeout(()=>reject(new Error('fixture did not start: '+diagnostics)),10000);
+    closed.then(([code])=>{clearTimeout(timer);reject(new Error('fixture exited '+code+': '+diagnostics));},reject);
+    child.stdout.on('data',chunk=>{
+      output=(output+chunk).slice(-4000);
+      const socket=/^admin socket (.+)$/m.exec(output)?.[1];
+      const port=/^MCP listening on 127\.0\.0\.1:(\d+)$/m.exec(output)?.[1];
+      if(socket&&port){clearTimeout(timer);resolve({socket,port});}
+    });
+  });
+  const config=path.join(home,'.config','dalan');
+  const operator=readFileSync(path.join(config,'operator.key'),'utf8').trim();
+  const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(path.join(config,'env'),'utf8'))[1];
+  const owner='fixture-owner';
+  const admin=(route,body)=>new Promise((resolve,reject)=>{
+    const req=request({socketPath:socket,path:route,method:body?'POST':'GET',headers:{
+      'content-type':'application/json','x-owner-capability':owner,'x-operator-key':operator,
+    }},res=>{
+      let data='';
+      res.setEncoding('utf8');
+      res.on('data',chunk=>{data+=chunk;});
+      res.on('error',reject);
+      res.on('end',()=>{try {resolve({status:res.statusCode,value:JSON.parse(data)});} catch(error){reject(error);}});
+    });
+    req.on('error',reject);
+    req.setTimeout(5000,()=>req.destroy(new Error('fixture admin request timed out')));
+    req.end(body?JSON.stringify(body):undefined);
+  });
+  const rpc=async(method,params={})=>{
+    const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(5000)});
+    const value=await res.json();
+    assert.equal(res.status,200);
+    assert.ok(value.result,JSON.stringify(value));
+    return value.result;
+  };
+  const tool=async(name,args)=>rpc('tools/call',{name,arguments:args});
+  const receipt=reply=>{assert.equal(reply.isError,false,JSON.stringify(reply)); return JSON.parse(reply.content[0].text);};
+  const submit=(request_id,route='/submit',extra={})=>admin(route,{owner_token:owner,delivery:'none',...extra,assignment:{
+    schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',
+  }});
+
+
+  await t.test('D9: worker-reported run receipts are stored and shown apart from bridge checks',async()=>{
+    const request_id='ideal_c_runs';
+    assert.equal((await submit(request_id)).status,200);
+    const {claim_id}=receipt(await tool('claim',{request_id,claimant:'fixture'}));
+    const runs=[{command:'npm ci',exit_code:0,output_tail:'added 3 packages'},{command:'node --test t.mjs',exit_code:1,output_tail:'not ok 1 - sample'}];
+    // A malformed receipt is refused before any report exists.
+    for(const bad of [[{command:'x',exit_code:'0',output_tail:''}],[{command:'',exit_code:0,output_tail:''}],Array.from({length:9},()=>runs[0]),[{command:'x',exit_code:0,output_tail:'y'.repeat(9000)}]]) {
+      const refused=await tool('finish',{request_id,claim_id,outcome:'completed',result:'done',runs:bad});
+      assert.equal(refused.isError,true,JSON.stringify(bad).slice(0,80));
+    }
+    assert.equal((await admin(`/get?id=${request_id}&peek=1`)).value.report,null);
+    receipt(await tool('finish',{request_id,claim_id,outcome:'completed',result:'done',runs,run_limit:'public clone worked; no registry mirror'}));
+    const got=(await admin(`/get?id=${request_id}&peek=1`)).value;
+    assert.deepEqual(got.worker_runs.map(({command,exit_code,output_tail,source})=>({command,exit_code,output_tail,source})),
+      runs.map(run=>({...run,source:'worker_reported'})));
+    assert.equal(got.worker_run_limit,'public clone worked; no registry mirror');
+    assert.equal(got.worker_runs.some(run=>run.source==='bridge_observed'),false,'a worker statement is never labelled bridge_observed');
+    // A job whose worker has no shell says so instead of showing an empty list as a pass.
+    const bare='ideal_c_noshell';
+    assert.equal((await submit(bare)).status,200);
+    const bareClaim=receipt(await tool('claim',{request_id:bare,claimant:'fixture'}));
+    receipt(await tool('finish',{request_id:bare,claim_id:bareClaim.claim_id,outcome:'blocked',result:'no shell',run_limit:'provider withholds shell and network'}));
+    const none=(await admin(`/get?id=${bare}&peek=1`)).value;
+    assert.deepEqual(none.worker_runs,[]);
+    assert.equal(none.worker_run_limit,'provider withholds shell and network');
+  });
+});

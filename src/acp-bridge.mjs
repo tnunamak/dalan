@@ -628,6 +628,9 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
+  const runs = (row.worker_runs ?? []).map(run => `${run.command} exit ${run.exit_code}`);
+  if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
+  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   if (publication) lines.push(publication);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
