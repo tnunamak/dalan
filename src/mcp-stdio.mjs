@@ -160,7 +160,7 @@ function capped(value) {
   // A provider refusal is the terminal payload. A large brief or expanded JSON
   // escapes can exceed the ordinary cap even when the refusal itself is bounded.
   const refusal = clean?.report?.outcome === PROVIDER_REFUSAL && typeof clean.report.result === 'string'
-    ? {report: pick(clean.report, ['outcome', 'result', 'receipt_id'])}
+    ? {report: Object.fromEntries(['outcome', 'result', 'receipt_id'].filter(key => Object.hasOwn(clean.report, key)).map(key => [key, clean.report[key]]))}
     : clean?.outcome === PROVIDER_REFUSAL && typeof clean.report_result === 'string'
       ? {outcome: clean.outcome, report_result: clean.report_result} : null;
   if (refusal) {
