@@ -54,6 +54,50 @@ try {
   for (let j = 0; j < 400 && !ready && service.exitCode === null; j++) await delay(25);
   assert.ok(ready, error);
 
+  // Lose the first POST before it reaches the bridge. The receipt must retain
+  // the caller's chosen intent across a new CLI process without repeated flags.
+  const lost = job();
+  const intercept = path.join(home, 'drop-submit.cjs');
+  const captures = path.join(home, 'outbound.jsonl');
+  fs.writeFileSync(intercept, `
+    const fs = require('node:fs'), http = require('node:http');
+    const original = http.request;
+    http.request = function(options, ...rest) {
+      const request = original.call(this, options, ...rest);
+      if (options.path === '/submit') {
+        request.end = bytes => {
+          fs.appendFileSync(process.env.FIXTURE_CAPTURE, bytes + '\\n');
+          request.destroy(new Error('fixture lost before commit'));
+        };
+      }
+      return request;
+    };
+  `);
+  const lostEnv = {...env, NODE_OPTIONS:'--require=' + intercept, FIXTURE_CAPTURE:captures};
+  const loseJob = (assignment, ...flags) => spawnSync(process.execPath,
+    ['bin/dalan.mjs', 'submit', '--stdin', '--json', ...flags],
+    {cwd:repo, env:lostEnv, input:JSON.stringify(assignment), encoding:'utf8', timeout:10000});
+  const lose = (...flags) => loseJob(lost, ...flags);
+  assert.notEqual(lose('--caller-waiting').status, 0);
+  assert.notEqual(lose().status, 0);
+  assert.notEqual(lose('--caller-waiting').status, 0);
+  const attempts = fs.readFileSync(captures, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(attempts.length, 3);
+  assert(attempts.every(attempt => attempt.caller_waiting === true), 'retry lost waiting intent');
+  assert(attempts.every(attempt => attempt.owner_token === attempts[0].owner_token), 'retry changed owner');
+  assert.deepEqual(attempts[1], attempts[0], 'omitted-flag retry changed the outbound intent');
+  assert.deepEqual(attempts[2], attempts[0], 'explicit-flag retry changed the outbound intent');
+  const backgroundRetry = lose('--background');
+  assert.notEqual(backgroundRetry.status, 0);
+  assert.match(backgroundRetry.stdout + backgroundRetry.stderr, /--caller-waiting cannot be combined with --background/);
+  assert.equal(fs.readFileSync(captures, 'utf8').trim().split('\n').length, 3, 'conflicting retry sent a request');
+
+  const legacy = job();
+  assert.notEqual(loseJob(legacy).status, 0);
+  assert.notEqual(loseJob(legacy).status, 0);
+  const legacyAttempts = fs.readFileSync(captures, 'utf8').trim().split('\n').map(JSON.parse).slice(-2);
+  assert(legacyAttempts.every(attempt => !Object.hasOwn(attempt, 'caller_waiting')), 'omitted legacy intent was upgraded');
+
   const older = job(), waiting = job();
   const normal = submit(older);
   assert.equal(normal.status, 0, normal.stderr);
