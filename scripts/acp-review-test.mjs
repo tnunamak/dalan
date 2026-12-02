@@ -87,12 +87,39 @@ async function fixture(test) {
 const cases = new Map();
 // BEGIN wait batch fixture
 cases.set(37, async () => {
-  const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
+  const status = (queued, free_lanes, median = 1) => ({default_worker:'fixture',median_job_minutes:median,
     by_worker:{fixture:{queued_normal:queued,free_lanes}}});
   assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
   assert.equal(bridge.expectedWait(status(8,4),'fixture').minutes_estimate,2);
   assert.match(bridge.withExpectedWait('accepted',status(3,4),'fixture'),/Expected wait: 0 minutes/);
   assert.match(bridge.withExpectedWait('accepted',status(8,0),'fixture'),/Expected wait: unknown/);
+  // The line counts the job just submitted: a pre-submit snapshot of four queued with two open
+  // lanes and a median of 3 minutes is five queued, two whole waves, 6 minutes.
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).queued,5);
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).minutes_estimate,6);
+  // A post-submit snapshot counts the same: four ahead of the joined job is five queued.
+  const post = {default_worker:'fixture',median_job_minutes:3,
+    dispatch:{by_worker:{fixture:{queued_ahead:4,free_lanes:2}}}};
+  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).queued,5);
+  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).minutes_estimate,6);
+  // Without the option the same snapshots keep the old counts.
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture').queued,4);
+  assert.equal(bridge.expectedWait(post,'fixture').queued,4);
+  // Five queued is a second discriminating shape: six counted is three waves, 9 minutes.
+  assert.equal(bridge.expectedWait(status(5,2,3),'fixture',{includeSelf:true}).minutes_estimate,9);
+  assert.match(bridge.withExpectedWait('accepted',status(5,2,3),'fixture',{includeSelf:true}),/Expected wait: about 9 min/);
+  // Zero ahead with open lanes is 0 minutes even counting the joined job.
+  const none = {default_worker:'fixture',median_job_minutes:3,
+    dispatch:{by_worker:{fixture:{queued_ahead:0,free_lanes:2}}}};
+  assert.equal(bridge.expectedWait(none,'fixture',{includeSelf:true}).minutes_estimate,0);
+  assert.match(bridge.withExpectedWait('accepted',none,'fixture',{includeSelf:true}),/Expected wait: 0 minutes/);
+  // A paused worker is unchanged: no estimate, whatever the count.
+  const paused = {default_worker:'fixture',median_job_minutes:3,
+    by_worker:{fixture:{queued_normal:4,free_lanes:2,paused:true}}};
+  assert.equal(bridge.expectedWait(paused,'fixture',{includeSelf:true}).minutes_estimate,null);
+  assert.match(bridge.withExpectedWait('accepted',paused,'fixture',{includeSelf:true}),/Expected wait: paused/);
+  // The submit line counts the joined job.
+  assert.match(bridge.withExpectedWait('accepted',status(4,2,3),'fixture',{includeSelf:true}),/Expected wait: about 6 min/);
 });
 // END wait batch fixture
 
@@ -805,7 +832,8 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
 });
 cases.set(35, unsupportedQuestion('review_q_unsupported', -32601, 'Method not found'));
 // Any other failure to ask must also hold the turn and show the instruction, not end the child turn in error.
-cases.set(37, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
+// Case 37 was already the wait batch above; the ask-failed question case moves to 40 so both run.
+cases.set(40, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
 cases.set(36, async () => fixture(async f => {
   const rid = 'review_q_human';
   const answers = questionFixture(f, rid, () => [
@@ -876,6 +904,77 @@ cases.set(39, async () => fixture(async f => {
   assert.equal(result.error?.code, -32000);
   assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
   assert.equal(submits, 3, 'one initial submit and two retries');
+}));
+// After a persisted conflict with no row, the next prompt submits afresh: the failed
+// submit created no work, so no stale intent may answer 'not yet confirmed' for it.
+cases.set(40, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_norow';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`);
+  await waitFor(() => f.rows.has(rid), 'second prompt submits afresh');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(rid, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+// After a persisted conflict with a cancelled row, the next prompt submits afresh under
+// the next attempt id: the row is no longer live, so no stale intent may attach to it.
+cases.set(41, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json, body, rid }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    if (submits === 3) {
+      // The submit landed server-side and was then cancelled, while this side saw only conflicts.
+      f.rows.set(rid, { assignment: body.assignment, status: 'cancelled' });
+    }
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const root = 'review_conflict_cancelled';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`);
+  await waitFor(() => f.rows.has(`${root}_r2`), 'second prompt submits a fresh attempt');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(`${root}_r2`, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+// A landed submit keeps its intent: a follow-up prompt replays the saved result
+// instead of submitting again.
+cases.set(42, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url }) => { if (url.pathname === '/submit') submits++; return false; });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_landed';
+  const first = a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`);
+  await waitFor(() => f.rows.has(rid), 'submit lands');
+  assert.equal(submits, 1);
+  f.finish(rid, 'LANDED RESULT');
+  assert.equal((await bounded(first)).result?.stopReason, 'end_turn');
+  const second = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`), 5000);
+  assert.equal(second.result?.stopReason, 'end_turn');
+  assert.equal(submits, 1, 'follow-up prompt must not submit again');
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
