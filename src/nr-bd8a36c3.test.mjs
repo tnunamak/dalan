@@ -34,7 +34,7 @@ test('ordinary rejection text shows stable codes for identical prose and keeps l
   assert.match(text, /Settings unavailable \(1 requests\) e\.g\. Settings unavailable/);
 });
 
-test('rejection text rounds the refusal fraction before converting to percent', () => {
+test('rejection text preserves the previous CLI percentage convention', () => {
   const since = '2026-12-01T10:00:00Z';
   const lines = Array.from({ length: 5 }, (_, i) => JSON.stringify({
     kind: 'submit_rejected', at: since, request_id: `rounding-fixture-${i}`, reason: 'Settings unavailable',
