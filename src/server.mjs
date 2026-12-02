@@ -716,7 +716,10 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     }
     const left=deadline-performance.now();
     if(left<=0) {
-      detach();return json(res,200,activeBreakWait(row)??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
+      detach();
+      let workerBreak=null;
+      try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
+      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
     }
     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
   };

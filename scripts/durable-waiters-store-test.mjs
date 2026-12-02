@@ -171,12 +171,12 @@ try {
   const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
   const replies=[], timers=[];
   const waiters=new Map();
-  let status='claimed', failRecord=false, now=0, activeBreak=null;
+  let status='claimed', failRecord=false, failBreakRead=false, now=0, activeBreak=null;
   let enteredDestination=false, resumeDestination;
   const destination=new Promise(resolve=>{resumeDestination=resolve;});
   const store={
     get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
-    holdingBreak:()=>activeBreak,
+    holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
     recordConsumed(){},
   };
@@ -213,5 +213,14 @@ try {
   now=1001;timers.shift()();
   assert.deepEqual(replies.shift(),[200,'break','worker usage break']);
   assert.equal(breakReq.listenerCount('aborted'),0);
+
+  failBreakRead=true;
+  const faultReq=new EventEmitter(),faultRes=new EventEmitter();
+  attachTerminalWaiter(faultReq,faultRes,'break-read-fault',1000,true);
+  assert.equal(timers.length,1);
+  now=2002;assert.doesNotThrow(()=>timers.shift()());
+  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  assert.equal(faultReq.listenerCount('aborted'),0);
+  assert.equal(faultRes.listenerCount('close'),0);
 }
 await import('./protocol-delivery-driver-test.mjs');
