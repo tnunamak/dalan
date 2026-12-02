@@ -120,17 +120,22 @@ require('node:module').syncBuiltinESMExports();`);
     assert((await fs.stat(root)).isDirectory(), 'cleanup preserves the inherited directory');
   });
   await check('home, temporary files and npm cache are private to each suite', async () => {
-    const command = `${node} -e 'const os=require("node:os"),fs=require("node:fs"),home=os.homedir(),tmp=os.tmpdir(); console.log("SUITE_STATE="+JSON.stringify({home,tmp,homeMode:fs.statSync(home).mode&511,tmpMode:fs.statSync(tmp).mode&511,fixtureTmp:process.env.DOT_BRIDGE_TEST_TMP,cache:process.env.npm_config_cache,xdg:process.env.XDG_CONFIG_HOME??null}))'`;
-    const first = await fixture('suite-home-first', [command], {HOME:root,XDG_CONFIG_HOME:root});
-    const second = await fixture('suite-home-second', [command], {HOME:root,XDG_CONFIG_HOME:root});
+    const command = `${node} -e 'const os=require("node:os"),fs=require("node:fs"),home=os.homedir(),tmp=os.tmpdir(); console.log("SUITE_STATE="+JSON.stringify({home,tmp,homeMode:fs.statSync(home).mode&511,tmpMode:fs.statSync(tmp).mode&511,fixtureTmp:process.env.DOT_BRIDGE_TEST_TMP,cache:process.env.npm_config_cache,corepack:process.env.COREPACK_HOME,xdgCache:process.env.XDG_CACHE_HOME??null,temp:process.env.TEMP,tmpAlias:process.env.TMP,xdg:process.env.XDG_CONFIG_HOME??null}))'`;
+    const first = await fixture('suite-home-first', [command], {HOME:root,XDG_CONFIG_HOME:root,COREPACK_HOME:root,XDG_CACHE_HOME:root,TEMP:root,TMP:root});
+    const second = await fixture('suite-home-second', [command], {HOME:root,XDG_CONFIG_HOME:root,COREPACK_HOME:root,XDG_CACHE_HOME:root,TEMP:root,TMP:root});
     const a = await first.ended, b = await second.ended;
     assert.equal(a.code, 0, a.output); assert.equal(b.code, 0, b.output);
     const state = output => JSON.parse(/^SUITE_STATE=(.+)$/m.exec(output)[1]);
     const x = state(a.output), y = state(b.output);
     assert.notEqual(x.home, root); assert.notEqual(x.home, y.home);
     assert.notEqual(x.tmp, y.tmp);
+    assert.notEqual(x.corepack,y.corepack,'inherited mutable Corepack cache must be suite-owned');
+    assert.notEqual(x.xdgCache,y.xdgCache);
     for (const state of [x, y]) {
       assert.equal(path.dirname(state.cache), state.tmp);
+      assert.equal(path.dirname(state.corepack),state.tmp);assert.equal(path.dirname(state.xdgCache),state.tmp);
+      assert.equal(state.temp,state.tmp);assert.equal(state.tmpAlias,state.tmp);
+      assert.notEqual(state.corepack,root);assert.notEqual(state.xdgCache,root);
       assert.equal(state.fixtureTmp, state.tmp);
       assert.equal(state.homeMode, 0o700);
       assert.equal(state.tmpMode, 0o700);

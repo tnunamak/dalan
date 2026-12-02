@@ -15,7 +15,6 @@ import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
-import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });

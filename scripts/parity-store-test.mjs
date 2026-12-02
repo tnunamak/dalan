@@ -97,7 +97,14 @@ test('admission and report parity over the bridge', async t => {
     assert.equal(refusal?.class,'write');
     const args={tool:refusal.name,schema_hash:refusal.schema_hash,idempotency_key:'refuse',arguments:{request_id,claim_id,result}};
     const finish=values=>tool('call_tool_write',values);
+    assert.equal((await admin('/note',{id:request_id,text:'Read the fixture owner update before finishing.'})).status,200);
+    const deferred=await finish(args);
+    assert.equal(deferred.isError,true,'unread notes must not become a successful idempotent result');
+    assert.match(deferred.content[0].text,/owner_notes_pending/);
+    assert.equal((await admin(`/get?id=${request_id}&peek=1`)).value.report,null);
+    receipt(await tool('get',{request_id}));
     const finished=receipt(await finish(args));
+    assert.equal(typeof finished.receipt_id,'string','same idempotency key completes after authenticated holder read');
     assert.deepEqual(receipt(await finish(args)),finished);
     assert.match((await finish({...args,arguments:{...args.arguments,result:result.trim()}})).content[0].text,/idempotency_conflict/);
     const retried=receipt(await finish({...args,idempotency_key:'refuse-again'}));

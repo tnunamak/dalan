@@ -36,15 +36,17 @@ async function initializeSuite() {
   await mkdir(homeScratch, {recursive:true,mode:0o700});
   suiteHome = await mkdtemp(homeScratch + path.sep);
   const suiteDirs = {
-    HOME: suiteHome, TMPDIR: suiteRoot,
+    HOME: suiteHome, TMPDIR: suiteRoot, TEMP: suiteRoot, TMP: suiteRoot,
     DOT_BRIDGE_TEST_TMP: suiteRoot,
     DALAN_SETUP_LOCK_DIR: path.join(suiteRoot, 'l'),
     npm_config_cache: path.join(suiteRoot, 'npm'),
+    COREPACK_HOME: path.join(suiteRoot, 'corepack'),
+    XDG_CACHE_HOME: path.join(suiteRoot, 'xdg-cache'),
   };
   await Promise.all([...new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])].map(dir => mkdir(dir, {recursive:true,mode:0o700})));
   Object.assign(process.env, suiteDirs, {NODE_ENV:'test'});
-  // Let XDG defaults follow each fixture HOME; retain the real user bus for systemd.
-  for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME']) delete process.env[key];
+  // Config/data/state follow each fixture HOME; mutable caches are suite-owned above. Retain the real user bus.
+  for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME']) delete process.env[key];
 }
 
 function survivingGroupPids(run) {

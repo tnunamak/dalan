@@ -187,8 +187,11 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
       if(name!==refusalRegistration.name) throw new RegistryError('invalid_tool','unknown worker refusal tool');
     },
     async run({args,context}) {
-      try { return await tool('finish',{...args,outcome:PROVIDER_REFUSAL},context,undefined,undefined,null,refusalFinish); }
+      let receipt;
+      try { receipt=await tool('finish',{...args,outcome:PROVIDER_REFUSAL},context,undefined,undefined,null,refusalFinish); }
       catch(error) { throw assignmentRegistryRefusal(error); }
+      if(receipt?.deferred) throw new RegistryError('owner_notes_pending',receipt.guidance+' Read with get, then retry with the same idempotency_key.');
+      return receipt;
     },
     authorizeReplay({args,context}) {
       const {worker,subject,builtin,connection_id}=context, connection=builtin?(connection_id??''):null;

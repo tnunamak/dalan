@@ -9,11 +9,11 @@ function questionHandler() {
   const start = source.indexOf('async function handleQuestions(');
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
-  const fixture = { question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
+  const fixture = { epoch:1, claim_id:'fixture-claim', question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
   return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp',
     source.slice(start, end) + '\nreturn handleQuestions;')(
     {join: () => 'fixture'}, {stateDir:'fixture'}, async () => ({questions:[fixture]}),
-    async () => ({status:'claimed'}), () => null, () => 'fixture',
+    async () => ({status:'claimed',claim:{state:'active',epoch:1,claim_id:'fixture-claim',lease_expires_at:new Date(Date.now()+60000).toISOString()}}), () => null, () => 'fixture',
     {methods:{client:{elicitation:{create:'fixture'}}}},
   );
 }
