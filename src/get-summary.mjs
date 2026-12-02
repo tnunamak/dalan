@@ -8,11 +8,15 @@ export function formatGetSummary(job, { id, cli }) {
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
-  if (report?.summary) lines.push(`Summary: ${report.summary}`);
-  if (report?.result) lines.push('', report.result);
+  const workerLines = value => String(value).split(/\r\n|[\n\r\u0085\u2028\u2029]/u);
+  if (report?.summary) {
+    const [first, ...rest] = workerLines(report.summary);
+    lines.push(`Summary: ${first}`, ...rest.map(line => `  | ${line}`));
+  }
+  if (report?.result) lines.push('', 'Worker report:', ...workerLines(report.result).map(line => `  | ${line}`));
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).flatMap(n => workerLines(n.trim()).map(line => `  | ${line}`)), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);

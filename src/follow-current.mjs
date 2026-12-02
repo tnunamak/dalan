@@ -16,8 +16,15 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   if (options.some(arg => arg === '--home' || arg.startsWith('--home='))) return null;
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
   if (!home) return null;
-  const target = real(path.join(home, 'current', 'bin', 'dalan.mjs')), own = real(ownBin);
-  return target && own && target !== own ? target : null;
+  const current = path.join(home, 'current');
+  const unavailable = () => Object.assign(new Error('Service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version.'), { code: 'DALAN_CURRENT_UNAVAILABLE' });
+  try { fs.lstatSync(current); }
+  catch (error) { if (error?.code === 'ENOENT') return null; throw unavailable(); }
+  const target = real(path.join(current, 'bin', 'dalan.mjs')), own = real(ownBin);
+  if (!target || !own) throw unavailable();
+  try { if (!fs.statSync(target).isFile()) throw unavailable(); }
+  catch { throw unavailable(); }
+  return target !== own ? target : null;
 }
 
 // Runs the other package with the same arguments and exits with its status. Never returns.
