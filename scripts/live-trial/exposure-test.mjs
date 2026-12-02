@@ -11,6 +11,23 @@ import { closeAndVerifyRoute, exposureRecord, validateExposure } from './exposur
 import { buildQuery, startSessionRoute, targetFor } from '../../src/gozar-routes.mjs';
 import { createFakeGozar } from '../../src/test-support/gozar-fake.mjs';
 
+import { checkPublicIdentity } from '../../src/try-exposure.mjs';
+
+test('non-JSON discovery is transient, but a parsed different identity is not', async () => {
+  const origin = 'https://example.invalid', segment = 'synthetic-fixture';
+  const resource = origin + '/' + segment + '/mcp';
+  for (const stage of ['resource','issuer']) {
+    let seen = 0;
+    const result = await checkPublicIdentity({origin, secret:segment, fetchImpl: async () =>
+      stage === 'resource' || ++seen === 2 ? new Response('<html>temporary error</html>') :
+        Response.json({resource, authorization_servers:[origin]})});
+    assert.equal(result.kind, 'unresponsive');
+  }
+  const changed = await checkPublicIdentity({origin, secret:segment, fetchImpl: async () =>
+    Response.json({resource:origin + '/different/mcp', authorization_servers:[origin]})});
+  assert.equal(changed.kind,'identity_changed');
+});
+
 const HOME = path.join(os.tmpdir(), 'unused-gozar-home-for-fake');
 const started = async gozar => {
   const route = await startSessionRoute({ gozar, consent: async () => true, query: buildQuery({ home: HOME, target: targetFor(8787), route: undefined, usage: { kind: 'session', lifetimeMs: 60_000 } }) });
