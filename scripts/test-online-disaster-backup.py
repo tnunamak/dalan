@@ -76,7 +76,7 @@ class BackupPolicyTests(unittest.TestCase):
 
     def test_online_backup_includes_committed_wal_and_keeps_source_inode(self):
         source = self.root / 'live.db'
-        with sqlite3.connect(source) as writer:
+        with closing(sqlite3.connect(source)) as writer, writer:
             writer.execute('PRAGMA journal_mode=WAL')
             writer.execute('CREATE TABLE queue(id INTEGER)')
             writer.execute('INSERT INTO queue VALUES(42)')
@@ -117,6 +117,7 @@ class BackupPolicyTests(unittest.TestCase):
         data.mkdir(parents=True)
         database = data / 'bridge.db'
         with closing(sqlite3.connect(database)) as db, db:
+            db.execute('PRAGMA journal_mode=WAL')
             db.execute('CREATE TABLE artifacts(path TEXT,size INTEGER,sha256 TEXT)')
             db.execute('CREATE TABLE artifact_journal_heads(reference TEXT,size INTEGER,sha256 TEXT)')
         old = self.root / 'old'
@@ -167,6 +168,43 @@ class BackupPolicyTests(unittest.TestCase):
                          {hashlib.sha256(str(p).encode()).hexdigest() for p in paths})
         self.assertFalse(any(str(p) in json.dumps(evidence) for p in paths))
         self.assertTrue(json.loads((output / 'receipt.json').read_text())['owned_copies_absent'])
+
+    def test_same_snapshot_pins_survive_publish_and_gc_before_bytes_are_copied(self):
+        home, database, old = self.reference_fixture()
+        original = home / '.tmp/dalan/blobs/original'
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b'original sealed bytes')
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('INSERT INTO artifacts VALUES(?,?,?)',
+                       (str(original), original.stat().st_size, hashlib.sha256(original.read_bytes()).hexdigest()))
+        real_backup = backup.database_backup
+        changed = False
+
+        def image_then_publish_and_gc(source, target, budget, **kwargs):
+            nonlocal changed
+            info = real_backup(source, target, budget, **kwargs)
+            if source == database and not changed:
+                changed = True
+                original.unlink()
+                replacement = original.with_name('published-later')
+                replacement.write_bytes(b'later sealed bytes')
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute('DELETE FROM artifacts')
+                    db.execute('INSERT INTO artifacts VALUES(?,?,?)',
+                               (str(replacement), replacement.stat().st_size,
+                                hashlib.sha256(replacement.read_bytes()).hexdigest()))
+            return info
+
+        output = self.root / 'pin-qualification'
+        with patch.object(backup, 'database_backup', image_then_publish_and_gc):
+            backup.qualify(home, old, output, '/usr/bin/true')
+        receipt = json.loads((output / 'receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'qualified')
+        self.assertEqual(receipt['artifact_references']['verified'], 1)
+        pin_receipt = json.loads((output / 'artifact-pins.json').read_text())
+        self.assertTrue(pin_receipt['image_matches_reader_snapshot'])
+        self.assertTrue(pin_receipt['pins_removed'])
+        self.assertFalse(original.exists())
 
 
 if __name__ == '__main__':

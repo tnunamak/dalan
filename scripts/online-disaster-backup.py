@@ -180,11 +180,12 @@ def read_database(path):
         db.close()
 
 
-def database_backup(source, target, budget):
+def database_backup(source, target, budget, connection=None):
     budget.directory(target.parent)
     budget.guard()
     deadline = time.monotonic() + 120
-    with read_database(source) as src, contextlib.closing(sqlite3.connect(target)) as dst:
+    reader = read_database(source) if connection is None else contextlib.nullcontext(connection)
+    with reader as src, contextlib.closing(sqlite3.connect(target)) as dst:
         page_size = src.execute('PRAGMA page_size').fetchone()[0]
 
         def progress(status, remaining, total):
@@ -219,14 +220,115 @@ def copy_file(source, target, budget, allow_closed_database=False):
     target.chmod(0o600)
 
 
-def capture_image_references(home, image, entries, budget, output):
+def reference_source(home, reference):
+    source = Path(reference)
+    try:
+        relative = source.relative_to(home)
+    except ValueError:
+        raise ValueError('outside_home') from None
+    if not source.is_absolute() or not relative.parts or any(p in {'.', '..'} for p in relative.parts):
+        raise ValueError('outside_home')
+    current = home
+    for component in relative.parts:
+        current = current / component
+        if current.is_symlink():
+            raise ValueError('symlink_reference')
+        if component in {'.t3', 't3db'} or excluded_tree(current):
+            raise ValueError('excluded_reference')
+    return source, relative
+
+
+def reference_rows(db):
+    rows = [('artifacts', row[0], *row[1:]) for row in
+            db.execute('SELECT rowid,path,size,sha256 FROM artifacts').fetchall()]
+    rows += [('artifact_journal_heads', row[0], *row[1:]) for row in
+             db.execute('SELECT rowid,reference,size,sha256 FROM artifact_journal_heads').fetchall()]
+    return sorted(rows, key=lambda row: (row[0], row[1]))
+
+
+class ArtifactSnapshot:
+    """Pin sealed inodes and back up the same held SQLite reader snapshot."""
+    def __init__(self, home, output, budget):
+        self.home, self.output, self.budget = home, output, budget
+        self.directory = output / 'artifact-pins'
+        self.reader = None
+        self.pins, self.failures = {}, {}
+        self.image_matches = False
+        self.references = []
+
+    def __enter__(self):
+        self.budget.directory(self.directory)
+        self.context = read_database(self.home / '.local/share/dalan/bridge.db')
+        self.reader = self.context.__enter__()
+        try:
+            self.reader.execute('BEGIN')
+            self.references = reference_rows(self.reader)
+            for _, _, reference, _, _ in self.references:
+                if reference in self.pins or reference in self.failures:
+                    continue
+                try:
+                    source, _ = reference_source(self.home, reference)
+                    target = self.directory / hashlib.sha256(str(reference).encode()).hexdigest()
+                    self.budget.guard(4096)
+                    os.link(source, target, follow_symlinks=False)
+                    self.budget.used += 4096
+                    if not stat.S_ISREG(target.lstat().st_mode):
+                        target.unlink()
+                        raise ValueError('symlink_reference')
+                    self.pins[reference] = target
+                except FileNotFoundError:
+                    self.failures[reference] = {'reason': 'missing_source'}
+                except ValueError as error:
+                    self.failures[reference] = {'reason': str(error)}
+                except OSError as error:
+                    self.failures[reference] = {'reason': 'source_io_error', 'errno': error.errno}
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def source_for(self, reference):
+        return self.pins.get(str(reference))
+
+    def image_captured(self, image):
+        with read_database(image) as db:
+            actual = reference_rows(db)
+        if actual != self.references:
+            write_json(self.output / 'artifact-cohort-mismatch.json', {
+                'stage': 'database_image', 'expected_count': len(self.references), 'actual_count': len(actual),
+                'expected_sha256': hashlib.sha256(json.dumps(self.references).encode()).hexdigest(),
+                'actual_sha256': hashlib.sha256(json.dumps(actual).encode()).hexdigest()})
+            raise RuntimeError('database image differs from pinned reader snapshot')
+        self.image_matches = True
+        self.release_reader()
+
+    def release_reader(self):
+        if self.reader is not None:
+            self.reader.rollback()
+            self.context.__exit__(None, None, None)
+            self.reader = None
+
+    def __exit__(self, kind, error, traceback):
+        self.release_reader()
+        receipt = {'snapshot_references': len(self.references), 'pinned': len(self.pins),
+                   'pin_failures': len(self.failures), 'image_matches_reader_snapshot': self.image_matches,
+                   'reader_released': True, 'pins_removed': False}
+        write_json(self.output / 'artifact-pins.json', receipt)
+        if self.directory.is_symlink() or self.directory.parent != self.output or self.directory.stat().st_uid != os.getuid():
+            raise RuntimeError('refuse cleanup of unowned artifact pins')
+        shutil.rmtree(self.directory)
+        receipt['pins_removed'] = not self.directory.exists()
+        write_json(self.output / 'artifact-pins.json', receipt)
+        return False
+
+
+def capture_image_references(home, image, entries, budget, output, snapshot=None):
     """The captured index owns the blob set; live inventory is not authoritative."""
     database = image / '.local/share/dalan/bridge.db'
     with read_database(database) as db:
-        references = [('artifacts', row[0], *row[1:]) for row in
-                      db.execute('SELECT rowid,path,size,sha256 FROM artifacts').fetchall()]
-        references += [('artifact_journal_heads', row[0], *row[1:]) for row in
-                       db.execute('SELECT rowid,reference,size,sha256 FROM artifact_journal_heads').fetchall()]
+        references = reference_rows(db)
+    if snapshot is not None and not snapshot.image_matches:
+        raise RuntimeError('artifact snapshot has no matching database image')
     indexed = {entry['path']: entry for entry in entries if 'sha256' in entry}
     offenders = []
     for table, rowid, reference, size, digest in references:
@@ -236,17 +338,13 @@ def capture_image_references(home, image, entries, budget, output):
         reason = None
         observed = None
         try:
-            source = Path(reference)
-            relative = source.relative_to(home)
-            if not source.is_absolute() or not relative.parts or any(p in {'.', '..'} for p in relative.parts):
-                raise ValueError('outside_home')
-            current = home
-            for component in relative.parts:
-                current = current / component
-                if current.is_symlink():
-                    raise ValueError('symlink_reference')
-                if component in {'.t3', 't3db'} or excluded_tree(current):
-                    raise ValueError('excluded_reference')
+            source, relative = reference_source(home, reference)
+            if snapshot is not None:
+                source = snapshot.source_for(reference)
+                if source is None:
+                    failure = snapshot.failures.get(reference, {'reason': 'missing_pin'})
+                    offenders.append({**identity, 'reason': failure['reason'], 'observed': failure.get('errno')})
+                    continue
             rel = str(relative)
             existing = indexed.get(rel)
             # A valid captured immutable blob needs no second read. Otherwise select
@@ -293,76 +391,83 @@ def qualify(home, old, output, node):
     require_space(shutil.disk_usage(output.parent).free, CAP)
     with OwnedCopies(output) as owned:
         budget = Budget(output)
-        entries, databases = [], []
-        for source, st in files:
-            relative = str(source.relative_to(home))
-            if relative in LOCKS or source.name.endswith(('-wal', '-shm', '-journal')) or stat.S_ISSOCK(st.st_mode):
-                continue
-            target = owned.backup / relative
-            budget.directory(target.parent)
-            if stat.S_ISLNK(st.st_mode):
-                budget.guard(4096)
-                text = os.readlink(source)
-                target.symlink_to(text)
-                budget.used += 4096
-                entries.append({'path': relative, 'link_text': text, 'followed': False})
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                raise RuntimeError('unsupported source type')
-            began = time.time_ns()
-            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
-                database = src.read(16) == b'SQLite format 3\0'
-            info = database_backup(source, target, budget) if database else None
-            if not database:
-                copy_file(source, target, budget)
-            item = {'path': relative, 'bytes': target.stat().st_size, 'sha256': sha256(target),
-                    'started_unix_ns': began, 'completed_unix_ns': time.time_ns(), 'sqlite': info}
-            entries.append(item)
-            if database:
-                databases.append(relative)
-        # Restore only databases/config/keys; artifacts remain validated by their image references.
-        for item in entries:
-            relative = item['path']
-            if 'sha256' not in item:
-                continue
-            if relative not in databases and not relative.startswith('.config/dalan/') and relative != '.local/share/dalan/bridge.db.secrets/storage.key':
-                continue
-            copy_file(owned.backup / relative, owned.restore / relative, budget, allow_closed_database=True)
-        for relative in databases:
-            with read_database(owned.restore / relative) as db:
-                if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
-                    raise RuntimeError('restore integrity check failed')
-        artifact_references = capture_image_references(home, owned.backup, entries, budget, output)
-        checkpoint_path = owned.backup / '.config/dalan/workers-audit-checkpoint.sqlite'
-        if checkpoint_path.exists():
-            with read_database(checkpoint_path) as checkpoint:
-                row = checkpoint.execute('SELECT size,sha256,last_event_id FROM checkpoint WHERE id=1').fetchone()
-            if row:
-                log = (owned.backup / '.config/dalan/workers-audit.jsonl').read_bytes()
-                for line in log.splitlines():
-                    if line:
-                        json.loads(line)
-                prefix = [json.loads(line) for line in log[:row[0]].splitlines() if line]
-                if len(log) < row[0] or hashlib.sha256(log[:row[0]]).hexdigest() != row[1] or (prefix[-1].get('event_id') if prefix else None) != row[2]:
-                    raise RuntimeError('audit log/checkpoint mismatch')
-        command = [node, str(old / 'src/restore-check.mjs'), str(owned.restore / '.local/share/dalan'), str(owned.restore / '.config/dalan')]
-        with (output / 'restore.stdout').open('wb') as out, (output / 'restore.stderr').open('wb') as err:
-            checked = subprocess.run(command, stdout=out, stderr=err, timeout=120)
-        if checked.returncode:
-            raise RuntimeError('OLD read-only restore/key check failed; see private receipt')
-        reader = Path(__file__).with_name('online-disaster-old-reader.mjs')
-        with (output / 'queue.stdout').open('wb') as out, (output / 'queue.stderr').open('wb') as err:
-            checked = subprocess.run([node, str(reader), str(old), str(owned.restore), str(int(time.time() * 1000))], stdout=out, stderr=err, timeout=60)
-        if checked.returncode:
-            raise RuntimeError('inert OLD queue reader failed')
-        manifest = output / 'manifest.json.gz'
-        with gzip.open(manifest, 'wt') as stream:
-            json.dump({'cross_store': 'NONATOMIC', 'entries': entries, 'exclusions': exclusions}, stream)
-        owned.receipt.update(manifest_sha256=sha256(manifest), manifest_bytes=manifest.stat().st_size,
-                             restore_check='passed', queue_reader='inert OLD exported reader; no server boot',
-                             databases=databases, source_home=str(home), old_code=str(old),
-                             artifact_references=artifact_references,
-                             mirrors='refs only; object packs and worktrees excluded; no fetch')
+        with ArtifactSnapshot(home, output, budget) as snapshot:
+            entries, databases = [], []
+            for source, st in files:
+                relative = str(source.relative_to(home))
+                if relative in LOCKS or source.name.endswith(('-wal', '-shm', '-journal')) or stat.S_ISSOCK(st.st_mode):
+                    continue
+                target = owned.backup / relative
+                copy_source = snapshot.source_for(source) or source
+                if str(source) in snapshot.failures:
+                    continue
+                budget.directory(target.parent)
+                if stat.S_ISLNK(st.st_mode):
+                    budget.guard(4096)
+                    text = os.readlink(source)
+                    target.symlink_to(text)
+                    budget.used += 4096
+                    entries.append({'path': relative, 'link_text': text, 'followed': False})
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError('unsupported source type')
+                began = time.time_ns()
+                with os.fdopen(os.open(copy_source, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
+                    database = src.read(16) == b'SQLite format 3\0'
+                is_bridge = relative == '.local/share/dalan/bridge.db'
+                info = database_backup(source, target, budget, connection=snapshot.reader if is_bridge else None) if database else None
+                if is_bridge:
+                    snapshot.image_captured(target)
+                if not database:
+                    copy_file(copy_source, target, budget)
+                item = {'path': relative, 'bytes': target.stat().st_size, 'sha256': sha256(target),
+                        'started_unix_ns': began, 'completed_unix_ns': time.time_ns(), 'sqlite': info}
+                entries.append(item)
+                if database:
+                    databases.append(relative)
+            # Restore only databases/config/keys; artifacts remain validated by their image references.
+            for item in entries:
+                relative = item['path']
+                if 'sha256' not in item:
+                    continue
+                if relative not in databases and not relative.startswith('.config/dalan/') and relative != '.local/share/dalan/bridge.db.secrets/storage.key':
+                    continue
+                copy_file(owned.backup / relative, owned.restore / relative, budget, allow_closed_database=True)
+            for relative in databases:
+                with read_database(owned.restore / relative) as db:
+                    if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                        raise RuntimeError('restore integrity check failed')
+            artifact_references = capture_image_references(home, owned.backup, entries, budget, output, snapshot)
+            checkpoint_path = owned.backup / '.config/dalan/workers-audit-checkpoint.sqlite'
+            if checkpoint_path.exists():
+                with read_database(checkpoint_path) as checkpoint:
+                    row = checkpoint.execute('SELECT size,sha256,last_event_id FROM checkpoint WHERE id=1').fetchone()
+                if row:
+                    log = (owned.backup / '.config/dalan/workers-audit.jsonl').read_bytes()
+                    for line in log.splitlines():
+                        if line:
+                            json.loads(line)
+                    prefix = [json.loads(line) for line in log[:row[0]].splitlines() if line]
+                    if len(log) < row[0] or hashlib.sha256(log[:row[0]]).hexdigest() != row[1] or (prefix[-1].get('event_id') if prefix else None) != row[2]:
+                        raise RuntimeError('audit log/checkpoint mismatch')
+            command = [node, str(old / 'src/restore-check.mjs'), str(owned.restore / '.local/share/dalan'), str(owned.restore / '.config/dalan')]
+            with (output / 'restore.stdout').open('wb') as out, (output / 'restore.stderr').open('wb') as err:
+                checked = subprocess.run(command, stdout=out, stderr=err, timeout=120)
+            if checked.returncode:
+                raise RuntimeError('OLD read-only restore/key check failed; see private receipt')
+            reader = Path(__file__).with_name('online-disaster-old-reader.mjs')
+            with (output / 'queue.stdout').open('wb') as out, (output / 'queue.stderr').open('wb') as err:
+                checked = subprocess.run([node, str(reader), str(old), str(owned.restore), str(int(time.time() * 1000))], stdout=out, stderr=err, timeout=60)
+            if checked.returncode:
+                raise RuntimeError('inert OLD queue reader failed')
+            manifest = output / 'manifest.json.gz'
+            with gzip.open(manifest, 'wt') as stream:
+                json.dump({'cross_store': 'NONATOMIC', 'entries': entries, 'exclusions': exclusions}, stream)
+            owned.receipt.update(manifest_sha256=sha256(manifest), manifest_bytes=manifest.stat().st_size,
+                                 restore_check='passed', queue_reader='inert OLD exported reader; no server boot',
+                                 databases=databases, source_home=str(home), old_code=str(old),
+                                 artifact_references=artifact_references,
+                                 mirrors='refs only; object packs and worktrees excluded; no fetch')
 
 
 if __name__ == '__main__':
