@@ -1879,11 +1879,11 @@ export class Store {
   }
   retireUnusableSubscription(sub,reason='subscription inactive') {
     if(!sub) return [];
-    try {
-      const connection=this.subscriptionConnection(sub);
-      if(connection?.builtin&&this.connectionIsLive&&!this.connectionIsLive(connection.connection_id))
-        return this.retireConnectionSubscriptions(connection.connection_id,reason);
-    } catch { /* Retire the malformed or non-built-in subscription below. */ }
+    let connection;
+    try { connection=this.subscriptionConnection(sub); }
+    catch { /* An undecodable subscription has only its own row identity. */ }
+    if(connection?.builtin&&this.connectionIsLive&&!this.connectionIsLive(connection.connection_id))
+      return this.retireConnectionSubscriptions(connection.connection_id,reason);
     return this.retireSubscription(sub.id,reason);
   }
   retireUnknownSubscriptions() {

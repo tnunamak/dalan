@@ -34,8 +34,9 @@ assert.deepEqual(fifty.projects,[{id:'p0',title:'zero',count:40},{id:'p1',title:
 const three=compactThreadList(small,{limit:3});assert.deepEqual(three.threads.map(t=>t.id),['t119','t118','t117']);
 assert.deepEqual(compactThreadList({threads:small.threads.slice(0,2)}),{...compactThreadList({threads:small.threads.slice(0,2)}),total:2,shown:2,truncated:false});
 assert.deepEqual(compactThreadList({}),{threads:[],total:0,shown:0,truncated:false,projects:[],hint:'narrow with projectId or cwd; full paging after a catalog update'});
-// budget binds; the first entry is always shown
-assert.equal(compactThreadList(small,{budget:1}).shown,1);
+// The entry budget also binds when the first entry cannot fit.
+assert.deepEqual(compactThreadList(small,{budget:1}).threads,[]);
+assert.equal(compactThreadList(small,{budget:1}).truncated,true);
 // field mapping: title clip, booleans, short branch/worktree only, activityRunStatus only when set
 const [one]=compactThreadList({threads:[{id:'a',title:'y'.repeat(300),projectId:'p',status:'active',runStatus:'running',activityRunStatus:'running',updatedAt:'2000-01-01T00:00:00.000Z',latestUserMessageAt:'1999-12-31T00:00:00.000Z',pendingRuntimeRequest:{id:'r',kind:'approval'},branch:'feature/x',worktreePath:'/w/'+'z'.repeat(200)}]}).threads;
 assert.equal(one.title.length,120);assert(one.title.endsWith('…'));
