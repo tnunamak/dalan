@@ -7,7 +7,6 @@ import http from 'node:http';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { adminRequest } from '../src/acp-bridge.mjs';
-import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import fs from 'node:fs';
 import os from 'node:os';

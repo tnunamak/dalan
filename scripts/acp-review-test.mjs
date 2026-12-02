@@ -397,7 +397,7 @@ registerCase(13, async () => fixture(async f => {
   f.hook(async ({url,res,json}) => {
     if (url.pathname !== '/wait') return false;
     await sleep(30);
-    json(res,++polls===1?{status:'worker_break',notice:'usage reset',until:'2099-01-01T00:00:00Z'}:{status:'timeout'}); return true;
+    json(res,++polls===1?{status:'worker_break',notice:'usage reset',until:'2099-01-01T00:00:00Z',until_source:'owner_reported'}:{status:'timeout'}); return true;
   });
   const a=await f.adapter({DOT_ACP_OUTAGE_MS:'50'}),sid=(await a.newSession(f.cwd)).sessionId;
   let settled=false;const p=a.prompt(sid,'[dot-decision:review_long_break]\nWait through break').then(r=>{settled=true;return r;});

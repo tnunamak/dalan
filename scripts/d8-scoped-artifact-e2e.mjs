@@ -20,8 +20,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   const scratch = join(homedir(), '.tmp');
   fs.mkdirSync(scratch, { recursive: true });
   const home = fs.mkdtempSync(join(scratch, 'd8-'));
-  const config = join(home, '.config/dot-bridge');
-  const data = join(home, '.local/share/dot-bridge');
+  const config = join(home, '.config/dalan');
+  const data = join(home, '.local/share/dalan');
   const repo = join(home, 'repo');
   const policy = join(config, 'submission-policy.json');
   const baseBytes = Buffer.concat([Buffer.alloc(16000, 0xff), Buffer.from('\0exact\r\n')]);
