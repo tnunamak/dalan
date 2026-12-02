@@ -626,8 +626,12 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     let terminal=false;
     try { terminal=['finished','cancelled'].includes(store.get(requestId).status); } catch { /* retry until our own deadline */ }
     if(terminal) {
-      detach();store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-      return json(res,200,waitSummary(requestId));
+      detach();
+      try {
+        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+        return json(res,200,waitSummary(requestId));
+      } catch { /* the finished row may no longer be readable */ }
+      return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
     }
     const left=deadline-performance.now();
     if(left<=0) {
@@ -1230,6 +1234,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
           }
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
