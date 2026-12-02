@@ -32,6 +32,24 @@ test('an asynchronous metadata callback retains its pinned files until it settle
     });
     assert.equal(typeof synchronous, 'string');
     assert.equal(existsSync(scratch), false);
+    const syncError = new Error('synchronous metadata failure');
+    assert.throws(() => withCheckMetadata(root, revision, directory => {
+      scratch = directory;
+      throw syncError;
+    }), error => error === syncError);
+    assert.equal(existsSync(scratch), false);
+    const rejection = new Error('asynchronous metadata failure');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const pending = withCheckMetadata(root, revision, async directory => {
+      scratch = directory;
+      await gate;
+      throw rejection;
+    });
+    assert.equal(readFileSync(join(scratch, 'package.json'), 'utf8'), '{"name":"fixture"}\n');
+    release();
+    await assert.rejects(pending, error => error === rejection);
+    assert.equal(existsSync(scratch), false);
   } finally {
     if (oldRoot === undefined) delete process.env.DALAN_WORKSPACE_ROOT;
     else process.env.DALAN_WORKSPACE_ROOT = oldRoot;
