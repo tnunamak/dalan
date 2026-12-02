@@ -654,7 +654,9 @@ try {
       ]) {
         const reply=await call(name,args);
         assert.equal(reply.isError,true,name+' must perform the lookup');
-        assert.match(reply.content[0].text,/assignment not found|no job/i,name+' must reach not-found handling');
+        // Result lookup also supports messages; an unknown job can reach that fallback.
+        const notFound=name==='dalan_result'?/assignment not found|message not found|no job/i:/assignment not found|no job/i;
+        assert.match(reply.content[0].text,notFound,name+' must reach not-found handling');
       }
     }
   }
