@@ -17,6 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
@@ -354,7 +355,7 @@ function publicWorkerGet(response) {
   }
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
-  const {assignment,...rest}=response;
+  const {assignment,publication_authority,...rest}=response;
   const projected=rest.claim?{...rest,claim:Object.fromEntries(publicClaimFields.filter(key=>Object.hasOwn(rest.claim,key)).map(key=>[key,rest.claim[key]]))}:rest;
   const redacted=omitWorkerCapabilityKeys(projected);
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;
@@ -1738,6 +1739,10 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/tell'&&req.method==='POST') return json(res,200,store.tell(str(body.text,'text',4096),body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
+    if(url.pathname==='/relationships/publish'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,{relationship:store.setPublishGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
+    }
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
       const relationshipId=str(body.relationship_id,'relationship_id',128);

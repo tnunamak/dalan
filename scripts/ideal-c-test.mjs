@@ -130,4 +130,31 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     }
     assert.equal((await admin('/get?id=ideal_c_bad_session&peek=1')).value.report,null);
   });
+
+  await t.test('D10: the owner side reads the work\'s current publish grant; grants are validated, revocable and hidden from workers',async()=>{
+    const request_id='ideal_c_authority';
+    // Enrollment creates the relationship; here the fixture does it before the job is submitted.
+    const {DatabaseSync}=await import('node:sqlite');
+    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));
+    db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_ideal_c','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date().toISOString());
+    db.close();
+    assert.equal((await submit(request_id)).status,200);
+    const rel=(await admin('/relationships')).value.relationships.find(r=>r.counterpart_ref==='dot');
+    assert.ok(rel,'the fixture worker has a relationship');
+    const authority=async()=>(await admin(`/get?id=${request_id}&peek=1`)).value.publication_authority;
+    assert.deepEqual(await authority(),{relationship_id:rel.relationship_id,ended:false,publish_grant:null},'no grant until the owner gives one');
+    const set=grant=>admin('/relationships/publish',{relationship_id:rel.relationship_id,grant});
+    for(const bad of ['org:x',['org:'],['repo:no-slash'],['org:ok','*'],Array.from({length:65},(_,i)=>'org:o'+i)]) assert.notEqual((await set(bad)).status,200,JSON.stringify(bad).slice(0,60));
+    assert.deepEqual((await authority()).publish_grant,null,'a refused grant changes nothing');
+    assert.equal((await admin('/relationships/publish',{relationship_id:'rel_missing',grant:['org:a']})).status,400);
+    assert.equal((await set(['org:example-owner','repo:example-owner/example-repo'])).status,200);
+    assert.deepEqual((await authority()).publish_grant,['org:example-owner','repo:example-owner/example-repo']);
+    // A worker's own get never carries the owner's publication grant.
+    assert.equal(Object.hasOwn(receipt(await tool('get',{request_id})),'publication_authority'),false);
+    assert.equal((await set(null)).status,200);
+    assert.equal((await authority()).publish_grant,null,'withdrawn');
+    assert.equal((await set(['org:example-owner'])).status,200);
+    assert.equal((await admin('/relationships/end',{relationship_id:rel.relationship_id})).status,200);
+    assert.deepEqual(await authority(),{relationship_id:rel.relationship_id,ended:true,publish_grant:['org:example-owner']},'an ended relationship is shown as ended, so the owner side fails closed');
+  });
 });

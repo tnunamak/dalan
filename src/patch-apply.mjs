@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { workGrantProblem } from './publication-authority.mjs';
+import { writableScope } from './workspace.mjs';
 
 const git = (dir, args, input, env, encoding = "utf8") => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env });
 
@@ -42,16 +44,19 @@ export function readMaterializeGrant(file) {
   } finally { fs.closeSync(fd); }
 }
 
-export function materializeDecision(grant, repo, requestId) {
+export function materializeDecision(grant, repo, requestId, authority) {
   if (typeof repo !== 'string' || !materializeRepo.test(repo) || !/^[-\w]{8,128}$/.test(requestId)) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
   }
   const [org] = repo.toLowerCase().split('/');
-  const eligible = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  const installed = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  // The install file may only narrow what the work's own grant allows; it cannot stand in for it.
+  const workProblem = installed ? workGrantProblem(authority, repo) : null;
+  const eligible = installed && !workProblem;
   const push = eligible && grant.mode === 'standing';
   const needs_approval = eligible && grant.mode === 'per_pr';
   return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId,
-    reason: push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : 'no_standing_grant' };
+    reason: push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : workProblem ?? 'no_standing_grant' };
 }
 
 
@@ -66,7 +71,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
-  const decision=materializeDecision(grant,repo,id);
+  const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-'));
@@ -74,18 +79,27 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const body=Buffer.from(await download(art));
     if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
     result.files=listPatchFiles(temp,body);
+    // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
+    const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
+    const outside=inScope?result.files.filter(file=>!inScope(file)):[];
+    if(outside.length) {
+      result.decision={...decision,push:false,draft_pr:false,needs_approval:false,reason:'patch_outside_scope',outside_scope:outside};
+      result.reason='patch_outside_scope';
+      return result;
+    }
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
       const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
-        repo,branch:decision.branch,title,summary,fetchBase,recheck:async()=>{
+        repo,branch:decision.branch,title,summary,fetchBase,recheck:async(phase='push')=>{
           const current=await recheck();
+          const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
           if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
-            throw new Error('materialize result changed before publication; nothing pushed');
+            throw new Error('materialize result changed before publication; '+after);
           }
-          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id);
+          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
-            throw new Error('materialize grant changed before publication; nothing pushed');
+            throw new Error('materialize authority changed before publication ('+currentDecision.reason+'); '+after);
           }
         }}));
     }
@@ -148,13 +162,13 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
       const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
       if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
     }
-    await recheck();
+    await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
     if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
-      await recheck();
+      await recheck('pr');
       try {
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
           '--title',title,'--body',summary],'open draft pull request');
