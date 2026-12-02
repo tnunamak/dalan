@@ -49,6 +49,23 @@ test('startup and watcher share bounded public identity metadata validation', as
   assert.deepEqual(ownerCalls, ['/admin', '/connect/pending', '/connect/list']);
 });
 
+test('failed leftover cleanup does not start another trial', async () => {
+  const parent=fs.mkdtempSync(path.join(os.homedir(),'.trial-cleanup-test-'));
+  const home=path.join(parent,'trial');
+  const input=new PassThrough(),out=new PassThrough();
+  input.end();out.resume();
+  const remove=fs.rmSync;
+  let starts=0;
+  fs.rmSync=(target,options)=>{
+    if(target===path.join(home,'demo')) throw new Error('synthetic leftover cleanup failure');
+    return remove(target,options);
+  };
+  try {
+    await assert.rejects(runTry({argv:['--home',home],input,out,pickPort:async()=>9876,
+      spawnServer(){starts++;throw new Error('unexpected fixture start');}}),/Previous trial cleanup failed/);
+    assert.equal(starts,0);
+  } finally { fs.rmSync=remove;remove(parent,{recursive:true,force:true}); }
+});
 test('interactive public mode rejects local callbacks before hosted setup', async () => {
   let chooseCalls = 0, hostedCalls = 0;
   const input = new PassThrough();
