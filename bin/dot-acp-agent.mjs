@@ -519,7 +519,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
   const live = async questionId => {
     const q = (await listQuestions()).find(item => item.question_id === questionId), row = await readRowOrThrow(rid);
     if (!q || ['finished','cancelled'].includes(row.status) || q.answered_at || q.answer != null) return null;
-    return row.claim && (q.epoch !== row.claim.epoch || q.claim_id !== row.claim.claim_id) ? null : q;
+    const claim = row.claim, expires = Date.parse(claim?.lease_expires_at);
+    if (!claim || claim.state !== 'active' || !Number.isFinite(expires) || expires <= Date.now() ||
+        q.epoch !== claim.epoch || q.claim_id !== claim.claim_id) return null;
+    return q;
   };
   const questions = await listQuestions();
   if (ctl.cancelled) return;
