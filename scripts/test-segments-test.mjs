@@ -258,6 +258,82 @@ require('node:module').syncBuiltinESMExports();`);
     assert.ok(!result.output.includes('malformed skip report'));
   });
 
+  if (process.platform === 'linux') await check('normal shell exit retains suite roots if its process group does not stop', async () => {
+    const rootsFile = path.join(root, 'normal-exit-roots.json');
+    const preload = path.join(root, 'normal-exit-group.cjs');
+    await fs.writeFile(preload, `
+if (process.argv[1]?.endsWith('/scripts/test-segments.mjs')) {
+  const fs = require('node:fs');
+  const { readdir, readFile } = fs.promises;
+  const kill = process.kill.bind(process);
+  const fixturePid = '999999999';
+  let clock = 0, group;
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => clock }, configurable: true });
+  process.kill = (pid, signal) => {
+    if (pid >= 0 || signal !== 0) return kill(pid, signal);
+    if (group !== undefined) clock = 6000;
+    group = -pid;
+    return true;
+  };
+  fs.promises.readdir = async (dir, ...args) => dir === '/proc' ? [fixturePid] : readdir(dir, ...args);
+  fs.promises.readFile = async (file, ...args) => {
+    if (file !== '/proc/' + fixturePid + '/stat') return readFile(file, ...args);
+    process.stdout.write('CONTROL_NORMAL_GROUP_STILL_RUNNING\\n');
+    return fixturePid + ' (inert fixture) S 0 ' + group;
+  };
+  require('node:module').syncBuiltinESMExports();
+}`);
+    const captureRoots = `require('node:fs').writeFileSync(${JSON.stringify(rootsFile)}, JSON.stringify({home:process.env.HOME,tmp:process.env.TMPDIR}))`;
+    const f = await fixture('normal-exit-group', [`${node} -e ${quote(captureRoots)}`, `${node} -e 'console.log("AFTER_UNVERIFIED_GROUP")'`], {
+      NODE_OPTIONS: `--require=${preload}`,
+    });
+    const result = await f.ended;
+    const owned = JSON.parse(await fs.readFile(rootsFile, 'utf8'));
+    try {
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, /CONTROL_NORMAL_GROUP_STILL_RUNNING/);
+      assert.match(result.output, /segment process group did not stop before settlement deadline/);
+      assert.doesNotMatch(result.output, /AFTER_UNVERIFIED_GROUP/);
+      const retained = /^SUITE ROOTS RETAINED (.+)$/m.exec(result.output);
+      assert.ok(retained, result.output);
+      const diagnostic = JSON.parse(retained[1]);
+      assert.equal(diagnostic.stopConfirmed, false);
+      assert.equal(diagnostic.home, owned.home);
+      assert.equal(diagnostic.tmp, owned.tmp);
+      for (const dir of [owned.home, owned.tmp]) assert((await fs.stat(dir)).isDirectory());
+    } finally {
+      for (const dir of [owned.home, owned.tmp]) await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  if (process.platform !== 'win32') await check('an interrupt during normal settlement takes ownership of cleanup', async () => {
+    const preload = path.join(root, 'normal-exit-interrupt.cjs');
+    await fs.writeFile(preload, `
+if (process.argv[1]?.endsWith('/scripts/test-segments.mjs')) {
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid >= 0) return kill(pid, signal);
+    if (signal === 0) {
+      process.emit('SIGTERM');
+      throw Object.assign(new Error('CONTROL_NORMAL_PROBE_FAILED'), { code: 'EIO' });
+    }
+    if (signal === 'SIGTERM') return true;
+    if (signal === 'SIGKILL') {
+      process.stdout.write('CONTROL_INTERRUPT_CLEANUP_SETTLED\\n');
+      throw Object.assign(new Error('inert group stopped'), { code: 'ESRCH' });
+    }
+    return kill(pid, signal);
+  };
+}`);
+    const f = await fixture('normal-exit-interrupt', [`${node} -e 'process.exit(0)'`, `${node} -e 'console.log("AFTER_INTERRUPT")'`], {
+      NODE_OPTIONS: `--require=${preload}`,
+    });
+    const result = await f.ended;
+    assert.equal(result.code, 128 + os.constants.signals.SIGTERM, result.output);
+    assert.match(result.output, /CONTROL_INTERRUPT_CLEANUP_SETTLED/);
+    assert.doesNotMatch(result.output, /AFTER_INTERRUPT|CONTROL_NORMAL_PROBE_FAILED|SUITE ROOTS RETAINED/);
+  });
+
   if (process.platform !== 'win32') await check('SIGKILL acceptance does not release a still-running owned group', async () => {
     const dir=path.join(root,'deferred-kill');
     await fs.mkdir(dir,{recursive:true});

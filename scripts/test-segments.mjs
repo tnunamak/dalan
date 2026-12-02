@@ -91,6 +91,7 @@ function assertSettlementTime(deadline) {
 
 async function groupIsRunning(run, deadline) {
   assertSettlementTime(deadline);
+  // Windows does not create a process group here. Only the launched child is observable.
   if (process.platform === 'win32') return run.child.exitCode === null && run.child.signalCode === null;
   try { process.kill(-run.child.pid, 0); }
   catch (error) {
@@ -175,6 +176,13 @@ async function runCommand(command, { cwd = root, env = process.env, quiet = fals
       child.once('close', (code, signal) => resolve({ code, signal }));
     });
   } finally {
+    // Shell close only settles the leader. A signal during this probe can start
+    // cleanup, which must then provide the final observation before ownership is released.
+    try {
+      if (child.pid && !run.cleanup) await awaitGroupStop(run);
+    } catch (error) {
+      if (!run.cleanup) throw error;
+    }
     await run.cleanup;
     if (activeRun === run) activeRun = null;
   }
