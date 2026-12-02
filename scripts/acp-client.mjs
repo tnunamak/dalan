@@ -9,13 +9,22 @@ const agentPath = resolve(new URL('../bin/dot-acp-agent.mjs', import.meta.url).p
 export function startAdapter(env, cwd = process.cwd()) {
   const child = spawn(process.execPath, [agentPath], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env }, cwd });
   const pending = new Map(), updates = [], requests = [], errors = [];
-  let id = 0, stderr = '';
-  child.stderr.on('data', b => { stderr += b; });
-  // A dead adapter answers every open request with an error instead of leaving the test waiting forever.
-  const exited = new Promise(r => child.once('exit', (code, signal) => {
-    for (const [i, res] of pending) res({ jsonrpc: '2.0', id: i, error: { code: 'adapter_exited', message: `adapter exited (${code ?? signal}): ${stderr.slice(-400)}` } });
-    pending.clear(); r({ code, signal });
-  }));
+  let id = 0, stderr = '', closed;
+  const stderrLimit = 16 * 1024;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-stderrLimit); });
+  const failed = i => ({jsonrpc:'2.0',id:i,error:{code:'adapter_exited',message:`adapter exited (${closed}): ${stderr.slice(-400)}`}});
+  const close = reason => {
+    if (closed !== undefined) return;
+    closed = reason;
+    for (const [i, res] of pending) res(failed(i));
+    pending.clear();
+  };
+  child.stdin.on('error', () => close('stdin closed'));
+  const exited = new Promise(resolveExit => {
+    child.once('exit', (code, signal) => { close(code ?? signal ?? 'unknown'); resolveExit({code,signal}); });
+    child.once('error', () => { close('spawn failed'); resolveExit({code:null,signal:null}); });
+  });
   readline.createInterface({ input: child.stdout }).on('line', line => {
     let m;
     try { m = JSON.parse(line); } catch { errors.push(`non-JSON stdout line: ${line.slice(0, 120)}`); return; }
@@ -24,11 +33,23 @@ export function startAdapter(env, cwd = process.cwd()) {
     else if (m.id !== undefined && m.method) requests.push(m);
     else if (m.method === 'session/update') updates.push(m.params.update);
   });
-  const send = (method, params) => new Promise(res => { const i = ++id; pending.set(i, res); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
-  const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  const write = frame => {
+    if (closed !== undefined) return false;
+    if (child.stdin.destroyed || !child.stdin.writable) { close('stdin closed'); return false; }
+    try {
+      return child.stdin.write(JSON.stringify(frame) + '\n', error => { if (error) close('stdin write failed'); });
+    } catch { close('stdin write failed'); return false; }
+  };
+  const send = (method, params) => new Promise(res => {
+    const i = ++id;
+    if (closed !== undefined) { res(failed(i)); return; }
+    pending.set(i, res);
+    write({jsonrpc:'2.0',id:i,method,params});
+  });
+  const notify = (method, params) => write({jsonrpc:'2.0',method,params});
   const api = {
     child, updates, requests, errors, exited, send, notify,
-    respond: (id, result) => child.stdin.write(JSON.stringify({jsonrpc:"2.0", id, result}) + "\n"), stderr: () => stderr,
+    respond: (id, result) => write({jsonrpc:'2.0',id,result}), stderr: () => stderr,
     async init() {
       const r = await send('initialize', { protocolVersion: 2, info: { name: 't3-code', version: '0' }, capabilities: { elicitation: { form: {} } }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 't3-code', version: '0' } });
       return r.result;

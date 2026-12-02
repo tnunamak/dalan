@@ -37,8 +37,8 @@ export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expecte
   if(narrow||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
   }
-  if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
   if(readEnv('DALAN_HOST_CHECKS')!=='1') return RESOURCE_LIMITS_UNAVAILABLE;
+  if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
   if(repo!==null&&checkId!==null) {
     const authorization=hostCheckAuthorization(repo,checkId,expectedSpec,assignment);
     if(authorization.refusal) return authorization.refusal;
