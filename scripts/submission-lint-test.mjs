@@ -2,7 +2,8 @@
 // Submission path lint: bare words are prose, bare filenames resolve against the tree, "token" needs credential meaning.
 // Regression: valid prose and framework route names must not be misclassified.
 import assert from 'node:assert/strict';
-import { validateSubmission } from '../src/submission-policy.mjs';
+import { test } from 'node:test';
+import { validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
 
 const routeFile='app/api/example-requests/[id]/cancel/route.ts',groupFile='app/(app-shell)/(with-nav)/(main)/mcp/page-client.tsx',consoleFile='app/(console)/lib/client.ts';
 const files=[routeFile,groupFile,consoleFile,'app/[...slug]/page.tsx','app/[[...slug]]/page.tsx','app/@modal/(.)photo/[id]/page.tsx','src/routes/+page.svelte','credentials','web/index.html','web/styles/tokens.css','data/seed.json','tests/app.test.js','gateway/main.go','gateway/main_test.go','DESIGN.md','README.md','docs/README.md','design-tokens.json','src/app.js','config/auth-token.json','config/settings.json','deploy/server.key'];
@@ -11,6 +12,27 @@ const task=(brief,scope=['src'])=>({schema_version:1,request_id:'req_lint_0001',
 const ok=(brief,scope)=>{const warnings=[];validateSubmission(task(brief,scope),{scanInput:scan,warnings});return warnings;};
 const refused=(brief,pattern,scope)=>assert.throws(()=>validateSubmission(task(brief,scope),{scanInput:scan}),pattern,brief);
 
+
+await test('quoting a heading does not replace a declared read or output block',()=>{
+  const brief=`Update src/app.js. The labels "${allowListHeading}" and "${outputPathsHeading}" describe this request.`;
+  const declared={...task(brief,['src/app.js']),output_paths:['docs/new-notes.md']};
+  const result=validateSubmission(declared,{scanInput:scan});
+  assert.ok(result.brief.endsWith(`\n\n${allowListHeading}\nsrc/app.js\n\n${outputPathsHeading}\ndocs/new-notes.md`));
+  assert.equal(validateSubmission(result,{scanInput:scan}).brief,result.brief);
+});
+
+await test('abbreviated and bare mentions share one tree index',()=>{
+  const paths=Array.from({length:120},(_,i)=>`packages/p${i}/commands/entry${i}.mjs`);
+  const tree=['src/app.js',...paths,...Array.from({length:5000},(_,i)=>`archive/p${i}/readme.txt`)];
+  const mentions=paths.map((file,i)=>file.split('/').slice(i%2===0?-2:-1).join('/'));
+  let passes=0;
+  tree.filter=function(...args) {passes++;return Array.prototype.filter.apply(this,args);};
+  const scanInput=()=>({files:tree,diffFiles:[],diff:'',symlinks:[]});
+  const brief=`Inspect src/app.js and ${mentions.join(', ')}.`;
+  const result=validateSubmission({...task(brief),execution_scope:'read-only'},{scanInput});
+  assert.deepEqual(result.scope_paths,['src',...paths]);
+  assert.ok(passes<10,`expected a bounded number of tree scans, saw ${passes}`);
+});
 
 for(const field of ['base_sha','head_sha']) {
   for(const compact of ['a'.repeat(7),'F'.repeat(12)]) {
