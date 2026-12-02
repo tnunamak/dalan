@@ -470,6 +470,8 @@ export function withCheckMetadata(mirror, sha, fn) {
   const caches = path.join(workspaceRoot(), 'caches');
   fs.mkdirSync(caches, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(caches, 'check-metadata-'));
+  let deferredCleanup = false;
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     const entries = spawnSync('git', ['-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', ...checkMetadataFiles], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
     if (entries.error || entries.status !== 0) throw new Error('cannot inspect pinned check metadata');
@@ -490,8 +492,14 @@ export function withCheckMetadata(mirror, sha, fn) {
       if (found.status === 0) fs.writeFileSync(path.join(dir, file), found.stdout);
       else throw new Error(`cannot read check metadata: ${file}`);
     }
-    return fn(dir);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    const result = fn(dir);
+    if (result && typeof result.then === 'function') {
+      const settled = Promise.resolve(result).finally(cleanup);
+      deferredCleanup = true;
+      return settled;
+    }
+    return result;
+  } finally { if (!deferredCleanup) cleanup(); }
 }
 
 // One line saying what run_check will execute for a check, so a worker can judge it before calling.
