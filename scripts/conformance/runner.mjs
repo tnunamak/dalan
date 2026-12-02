@@ -4,7 +4,6 @@
 // Exit status: 0 only if every trace passes and every required fault and race variant passes or holds safety; 1 otherwise.
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { DotBridgeAdapter, ERROR_MAP } from './adapter-dot-bridge.mjs';
 import { ADAPTER_CONTRACT_VERSION, EXPECTED_TRACE_IDS, FIXTURE_PROFILE_VERSION, NATIVE_CONTRACT_VERSION, validateProfileCorpus } from './profile-version.mjs';
@@ -143,7 +142,4 @@ async function main() {
 }
 import { createHash } from 'node:crypto';
 function sha(b) { return createHash('sha256').update(b).digest('hex'); }
-let entryPath;
-try { entryPath = process.argv[1] && fs.realpathSync(process.argv[1]); }
-catch { /* Imported modules can receive an argv[1] that is not a file. */ }
-if (entryPath && pathToFileURL(entryPath).href === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });
+if (import.meta.url === `file://${process.argv[1]}`) main().catch(e => { console.error(e); process.exit(3); });
