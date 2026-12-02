@@ -20,6 +20,12 @@ function checkGuidance(file) {
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 }
 
+test('guidance tells the worker to ask through the registry instead of guessing', () => {
+  assert.match(WORKER_INSTRUCTIONS, /ask_question.*list_tools.*call_tool_write/);
+  assert.match(WORKER_INSTRUCTIONS, /do not guess/);
+  assert.match(WORKER_INSTRUCTIONS, /consume_answer/);
+});
+
 test('replaces the old guidance with a complete private regular file', t => {
   const { home, file } = fixture(t);
   fs.writeFileSync(file, 'old guidance', { mode: 0o644 });

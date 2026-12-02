@@ -15,7 +15,7 @@ const refuse = (code, message) => { throw new RegistryError(code, message); };
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const WORKER = /^[a-z][a-z0-9_-]{0,31}$/;
 const T3_NAMES = new Set(['t3_thread_list','t3_thread_read','t3_thread_wait','t3_thread_create','t3_thread_send','t3_thread_set']);
-const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', ...T3_NAMES]);
+const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', 'ask_question', 'consume_answer', ...T3_NAMES]);
 const FORBIDDEN_KIND = /(delete|overwrite|unlink|truncate|wipe|destroy|remove)/i;
 const FORBIDDEN_WORD = /^(delete|overwrite|remove|unlink|truncate|wipe|destroy|rm|rmdir|erase|replace)$/i;
 // The longest a handler may run (the t3-post command timeout), and the lease a pending reservation holds: that timeout plus
@@ -214,7 +214,7 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   // The one enforcement function. Order: per-worker admission budget, exact lookup, grant, class, schema hash, idempotency, arguments, rate limit,
   // handler. Unknown, ungranted and disabled tools share one refusal (tool_unavailable) so a worker cannot enumerate
   // tools it cannot use. The handler takes its target and config only from the registry row.
-  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key }) {
+  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, subject, connectionId }) {
     const name = workerName(worker);
     if (!admit(name)) throw new RegistryError('rate_limited', 'too many calls; retry later');
     let digest = null;
@@ -286,7 +286,7 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
     }
     let result;
     try {
-      result = await handlers[config.kind].run({ tool: row.name, worker: name, args, config, now, idempotencyKey: key });
+      result = await handlers[config.kind].run({ tool: row.name, worker: name, args, config, now, idempotencyKey: key, subject, connectionId });
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
@@ -328,6 +328,29 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
       }
     });
   }
+  // The worker question tools are seeded like the T3 authority tools: the definitions come from the server
+  // catalog, grants are provisioned once per worker so a restart does not restore a revoked grant, and an
+  // existing registration under either name with another handler kind is a conflict, never an implicit grant.
+  function initializeQuestionGrants(definitions, workers) {
+    atomically(()=>{
+      for(const definition of definitions) {
+        if(!['ask_question','consume_answer'].includes(definition.name)) refuse('invalid_tool','unknown worker question tool');
+        const existing=getTool(definition.name);
+        if(existing && JSON.parse(existing.handler).kind!=='worker_question') refuse('reserved_tool_conflict',`registered tool ${definition.name} conflicts with the worker question tools; remove or rename it before starting`);
+      }
+      for(const definition of definitions) {
+        const seeded={name:definition.name,description:definition.description,input_schema:compileSchema(definition.inputSchema),class:'write',handler:{kind:'worker_question'}};
+        db.prepare(`INSERT OR IGNORE INTO registered_tools(name,description,input_schema,class,handler,schema_hash,created_at)
+          VALUES(?,?,?,?,?,?,?)`).run(seeded.name,seeded.description,JSON.stringify(seeded.input_schema),seeded.class,JSON.stringify(seeded.handler),schemaHash(seeded),iso(now()));
+      }
+      for(const worker of workers) {
+        const key=`question_initialized:${worker}`;
+        if(db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?').get(key)) continue;
+        for(const definition of definitions) grant(definition.name,worker);
+        db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)').run(key);
+      }
+    });
+  }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.
     const row=db.prepare("SELECT g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
@@ -345,7 +368,7 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
     }
     return threads;
   }
-  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, t3Threads };
+  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeQuestionGrants, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

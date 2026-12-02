@@ -110,6 +110,8 @@ tools are unavailable in this profile even for a capable worker.
 This is a catalog compatibility option, not evidence of live deployment or a
 completed migration. Existing `questions-v1` and `protocol-v0` behavior is unchanged.
 
+The worker question tools (`ask_question` and `consume_answer`) are also reached through the tool registry in every profile that serves the registry dispatch tools: a worker calls `list_tools`, then `call_tool_write` with the listed `schema_hash` and an idempotency key. Seeding those registry tools and their grants on startup does not change the served `tools/list` in any profile, so no connector refresh is needed to ask or consume an answer this way.
+
 Paths: `<home>` means the bridge service's `HOME`, which may differ from your login home; `<config>` means `<home>/.config`. Use `dalan paths` with the service's environment to resolve an existing installation's active roots.
 
 A Node 24 service stores immutable assignments, exposes worker MCP tools and MCP Events, and sends report or stored legacy watch notices to the exact bound T3 thread. The assignment path does not launch models, decide fallback, merge patches, or stop remote worker compute. The public endpoint is `https://dalan.example.com/<secret>/mcp`; OAuth authenticates worker requests, and `<config>/dalan/env` holds the additional path secret. The service listens on port 8787 by default.

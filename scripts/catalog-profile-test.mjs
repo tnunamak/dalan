@@ -43,6 +43,39 @@ try {
     assert.match(response.error,/unknown tool/);
   }
   assert.equal(JSON.stringify(stable.q('SELECT * FROM job_questions')),before);
+  // The registry path serves the same question tools without changing tools/list.
+  const listed=(await stable.mcp('W1','list_tools',{})).value;
+  const registryTools=Object.fromEntries(listed.tools.filter(tool=>questionNames.has(tool.name)).map(tool=>[tool.name,tool]));
+  assert.deepEqual(Object.keys(registryTools).sort(),[...questionNames].sort());
+  for(const tool of Object.values(registryTools)) {
+    assert.equal(tool.class,'write');
+    assert.equal(typeof tool.schema_hash,'string');
+    assert.ok(tool.schema_hash.length>0);
+  }
+  const registryId=stable.requestId('profile_registry'),registryOwner=stable.ownerToken('profile_registry');
+  let registryResponse=await stable.admin('POST','/submit',{assignment:{schema_version:1,request_id:registryId,brief:'registry question test',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:registryOwner});
+  assert(registryResponse.value);
+  const askViaRegistry=(claimId,schemaHash,key)=>stable.mcp('W1','call_tool_write',{tool:'ask_question',
+    arguments:{request_id:registryId,claim_id:claimId,question_id:'Q',text:'Which?'},schema_hash:schemaHash,idempotency_key:key});
+  registryResponse=await askViaRegistry('claim_missing_1',registryTools.ask_question.schema_hash,'registry-ask-unclaimed');
+  assert(registryResponse.error,'a worker without a claim is refused');
+  const registryGrant=(await stable.mcp('W1','claim',{request_id:registryId,claimant:'W1'})).value;assert(registryGrant);
+  registryResponse=await askViaRegistry('claim_wrong_1',registryTools.ask_question.schema_hash,'registry-ask-wrong-claim');
+  assert(registryResponse.error,'a wrong claim_id is refused');
+  registryResponse=await askViaRegistry(registryGrant.claim_id,'stale-schema-hash','registry-ask-stale-hash');
+  assert.match(registryResponse.error,/stale_registry/);
+  assert.equal(stable.q('SELECT * FROM job_questions WHERE request_id=?',registryId).length,0);
+  registryResponse=await askViaRegistry(registryGrant.claim_id,registryTools.ask_question.schema_hash,'registry-ask-1');
+  assert(registryResponse.value,JSON.stringify(registryResponse));
+  assert.equal(stable.q('SELECT * FROM job_questions WHERE request_id=?',registryId).length,1);
+  registryResponse=await stable.admin('POST','/answer',{id:registryId,question_id:'Q',text:'A'},registryOwner);assert(registryResponse.value);
+  registryResponse=await stable.mcp('W1','call_tool_write',{tool:'consume_answer',
+    arguments:{request_id:registryId,claim_id:registryGrant.claim_id,question_id:'Q'},
+    schema_hash:registryTools.consume_answer.schema_hash,idempotency_key:'registry-consume-1'});
+  assert.equal(registryResponse.value.answer,'A');
+  const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
+  assert(!batchCatalog.tools.tools.some(tool=>questionNames.has(tool.name)),'batch catalog hides the question tools');
+  assert(batchCatalog.tools.tools.find(tool=>tool.name==='claim').inputSchema.properties.next);
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
@@ -76,5 +109,5 @@ try {
   const invalid=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'question-typo'}});adapters.push(invalid);await invalid.init();
   await assert.rejects(invalid.reset(),/DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1/);
   assert.equal(fs.existsSync(invalid.home+'/.local/share/dot-bridge/bridge.db'),false,'invalid profile opened the Store');
-  console.log('PASS stable and questions catalogs, protocol-only command fields and renew, strict admission gate, direct-call refusal, native question flow and invalid profile refusal');
+  console.log('PASS stable, batch and questions catalogs, protocol-only command fields and renew, strict admission gate, direct-call refusal, registry and native question flows and invalid profile refusal');
 } finally {for(const adapter of adapters.reverse())await adapter.close();}

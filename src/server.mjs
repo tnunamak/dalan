@@ -178,7 +178,48 @@ const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
 // The owner-side tool registry. It has no MCP surface here: changing it never changes tools/list.
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
-const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{t3_post:t3PostHandler},
+// The worker question tools behind the registry: the same store calls, validation, claim, subject, worker and
+// connection checks as the top-level dispatch cases, so a profile whose tools/list hides them can still ask.
+// The verified subject and connection arrive from dispatch through callTool; without them the store refuses.
+const workerQuestionHandler={
+  effectClass:'write',
+  configKeys:[],
+  validateConfig(config,{name}) {
+    if(!['ask_question','consume_answer'].includes(name)) throw new RegistryError('invalid_tool','worker_question tools must be ask_question or consume_answer');
+  },
+  run({tool,worker,args,subject,connectionId}) {
+    try {
+      const requestId=store.mayAct(worker,args.request_id)?id(args.request_id):absentId;
+      const claimId=id(args.claim_id,'claim_id'),question=str(args.question_id,'question_id',128);
+      const strictJob=store.isProtocolJob(requestId);
+      if(strictJob&&catalogProfile!=='protocol-v0') throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
+      if(strictJob) store.assertProtocolAvailable(requestId);
+      const commandFields=['command_key','expected_revision','epoch'].filter(field=>Object.hasOwn(args,field));
+      if(!strictJob&&commandFields.length) throw new Error(`unknown field ${commandFields[0]}`);
+      let ctx;
+      if(strictJob) {
+        if(typeof args.command_key!=='string'||!args.command_key.length||args.command_key.length>512) throw new Error('command_key required for protocol job');
+        if(!Number.isSafeInteger(args.expected_revision)||args.expected_revision<0) throw new Error('expected_revision required for protocol job');
+        ctx={key:args.command_key,revision:args.expected_revision,operation:tool==='ask_question'?'ask_question':'consume',
+          args:tool==='ask_question'?{question,text:str(args.text,'text',4096),...(questionPurpose(args.purpose)==='clarification'?{}:{purpose:questionPurpose(args.purpose)})}:{question_id:args.question_id},
+          ...(args.epoch===undefined?{}:{epoch:args.epoch})};
+      }
+      if(!strictJob&&store.hasAssignment(requestId)) store.touchClaim(requestId,claimId,subject,worker,connectionId);
+      if(tool==='ask_question') {
+        const purpose=questionPurpose(args.purpose);
+        const receipt=store.askQuestion(requestId,claimId,question,str(args.text,'text',4096),subject,worker,ctx,connectionId,purpose);
+        notifyAttachedWaiter(requestId);
+        return receipt;
+      }
+      return store.consumeAnswer(requestId,claimId,question,subject,worker,ctx,connectionId);
+    } catch(error) {
+      if(error instanceof RegistryError) throw error;
+      const code=typeof error?.code==='string'&&/^[a-z][a-z0-9_]*$/.test(error.code)?error.code:'question_refused';
+      throw new RegistryError(code,error?.message??'question refused');
+    }
+  },
+};
+const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{t3_post:t3PostHandler,worker_question:workerQuestionHandler},
   audit:entry=>log({kind:'tool_registry',...entry})});
 for(const warning of pathWarnings) {
   const entry={kind:'root_passed_over',...warning};
@@ -359,14 +400,21 @@ const message={type:'string',maxLength:262144};
 const bool={type:'boolean'};
 const maxT3WaitMs=catalogProfile==='legacy-v46'?120000:90000;
 const optionsArray={type:'array',items:string,maxItems:16};
+const questionTools=[
+  { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
+  { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
+];
+// Registry copies carry the protocol command fields as optional arguments; the handler requires them
+// exactly when the job is a protocol job, mirroring the top-level protocol catalog.
+const registryQuestionTools=questionTools.map(tool=>({...tool,inputSchema:schema({...tool.inputSchema.properties,
+  command_key:{type:'string',minLength:1,maxLength:512},expected_revision:{type:'integer',minimum:0},epoch:{type:'integer',minimum:1}},tool.inputSchema.required)}));
 const tools = [
   { name:'list_pending',description:'List up to 50 queued assignment IDs and titles.',inputSchema:schema({}) },
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
-  { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
-  { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
+  ...questionTools,
   { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
@@ -452,6 +500,7 @@ const disabled=new Set(['list_files','read_file','apply_patch','run_check','work
 const readTools=new Set(['list_pending','get','list_files','read_file','workspace_result','list_tools','call_tool_read']);
 const t3ReadTools=new Set(['t3_thread_list','t3_thread_read','t3_thread_wait']);
 const t3Tools=new Set([...t3ReadTools,'t3_thread_create','t3_thread_send','t3_thread_set']);
+toolRegistry.initializeQuestionGrants(registryQuestionTools,workers.workers.keys());
 if(t3ToolsEnabled)toolRegistry.initializeT3Grants([...t3Tools],workers.workers.keys());
 const notifyTools=new Set(['notify_owner']);
 // T3 tools use the existing scopes to preserve the current grant behavior.
@@ -1101,7 +1150,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
     case 'list_tools': return toolRegistry.listTools(worker);
     case 'call_tool_read': case 'call_tool_write': {
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
-      try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key})).result; }
+      try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,subject,connectionId})).result; }
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {

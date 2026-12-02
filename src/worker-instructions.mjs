@@ -12,6 +12,7 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
 - Call tools only as structured tool calls. Never write a tool call as text.
 - There is no \`execute\` tool for this worker. Call every tool directly.
 - If no Dalan tool is in your tool list yet, call \`opencode_list_mcp_resources\` once; the Dalan tools are then available.
+- When a real choice blocks the job, ask the owner with \`ask_question\` through \`list_tools\` and \`call_tool_write\`; do not guess. Consume the answer with \`consume_answer\` the same way.
 `;
 
 export const WORKER_INSTRUCTIONS_FILE = 'worker-instructions.md';
