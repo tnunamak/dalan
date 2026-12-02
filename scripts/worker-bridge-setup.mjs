@@ -525,11 +525,11 @@ function unitsNamingHome(unitDir, home, skip) {
   return { named, unreadable };
 }
 
-// Processes (other than this one) that hold a bridge database of this home open: { holders: [{ pid, command }], unknown }.
+// Processes (other than this one) that hold a database of this home open (bridge.db or notify-sent.db, with sidecars): { holders: [{ pid, command }], unknown }.
 // `unknown` is null when the probe ran to the end, or a reason when it could not tell. An empty `holders` with a reason
 // is NOT "nobody holds it": the caller must not act on it.
 export function bridgeDatabaseHolders(home, { spawn = spawnSync, platform = process.platform, procRoot = '/proc' } = {}) {
-  const isDb = file => file.startsWith(`${home}${path.sep}`) && /(^|\/)bridge\.db(-wal|-shm)?$/.test(file);
+  const isDb = file => file.startsWith(`${home}${path.sep}`) && /(^|\/)(bridge|notify-sent)\.db(-wal|-shm)?$/.test(file);
   const holders = new Map();
   let unknown = null;
   if (platform === 'linux') {
@@ -624,10 +624,10 @@ function removeUnit(o, { platform, env, log, spawn = spawnSync, holderProbe = ho
     }
     const retry = `--remove --worker ${o.worker} --home ${o.home} --purge-home`;
     if (probe.holders.length) {
-      fail(`The service is removed, but ${o.home} is kept: ${probe.holders.map(h => `process ${h.pid}${h.command ? ` (${h.command.slice(0, 80)})` : ''}`).join(', ')} still hold(s) its bridge database open. Stop ${probe.holders.length > 1 ? 'them' : 'it'}, then run the same command again: ${retry}`);
+      fail(`The service is removed, but ${o.home} is kept: ${probe.holders.map(h => `process ${h.pid}${h.command ? ` (${h.command.slice(0, 80)})` : ''}`).join(', ')} still hold(s) its database open. Stop ${probe.holders.length > 1 ? 'them' : 'it'}, then run the same command again: ${retry}`);
     }
     if (probe.unknown) {
-      fail(`The service is removed, but ${o.home} is kept: it could not be checked whether a process still holds its bridge database open (${probe.unknown}). Make sure nothing uses ${o.home}, fix that check (for example install lsof), then run the same command again: ${retry}`);
+      fail(`The service is removed, but ${o.home} is kept: it could not be checked whether a process still holds its database open (${probe.unknown}). Make sure nothing uses ${o.home}, fix that check (for example install lsof), then run the same command again: ${retry}`);
     }
     fs.rmSync(o.home, { recursive: true, force: true }); log(`Removed bridge home ${o.home}`);
   }
