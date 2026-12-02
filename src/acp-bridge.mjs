@@ -38,6 +38,15 @@ export class BridgeError extends Error {
 }
 export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
+const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function validAdminVerdict(value) {
+  return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
+    Array.isArray(value.reasons) && value.reasons.every(reason =>
+      isReplyRecord(reason) && typeof reason.message === 'string' &&
+      (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
+        reason.candidates.every(candidate => typeof candidate === 'string'))));
+}
+
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
@@ -61,6 +70,10 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
         clearTimeout(timer);
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
+        if (!isReplyRecord(value) || (admission && Object.hasOwn(value, 'verdict') && !validAdminVerdict(value))) {
+          return fail(new Error('invalid admin response'));
+        }
         if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
         else resolve(value);
       });
@@ -94,19 +107,31 @@ export async function adminRequestThroughRestart(socket, route, options = {}) {
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
+export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallClockMs = 30_000) {
   return new Promise(resolve => {
+    let timer, settled = false;
+    const finish = value => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+      return true;
+    };
     const req = http.request({ socketPath: socket, path: `/artifact?id=${encodeURIComponent(artifactId)}`, headers: { 'x-owner-capability': token } }, res => {
       const chunks = [];
-      res.on('data', b => chunks.push(b));
-      res.on('error', () => resolve(null));
+      res.on('data', b => { if (!settled) chunks.push(b); });
+      res.on('error', () => finish(null));
+      res.on('aborted', () => finish(null));
       res.on('end', () => {
+        if (settled) return;
         const data = Buffer.concat(chunks);
-        resolve(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
+        finish(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
       });
     });
-    req.on('error', () => resolve(null));
-    req.setTimeout(timeoutMs, () => req.destroy());
+    req.on('error', () => finish(null));
+    const expire = () => { if (finish(null)) req.destroy(); };
+    req.setTimeout(timeoutMs, expire);
+    timer = setTimeout(expire, wallClockMs);
     req.end();
   });
 }

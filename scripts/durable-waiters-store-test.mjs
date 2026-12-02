@@ -5,9 +5,11 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
 import {spawn} from 'node:child_process';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
+import {runInNewContext} from 'node:vm';
 import http from 'node:http';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
 const dir=mkdtempSync(join(tmpdir(),'waiter-native-')),file=join(dir,'store.sqlite');
 let now=Date.UTC(2026,0,1),store;
@@ -57,6 +59,11 @@ try {
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
   store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
+  const deferred=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+  assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
+  assert.equal(store.get(job).report,null);
+  assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');
+  store.markNotesSeen(job,subject,'dot');
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
     store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
@@ -118,7 +125,8 @@ try {
   try {
     await until(()=>port,'fixture bridge did not start');
     const homes=['dalan','dot-bridge'];
-    const socketPath=homes.map(x=>join(home,'.local','share',x,'admin.sock')).find(existsSync);
+    const socketPath=homes.map(x=>adminSocketPath(join(home,'.local','share',x))).find(existsSync);
+    assert.ok(socketPath,'fixture admin socket is available');
     const envFile=homes.map(x=>join(home,'.config',x,'env')).find(existsSync);
     const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(envFile,'utf8'))[1];
     const owner='synthetic-waiter-test-owner',job='req_multi_owner_wait';
@@ -151,4 +159,59 @@ try {
   } finally {child.kill('SIGKILL');await exited;rmSync(home,{recursive:true,force:true});}
 }
 
+// Exercise the actual server wait handlers with controlled storage and a deferred destination.
+{
+  const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const begin=src.indexOf('const terminalWaiters=new Map();');
+  const end=src.indexOf('// Put the next acquisition',begin);
+  assert.ok(begin>=0&&end>begin);
+  const breakBegin=src.indexOf('function activeBreakWait(row) {');
+  const breakEnd=src.indexOf('function waitSummary(',breakBegin);
+  assert.ok(breakBegin>=0&&breakEnd>breakBegin);
+  const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
+  const replies=[], timers=[];
+  const waiters=new Map();
+  let status='claimed', failRecord=false, now=0, activeBreak=null;
+  let enteredDestination=false, resumeDestination;
+  const destination=new Promise(resolve=>{resumeDestination=resolve;});
+  const store={
+    get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
+    holdingBreak:()=>activeBreak,
+    recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
+    recordConsumed(){},
+  };
+  const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
+    store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,
+    breakWaitReply:()=>({status:'break',report_summary:'worker usage break'}),
+    destinations:{for(){enteredDestination=true;return destination;}},
+    json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),
+    waitSummary:()=>({status,report_summary:'one final summary'}),
+    setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
+  });
+  const req=new EventEmitter(), res=new EventEmitter();
+  attachTerminalWaiter(req,res,'storage-fault',1000,true);
+  assert.equal(timers.length,1);
+  status='finished';failRecord=true;
+  timers.shift()();
+  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  assert.equal(req.listenerCount('aborted'),0);
+
+  status='claimed';failRecord=false;
+  const waiting=attachWaiter(new EventEmitter(),new EventEmitter(),'pending-destination',1000,true);
+  assert.equal(enteredDestination,true);
+  status='finished';
+  resumeDestination({});
+  await waiting;
+  assert.deepEqual(replies.shift(),[200,'finished','one final summary']);
+  assert.equal(waiters.size,0);
+  assert.equal(timers.length,0);
+
+  status='claimed';activeBreak={id:'fixture-break'};
+  const breakReq=new EventEmitter(),breakRes=new EventEmitter();
+  attachTerminalWaiter(breakReq,breakRes,'break-at-deadline',1000,true);
+  assert.equal(timers.length,1);
+  now=1001;timers.shift()();
+  assert.deepEqual(replies.shift(),[200,'break','worker usage break']);
+  assert.equal(breakReq.listenerCount('aborted'),0);
+}
 await import('./protocol-delivery-driver-test.mjs');

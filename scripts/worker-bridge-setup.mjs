@@ -658,6 +658,12 @@ function repointUnit(o, { platform, env, log }) {
     if (old !== o.repo) {
       next = linux
         ? next.replace(/^WorkingDirectory=.*$/m, () => `WorkingDirectory=${o.repo}`)
+          .replace(/^ExecStart=(\S+[ \t]+)(?:"([^"]*)"|'([^']*)'|(\S+))(?=[ \t]|$)/m,
+            (whole, command, double, single, plain) => {
+              if ((double ?? single ?? plain) !== path.join(old, 'src/server.mjs')) return whole;
+              const quote = double !== undefined ? '"' : single !== undefined ? "'" : '';
+              return `ExecStart=${command}${quote}${path.join(o.repo, 'src/server.mjs')}${quote}`;
+            })
         : next.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
           .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
     }
@@ -727,14 +733,18 @@ function verifyRetryTarget(o, { platform, env }) {
 
 // `--start` returns as soon as the service manager accepts the unit, but the bridge needs a moment more before its admin
 // socket answers. Commands run in that gap fail with `connect ENOENT .../admin.sock`, so --start waits for a real connection.
-const connectsOnce = socketPath => spawnSync(process.execPath, ['-e',
-  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000)", socketPath], { stdio: 'ignore' }).status === 0;
+const connectsOnce = (socketPath, remainingMs) => spawnSync(process.execPath, ['-e',
+  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1))", socketPath],
+  { stdio: 'ignore', timeout: Math.max(1, Math.min(2000, Math.floor(remainingMs))) }).status === 0;
 export function waitForAdminSocket({ socketPath, timeoutMs = 30000, intervalMs = 250, probe = connectsOnce, now = Date.now, sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }) {
   const deadline = now() + timeoutMs;
   for (;;) {
-    if (probe(socketPath)) return true;
-    if (now() >= deadline) return false;
-    sleep(intervalMs);
+    const remaining = deadline - now();
+    if (remaining <= 0) return false;
+    if (probe(socketPath, remaining)) return now() < deadline;
+    const afterProbe = deadline - now();
+    if (afterProbe <= 0) return false;
+    sleep(Math.min(intervalMs, afterProbe));
   }
 }
 function waitForStartedBridge(o, env, platform, waitForSocket) {
@@ -771,7 +781,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
 
   if (o.retryPublicCheck) {
     const { url, secret, urlFile, configDir } = verifyRetryTarget(o, { platform, env });
-    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent });
+    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent, platform });
   }
 
   // Check everything before the first write so a refusal leaves nothing behind.
@@ -844,7 +854,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
     return;
   }
   const secret = /^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
-  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent });
+  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent, platform });
 }
 
 function readWorkerRouteReference(home, file) {
@@ -864,7 +874,7 @@ export function workerRouteReference(home, retained, view, custody) {
   };
 }
 
-export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic }) {
+export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic, observeRoute = observeRetainedRoute, platform = process.platform }) {
   const reference = path.join(configDir, 'route-reference.json');
   let ref = readReference(o.home, reference);
   const home = ref?.home ?? gozarHomeFor(env);
@@ -877,19 +887,39 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     ref = next;
   };
   gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRetainedRoute(gozar, ref);
+  const observed = ref && await observeRoute(gozar, ref);
   const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
     gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
     consent, remember, recovery: ref, external: true,
   });
   if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
-  if (external) requireExternalRoute(view, url, target);
-  if (!isPublished(view) || view.published !== url) {
-    const error = routeFailure(view, `Gozar could not verify the public route. The service and home were left in place. Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
-    if (error.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
+  const retainedInstall = () => {
+    const dir = unitDirFor(platform, env);
+    const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
+    const entry = file => {
+      if (!file) return undefined;
+      try { return fs.lstatSync(file, { throwIfNoEntry: false }); }
+      catch { return undefined; } // A failed stat cannot establish retention or replace the verification error.
+    };
+    return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
+  };
+  let retained;
+  try {
+    if (external) requireExternalRoute(view, url, target);
+    if (!isPublished(view) || view.published !== url) {
+      retained = retainedInstall();
+      const status = `Home ${retained.homeRetained ? 'retained' : 'not confirmed'}; service unit ${retained.serviceRetained ? 'retained' : 'not confirmed'}.`;
+      const error = routeFailure(view, `Gozar could not verify the public route. ${status} Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
+      if (error.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
+      throw error;
+    }
+  } catch (error) {
+    error.partialSetup = {
+      phase: 'public_verification', ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
+    };
     throw error;
   }
-  // This is the final atomic write; failures before it own no published URL file.
+  // The last atomic write occurs only after public verification succeeds.
   write(urlFile, `${view.published}/${secret}/mcp\n`);
   log(`Resource URL file (private, mode 0600): ${urlFile}`);
 }
@@ -947,5 +977,12 @@ function runLocked(argv, seams, parsed) {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await run(process.argv.slice(2)); }
-  catch (e) { console.error(`worker-bridge-setup: ${e.message}`); process.exit(1); }
+  catch (e) {
+    console.error(`worker-bridge-setup: ${e.message}`);
+    if (e.partialSetup?.phase === 'public_verification') {
+      const { homeRetained, serviceRetained } = e.partialSetup;
+      console.error(`worker-bridge-setup: partial setup: home ${homeRetained ? 'retained' : 'not retained'}; service unit ${serviceRetained ? 'retained' : 'not retained'}; resource URL not rewritten.`);
+    }
+    process.exit(1);
+  }
 }

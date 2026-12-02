@@ -282,6 +282,7 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
 export function normalizeCheck(check, id = 'default', derived = {}) {
   if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
   if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
+  if (check.dependencies !== undefined && check.dependencies !== 'prepared-npm') throw new Error(`invalid dependencies ${id}`);
   const timeout_ms = check.timeout_ms ?? 120000;
   const output_bytes = check.output_bytes ?? 262144;
   if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 900000) throw new Error(`invalid timeout ${id}`);
@@ -295,6 +296,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
     id, argv: check.argv, install_argv: check.install_argv || null, timeout_ms, output_bytes,
+    dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
@@ -480,6 +482,8 @@ export function withCheckMetadata(mirror, sha, fn) {
   const caches = path.join(workspaceRoot(), 'caches');
   fs.mkdirSync(caches, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(caches, 'check-metadata-'));
+  let deferredCleanup = false;
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     const entries = spawnSync('git', ['-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', ...checkMetadataFiles], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
     if (entries.error || entries.status !== 0) throw new Error('cannot inspect pinned check metadata');
@@ -500,8 +504,14 @@ export function withCheckMetadata(mirror, sha, fn) {
       if (found.status === 0) fs.writeFileSync(path.join(dir, file), found.stdout);
       else throw new Error(`cannot read check metadata: ${file}`);
     }
-    return fn(dir);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    const result = fn(dir);
+    if (result && typeof result.then === 'function') {
+      const settled = Promise.resolve(result).finally(cleanup);
+      deferredCleanup = true;
+      return settled;
+    }
+    return result;
+  } finally { if (!deferredCleanup) cleanup(); }
 }
 
 // One line saying what run_check will execute for a check, so a worker can judge it before calling.

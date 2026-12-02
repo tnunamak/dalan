@@ -108,7 +108,16 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
-  if (!Array.isArray(phases) || !phases.length || phases.length > 2 || phases.some(p => !['install', 'check'].includes(p.name) || !Array.isArray(p.argv) || !p.argv.length || p.argv.some(a => typeof a !== 'string' || a.includes('\0')))) throw new Error('invalid host phases');
+  const names=new Set();
+  let argBytes=0;
+  const invalidPhase = phase => {
+    if (!phase || !['install','check'].includes(phase.name) || names.has(phase.name) ||
+        !Array.isArray(phase.argv) || !phase.argv.length || phase.argv.length > 1024) return true;
+    names.add(phase.name);
+    return phase.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') ||
+      (argBytes += Buffer.byteLength(arg)) > 65536);
+  };
+  if (!Array.isArray(phases) || !phases.length || phases.length > 2 || phases.some(invalidPhase)) throw new Error('invalid host phases');
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   const dependencies=resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
