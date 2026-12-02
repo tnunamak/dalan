@@ -138,11 +138,22 @@ async function acquire(s, parsed, ctl) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
-      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      if (row.status === 'cancelled') {
+        // The loop-top re-read confirmed the row is cancelled: the intent names work that is no
+        // longer live, so clear it before throwing or the next prompt answers 'not yet confirmed'
+        // about it instead of submitting afresh. Never drop an intent for a different request id.
+        if (currentTurn(s, ctl) && ctl.pending?.rid === rid) { ctl.pending = null; publishPending(s, ctl); }
+        throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      }
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
-    if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+    if (conflictExhausted) {
+      // The loop-top re-read confirmed no row exists: same stale-intent clearing as the cancelled
+      // row above, so the next prompt submits afresh instead of answering 'not yet confirmed'.
+      if (currentTurn(s, ctl) && ctl.pending?.rid === rid) { ctl.pending = null; publishPending(s, ctl); }
+      throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+    }
     const status = await call('/status', null);
     const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
