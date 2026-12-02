@@ -283,7 +283,7 @@
   "node scripts/acp-e2e.mjs",
   "node --test scripts/acp-artifact-test.mjs",
   "node scripts/acp-review-test.mjs",
-  "node --test bin/h0384-defect.test.mjs",
+  "node --test scripts/acp-question-failure-regression-test.mjs",
   "node scripts/admin-restart-retry-test.mjs",
   "node scripts/acp-settings-test.mjs",
   "node scripts/acp-robustness-e2e.mjs",
