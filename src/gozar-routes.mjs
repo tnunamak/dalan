@@ -182,8 +182,8 @@ export function routeFailure(view, message) {
 
 function routeEnding(route, type, origin) {
   if (route.state === 'address_changed' || (route.origin && route.origin !== origin) || (route.published && route.published !== origin)) return 'rotated';
+  // Gozar reports expiry using its own clock. A local wall-clock change cannot end the route.
   if (type === 'terminal' || route.routeState === 'expired' ||
-      (route.expiresAt?.known && Date.parse(route.expiresAt.value) <= Date.now()) ||
       ['lost', 'released', 'suspended', 'suspending', 'releasing', 'handing-back'].includes(route.state)) return 'lost';
   return null;
 }
@@ -422,8 +422,8 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = (phase, extra = {}) => writeJournal({ phase, generation, origin, routeId, ...extra }, env);
   const adoptionUnknown = () => Object.assign(new Error('Route adoption outcome is unknown. The old route remains fenced and the recovery journal was kept. Rerun migration to reconcile the existing route; do not start a new adoption until the provider confirms its state.'), { code: 'migration_adoption_unknown' });
-  // A halt lifts the fence (a no-op when nothing moved) and leaves the old ingress and the old sign-in state exactly as found.
-  const halt = async (reason, extra = {}) => {
+  // Before adoption, lifting the fence leaves the old ingress and sign-in state as found.
+  const rollback = async () => {
     try { await unfence(); }
     catch (cause) {
       // An incomplete unwind is not a clean refusal. Keep the journal for the next attempt.
@@ -431,14 +431,17 @@ export async function migrateLegacyRoute({
         { code: 'migration_rollback_failed' });
     }
     removeJournal(env);
+  };
+  const halt = async (reason, extra = {}) => {
+    await rollback();
     return { migrated: false, reason, ...extra };
   };
 
   const existing = readJournal(env);
-  if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
   if (existing && (existing.routeId !== routeId || existing.origin !== origin)) {
-    throw new Error('A different route migration has a recovery journal; finish that recovery first.');
+    throw new Error('A different route migration has a recovery journal. Finish that recovery first.');
   }
+  if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
   if (existing?.transfer) {
     await unfence();
     await gozar.confirmHandBack({ routeId, transfer: existing.transfer, home: gozarHome });
@@ -462,15 +465,22 @@ export async function migrateLegacyRoute({
     if (inspected.state !== 'adoptable') return halt(inspected.reasonCode ?? inspected.state, { nextAction: inspected.nextAction ?? null });
     try { await fence(); } catch (error) { return halt(`the old exposure could not be fenced (${safeDiagnostic(error.message, 160)})`); }
     crash('after-fence'); journal('old-owner-fenced'); crash('after-fence-journal');
-    const intent = q({ intent: 'adopt', migrationRef: inspected.migrationRef });
-    const catalog = await gozar.catalogRoutes(intent);
-    const candidate = pickCandidate(catalog);
-    if (!candidate) return halt('Gozar offered no route to adopt this origin');
-    if (!await consent(candidate, catalog)) return halt('adoption was not approved');
+    let request;
+    try {
+      const intent = q({ intent: 'adopt', migrationRef: inspected.migrationRef });
+      const catalog = await gozar.catalogRoutes(intent);
+      const candidate = pickCandidate(catalog);
+      if (!candidate) return halt('Gozar offered no route to adopt this origin');
+      if (!await consent(candidate, catalog)) return halt('adoption was not approved');
+      request = { ...intent, origin, approval: approvalFor(candidate), handover: hand };
+    } catch (error) {
+      await rollback();
+      throw error;
+    }
     // Record the dispatch before it can reach the provider. Absence on a later
     // read is not proof that a previously dispatched operation did not commit.
     journal('old-owner-fenced', { adoptionDispatched: true });
-    try { adopted = await gozar.adoptRoute({ ...intent, origin, approval: approvalFor(candidate), handover: hand }); }
+    try { adopted = await gozar.adoptRoute(request); }
     catch (error) {
       if (PRE_ALLOCATION_REFUSALS.has(error?.code) && !error?.view && !error?.handle) {
         return halt(`Gozar did not adopt the route (${explainRouteError(error).line}); the old route is unchanged`);
