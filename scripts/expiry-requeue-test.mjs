@@ -186,6 +186,8 @@ try {
   // and it lists ahead of a newer job. Before, the old eligible_since survived the requeue and re-marked it at once.
   {
     const s=fresh('window');seed(s,5);
+    // The seeded claims only supply queue history. Release them: a worker still holding live claims is busy, and a busy worker's listings are not refusals.
+    for(const c of s.db.prepare("SELECT request_id,claim_id FROM claims WHERE request_id LIKE 'seed_%'").all()) s.finish(c.request_id,c.claim_id,'completed','done','done');
     s.submit(payload('window_job',iso(now+HOUR)),{mode:'none'},'','owner');asLearned(s,'window_job');
     s.recordListed(s.listPending('dot'),6);
     now+=11*MIN; s.recordListed(s.listPending('dot'),6);
