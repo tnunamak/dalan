@@ -21,3 +21,11 @@ export function summarizeRejections(lines, sinceMs = 0) {
   }
   return { refused, classes: [...classes.values()].sort((a, b) => b.count - a.count).map(r => ({ reason: r.reason, count: r.count, distinct_requests: r.request_ids.size, example: r.example, ...(r.reasonCodes ? { reason_codes: r.reasonCodes } : {}) })), by_kind: bySource };
 }
+
+// Ordinary CLI text: typed classes carry their stable reason codes so different rules with
+// identical prose stay distinguishable; legacy classes keep their readable prose alone.
+export function formatRejections(summary, { since, accepted }) {
+  const refusedFraction = summary.refused + accepted ? `${Math.round(summary.refused / (summary.refused + accepted) * 100)}%` : 'n/a';
+  return [`submits since ${since}: ${accepted} accepted, ${summary.refused} refused (${refusedFraction})`,
+    ...summary.classes.map(c => `${String(c.count).padStart(6)}  ${c.reason}${c.reason_codes ? ` [${c.reason_codes.join(', ')}]` : ''} (${c.distinct_requests} requests) e.g. ${String(c.example).slice(0, 120)}`)].join('\n');
+}
