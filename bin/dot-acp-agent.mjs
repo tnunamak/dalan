@@ -339,6 +339,9 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   return reply;
 }
 
+// The adapter serves one ACP connection. Method-not-found disables elicitation on it.
+let elicitationUnsupported = false;
+
 // Block until the assignment ends. Returns {text}, {cancelled} or {expired}; throws on a hard failure.
 async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
@@ -400,14 +403,10 @@ async function waitLoop(s, ctl, say, client) {
     } else {
       stalledSince = null;
     }
-    if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
-    if (isBreak) {
-      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
-      await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
-      continue;
-    }
-    if (r.status === 'question' || r.status === 'blocker') {
-      // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
+    const attention = r.status === 'question' || r.status === 'blocker';
+    // A wait response can consume the notification before the client shows an elicitation.
+    // Check the stored questions on later waits while the worker holds the assignment.
+    if (attention || (row.status === 'claimed' && (r.status === 'timeout' || isBreak))) {
       try { await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
         if (ctl.cancelled) return { cancelled: true };
@@ -418,7 +417,16 @@ async function waitLoop(s, ctl, say, client) {
           await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
         }
       }
-      await sleep(Math.min(1000, HEARTBEAT_MS), signal);
+      if (ctl.cancelled) return { cancelled: true };
+      if (attention) {
+        await sleep(Math.min(1000, HEARTBEAT_MS), signal);
+        continue;
+      }
+    }
+    if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
+    if (isBreak) {
+      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
+      await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
       continue;
     }
     if (r.status === 'finished') {
@@ -450,29 +458,36 @@ async function relayProgress(s, ctl, say, row) {
   publishPending(s, ctl);
 }
 async function handleQuestions(s, ctl, say, client, notice) {
-  const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
+  const pending = ctl.pending, rid = pending.rid, receiptsDir = path.join(P.stateDir,'answers');
   const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed
   // again, or get the answer elsewhere. Only an open question of an open job under the current claim is live.
   const live = async questionId => {
     const q = (await listQuestions()).find(item => item.question_id === questionId), row = await readRowOrThrow(rid);
     if (!q || ['finished','cancelled'].includes(row.status) || q.answered_at || q.answer != null) return null;
-    return row.claim && (q.epoch !== row.claim.epoch || q.claim_id !== row.claim.claim_id) ? null : q;
+    const claim = row.claim;
+    if (claim && (claim.state !== 'active' || Date.parse(claim.lease_expires_at) <= Date.now() ||
+      q.epoch !== claim.epoch || q.claim_id !== claim.claim_id)) return null;
+    return q;
   };
   const questions = await listQuestions();
   if (ctl.cancelled) return;
   for (const listed of questions) {
+    if (listed.answered_at || listed.answer != null || pending.declinedQuestions?.includes(listed.question_id)) continue;
     const q = await live(listed.question_id);
     if (ctl.cancelled) return;
     if (!q) continue;
     const purpose = q.purpose ?? 'clarification';
     const expectedRespondent = purpose === 'clarification' ? 'parent_agent' : 'human_owner';
     const identity = {work_id:rid, question_id:q.question_id, purpose, expected_respondent:expectedRespondent};
+    const showHint = async message => {
+      if (pending.questionHints?.includes(q.question_id)) return;
+      (pending.questionHints ??= []).push(q.question_id);
+      await say('agent_message_chunk', message);
+      publishPending(s, ctl);
+    };
     if (expectedRespondent === 'human_owner') {
-      if (!ctl.humanNotices?.has(q.question_id)) {
-        (ctl.humanNotices ??= new Set()).add(q.question_id);
-        await say('agent_message_chunk', `${JSON.stringify(identity)}: ${q.text}. This question requires the human owner; it cannot be answered by the parent agent.\n\n`);
-      }
+      await showHint(`${JSON.stringify(identity)}: ${q.text}. This question requires the human owner; it cannot be answered by the parent agent.\n\n`);
       continue;
     }
     // An answer saved before a restart is sent again as saved; the parent is not asked a second time.
@@ -480,21 +495,28 @@ async function handleQuestions(s, ctl, say, client, notice) {
     let text = saved && saved.state !== 'committed' ? saved.text : null;
     if (text === null) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
-      (ctl.askedQuestions ??= new Set()).add(q.question_id);
-      let response;
-      try {
-        response = await client.request(acp.methods.client.elicitation.create, {
-          sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${q.text}`,
-          requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:q.text}}, required:['answer']},
-        });
-      } catch (error) {
-        if (ctl.cancelled) return;
-        const why = error?.code === -32601 ? 'this client cannot ask question' : `asking failed (${String(error?.message ?? error).slice(0,120)}) for question`;
-        await say('agent_message_chunk', `Work ${rid}: ${why} ${q.question_id}. The question is still open. To answer it: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
-        continue;
+      let response, failure;
+      if (!elicitationUnsupported) {
+        try {
+          response = await client.request(acp.methods.client.elicitation.create, {
+            sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${q.text}`,
+            requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:q.text}}, required:['answer']},
+          });
+        } catch (error) {
+          failure = error;
+          if (error?.code === -32601) elicitationUnsupported = true;
+        }
       }
       if (ctl.cancelled) return;
+      if (!response) {
+        const why = elicitationUnsupported ? 'this client cannot ask question' : `asking failed (${String(failure?.message ?? failure).slice(0,120)}) for question`;
+        await showHint(`Work ${rid}: ${why} ${q.question_id}. The question is still open. To answer it: dalan answer ${rid} ${q.question_id} TEXT\n\n`);
+        continue;
+      }
+      (ctl.askedQuestions ??= new Set()).add(q.question_id);
       if (response.action !== 'accept') {
+        (pending.declinedQuestions ??= []).push(q.question_id);
+        publishPending(s, ctl);
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
       }

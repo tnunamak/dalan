@@ -482,13 +482,18 @@ cases.set(18, async () => fixture(async f => {
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
-const questionFixture = (f, rid, questions, { onAnswer } = {}) => {
+const questionFixture = (f, rid, questions, { onAnswer, onWait } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
     if (url.pathname === '/questions') { json(res, { questions: questions() }); return true; }
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
-    if (url.pathname === '/wait' && row && row.status !== 'finished') { await sleep(20); json(res, { status: 'question' }); return true; }
+    if (url.pathname === '/wait' && row && row.status !== 'finished') {
+      if (onWait) await onWait();
+      else await sleep(20);
+      json(res, { status: row.status === 'finished' ? 'finished' : 'question' });
+      return true;
+    }
     return false;
   });
   return answers;
@@ -752,7 +757,16 @@ cases.set(34, async () => fixture(async f => {
 // A client without this optional request may answer with JSON-RPC method-not-found.
 const unsupportedQuestion = (rid, code, label) => async () => fixture(async f => {
   const qid = 'manual', qtext = 'Which format?';
-  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
+  const laterWait = deferred(), finishWait = deferred();
+  let waits = 0;
+  // A consumed question notice is delivered once. Hold the next wait open until the fixture finishes.
+  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }], {
+    onWait: code === -32601 ? undefined : async () => {
+      if (++waits === 1) return;
+      laterWait.resolve();
+      await finishWait.promise;
+    },
+  });
   const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
     env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
       DOT_ACP_SECRET_FILE: join(f.home,'secret'), DOT_ACP_STATE_DIR: join(f.home,'state'),
@@ -784,7 +798,7 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     send({id:12,method:'session/prompt',params:{sessionId:result(11).result.sessionId,
       prompt:[{type:'text',text:`[dot-decision:${rid}]\nAsk unsupported`}]}});
     const hint = () => messages.filter(m => m.method === 'session/update' &&
-      JSON.stringify(m).includes(`dot-worker answer ${rid} ${qid} TEXT`));
+      JSON.stringify(m).includes(`dalan answer ${rid} ${qid} TEXT`));
     await waitFor(() => hint().length || result(12), 'fallback instruction or premature stop');
     assert.equal(result(12), undefined, 'unsupported elicitation must not end the turn');
     assert.equal(hint().length, 1);
@@ -792,13 +806,17 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     if (code === -32601) assert.match(wording, /this client cannot ask question/);
     else assert.match(wording, /asking failed \(Internal error\)/);
     assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
-    await sleep(150);
+    if (code === -32601) await sleep(150);
+    else await bounded(laterWait.promise);
     assert.equal(questions.length, 1);
+    assert.equal(hint().length, 1);
     assert.equal(answers.length, 0);
     f.finish(rid, 'FALLBACK RESULT');
+    finishWait.resolve();
     await waitFor(() => result(12), 'terminal prompt result');
     assert.equal(result(12).result?.stopReason, 'end_turn');
   } finally {
+    finishWait.resolve();
     child.kill('SIGKILL');
     await bounded(exited);
   }
