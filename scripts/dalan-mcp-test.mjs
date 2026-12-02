@@ -478,7 +478,12 @@ try {
   assert.equal(countedRecord.check_passed,1,'a landed result still counts as checked passing');
   assert.equal(countedRecord.outcomes.landed,1);
   assert.equal(countedRecord.outcomes.check_passed,0,'the exclusive outcome bucket stays separate');
-  assert.equal(countedRecord.n,1);
+  // Earlier caller and ACP scenarios leave three cancellations and two completed jobs.
+  // The history includes all five, independently of the one accepted/checked/landed result.
+  assert.equal(countedRecord.n,5);
+  assert.equal(countedRecord.outcomes.owner_cancelled,3);
+  assert.equal(countedRecord.outcomes.finished_unchecked,1);
+  assert.equal(Object.values(countedRecord.outcomes).reduce((sum,n)=>sum+n,0),countedRecord.n);
   assert.equal(countedRecord.window_days,7);
   assert.deepEqual(countedRecord.session_duration,{source:'unobserved',n:0,p50_ms:null});
   const countedCli=await cli(['forecast','--stdin','--execution','none','--json'],JSON.stringify(countedAssignment));
