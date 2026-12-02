@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { parseWorkerRuns } from './worker-runs.mjs';
+import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
@@ -420,7 +420,7 @@ const tools = [
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
   ...questionDefinitions,
-  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'}},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
+  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'}},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
@@ -1287,7 +1287,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         workspaceFence();
         const existing=store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(requestId);
         let captureEvidence=null;
-        const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput);
+        const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         if(!existing) {
           store.assertQuestionsResolved(requestId,claimId,a.outcome);
           const request=store.get(requestId);
@@ -1321,7 +1321,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        if(!existing) store.recordWorkerRuns(requestId,claimId,workerRuns);
+        if(!existing) { store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession); }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);

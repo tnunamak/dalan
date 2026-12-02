@@ -92,4 +92,42 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.deepEqual(none.worker_runs,[]);
     assert.equal(none.worker_run_limit,'provider withholds shell and network');
   });
+
+  await t.test('D14: typical hosted-session length from worker-reported sessions shows in track record and admission',async()=>{
+    const minute=60000, now=Date.now();
+    const finishWithSession=async(request_id,spanMin,startedAgoMin)=>{
+      assert.equal((await submit(request_id)).status,200);
+      const {claim_id}=receipt(await tool('claim',{request_id,claimant:'fixture'}));
+      const started_at=new Date(now-startedAgoMin*minute).toISOString();
+      const ended_at=new Date(now-startedAgoMin*minute+spanMin*minute).toISOString();
+      return receipt(await tool('finish',{request_id,claim_id,outcome:'completed',result:'done',...(spanMin===null?{}:{session:{started_at,ended_at}})}));
+    };
+    const admission=async()=>(await submit('ideal_c_probe_'+Math.random().toString(36).slice(2,8),'/submit-preview')).value.admission;
+    // Before any session is reported the answer says so; claim-to-report time must not stand in for a session.
+    let before=await admission();
+    assert.equal(before.session_length.n,0);
+    assert.equal(before.session_length.p50_ms,null);
+    assert.equal(before.session_length.source,'worker_reported_sessions');
+    for(const [i,span] of [7,8,9,10,12].entries()) {
+      await finishWithSession('ideal_c_session_'+i,span,120+i*30);
+      if(i<4) assert.equal((await admission()).session_length.p50_ms,null,'fewer than min_samples is insufficient history, not a number');
+    }
+    const answer=await admission();
+    assert.deepEqual(answer.session_length,{source:'worker_reported_sessions',n:5,min_samples:5,window_days:7,p50_ms:9*minute});
+    assert.deepEqual(answer.track_record.session_length,answer.session_length,'the track record carries the same measurement');
+    assert.notEqual(answer.claim_to_report.p50_ms,9*minute,'session length is its own measurement, not claim-to-report');
+    // The same session reported again (a later job in it) does not count twice.
+    await finishWithSession('ideal_c_session_dup',8,120);
+    const grown=await admission();
+    assert.equal(grown.session_length.n,5);
+    assert.equal(grown.session_length.p50_ms,9*minute,'the later report extends that one session from 7 to 8 minutes and adds no sample');
+    // Malformed or implausible sessions are refused before any report exists.
+    assert.equal((await submit('ideal_c_bad_session')).status,200);
+    const bad=receipt(await tool('claim',{request_id:'ideal_c_bad_session',claimant:'fixture'}));
+    const iso=ms=>new Date(ms).toISOString();
+    for(const session of [{started_at:iso(now),ended_at:iso(now-minute)},{started_at:'yesterday',ended_at:iso(now)},{started_at:iso(now-3*86400000),ended_at:iso(now)},{started_at:iso(now),ended_at:iso(now+3600000)}]) {
+      assert.equal((await tool('finish',{request_id:'ideal_c_bad_session',claim_id:bad.claim_id,outcome:'completed',result:'x',session})).isError,true,JSON.stringify(session));
+    }
+    assert.equal((await admin('/get?id=ideal_c_bad_session&peek=1')).value.report,null);
+  });
 });

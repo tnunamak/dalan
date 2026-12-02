@@ -15,3 +15,21 @@ export function parseWorkerRuns(runs, runLimit, redact = value => value) {
   const limit = runLimit === undefined ? null : redact(text(runLimit, 'run_limit', RUN_LIMIT_MAX, false));
   return { runs: parsed, run_limit: limit };
 }
+
+// The hosted session a job ran in, as the worker says it ended. A session is a start and an end the worker reports;
+// the time between a claim and a report is a different measurement and is never used in its place.
+export const SESSION_MAX_MS = 24 * 3600 * 1000, SESSION_FUTURE_SLACK_MS = 60 * 1000;
+export function parseWorkerSession(session, nowMs) {
+  if (session === undefined) return null;
+  if (!session || typeof session !== 'object' || Array.isArray(session) || Object.keys(session).some(key => !['started_at', 'ended_at'].includes(key))) throw new Error('invalid session: expected {started_at, ended_at}');
+  const instant = (value, label) => {
+    const ms = typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? Date.parse(value) : NaN;
+    if (!Number.isFinite(ms)) throw new Error(`invalid session: ${label} must be a UTC ISO timestamp`);
+    return ms;
+  };
+  const start = instant(session.started_at, 'started_at'), end = instant(session.ended_at, 'ended_at');
+  if (end < start) throw new Error('invalid session: ended_at is before started_at');
+  if (end > nowMs + SESSION_FUTURE_SLACK_MS) throw new Error('invalid session: ended_at is in the future');
+  if (end - start > SESSION_MAX_MS) throw new Error('invalid session: longer than 24 hours is not a hosted session');
+  return { started_at: new Date(start).toISOString(), ended_at: new Date(end).toISOString(), duration_ms: end - start };
+}

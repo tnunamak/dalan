@@ -1369,7 +1369,20 @@ export class Store {
     const track_record=this.trackRecord(worker,kind);
     // 'now' requires a reserved worker lane. Admission is advisory and reserves nothing.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
-      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,session_length:track_record.session_length,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+  }
+  // D14: a hosted worker's own account of one session. A later job in the same session only extends it.
+  recordWorkerSession(worker,subject,session) {
+    if(!session) return;
+    this.db.prepare(`INSERT INTO worker_sessions(worker,subject,started_at,ended_at,duration_ms,recorded_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(worker,subject,started_at) DO UPDATE SET ended_at=excluded.ended_at,duration_ms=excluded.duration_ms,recorded_at=excluded.recorded_at
+      WHERE excluded.duration_ms>worker_sessions.duration_ms`).run(worker,subject,session.started_at,session.ended_at,session.duration_ms,this.stamp());
+  }
+  sessionLength(worker,days=7) {
+    const since=iso(this.nowMs()-days*86400000), min_samples=QUEUE_WINDOW.minSamples;
+    const lengths=this.db.prepare('SELECT duration_ms FROM worker_sessions WHERE worker=? AND ended_at>=? ORDER BY duration_ms').all(worker,since).map(row=>row.duration_ms);
+    return {source:'worker_reported_sessions',n:lengths.length,min_samples,window_days:days,
+      p50_ms:lengths.length<min_samples?null:lengths[Math.ceil(lengths.length/2)-1]};
   }
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
@@ -1415,7 +1428,7 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,session_length:this.sessionLength(worker,days)};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {

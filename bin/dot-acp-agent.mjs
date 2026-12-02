@@ -301,6 +301,11 @@ function admissionText(admission, attached) {
     if (count(timing.p50_ms)) line.push(`claim-to-report duration ~${duration(timing.p50_ms)} (${basis})`);
     else if (timing.p50_ms === null) line.push(`claim-to-report duration: not enough history (${basis})`);
   }
+  const session = admission?.session_length ?? track_record?.session_length;
+  if (session?.source === 'worker_reported_sessions') {
+    if (count(session.p50_ms)) line.push(`typical session ~${duration(session.p50_ms)} (worker reported, n ${session.n}${window(session.window_days)})`);
+    else line.push(`typical session: not enough history (worker reported, n ${count(session.n) ? session.n : 0})`);
+  }
   const warnings = Array.isArray(submission_warnings) ? submission_warnings.filter(value => typeof value === 'string') : [];
   return [`${line.join('; ')}.`, ...warnings.map(warning => `Submission warning: ${warning}`)].join('\n');
 }
