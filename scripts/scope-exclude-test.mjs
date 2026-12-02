@@ -205,8 +205,12 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read codex-r
 }
 // a named path in the brief's read list is refused, not dropped
 assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the code.\nRead allow-list: codex-rs/app-server/src/auth_recovery_policy.yaml' }), { scanInput: scan, excludeSensitive: true }), /sensitive scope path/);
-// implementation work is not narrowed: a file list would forbid new files
-assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true }), /applies to read-only work/);
+// Implementation keeps the directory grant for new files while withholding sensitive entries.
+{ const impl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true });
+  assert.deepEqual(impl.scope_paths, ['codex-rs']);
+  assert.ok(impl.scope_excluded.some(entry => entry.path === 'codex-rs/core/.env'));
+  assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
+  assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }), excludeSensitive: true }), /symlink in repository scope/); }
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/auth_token.json'];

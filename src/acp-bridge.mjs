@@ -325,9 +325,8 @@ export async function prepareAssignment(request, options, env = process.env) {
 export async function prepareAssignmentWithContext(request, options, env = process.env) {
   try {
     const prepared = await prepareUnexplained(request, options, env);
-    const assignment = prepared.assignment;
     // The bridge repeats this check; making it here too refuses before the round trip, with the same numbers.
-    const total = Buffer.byteLength(assignment.brief);
+    const total = Buffer.byteLength(prepared.assignment.brief);
     if (total > submissionLimits.brief) throw new Error(`brief: ${total} UTF-8 bytes exceeds ${submissionLimits.brief}`);
     return prepared;
   } catch (error) {
@@ -409,6 +408,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   if (visibility) {
     lines.push(visibility.mode==='packed_text' ? 'The brief includes a packed text diff.'
       : visibility.mode==='text_only' ? 'Local file contents were not packed; the brief lists context limits.' : 'No local diff was included.');
+    lines.push('Local binary, sensitive, symlink and ignored changes are unseen.');
     const omitted=visibility.omitted_paths;
     if (omitted.length) lines.push(`Unseen local paths: ${omitted.slice(0,20).map(item=>`${JSON.stringify(item.path)} (${item.reason})`).join(', ')}${omitted.length>20 ? `; ${omitted.length-20} more` : ''}.`);
     lines.push('Ignored checkout-only files are not included; their names were not enumerated.');

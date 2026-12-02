@@ -91,6 +91,7 @@ const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}
 // after the worker's finish_handoff.idle_lease_ms (default 2 minutes). The holder's first call on it (any call, `get` included) moves it to the worker's configured lease (or HANDOFF_WORK_LEASE_MS), the lease
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000;
+export const PROVIDER_REFUSAL='refused_by_provider';
 export const QUESTION_PURPOSES=['clarification','human_decision','authentication','tool_permission'];
 function validateQuestion(questionId,text) {
   if(typeof questionId!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(questionId)) throw new Error('invalid question_id');
@@ -1351,9 +1352,10 @@ export class Store {
     const workerBreak=worker==='dot'?this.holdingBreak():null;
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
+    const track_record=this.trackRecord(worker,kind);
     // 'now' requires a reserved worker lane. Admission is advisory and reserves nothing.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
-      latency:this.admissionEvidence(worker,kind),track_record:this.trackRecord(worker,kind),worker_state,...(worker_state==='break'?{until:workerBreak.until}:{}),at};
+      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
   }
   // Optional owner attachment evidence; ordinary status polling does not run history queries.
   admissionFor(id) {
@@ -1392,14 +1394,14 @@ export class Store {
       const duration=Date.parse(row.reported_at)-Date.parse(row.claimed_at);
       if(row.status==='finished'&&Number.isFinite(duration)&&duration>=0) durations.push(duration);
       // A plain acceptance is a disposition on a report, not evidence that anything landed.
-      if(row.integrated||row.applied) outcomes.landed++;
+      if(row.status==='finished'&&row.outcome===PROVIDER_REFUSAL) outcomes.refused_by_provider++;
+      else if(row.integrated||row.applied) outcomes.landed++;
       else if(row.check_passed) outcomes.check_passed++;
       else if(row.check_failed) outcomes.checks_failed++;
       else if(row.status==='finished'&&row.outcome==='completed') outcomes.finished_unchecked++;
       else {
         const {failure_type}=this.failureFields(row.request_id);
-        if(failure_type==='guardian_denied'||failure_type==='usage_break') outcomes.refused_by_provider++;
-        else if(failure_type==='owner_cancelled') outcomes.owner_cancelled++;
+        if(failure_type==='owner_cancelled') outcomes.owner_cancelled++;
         else outcomes.unable_to_run++;
       }
     }
@@ -1887,11 +1889,11 @@ export class Store {
   }
   retireUnusableSubscription(sub,reason='subscription inactive') {
     if(!sub) return [];
-    try {
-      const connection=this.subscriptionConnection(sub);
-      if(connection?.builtin&&this.connectionIsLive&&!this.connectionIsLive(connection.connection_id))
-        return this.retireConnectionSubscriptions(connection.connection_id,reason);
-    } catch { /* Retire the malformed or non-built-in subscription below. */ }
+    let connection;
+    try { connection=this.subscriptionConnection(sub); }
+    catch { /* An undecodable subscription has only its own row identity. */ }
+    if(connection?.builtin&&this.connectionIsLive&&!this.connectionIsLive(connection.connection_id))
+      return this.retireConnectionSubscriptions(connection.connection_id,reason);
     return this.retireSubscription(sub.id,reason);
   }
   retireUnknownSubscriptions() {
@@ -2098,9 +2100,19 @@ export class Store {
   activeBreak() { return this.db.prepare('SELECT * FROM worker_breaks WHERE until IS NULL').get()??null; }
   // The break that holds work: only an owner-confirmed one. An inferred break (silence) is reported and alerted, not held on.
   holdingBreak() { const b=this.activeBreak(); return b?.source==='owner'?b:null; }
+  // The forecast is an operator observation tied to one break. The break row's
+  // until remains the time that a worker call or owner clear actually ended it.
+  breakForecast(id,now=this.nowMs()) {
+    const forecast=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(`break_expected_end:${id}`)?.value;
+    const until=Date.parse(forecast)>now?forecast:null;
+    return {until,until_source:until===null?null:'owner_reported'};
+  }
   breakState() {
     const b=this.activeBreak();
-    return b?{active:true,id:b.id,since:b.since,reason:b.reason,source:b.source,duration_ms:this.nowMs()-Date.parse(b.since),last_probe_at:b.last_probe_at}:{active:false,since:null,reason:null,source:null,duration_ms:null};
+    if(!b) return {active:false,since:null,reason:null,source:null,duration_ms:null};
+    const now=this.nowMs(),forecast=b.source==='owner'?this.breakForecast(b.id,now):null;
+    return {active:true,id:b.id,since:b.since,reason:b.reason,source:b.source,duration_ms:now-Date.parse(b.since),
+      last_probe_at:b.last_probe_at,...(forecast?.until?forecast:{})};
   }
   breaks() {
     return this.db.prepare('SELECT * FROM worker_breaks ORDER BY id').all().map(b=>({id:b.id,since:b.since,until:b.until,reason:b.reason,source:b.source,end_source:b.end_source,
@@ -2129,18 +2141,24 @@ export class Store {
       ...(learned[name]&&effective[name]<configured[name]?{learned:learned[name].value,break_id:learned[name].break_id}:{})}));
   }
   // Owner mark. Over an active break (e.g. an inferred one) it takes over: source owner, new reason, since if given, fresh snapshot.
-  setBreak(reason,since=null) { return this.transaction(() => {
+  setBreak(reason,since=null,until=undefined) { return this.transaction(() => {
     if(typeof reason!=='string'||!reason.trim()||reason.length>512) throw new Error('invalid reason');
-    const active=this.activeBreak(), at=since??active?.since??this.stamp();
-    if(!Number.isFinite(Date.parse(at))||Date.parse(at)>this.nowMs()) throw new Error('since must not be in the future');
+    const active=this.activeBreak(), now=this.nowMs(), at=since??active?.since??iso(now);
+    if(until!==undefined&&until!==null&&(typeof until!=='string'||!(Date.parse(until)>now)))
+      throw new Error('until must be in the future');
+    if(!Number.isFinite(Date.parse(at))||Date.parse(at)>now) throw new Error('since must not be in the future');
     const ended=this.db.prepare('SELECT max(until) u FROM worker_breaks WHERE until IS NOT NULL').get().u;
     if(ended&&Date.parse(at)<Date.parse(ended)) throw new Error(`since must not be before the end of the previous break (${ended})`);
-    if(!active) return this.startBreak({since:at,reason,source:'owner'});
-    const usage=this.usageBefore(Date.parse(at));
-    this.db.prepare("UPDATE worker_breaks SET reason=?,source='owner',since=?,usage=? WHERE id=?").run(reason,at,JSON.stringify(usage),active.id);
-    // Confirming an inferred break without --since keeps its since (the worker's last call), so its last hour is still quiet:
-    // learn the 24 h budgets and the claims peak, not the hourly limits.
-    this.learnFromBreak(active.id,active.source==='inferred'&&!since?{...usage,'1h':undefined}:usage);
+    const id=active?.id??this.startBreak({since:at,reason,source:'owner'}).id;
+    if(active) {
+      const usage=this.usageBefore(Date.parse(at));
+      this.db.prepare("UPDATE worker_breaks SET reason=?,source='owner',since=?,usage=? WHERE id=?").run(reason,at,JSON.stringify(usage),active.id);
+      // An inferred break keeps the quiet last hour unless the owner supplies since.
+      this.learnFromBreak(active.id,active.source==='inferred'&&!since?{...usage,'1h':undefined}:usage);
+    }
+    const key=`break_expected_end:${id}`;
+    if(until===null) this.db.prepare('DELETE FROM bridge_state WHERE key=?').run(key);
+    else if(until!==undefined) this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,iso(Date.parse(until)));
     return this.breakState();
   }); }
   clearBreak() { return this.transaction(() => {
@@ -2153,6 +2171,7 @@ export class Store {
   // Call inside a transaction.
   endBreak(active,endSource) {
     this.db.prepare('UPDATE worker_breaks SET until=?,end_source=? WHERE id=?').run(this.stamp(),endSource,active.id);
+    this.db.prepare('DELETE FROM bridge_state WHERE key=?').run(`break_expected_end:${active.id}`);
   }
   // Inferred start: no worker tool call (any subject) for breakSilenceMs, an availability event got a 2xx after the last call,
   // and work is queued. since is the last call. A worker that never called is not inferred (no known silence start), and a break
@@ -2265,6 +2284,8 @@ export class Store {
       (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND e.reason LIKE 'lease_expired%')) lease_expired
       FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(id);
     if(!a) {const policy=this.pullQueue.inbox(id);return policy?{failure_type:policy.failure_type,failure_type_source:policy.failure_type_source}:{failure_type:'unknown',failure_type_source:'unknown'};}
+    if(a.status==='finished'&&a.outcome===PROVIDER_REFUSAL)
+      return {failure_type:'worker_blocked',failure_type_source:'worker_reported_outcome',check_failed_observed:!!a.check_failed};
     const failedReport=a.outcome!==null&&a.outcome!=='completed';
     const checkFailedObserved=!!a.check_failed;
     if(a.status!=='cancelled'&&!failedReport) return {failure_type:null,failure_type_source:null,check_failed_observed:checkFailedObserved};
@@ -2580,7 +2601,7 @@ export class Store {
     return {question_id:questionId,answer:question.answer,duplicate};
   }
   assertQuestionsResolved(id,claimId,outcome='completed') {
-    if(['blocked','failed'].includes(outcome)) return true;
+    if(['blocked','failed',PROVIDER_REFUSAL].includes(outcome)) return true;
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(assignment?.status==='cancelled') return true; // Preserve late evidence after cancellation.
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND consumed_at IS NULL').get(id,claimId)) throw questionError('QUESTION_OPEN','consume the current grant\'s outstanding answers before finishing');

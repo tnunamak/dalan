@@ -30,21 +30,23 @@ let interrupted = null;
 let activeRun = null;
 
 async function initializeSuite() {
-  // Prepared caches require private ancestors; sockets need a separate short root.
-  suiteRoot = await mkdtemp(path.resolve(os.tmpdir(), 's-'));
+  // Keep fixture socket paths short. Prepared caches also need a home with private ancestors.
+  suiteRoot = await mkdtemp(path.resolve(os.tmpdir()) + path.sep);
   const homeScratch = path.join(os.homedir(), '.tmp');
   await mkdir(homeScratch, {recursive:true,mode:0o700});
-  suiteHome = await mkdtemp(path.join(homeScratch, 's-'));
+  suiteHome = await mkdtemp(homeScratch + path.sep);
   const suiteDirs = {
-    HOME: suiteHome, TMPDIR: path.join(suiteRoot, 't'),
-    DOT_BRIDGE_TEST_TMP: path.join(suiteRoot, 't'),
+    HOME: suiteHome, TMPDIR: suiteRoot, TEMP: suiteRoot, TMP: suiteRoot,
+    DOT_BRIDGE_TEST_TMP: suiteRoot,
     DALAN_SETUP_LOCK_DIR: path.join(suiteRoot, 'l'),
     npm_config_cache: path.join(suiteRoot, 'npm'),
+    COREPACK_HOME: path.join(suiteRoot, 'corepack'),
+    XDG_CACHE_HOME: path.join(suiteRoot, 'xdg-cache'),
   };
   await Promise.all([...new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])].map(dir => mkdir(dir, {recursive:true,mode:0o700})));
   Object.assign(process.env, suiteDirs, {NODE_ENV:'test'});
-  // Let XDG defaults follow each fixture HOME; retain the real user bus for systemd.
-  for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME']) delete process.env[key];
+  // Config/data/state follow each fixture HOME; mutable caches are suite-owned above. Retain the real user bus.
+  for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME']) delete process.env[key];
 }
 
 function survivingGroupPids(run) {
@@ -91,6 +93,7 @@ function assertSettlementTime(deadline) {
 
 async function groupIsRunning(run, deadline) {
   assertSettlementTime(deadline);
+  // Windows does not create a process group here. Only the launched child is observable.
   if (process.platform === 'win32') return run.child.exitCode === null && run.child.signalCode === null;
   try { process.kill(-run.child.pid, 0); }
   catch (error) {
@@ -175,6 +178,13 @@ async function runCommand(command, { cwd = root, env = process.env, quiet = fals
       child.once('close', (code, signal) => resolve({ code, signal }));
     });
   } finally {
+    // Shell close only settles the leader. A signal during this probe can start
+    // cleanup, which must then provide the final observation before ownership is released.
+    try {
+      if (child.pid && !run.cleanup) await awaitGroupStop(run);
+    } catch (error) {
+      if (!run.cleanup) throw error;
+    }
     await run.cleanup;
     if (activeRun === run) activeRun = null;
   }
@@ -198,7 +208,7 @@ function failureSummary(results) {
     `TEST SEGMENTS: ${results.length} total, ${results.length - failures.length - skipped.length} passed, ${failures.length} failed, ${skipped.length} skipped${skippedCount ? `, ${skippedCount} checks skipped` : ''}`,
     ...failures.map(result => `FAIL #${result.index}/${results.length} exit=${result.exitCode}: ${result.command}${result.error ? ` (${result.error.message})` : ''}`),
     ...skipped.map(result => `SKIP #${result.index}/${results.length}: ${result.command}`),
-    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${results.length}: ${check.name} — ${check.reason}`)
+    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${results.length} count=${check.count ?? 1}: ${check.name} — ${check.reason}`)
   ].join('\n');
 }
 

@@ -4,7 +4,7 @@
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { adminRequest } from '../src/acp-bridge.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
@@ -17,7 +17,10 @@ import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
-import { handleFrame, main, TOOLS } from '../src/mcp-stdio.mjs';
+import { handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+
 const answerQuestion = TOOLS.find(tool => tool.name === 'dalan_answer').inputSchema.properties.question_id;
 assert.equal(new RegExp(answerQuestion.pattern).test('-q1'), false, 'question IDs must not start with a dash');
 assert.match(TOOLS.find(tool => tool.name === 'dalan_submit').inputSchema.properties.assignment.description, /cannot start with a dash/);
@@ -35,6 +38,19 @@ for (const id of [1,'a',null]) {
 assert.equal(await handleFrame({jsonrpc:'2.0',method:'ping'}),null);
 console.log('PASS stdio validates request identifier types before dispatch');
 // END invalid identifier fixture
+
+// Admission is a caller view, including state and outcomes but not host budgets.
+for (const state of ['live', 'break', 'no_live_subscription']) {
+  const admission = projectAdmission({ start: 'queued', worker_state: state, until: 'later', until_source: 'owner_reported',
+    ahead: { count: 1, budget: 'budget-sentinel' },
+    latency: { claimed: { n: 1, spend: 'spend-sentinel' } },
+    track_record: { worker: 'acme', kind: 'review', n: 2, outcomes: { landed: 1, budget: 'budget-sentinel' }, budget: 'budget-sentinel' },
+    spend: 'spend-sentinel', budget: 'budget-sentinel' });
+  assert.equal(admission.worker_state, state);
+  assert.equal(admission.until_source, 'owner_reported');
+  assert.equal(admission.track_record.outcomes.landed, 1);
+  assert.doesNotMatch(JSON.stringify(admission), /spend-sentinel|budget-sentinel/);
+}
 
 // Small in-memory frames exercise byte counting without a live peer.
 {
@@ -62,8 +78,16 @@ const WORKER = 'acme';
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
 fs.mkdirSync(tempRoot, { recursive: true });
 const home = fs.mkdtempSync(path.join(tempRoot, 'dalan-mcp-'));
+const fixtureRepo = path.join(home, 'fixture');
+fs.mkdirSync(fixtureRepo);
+const git = (...args) => execFileSync('git', args, { cwd: fixtureRepo, encoding: 'utf8' }).trim();
+git('init', '-q');
+fs.writeFileSync(path.join(fixtureRepo, 'README.md'), 'Pinned fixture.\n');
+git('add', 'README.md');
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
+const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
-const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'questions-v1' };
+const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
@@ -91,6 +115,11 @@ try {
     fs.rmSync(path.join(home, '.config'), { recursive: true, force: true });
     fs.rmSync(path.join(home, '.local'), { recursive: true, force: true });
     await dalan(['init', '--worker', WORKER, '--public-url', `http://127.0.0.1:${port}`]);
+    const workersFile = path.join(home, '.config/dalan/workers.json');
+    const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+    workers.workers[WORKER].adapter = 'protocol-v0';
+    fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
+    updateWorkerRepoPolicy(workersFile, WORKER, 'allow', 'example/fixture');
     const fd = fs.openSync(log, 'w', 0o600);
     server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env, cwd: repo, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
@@ -144,6 +173,8 @@ try {
     assert.ok(tool.description.length > 20, tool.name);
   }
   for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
+  assert.deepEqual(byName.dalan_submit.inputSchema.properties.priority_class.enum, ['normal', 'background']);
+  assert.equal(byName.dalan_submit.inputSchema.properties.requirements.type, 'array');
   assert.equal(byName.dalan_submit.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_forecast.annotations.readOnlyHint, true);
   assert.equal(byName.dalan_forecast.annotations.idempotentHint, true);
@@ -258,13 +289,59 @@ try {
     assert.match(run.stderr, /usage: dalan correct REQUEST_ID/);
   }
 
-  const submitted = await call('dalan_submit', { assignment, execution: 'none' });
+  const unavailable = await call('dalan_submit', { assignment: { ...assignment, request_id: `req_${randomUUID()}` }, execution: 'none', requirements: ['immutable_input_snapshot'] });
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /capability_not_available: immutable_input_snapshot/);
+  const pinnedId = `req_${randomUUID()}`;
+  const pinned = await call('dalan_submit', { assignment: { schema_version: 1, request_id: pinnedId, inputs: [], execution_scope: 'read-only', scope_paths: ['README.md'], expected_output: 'Text report.' },
+    task: 'Read README.md and report its title.', execution: 'none', priority_class: 'background', requirements: ['identified_questions'], repo: 'example/fixture', base: fixtureSha });
+  assert.notEqual(pinned.isError, true, JSON.stringify(pinned));
+  const pinnedDb = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  try {
+    const row = pinnedDb.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(pinnedId);
+    assert.equal(row.priority, 'background');
+    assert.deepEqual(JSON.parse(row.required_capabilities), ['identified_questions']);
+    const payload = JSON.parse(row.payload);
+    assert.match(payload.brief, /^Read README\.md and report its title\./);
+    assert.deepEqual(payload.inputs, [{ github_repo: 'example/fixture', base_sha: fixtureSha, head_sha: fixtureSha }]);
+    assert.ok(JSON.stringify(textOf(pinned)).includes(pinnedId));
+  } finally { pinnedDb.close(); }
+  for (const name of ['dalan_forecast', 'dalan_submit']) {
+    const previewId = `req_${randomUUID()}`;
+    const preview = await call(name, { assignment: { ...assignment, request_id: previewId }, execution: 'none', priority_class: 'background', ...(name === 'dalan_submit' ? { dry_run: true } : {}) });
+    assert.notEqual(preview.isError, true, JSON.stringify(preview));
+    assert.equal((await call('dalan_result', { request_id: previewId })).isError, true, 'background preview stores no assignment');
+  }
+  const submitted = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });
   assert.notEqual(submitted.isError, true, JSON.stringify(submitted));
   assert.ok(JSON.stringify(textOf(submitted)).includes(requestId), 'submit returns the request id');
   assert.equal(textOf(submitted).recovery.get, `dalan get ${requestId}`);
 
+  const db = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  const stored = db.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(requestId);
+  db.close();
+  assert.equal(stored.priority, 'background');
+  assert.equal(stored.required_capabilities, null);
+  assert.equal(JSON.parse(stored.payload).brief, assignment.brief);
+  assert.ok(textOf(submitted).admission.track_record);
+  assert.equal(textOf(submitted).admission.worker_state, 'no_live_subscription');
+  const taskId = `req_${randomUUID()}`;
+  const { brief: ignoredBrief, ...taskAssignment } = { ...assignment, request_id: taskId };
+  const taskSubmit = await call('dalan_submit', { assignment: taskAssignment, task: 'Report the named task.', execution: 'none' });
+  assert.notEqual(taskSubmit.isError, true, JSON.stringify(taskSubmit));
+  assert.equal(textOf(await call('dalan_result', { request_id: taskId })).assignment.brief, 'Report the named task.');
+  for (const field of ['brief', 'objective', 'stop_rule']) {
+    const conflictId = `req_${randomUUID()}`;
+    const conflict = await call('dalan_submit', { assignment: { ...taskAssignment, request_id: conflictId, [field]: 'Different instructions.' }, task: 'Original instructions.', execution: 'none' });
+    assert.equal(conflict.isError, true, `${field} must conflict with task`);
+    assert.equal((await call('dalan_result', { request_id: conflictId })).isError, true, 'conflicting task stores no assignment');
+  }
+  const partialRepo = await call('dalan_submit', { assignment: taskAssignment, repo: 'example/repo' });
+  assert.equal(partialRepo.isError, true);
+  assert.match(partialRepo.content[0].text, /repo and base/);
+
   // A resubmission of the same assignment is idempotent, as in the CLI.
-  const again = await call('dalan_submit', { assignment, execution: 'none' });
+  const again = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });
   assert.notEqual(again.isError, true, JSON.stringify(again));
 
   const early = await call('dalan_wait', { request_id: requestId, timeout_seconds: 1 });

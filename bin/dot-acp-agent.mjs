@@ -24,7 +24,7 @@ const IN_FLIGHT_CAP = num('DOT_ACP_INFLIGHT_CAP', 10);
 const VALID_MS = num('DOT_ACP_VALID_MINUTES', 30) * 60_000;
 const OUTAGE_MS = num('DOT_ACP_OUTAGE_MS', 600_000);
 const CANCEL_BUDGET_MS = cancelBudgetMs(process.env.DOT_ACP_CANCEL_BUDGET_MS); // T3 allows 10 s for the prompt to return after session/cancel
-const BREAK_WAIT_MS = num('DALAN_ACP_BREAK_WAIT_MS', 30 * 60_000);
+const QUEUE_WAIT_MS = num('DALAN_ACP_BREAK_WAIT_MS', 30 * 60_000); // Keep the existing setting for ordinary queued waits.
 // Submit does server-side work that reads never do (it reads the pinned repository to scan the scope, checks pull request
 // state and, for builds, runs the check-readiness probes), so it gets its own deadline; every other call keeps the 5 s
 // DOT_ACP_HTTP_TIMEOUT_MS. A submit that times out is retried by request id, which the bridge treats as the same job.
@@ -216,6 +216,7 @@ async function acquire(s, parsed, ctl) {
 
 async function resultText(row, s) {
   const r = row.report;
+  if (r?.outcome === 'refused_by_provider') return `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
   if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) return `${text}\n\n${decideHint(row.request_id)}`;
@@ -264,7 +265,7 @@ function admissionText(admission, attached) {
   const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings} = admission ?? {};
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
-  const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key === 'refused_by_provider' ? 'refusal classifications' : key.replaceAll('_', ' ')} ${record[key]}`);
+  const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
   const window = days => count(days) ? `, ${days} days` : '';
   const line = [start === 'now' ? 'starts now' : start === 'queued' ? 'queued' :
     ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
@@ -400,7 +401,8 @@ async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
   let reportedWaiterConflict = false;
-  let stalledSince = null;
+  let queuedSince = null;
+  let breakActive = false;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -439,29 +441,36 @@ async function waitLoop(s, ctl, say, client) {
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
-    const isBreak = r.status === 'worker_break';
-    const queued = row.status === 'queued';
-    const isStalled = (r.status === 'timeout' && queued) ||
-      (isBreak && (queued || row.status === 'claimed'));
-    if (isStalled) {
-      stalledSince ??= Date.now();
-      if (Date.now() - stalledSince >= BREAK_WAIT_MS) {
-        const rid = ctl.pending.rid;
-        const until = r.until ?? r.expected_end;
-        const reason = isBreak
-          ? (until ? `The worker is on a break until ${until}.` : 'The worker is on a break; its end time is unknown.')
-          : 'The worker has not picked up this request yet.';
-        return { resumable: true, text: `${reason} Request ${rid} stays ${queued ? 'queued' : 'open'}. Continue this conversation to check again.` };
-      }
-    } else {
-      stalledSince = null;
-    }
-    if (r.status === 'timeout') { await heartbeat(s, ctl, say, '', signal); continue; }
-    if (isBreak) {
+    if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
+    if (r.status === 'worker_break') {
+      breakActive = true;
+      queuedSince = null;
       await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
-      await sleep(Math.min(HEARTBEAT_MS, BREAK_WAIT_MS), signal);
+      await sleep(HEARTBEAT_MS, signal);
       continue;
     }
+    if (r.status === 'timeout') {
+      const timeoutAt = Date.now();
+      const status = await heartbeat(s, ctl, say, '', signal);
+      if (ctl.cancelled) return { cancelled: true };
+      // Refill reports the default worker's break. A missing reply cannot clear a known break.
+      const confirmedBreak = status?.refill?.worker_break;
+      if ((row.target_worker === 'dot' || (breakActive && !row.target_worker)) && typeof confirmedBreak === 'boolean') {
+        if (confirmedBreak && !breakActive) {
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break; expected end: unknown. The child turn remains held.\n\n`);
+        }
+        breakActive = confirmedBreak;
+      }
+      if (breakActive || row.status !== 'queued') queuedSince = null;
+      else {
+        queuedSince ??= timeoutAt;
+        if (Date.now() - queuedSince >= QUEUE_WAIT_MS) {
+          return { resumable: true, text: `The worker has not picked up this request yet. Request ${ctl.pending.rid} stays queued. Continue this conversation to check again.` };
+        }
+      }
+      continue;
+    }
+    queuedSince = null;
     if (r.status === 'question' || r.status === 'blocker') {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
@@ -513,7 +522,10 @@ async function handleQuestions(s, ctl, say, client, notice) {
   const live = async questionId => {
     const q = (await listQuestions()).find(item => item.question_id === questionId), row = await readRowOrThrow(rid);
     if (!q || ['finished','cancelled'].includes(row.status) || q.answered_at || q.answer != null) return null;
-    return row.claim && (q.epoch !== row.claim.epoch || q.claim_id !== row.claim.claim_id) ? null : q;
+    const claim = row.claim, expires = Date.parse(claim?.lease_expires_at);
+    if (!claim || claim.state !== 'active' || !Number.isFinite(expires) || expires <= Date.now() ||
+        q.epoch !== claim.epoch || q.claim_id !== claim.claim_id) return null;
+    return q;
   };
   const questions = await listQuestions();
   if (ctl.cancelled) return;
@@ -621,7 +633,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client, requestId }) => {
     const s = touchSession(params.sessionId);
     if (!s) throw acp.RequestError.invalidParams(null, `unknown session ${params.sessionId}`);
-    if (s.ctl) throw acp.RequestError.invalidRequest(null, 'prompt already active');
+    if (s.ctl) {
+      const rid = s.ctl.pending?.rid;
+      const correction = rid
+        ? `Submit corrected work with dalan correct ${rid} or dalan_correct with revises=${rid}.`
+        : 'Once the work ID is available, submit corrected work with dalan correct WORK_ID or dalan_correct with revises=WORK_ID.';
+      throw acp.RequestError.invalidRequest(null, `prompt already active. Steering a held ACP child is unprobed. ${correction}`);
+    }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
     const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
     let lock;
