@@ -307,7 +307,7 @@ try {
   const invalidCapability = await call('dalan_submit', { assignment: { ...assignment, request_id: `req_${randomUUID()}` },
     execution: 'none', requirements: ['identified_questions,identified_questions'] });
   assert.equal(invalidCapability.isError, true);
-  assert.match(invalidCapability.content[0].text, /invalid required_capabilities/);
+  assert.match(invalidCapability.content[0].text, /requirements.*capability names/);
   const pinnedDb = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
   try {
     const row = pinnedDb.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(pinnedId);

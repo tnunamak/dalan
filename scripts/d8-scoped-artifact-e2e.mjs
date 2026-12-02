@@ -66,7 +66,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
   const service = spawn(process.execPath, [new URL('../src/server.mjs', import.meta.url).pathname], {
     env: {
-      PATH: process.env.PATH, HOME: home,
+      PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
       DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
       DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
       DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo,
