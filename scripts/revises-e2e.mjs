@@ -81,7 +81,7 @@ try {
   pass('the correction commits while the prior job runs: it is queued, the prior is claimed and told, the link shows on both, retries replay');
 
   // ---- a restart between the correction and the finish (d), then the old job finishes (a)
-  await whileStopped(s=>s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result'));
+  await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_aaaaaaa1','local-principal'),true);assert.equal(typeof s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result').receipt_id,'string');});
   const afterRestart=(await cli(['get','req_old_aaaaaaa1','--json'])).value;
   assert.equal(afterRestart.status,'finished'); assert.equal(afterRestart.revised_by.request_id,'req_new_bbbbbbb1'); assert.equal(afterRestart.report.summary,'old summary');
   const decide=await cli(['decide','req_old_aaaaaaa1','accepted','--json']);
@@ -160,7 +160,7 @@ try {
   await stop(); await start();
   assert.equal(JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1')),asked,'the open question is unchanged by the correction and the restart');
   const answered=await cli(['answer','req_old_eeeeeee1','Q1','src/a.mjs','--json']); assert.equal(answered.code,0,answered.err+JSON.stringify(answered.value));
-  await whileStopped(s=>{s.consumeAnswer('req_old_eeeeeee1',eGrant.claim_id,'Q1');s.finish('req_old_eeeeeee1',eGrant.claim_id,'completed','e','e');});
+  await whileStopped(s=>{s.consumeAnswer('req_old_eeeeeee1',eGrant.claim_id,'Q1');assert.equal(s.markNotesSeenByHolder('req_old_eeeeeee1','local-principal'),true);assert.equal(typeof s.finish('req_old_eeeeeee1',eGrant.claim_id,'completed','e','e').receipt_id,'string');});
   assert.match(JSON.stringify((await cli(['decide','req_old_eeeeeee1','accepted','--json'])).value),/stale_revision/);
   pass('(c) an open question survives a correction and a restart, is answered through the CLI, and the finished result is then stale');
 } finally {

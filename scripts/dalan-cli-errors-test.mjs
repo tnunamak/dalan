@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-err-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -40,10 +41,13 @@ test('a stopped trial bridge is reported as not running, with the command that s
 
 test('a socket file with no listener is reported the same way', () => {
   fs.mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
-  const sock = path.join(dataRoot, 'admin.sock');
-  // A process that exits while listening leaves its socket file behind, as a stopped bridge does.
-  spawnSync(process.execPath, ['-e', `require('net').createServer().listen(${JSON.stringify(sock)},()=>process.exit(0))`]);
+  const sock = adminSocketPath(dataRoot);
+  ensureAdminSocketDir(sock);
   try {
+    // A process that exits while listening leaves its socket file behind, as a stopped bridge does.
+    const listener = spawnSync(process.execPath, ['-e', `require('net').createServer().listen(${JSON.stringify(sock)},()=>process.exit(0))`]);
+    assert.equal(listener.status, 0, 'fixture listener could not bind the admin socket');
+    assert(fs.statSync(sock).isSocket(), 'fixture listener left a socket file behind');
     const run = dalan(['status']);
     assert.equal(run.status, 1);
     assert.match(run.stderr, /cannot reach the bridge: the trial bridge in .* is not running \(connect ECONNREFUSED /);
