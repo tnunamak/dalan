@@ -251,6 +251,36 @@ try {
     assert.equal(box.closed.length, 0, 'unconfirmed service stop does not release the route');
   }
 
+  // An interrupted receipt adoption leaves route custody in the install journal.
+  {
+    const box = seamsFor('pending-stop', 'linux');
+    const installed = await installService(options(box), box.seams);
+    const receiptFile = path.join(defaultPath(installed.home, '.config/dot-bridge'), 'service-install.json');
+    const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    const view = box.gozar.fake.state.pins.get('dalan-main').view;
+    const pendingFile = path.join(box.env.XDG_CONFIG_HOME, 'dalan/route-installs', createHash('sha256').update(installed.home).digest('hex') + '.json');
+    const pending = JSON.stringify({ home: receipt.gozar_home, port: receipt.port, operationId: view.operationId, handle: receipt.route_handle });
+    delete receipt.route_handle;
+    fs.writeFileSync(receiptFile, JSON.stringify(receipt));
+    fs.writeFileSync(pendingFile, pending);
+    await assert.rejects(uninstallService({ home: installed.home, confirmRouteStop: async () => true }, {
+      ...box.seams,
+      spawn: () => ({ status: 1, stderr: 'fixture user manager unavailable' }),
+    }), /fixture user manager unavailable/);
+    assert.equal(box.closed.length, 0, 'pending route stays owned until the service stop is confirmed');
+    assert.equal(fs.readFileSync(pendingFile, 'utf8'), pending, 'failed stop retains the recovery journal');
+    const events = [];
+    const closeRoute = box.gozar.closeRoute;
+    box.gozar.closeRoute = async request => { events.push('close'); return closeRoute(request); };
+    await uninstallService({ home: installed.home, confirmRouteStop: async () => true }, {
+      ...box.seams,
+      spawn(command, args) { events.push(args[1]); return spawnSystemctl(command, args); },
+    });
+    assert.ok(events.indexOf('close') > events.lastIndexOf('show'), 'release follows every service stop confirmation');
+    assert.equal(box.closed.length, 1);
+    assert.equal(fs.existsSync(pendingFile), false);
+  }
+
   const linux = seamsFor('linux', 'linux');
   const lin = await installService(options(linux), linux.seams);
   assert.equal(lin.started, true); assert.match(lin.origin, /^https:\/\//);

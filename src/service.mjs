@@ -653,6 +653,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
   const removed = [];
+  let releasePending;
   if (pending && !receipt?.route_handle) {
     const gozar = routeNotDispatched(pending) ? null : seams.gozar ?? await resolveGozar({ env, home: pending.home });
     const observed = await observeRetainedRoute(gozar, pending);
@@ -660,13 +661,18 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const view = observed.view;
     const subject = view?.handle ?? { operationId: pending.operationId };
     if (!confirmRouteStop || !await confirmRouteStop(subject)) fail('The saved route or pending operation requires explicit approval.');
-    if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
-      const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
-      if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
+    releasePending = async () => {
+      if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
+        const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
+        if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
+      }
+      fs.rmSync(pendingPath, { force: true });
+      removed.push(view ? 'public route released' : 'pending route operation cancelled before dispatch');
+    };
+    if (!receipt) {
+      await releasePending();
+      return { home, removed, kept: 'No service home was created.', moved_to: null };
     }
-    fs.rmSync(pendingPath, { force: true });
-    removed.push(view ? 'public route released' : 'pending route operation cancelled before dispatch');
-    if (!receipt) return { home, removed, kept: 'No service home was created.', moved_to: null };
   }
   if (!receipt) fail(`no Dalan service is installed for ${home}`);
   const unitDir = receipt.unit_dir;
@@ -694,6 +700,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
       if (!stopped && !absent) fail(`Could not confirm ${unit} stopped; service files and home were retained.`);
     }
   }
+  await releasePending?.();
   if (receipt.route_handle) {
     const home = receipt.gozar_home ?? gozarHomeFor(env);
     const gozar = seams.gozar ?? await resolveGozar({ env, home, custody: receipt.route_custody });
