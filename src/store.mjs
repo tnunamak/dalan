@@ -2264,6 +2264,10 @@ export class Store {
     const a=Store.toolActivity(c), t=x=>x.slice(11,19)+'Z';
     return `lease_expired: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${t(a.last_tool_at)}`:''}${a.first_workspace_tool_at?`, first workspace tool at ${t(a.first_workspace_tool_at)}`:', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error.slice(0,80)}`:''}`;
   }
+  // Preserve the last observed lease window without changing the legacy reason or storing a principal.
+  static expiryScope(c) {
+    return `lease-window:${c.last_claim_activity_at??c.claimed_at??'unknown'}/${c.lease_deadline_at??'unknown'}`;
+  }
   // A handed claim that lapsed with no call on it but the claim itself (reason "lease_expired: 1 call, last claim at ..."): the
   // worker did not take the job when it was pushed to it. A finish does not push that row again while that is its latest abandon; the worker claims it from its own list, and a later claim that ended another way clears it.
   handoffLapsed(id,worker) { const last=this.db.prepare("SELECT actor,reason FROM lifecycle_events WHERE request_id=? AND worker=? AND type='abandoned' ORDER BY id DESC LIMIT 1").get(id,worker); return last?.actor==='system'&&last.reason?.startsWith('lease_expired: 1 call, last claim at ')===true; }
@@ -2977,7 +2981,7 @@ export class Store {
     if(active.length>=capacity) throw new Error('capacity_full');
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
-    if(takeover) { const why=Store.expirySummary(old); this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id); this.lifecycle(id,'abandoned','system',why,old); this.laneFreed(); }
+    if(takeover) { const why=Store.expirySummary(old); this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id); this.lifecycle(id,'abandoned','system',why,old,{scope:Store.expiryScope(old)}); this.laneFreed(); }
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
@@ -3060,7 +3064,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
-    this.lifecycle(id,'abandoned',actor,reason,old);
+    this.lifecycle(id,'abandoned',actor,reason,old,expired?{scope:Store.expiryScope(old)}:{});
     this.lifecycle(id,'queued',actor,'requeued',null);
     if(this.isProtocolJob(id)) {
       this.advanceProtocolRevisionInTransaction(id);

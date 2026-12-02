@@ -18,6 +18,27 @@ function refusal(fn) {
   try{return JSON.parse(error.message);}catch{return {error:error.code,message:error.message};}
 }
 try {
+  const prior=make('expired-renewal-evidence');
+  now+=25;
+  store.touchClaim('expired-renewal-evidence',prior.claim_id,'subject');
+  const renewalAt=new Date(now).toISOString();
+  const priorDeadline=store.get('expired-renewal-evidence').claim.lease_expires_at;
+  assert.equal(Date.parse(priorDeadline),now+100);
+  now+=25;
+  assert.equal(store.get('expired-renewal-evidence').claim.lease_expires_at,priorDeadline,'observer get is not a renewal');
+  now=Date.parse(priorDeadline);
+  assert(store.sweepStaleLeases().includes('expired-renewal-evidence'));
+  const current=store.claim('expired-renewal-evidence','worker','subject',10);
+  const old=store.db.prepare("SELECT claim_id,epoch,reason,scope FROM lifecycle_events WHERE request_id=? AND type='abandoned'").get('expired-renewal-evidence');
+  assert.equal(old.claim_id,prior.claim_id);
+  assert.equal(old.epoch,prior.epoch);
+  assert.notEqual(current.claim_id,prior.claim_id);
+  assert.match(old.reason,/lease_expired/);
+  assert.equal(old.scope,'lease-window:'+renewalAt+'/'+priorDeadline);
+  assert.equal(old.reason,'lease_expired: 0 calls, no workspace tool');
+  assert.equal(store.get('expired-renewal-evidence').report,null,'an expired lease is not a reported result');
+  assert.equal(store.get('expired-renewal-evidence').late_evidence,null,'expiry does not imply late evidence exists');
+
   const a=make('expired-question');
   store.askQuestion('expired-question',a.claim_id,'Q','Which?','subject');
   now+=100;
