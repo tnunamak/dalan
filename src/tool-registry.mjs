@@ -19,7 +19,7 @@ const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', ...
 const FORBIDDEN_KIND = /(delete|overwrite|unlink|truncate|wipe|destroy|remove)/i;
 const FORBIDDEN_WORD = /^(delete|overwrite|remove|unlink|truncate|wipe|destroy|rm|rmdir|erase|replace)$/i;
 // A pending reservation keeps its lease for the handler timeout plus a margin. Expiry allows a read to run again.
-// An unresolved write keeps its reservation because a timeout cannot establish whether it took effect.
+// An unresolved write keeps its reservation unless its handler can repeat the same durable operation safely.
 export const HANDLER_TIMEOUT_MS = 15_000;
 const LEASE_MARGIN_MS = 30_000;
 export const LIMITS = Object.freeze({ resultBytes: 32768, callsPerMinute: 30, admissionPerMinute: 120, idempotencyKeyMax: 128, idempotencyTtlMs: 7 * 86_400_000, idempotencyLeaseMs: HANDLER_TIMEOUT_MS + LEASE_MARGIN_MS });
@@ -213,7 +213,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // The one enforcement function. Order: per-worker admission budget, exact lookup, grant, class, schema hash, idempotency, arguments, rate limit,
   // handler. Unknown, ungranted and disabled tools share one refusal (tool_unavailable) so a worker cannot enumerate
   // tools it cannot use. The handler takes its target and config only from the registry row.
-  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key }) {
+  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, context = null }) {
     const name = workerName(worker);
     if (!admit(name)) throw new RegistryError('rate_limited', 'too many calls; retry later');
     let digest = null;
@@ -245,9 +245,46 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const deny = ({ outcome, error }) => { if (error) done(outcome, error); };
     const initial = authorize(row);
     deny(initial);
-    const latestAuthority = () => authorize(getTool(row.name), initial.hash);
     const keyError = keyProblem(key, callClass === 'write');
     if (keyError) done('invalid_arguments', new RegistryError('invalid_arguments', keyError));
+    const config = JSON.parse(row.handler);
+    const impl = handlers[config.kind];
+    const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context };
+    const assertArguments = () => {
+      const errors = validateValue(JSON.parse(row.input_schema), args);
+      if (errors.length) done('invalid_arguments', new RegistryError('invalid_arguments', errors.slice(0, 5).join('; ')));
+    };
+    const claimAuthority = () => {
+      try { return { binding: sha256(canonical([impl.authorizeReplay(call), digest, row.schema_hash])) }; }
+      catch (error) { return { outcome: error.code ?? 'authorization_failed', error }; }
+    };
+    let binding;
+    if (impl?.authorizeReplay) {
+      // Claim-scoped receipts contain owner data. Check the live grant before any cached
+      // response, and bind reservation and receipt to the authenticated caller and payload.
+      assertArguments();
+      const scoped = claimAuthority();
+      deny(scoped);
+      binding = scoped.binding;
+    }
+    const latestAuthority = () => {
+      const authority = authorize(getTool(row.name), initial.hash);
+      if (authority.error || binding === undefined) return authority;
+      const scoped = claimAuthority();
+      if (scoped.error || scoped.binding === binding) return scoped;
+      return { outcome: 'idempotency_conflict', error: new RegistryError('idempotency_conflict', 'the call no longer belongs to the same claim authority') };
+    };
+    const mayRetakePending = callClass === 'read' || (impl?.recoverPendingWrite === true && binding !== undefined);
+    const checkBinding = outcome => {
+      if (binding !== undefined && binding !== outcome?.binding)
+        done('idempotency_conflict', new RegistryError('idempotency_conflict', 'the key already belongs to a different call'));
+    };
+    const pending = binding===undefined?null:JSON.stringify({binding});
+    const replay = outcome => {
+      checkBinding(outcome);
+      done('replayed');
+      return { ok: true, result: outcome.result, replayed: true };
+    };
     const readKey = () => db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
     if (key !== undefined) {
       // Age completed receipts only. Expiring an unresolved write would allow it to execute twice.
@@ -258,15 +295,17 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         if (paused) await paused;
         deny(latestAuthority());
         if (stored?.state === 'pending') {
+          if (binding !== undefined) checkBinding(JSON.parse(stored.outcome));
           if (leaseLive(stored)) inProgress(stored);
-          if (callClass === 'write') {
+          if (!mayRetakePending) {
             const current = readKey();
             if (current?.state !== 'pending' || current.lease_expires_at !== stored.lease_expires_at) continue;
             uncertain();
           }
         } else if (stored) {
           const outcome = JSON.parse(stored.outcome);
-          if (outcome.ok) { done('replayed'); return { ok: true, result: outcome.result, replayed: true }; }
+          if (outcome.ok) return replay(outcome);
+          checkBinding(outcome);
           if (!outcome.retryable) done('replayed_failure', new RegistryError(outcome.code, outcome.message));
           // Free exactly the row we read (outcome, reservation time, lease and completion time). If another caller already
           // replaced it, this changes nothing and we read again instead of erasing theirs.
@@ -275,27 +314,24 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         break;
       }
     }
-    const schema = JSON.parse(row.input_schema);
-    const errors = validateValue(schema, args);
-    if (errors.length) done('invalid_arguments', new RegistryError('invalid_arguments', errors.slice(0, 5).join('; ')));
+    if (!impl?.authorizeReplay) assertArguments();
     if (rateLimited(`${row.name}\0${name}`)) done('rate_limited', new RegistryError('rate_limited', 'too many calls; retry later'));
-    const config = JSON.parse(row.handler);
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
-    const lease = iso(now() + leaseMs(handlers[config.kind]));
+    const lease = iso(now() + leaseMs(impl));
     const mine = 'WHERE worker=? AND tool=? AND key=? AND state=\'pending\' AND lease_expires_at=?';
-    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(outcome), iso(now()), name, row.name, key, lease); };
+    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(binding===undefined?outcome:{...outcome,binding}), iso(now()), name, row.name, key, lease); };
     // Authorize and claim in one transaction. No handler runs with authority from before the lookup pause.
     if (key !== undefined) {
       const stamp = iso(now());
       const reservation = atomically(() => {
         const authority = latestAuthority();
         if (authority.error) return authority;
-        const taken = callClass === 'read' && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)")
-          .run(lease, stamp, name, row.name, key, stamp).changes === 1;
+        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR outcome=?)")
+          .run(lease, stamp, name, row.name, key, stamp, pending, pending).changes === 1;
         if (taken) return {};
-        const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',NULL,?,?) ON CONFLICT DO NOTHING")
-          .run(name, row.name, key, stamp, lease).changes === 1;
+        const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING")
+          .run(name, row.name, key, pending, stamp, lease).changes === 1;
         return inserted ? {} : { blocked: true };
       });
       deny(reservation);
@@ -303,14 +339,15 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         const current = readKey();
         // The winner may already have finished: replay its result rather than report it as in progress.
         const finished = current?.state === 'done' ? JSON.parse(current.outcome) : null;
-        if (finished?.ok) { done('replayed'); return { ok: true, result: finished.result, replayed: true }; }
-        if (callClass === 'write' && current?.state === 'pending' && !leaseLive(current)) uncertain();
+        if (finished?.ok) return replay(finished);
+        if (binding !== undefined && current) checkBinding(JSON.parse(current.outcome));
+        if (!mayRetakePending && current?.state === 'pending' && !leaseLive(current)) uncertain();
         inProgress(current);
       }
     }
     let result;
     try {
-      result = await handlers[config.kind].run({ tool: row.name, worker: name, args, config, now, idempotencyKey: key });
+      result = await impl.run(call);
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
@@ -352,6 +389,35 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       }
     });
   }
+  // Provision the built-in definitions and each worker's grant once. A removal or revocation
+  // stays in force after restart, and an existing owner tool keeps its name and grants.
+  function initializeWorkerTools(specs, workers) {
+    return atomically(()=>{
+      const conflicts=[];
+      const names=[...workers];
+      const seeded=db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?');
+      const mark=db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)');
+      for(const spec of specs) {
+        const key=`worker_tool:${spec.name}`, existing=getTool(spec.name);
+        if(existing && JSON.parse(existing.handler).kind!==spec.handler.kind) {
+          conflicts.push(spec.name);
+          continue;
+        }
+        if(!seeded.get(key)) {
+          if(!existing) register(spec);
+          mark.run(key);
+        }
+        if(!getTool(spec.name)) continue;
+        for(const worker of names) {
+          const grantKey=`${key}:${worker}`;
+          if(seeded.get(grantKey)) continue;
+          grant(spec.name,worker);
+          mark.run(grantKey);
+        }
+      }
+      return conflicts;
+    });
+  }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.
     const row=db.prepare("SELECT g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
@@ -369,7 +435,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     }
     return threads;
   }
-  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, t3Threads };
+  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

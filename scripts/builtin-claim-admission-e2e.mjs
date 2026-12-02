@@ -4,6 +4,7 @@ import {test,after} from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -31,6 +32,7 @@ function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,reso
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function fixture(t,{native=false}={}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
+  const socket=adminSocketPath(data);
   let port;
   const repository=path.join(home,'repository');fs.mkdirSync(repository);
   const git=args=>execFileSync('git',args,{encoding:'utf8',cwd:repository}).trim();
@@ -70,7 +72,7 @@ Workspace.prototype.quiesce=async function(id,...args) {
   return original.call(this,id,...args);
 };`);
   let child,auth;
-  t.after(async()=>{if(child&&child.exitCode===null&&child.signalCode===null){const stopped=once(child,'exit');child.kill('SIGTERM');await stopped;}auth?.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.after(async()=>{if(child&&child.exitCode===null&&child.signalCode===null){const stopped=once(child,'exit');child.kill('SIGTERM');await stopped;}auth?.close();fs.rmSync(socket,{force:true});fs.rmSync(home,{recursive:true,force:true});});
   await reservedPort({start:async candidate=>{
     port=candidate;env.DALAN_PORT=String(port);
     for(const file of ['as.json','as-jwks.json','as-cookie-keys.json','as.sqlite','as.sqlite-wal','as.sqlite-shm'])fs.rmSync(path.join(config,file),{force:true});
@@ -91,7 +93,7 @@ Workspace.prototype.quiesce=async function(id,...args) {
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
     return {...c,token};
   }
-  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
   async function rpc(c,name,args={}) {
     const r=await fetch(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
     if(!r.ok)return {error:`HTTP ${r.status}`};
