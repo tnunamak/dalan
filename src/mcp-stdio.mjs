@@ -108,13 +108,27 @@ function validate(tool, args) {
 function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
   return new Promise(resolve => {
     const child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '', done = false;
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
-    const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ code: null, stdout, stderr: `${stderr}dalan did not answer within ${Math.round(timeoutMs / 1000)}s` }); }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', error => finish({ code: null, stdout, stderr: error.message }));
-    child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
+    let stdout = '', stderr = '', done = false, timedOut = false;
+    let timer, closeTimer;
+    const onStdout = chunk => { stdout += chunk; };
+    const onStderr = chunk => { stderr += chunk; };
+    const finish = (code, signal, closed) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer); clearTimeout(closeTimer);
+      child.stdout.off('data', onStdout); child.stderr.off('data', onStderr);
+      if (timedOut) stderr += (stderr ? '\n' : '') + `dalan did not answer within ${Math.round(timeoutMs / 1000)}s`;
+      resolve({ code, signal, stdout, stderr, ...(timedOut ? { timedOut: true, closed } : {}) });
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch { /* only close proves the child was collected */ }
+      if (!done) closeTimer = setTimeout(() => finish(null, null, false), 1500);
+    }, timeoutMs);
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    child.on('error', error => { if (!timedOut) { stderr = error.message; finish(null, null, false); } });
+    child.on('close', (code, signal) => finish(code, signal, true));
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
   });
@@ -123,7 +137,12 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
-export function cliError(run, label) {
+export function cliError(run, label, requestId) {
+  if (run.timedOut && !run.stdout.trim() && !lastJsonLine(run.stderr) && label === 'submit') {
+    return { isError: true, value: { error: 'submission_outcome_unknown',
+      ...(typeof requestId === 'string' && /^[-\w]{8,128}$/.test(requestId) ? { request_id: requestId } : {}),
+      message: 'The bridge may have accepted this submission before the reply was lost. Verify its status before retrying.' } };
+  }
   const body = lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) return { isError: true, value: body };
   const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
@@ -158,7 +177,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const value = parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
-  const error = cliError(run, forecast ? 'forecast' : 'submit');
+  const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', args.assignment?.request_id);
   if (forecast && error.value !== undefined && error.value.verdict) error.value = forecastAnswer(error.value);
   return asResult(error);
 }
