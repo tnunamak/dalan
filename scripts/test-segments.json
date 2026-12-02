@@ -447,5 +447,6 @@
   "node scripts/characterize-native-authority-e2e.mjs",
   "node --test src/kx_bh_*.test.mjs",
   "node scripts/acp-crash-points-e2e.mjs",
-  "node scripts/read-verbs-test.mjs"
+  "node scripts/read-verbs-test.mjs",
+  "node scripts/caller-waiting-flag-test.mjs"
 ]
