@@ -655,7 +655,7 @@ cases.set(26, async () => fixture(async f => {
     f.hook(async ({url,res,rid,body,json})=>{
       if(url.pathname!=='/submit')return false;
       f.rows.set(rid,{assignment:body.assignment,status:'queued'});
-      json(res,{status:'queued',admission:{...admission,worker_host_budget:'C1_PRIVATE_HOST_SENTINEL',
+      json(res,{status:'queued',execution:'worker',submission_warnings:['C1 fixture warning'],admission:{...admission,worker_host_budget:'C1_PRIVATE_HOST_SENTINEL',
         track_record:{...admission.track_record,host_spend:'C1_PRIVATE_HOST_SENTINEL'}}});
       return true;
     });
@@ -668,6 +668,8 @@ cases.set(26, async () => fixture(async f => {
     assert.match(first,/3 jobs ahead/);
     assert.match(first,/not enough history/);
     assert.match(first,/accepted 2/);
+    assert.match(first,/execution worker/);
+    assert.match(a.rawText('agent_message_chunk'),/Submission warning: C1 fixture warning/);
     assert.match(first,/check passed 2/);
     assert.match(first,/track record for review \(n 3, 7 days\)/);
     assert.match(first,/finished unobserved start 3/);
@@ -1003,6 +1005,12 @@ cases.set(45,async()=>fixture(async f=>{
   await waitFor(()=>b.rawText('agent_message_chunk').includes(rid),'legacy admission loaded and published');
   assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'legacy data is sanitized before the next owned write');
   f.finish(rid,'PRIVATE HISTORY RESULT');assert.equal((await bounded(pending)).result.stopReason,'end_turn');
+  const archive=await f.state(sid);assert.ok(archive.completed.length);archive.completed[0].admission=contaminated;
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(archive));
+  const c=await f.adapter();await c.loadSession(sid,f.cwd);
+  assert.equal((await bounded(c.prompt(sid,'Continue where you left off.'))).result.stopReason,'end_turn');
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'completed legacy receipts are sanitized on replay too');
+
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

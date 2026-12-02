@@ -31,6 +31,17 @@ export function projectAdmission(value) {
   if (Array.isArray(value.submission_warnings)) answer.submission_warnings = value.submission_warnings.filter(string);
   return answer;
 }
+// Match the public destination declaration shape, not arbitrary extensions from a reply.
+const declarationKeys = ['operator', 'provider', 'data_categories', 'retention', 'training', 'terms'];
+const strings = value => Array.isArray(value) && value.every(string);
+function disclosure(value) {
+  if (!record(value)) return value === null ? null : {};
+  const view = {...pick(value, ['schema_version'], count), ...pick(value, ['worker', 'execution', 'connections_digest', 'revision'], string)};
+  if (record(value.declaration)) view.declaration = {...pick(value.declaration, declarationKeys.filter(key => key !== 'data_categories'), item => item === null || string(item)), ...pick(value.declaration, ['data_categories'], item => item === null || strings(item))};
+  if (record(value.assurance)) view.assurance = pick(value.assurance, ['worker', 'execution', ...declarationKeys], string);
+  if (record(value.policy)) view.policy = {...pick(value.policy, ['assurance'], string), ...pick(value.policy, ['allowed'], item => typeof item === 'boolean'), ...pick(value.policy, ['repositories'], strings)};
+  return view;
+}
 // The submit/preview envelope is bounded separately from general job results and status replies.
 const admissionKeys = ['request_id', 'child_request_id', 'work_order_id', 'status', 'duplicate', 'stored', 'dry_run',
   'verdict', 'reasons', 'execution', 'scope_excluded', 'scope_paths', 'check_readiness', 'submission_warnings',
@@ -40,6 +51,12 @@ export function projectAdmissionReply(value) {
   if (!record(value)) return value;
   const bounded = Object.hasOwn(value, 'admission') || Object.hasOwn(value, 'track_record');
   const answer = bounded ? pick(value, admissionKeys) : {...value};
+  if (bounded) {
+    for (const key of ['request_id', 'child_request_id', 'work_order_id', 'status', 'verdict', 'execution', 'kind', 'error', 'code'])
+      if (Object.hasOwn(answer, key) && answer[key] !== null && !string(answer[key])) delete answer[key];
+    if (Object.hasOwn(value, 'destination_disclosure')) answer.destination_disclosure = disclosure(value.destination_disclosure);
+  }
+
   if (Object.hasOwn(value, 'admission')) answer.admission = projectAdmission(value.admission);
   if (Object.hasOwn(value, 'track_record')) answer.track_record = trackRecord(value.track_record);
   // Bridge call/byte throttles are distinct from a worker host's subscription spend.

@@ -51,3 +51,13 @@ test('bounded admission retains scope, deadline, destination authority and corre
     destination_approval:{revision:'fixture-revision'},destination_changed:{reason:'fixture'},withdraw_prior:true,revision:1};
   assert.deepEqual(projectAdmissionReply(value),value);
 });
+
+test('known scalar and destination disclosure slots do not carry accounting objects',()=>{
+  const bad={host_spend:privateValue};
+  const value=projectAdmissionReply({admission:{start:'queued'},execution:bad,
+    destination_disclosure:{schema_version:1,worker:'dot',execution:'worker',revision:'sha256:fixture',host_spend:privateValue,
+      declaration:{operator:'fixture operator',provider:null,data_categories:['source'],retention:null,training:null,terms:null,host_spend:privateValue},
+      assurance:{worker:'checked',host_spend:privateValue},policy:{allowed:true,repositories:['fixture/repo'],host_spend:privateValue}}});
+  assert.equal(value.execution,undefined);assert.doesNotMatch(JSON.stringify(value),new RegExp(privateValue));
+  assert.equal(value.destination_disclosure.worker,'dot');assert.equal(value.destination_disclosure.declaration.operator,'fixture operator');
+});

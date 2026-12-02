@@ -77,12 +77,12 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: publicPending(s.pending), cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: publicWork(s.pending), cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: (s.completed ?? []).map(publicWork) });
 }
-const publicPending = pending => pending ? {...pending, admission:projectAdmission(pending.admission)} : pending;
+const publicWork = work => work ? {...work, admission:projectAdmission(work.admission)} : work;
 const readSession = id => {
   const saved=readJsonPrivate(sessionFile(id));
-  return saved ? {...saved,pending:publicPending(saved.pending)} : saved;
+  return saved ? {...saved,pending:publicWork(saved.pending),completed:(saved.completed??[]).map(publicWork)} : saved;
 };
 // Independent of the session lock: never overwrite another process's live session record.
 const cancellationFile = id => `${sessionFile(id)}.cancel`;
@@ -185,7 +185,7 @@ async function acquire(s, parsed, ctl) {
     ctl.pending = intent;
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
-    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = projectAdmission(admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}); }
+    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = projectAdmission({...admitted.admission, status:admitted.status ?? admitted.admission?.status ?? 'queued', execution:admitted.execution ?? admitted.admission?.execution, submission_warnings:admitted.submission_warnings ?? admitted.admission?.submission_warnings}); }
     catch (e) {
       if (e.message === 'request_id conflict') {
         if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
