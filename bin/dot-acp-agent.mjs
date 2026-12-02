@@ -233,8 +233,18 @@ async function acquire(s, parsed, ctl) {
     // and build the wait line from that snapshot; fall back to the pre-submit snapshot if the re-read fails.
     let waitStatus = status, waitCountsSelf = false;
     try { waitStatus = await call('/status', null); waitCountsSelf = true; } catch { /* keep the pre-submit snapshot */ }
-    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil,
-      expectedWaitLine: waitLineForJoinedJob(waitStatus, WORKER, waitCountsSelf), notes: [], startedAt: Date.now() };
+    let admission = prepared.admission;
+    let ownStatus = admission?.status;
+    // A queue snapshot includes other jobs even when this one has already started.
+    if (ownStatus !== 'claimed' && ownStatus !== 'finished') {
+      try { ownStatus = (await readRow(rid))?.status ?? ownStatus; }
+      catch { /* keep the admission observation */ }
+    }
+    const started = ownStatus === 'claimed' || ownStatus === 'finished';
+    if (started) admission = { ...admission, status:ownStatus, start:ownStatus };
+    return { root: parsed.requestRoot, rid, attempt, briefHash, admission, validUntil:prepared.validUntil,
+      expectedWaitLine: started ? 'Expected wait: 0 minutes.' : waitLineForJoinedJob(waitStatus, WORKER, waitCountsSelf),
+      notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }

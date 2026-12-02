@@ -894,12 +894,40 @@ cases.set(41, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, `[dot-decision:${id}]\ncount this job in the wait line`);
   await waitFor(() => f.rows.has(id), 'self-counted work stored');
+  await waitFor(async () => (await f.state(sid))?.pending?.expectedWaitLine, 'queued estimate persisted');
   f.finish(id, 'WAIT RESULT');
   assert.equal((await bounded(prompt)).result?.stopReason, 'end_turn');
   const text = a.rawText('agent_message_chunk');
   assert.match(text, /Expected wait: about 8 min/, 'the wait line counts the job that just joined the queue');
   assert.doesNotMatch(text, /Expected wait: about 6 min/);
 }));
+for (const [caseId, rowStatus, desired] of [
+  [42, 'queued', 'about 9 min'],
+  [43, 'claimed', '0 minutes'],
+  [44, 'finished', '0 minutes'],
+]) {
+  cases.set(caseId, async () => fixture(async f => {
+    const id = 'review_wait_' + rowStatus;
+    f.hook(async ({ url, res, json }) => {
+      if (url.pathname !== '/status') return false;
+      const row = f.rows.get(id);
+      if (row && rowStatus === 'finished') f.finish(id, 'WAIT RESULT');
+      else if (row) row.status = rowStatus;
+      json(res, { default_worker:'fixture', median_job_minutes:3,
+        by_worker:{fixture:{queued_normal:row ? 6 : 3,free_lanes:2}} });
+      return true;
+    });
+    const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const prompt = a.prompt(sid, '[dot-decision:' + id + ']\nreport the actual wait');
+    if (rowStatus !== 'finished') {
+      await waitFor(async () => (await f.state(sid))?.pending?.expectedWaitLine, 'wait estimate persisted');
+      f.finish(id, 'WAIT RESULT');
+    }
+    assert.equal((await bounded(prompt)).result?.stopReason, 'end_turn');
+    assert.ok(a.rawText('agent_message_chunk').includes('Expected wait: ' + desired + '.'));
+  }));
+}
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
