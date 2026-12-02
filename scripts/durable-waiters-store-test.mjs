@@ -53,6 +53,7 @@ try {
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
   store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
+  store.inTransaction(()=>{store.markNotesSeenByHolder(job,subject);return store.get(job);});
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
     store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');

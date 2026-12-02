@@ -407,6 +407,7 @@
   "node scripts/protocol-retention-queue-test.mjs",
   "node scripts/protocol-retention-break-alert-test.mjs",
   "node scripts/protocol-finish-test.mjs",
+  "node --test scripts/finish-owner-note-test.mjs",
   "node scripts/protocol-artifact-commands-test.mjs",
   "node scripts/protocol-owner-waiters-http-test.mjs",
   "node scripts/claim-expiry-guidance-test.mjs",
