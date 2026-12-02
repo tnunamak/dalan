@@ -10,32 +10,74 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 
-const unresponsiveChild = new EventEmitter();
-Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
-unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
-let stopRaceTimer;
-const stopStarted = Date.now();
-const stopOutcome = await Promise.race([
-  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
-  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
-]);
-clearTimeout(stopRaceTimer);
-assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
-assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
-assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
-assert.ok(Date.now() - stopStarted < 100);
-
-const termResponsiveChild = new EventEmitter();
-Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
-termResponsiveChild.kill = signal => {
-  termResponsiveChild.signals.push(signal);
-  termResponsiveChild.signalCode = 'SIGTERM';
-  termResponsiveChild.emit('close', null, 'SIGTERM');
-  return true;
+// stopChild's two shutdown phases are driven by a fake clock, never by real elapsed time: a slow runner used to
+// let the 100 ms race timer win. The clock replaces the global timers only for this section and is restored after it.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+let fakeNow = 0;
+let nextTimerId = 1;
+const fakeTimers = new Map();
+globalThis.setTimeout = (callback, ms = 0, ...args) => {
+  const id = nextTimerId++;
+  fakeTimers.set(id, { due: fakeNow + Math.max(0, ms), run: () => callback(...args) });
+  return id;
 };
-assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
-assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
-assert.equal(termResponsiveChild.listenerCount('close'), 0);
+globalThis.clearTimeout = id => { fakeTimers.delete(id); };
+const advanceFakeClock = ms => {
+  const target = fakeNow + ms;
+  for (;;) {
+    let earliest = null;
+    for (const [id, timer] of fakeTimers) if (timer.due <= target && (earliest === null || timer.due < earliest[1].due)) earliest = [id, timer];
+    if (!earliest) break;
+    fakeNow = earliest[1].due;
+    fakeTimers.delete(earliest[0]);
+    earliest[1].run();
+  }
+  fakeNow = target;
+};
+// Drive a stopChild promise to settlement on the fake clock: each step fires the next due timer, then yields so the
+// promise continuations that arm the next phase run before the clock moves again.
+const driveStopChild = async promise => {
+  let settled = false;
+  let outcome;
+  let failure;
+  promise.then(value => { settled = true; outcome = value; }, error => { settled = true; failure = error; });
+  for (let steps = 0; !settled && steps < 10; steps++) {
+    let nextDue = Infinity;
+    for (const timer of fakeTimers.values()) nextDue = Math.min(nextDue, timer.due);
+    if (nextDue !== Infinity) advanceFakeClock(nextDue - fakeNow);
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  assert.ok(settled, 'stopChild must settle on the fake clock without real time passing');
+  if (failure) throw failure;
+  return outcome;
+};
+try {
+  const unresponsiveChild = new EventEmitter();
+  Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
+  unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
+  const stopOutcome = await driveStopChild(stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }));
+  assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+  assert.equal(fakeNow, 20, 'both shutdown phases ran on the fake clock: 10 ms TERM wait + 10 ms KILL wait');
+
+  const termResponsiveChild = new EventEmitter();
+  Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
+  termResponsiveChild.kill = signal => {
+    termResponsiveChild.signals.push(signal);
+    termResponsiveChild.signalCode = 'SIGTERM';
+    termResponsiveChild.emit('close', null, 'SIGTERM');
+    return true;
+  };
+  assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
+  assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
+  assert.equal(termResponsiveChild.listenerCount('close'), 0);
+} finally {
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+}
 
 // BEGIN isolated registry redirect check
 {
