@@ -134,12 +134,20 @@ const unknownError = (job, questionId, file, cause) => new AnswerJournalError('a
   `cannot tell whether the answer to ${questionId} on ${job} was applied: ${cause.message}. The saved attempt was kept and nothing new was prepared`,
   ['restore access or retention, then run the same answer command again to resume the saved attempt', `the saved attempt is in ${file}`]);
 
-export async function prepare(job, questionId, text, { receiptsDir, readRevision, io = fs }) {
+export async function prepare(job, questionId, text, { receiptsDir, readRevision, readOpenQuestion, io = fs }) {
   checkInput(job, questionId, text);
   const file = journalPath(receiptsDir, job, questionId);
   let entry = readJournal(file, job, questionId);
   if (!entry) {
     const expected_revision = await readRevision();
+    if (expected_revision !== null && (!Number.isSafeInteger(expected_revision) || expected_revision < 0))
+      throw new AnswerJournalError('invalid_answer_revision', 'the bridge returned an invalid question revision; nothing was saved or sent');
+    // Only a new CLI attempt preflights availability. Existing durable envelopes keep their exact replay contract.
+    if (readOpenQuestion) {
+      const question = await readOpenQuestion();
+      if (!question || typeof question.answer === 'string' || question.answered_at != null)
+        throw new AnswerJournalError('answer_question_unavailable', 'the question is absent or already answered; nothing was saved or sent');
+    }
     const fresh = { v: 1, job, question_id: questionId, key: `answer:${questionId}`, text, expected_revision, state: 'prepared' };
     if (createJournal(file, fresh, io)) entry = fresh;
     else { entry = readJournal(file, job, questionId); if (!entry) throw new AnswerJournalError('answer_journal_corrupt', 'answer journal vanished while it was created'); }

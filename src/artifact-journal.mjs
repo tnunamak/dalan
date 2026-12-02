@@ -35,6 +35,15 @@ export function createArtifactJournal({db, authorize, inspect}) {
     const row = db.prepare('SELECT * FROM artifact_journal_heads WHERE job=? AND artifact=?').get(job, artifact);
     return row ? {...row, sealed:!!row.sealed} : null;
   };
+  // Validate the live head, not an older append's extent: later chunks may legitimately grow the same file.
+  const verifiedHead = (job, artifact) => {
+    const current = head(job, artifact);
+    if (!current) return null;
+    const observed = inspect({job, artifact, reference:current.reference});
+    if (!observed || observed.reference !== current.reference || observed.size !== current.size || observed.sha256 !== current.sha256)
+      fail('artifact_integrity_mismatch');
+    return current;
+  };
   function record(command) {
     if (!db.isTransaction) fail('transaction_required');
     const {job, artifact, key, subject, worker, claim, epoch, operation, size, sha256, reference} = command;
@@ -47,7 +56,11 @@ export function createArtifactJournal({db, authorize, inspect}) {
     const prior = db.prepare('SELECT identity,result FROM artifact_mutation_journal WHERE job=? AND artifact=? AND mutation_key=?').get(job,artifact,key);
     if (prior) {
       if (prior.identity !== identity) fail('mutation_conflict');
-      return JSON.parse(prior.result);
+      const current = verifiedHead(job, artifact);
+      const receipt = JSON.parse(prior.result);
+      if (!current || current.reference !== receipt.reference || current.origin_claim !== receipt.origin_claim || current.origin_epoch !== receipt.origin_epoch)
+        fail('artifact_integrity_mismatch');
+      return receipt;
     }
     const previous = head(job,artifact);
     if (previous?.sealed) fail('artifact_sealed');
@@ -70,6 +83,6 @@ export function createArtifactJournal({db, authorize, inspect}) {
     db.prepare('INSERT INTO artifact_mutation_journal VALUES(?,?,?,?,?)').run(job,artifact,key,identity,json(result));
     return result;
   }
-  return {record, get:head};
+  return {record, get:verifiedHead};
 }
 export const artifactBytesDigest = bytes => createHash('sha256').update(bytes).digest('hex');
