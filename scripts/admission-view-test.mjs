@@ -61,3 +61,12 @@ test('known scalar and destination disclosure slots do not carry accounting obje
   assert.equal(value.execution,undefined);assert.doesNotMatch(JSON.stringify(value),new RegExp(privateValue));
   assert.equal(value.destination_disclosure.worker,'dot');assert.equal(value.destination_disclosure.declaration.operator,'fixture operator');
 });
+
+test('public receipt flags, counts and warning lists retain only their declared types',()=>{
+  const bad={host_spend:privateValue};
+  const malformed=projectAdmissionReply({admission:{start:'queued'},duplicate:bad,stored:bad,dry_run:bad,withdraw_prior:bad,revision:bad,retry_after_seconds:bad,submission_warnings:bad,warnings:[bad,'visible warning']});
+  assert.doesNotMatch(JSON.stringify(malformed),new RegExp(privateValue));
+  assert.deepEqual(malformed.warnings,['visible warning']);
+  const valid={admission:{start:'queued'},duplicate:false,stored:true,dry_run:false,withdraw_prior:true,revision:1,retry_after_seconds:0,submission_warnings:['visible warning'],warnings:[]};
+  assert.deepEqual(projectAdmissionReply(valid),valid);
+});

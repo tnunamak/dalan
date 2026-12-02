@@ -54,6 +54,14 @@ export function projectAdmissionReply(value) {
   if (bounded) {
     for (const key of ['request_id', 'child_request_id', 'work_order_id', 'status', 'verdict', 'execution', 'kind', 'error', 'code'])
       if (Object.hasOwn(answer, key) && answer[key] !== null && !string(answer[key])) delete answer[key];
+    for (const key of ['duplicate', 'stored', 'dry_run', 'withdraw_prior'])
+      if (Object.hasOwn(answer, key) && typeof answer[key] !== 'boolean') delete answer[key];
+    for (const key of ['revision', 'retry_after_seconds'])
+      if (Object.hasOwn(answer, key) && !count(answer[key])) delete answer[key];
+    for (const key of ['submission_warnings', 'warnings']) {
+      if (Array.isArray(answer[key])) answer[key] = answer[key].filter(string);
+      else delete answer[key];
+    }
     if (Object.hasOwn(value, 'destination_disclosure')) answer.destination_disclosure = disclosure(value.destination_disclosure);
   }
 

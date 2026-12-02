@@ -338,6 +338,8 @@ try {
         const value=JSON.parse(body);
         if(value.admission) {
           value.new_host_accounting={host_spend:privateMarker};
+          for(const key of ['duplicate','stored','dry_run','withdraw_prior','revision','retry_after_seconds','submission_warnings'])value[key]={host_spend:privateMarker};
+          value.warnings=[{host_spend:privateMarker},'public fixture warning'];
           value.admission.track_record.accepted={host_spend:privateMarker};
           value.budget={window:'rolling_24h',calls_cap:50,bytes_cap:1024,host_spend:privateMarker};
         }
@@ -354,6 +356,17 @@ try {
     assert.equal(cleanCli.admission.track_record.accepted,undefined);
     const noisyMcp=await call('dalan_forecast',{assignment:countedAssignment,execution:'none'});
     assert.notEqual(noisyMcp.isError,true,JSON.stringify(noisyMcp));assert.doesNotMatch(JSON.stringify(noisyMcp),new RegExp(privateMarker));
+    assert.deepEqual(cleanCli.warnings,['public fixture warning']);
+    const cliReceipt=await cli(['submit','--stdin','--execution','none','--json'],JSON.stringify({...countedAssignment,request_id:`req_${randomUUID()}`}));
+    assert.equal(cliReceipt.code,0,cliReceipt.stderr+cliReceipt.stdout);
+    assert.doesNotMatch(cliReceipt.stdout+cliReceipt.stderr,new RegExp(privateMarker));
+    assert.equal(JSON.parse(cliReceipt.stdout).status,'queued');
+    const mcpReceipt=await call('dalan_submit',{assignment:{...countedAssignment,request_id:`req_${randomUUID()}`},execution:'none'});
+    assert.notEqual(mcpReceipt.isError,true,JSON.stringify(mcpReceipt));
+    assert.doesNotMatch(JSON.stringify(mcpReceipt),new RegExp(privateMarker));
+    assert.equal(textOf(mcpReceipt).status,'queued');
+    assert.deepEqual(textOf(mcpReceipt).warnings,['public fixture warning']);
+
   } finally {
     if(proxy.listening)await new Promise(resolve=>proxy.close(resolve));
     fs.renameSync(realSocket,socket);
