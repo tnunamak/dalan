@@ -23,7 +23,7 @@ export function beginMcpEventStream(res, { heartbeatMs = 20_000, setIntervalFn =
   const heartbeat = () => {
     if (!active || res.destroyed) { stop(); return; }
     try { res.write(HEARTBEAT); }
-    catch { stop(); return; }
+    catch { stop(); res.destroy(); return; }
     writtenBytes += Buffer.byteLength(HEARTBEAT);
   };
   heartbeat();
