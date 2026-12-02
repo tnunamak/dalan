@@ -643,30 +643,72 @@ function repointUnit(o, { platform, env, log }) {
   const names = linux ? [`dot-bridge-${o.worker}.service`] : [`${launchLabel(o.worker)}.plist`];
   const present = names.map(n => path.join(unitDir, n)).filter(f => fs.existsSync(f));
   if (!present.length) fail(`no service unit for worker ${o.worker} in ${unitDir}; nothing to repoint`);
+  // Split a Linux ExecStart value into tokens, keeping each token's span so only the script token is rewritten.
+  // Quoted tokens may contain spaces; an unterminated quote is a refusal, not a guess.
+  const execTokens = (value, file) => {
+    const tokens = [];
+    for (let i = 0; i < value.length;) {
+      while (i < value.length && /[ \t]/.test(value[i])) i += 1;
+      if (i >= value.length) break;
+      const start = i, quote = value[i] === '"' || value[i] === "'" ? value[i] : '';
+      if (quote) {
+        const end = value.indexOf(quote, i + 1);
+        if (end < 0) fail(`${file} has an unterminated quote in ExecStart; refusing to guess what to change`);
+        if (end + 1 < value.length && !/[ \t]/.test(value[end + 1])) fail(`${file} has joined ExecStart tokens; refusing to guess what to change`);
+        tokens.push({ start, end: end + 1, quote, value: value.slice(i + 1, end) });
+        i = end + 1;
+      } else {
+        while (i < value.length && !/[ \t]/.test(value[i])) i += 1;
+        tokens.push({ start, end: i, quote, value: value.slice(start, i) });
+      }
+    }
+    return tokens;
+  };
+  // Compute every file's new text before writing any of them: a refused repoint leaves its original unit intact,
+  // and the working directory never moves without the script argument moving with it.
   const changes = present.map(file => {
     const text = fs.readFileSync(file, 'utf8');
     if (!text.includes(MARKER)) fail(`${file} was not created by worker-bridge-setup; refusing to change it`);
-    const match = linux ? /^WorkingDirectory=(\S+)$/m.exec(text) : /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
-    if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
-    if (!linux && match[1] !== o.repo && !text.includes(`<string>${path.join(match[1], 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(match[1], 'src/server.mjs')}; refusing to guess what to change`);
-    return { file, text, old: match[1] };
+    let old, next = text;
+    if (linux) {
+      if (/\\[ \t]*\r?\n/.test(text)) fail(`${file} uses continued directives; refusing unsupported service syntax`);
+      const directories=[...text.matchAll(/^[ \t]*WorkingDirectory[ \t]*=[ \t]*(.*)$/gm)];
+      const starts=[...text.matchAll(/^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$/gm)];
+      if(directories.length!==1||!directories[0][1].trim()) fail(`${file} needs one WorkingDirectory; refusing ambiguous service settings`);
+      if(starts.length!==1||!starts[0][1].trim()) fail(`${file} needs one ExecStart; refusing ambiguous service settings`);
+      const rawOld=directories[0][1].trim();
+      old=(rawOld.startsWith('"')&&rawOld.endsWith('"'))||(rawOld.startsWith("'")&&rawOld.endsWith("'")) ? rawOld.slice(1,-1) : rawOld;
+      const exec=starts[0][1],tokens=execTokens(exec,file);
+      // Validate even when the directory already matches: a partial update may still start old code.
+      let scriptIndex=1;
+      if(path.basename(tokens[0]?.value??'')==='env') {
+        if(!tokens[1]||path.basename(tokens[1].value)!=='node') fail(`${file} starts through an unsupported env form; refusing to guess what to change`);
+        scriptIndex=2;
+      } else if(path.basename(tokens[0]?.value??'')!=='node') fail(`${file} does not start node directly; refusing to guess what to change`);
+      const script=tokens[scriptIndex],oldScript=path.join(old,'src/server.mjs');
+      if(!script||(script.value!==oldScript&&script.value!=='src/server.mjs')) fail(`${file} runs a script other than ${oldScript}; refusing to guess what to change`);
+      let execNext=exec;
+      if(script.value===oldScript) {
+        const newScript=path.join(o.repo,'src/server.mjs'),quote=script.quote||(/[ \t]/.test(newScript)?'"':'');
+        execNext=exec.slice(0,script.start)+quote+newScript+quote+exec.slice(script.end);
+      }
+      next=text.replace(/^[ \t]*WorkingDirectory[ \t]*=.*$/m,()=>`WorkingDirectory=${o.repo}`).replace(/^[ \t]*ExecStart[ \t]*=.*$/m,()=>`ExecStart=${execNext}`);
+    } else {
+      const match = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
+      if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
+      old = match[1];
+      if (old !== o.repo && !text.includes(`<string>${path.join(old, 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(old, 'src/server.mjs')}; refusing to guess what to change`);
+      if (old !== o.repo) {
+        next = text.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
+          .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
+      }
+    }
+    return { file, text, old, next };
   });
-  for (const { file, text, old } of changes) {
-    let next = text;
+  for (const { file, text, old, next: computed } of changes) {
+    let next = computed;
     // Change the code directory and the script argument only. HOME, the environment, the interpreter and the log paths can
     // name a path below the old code directory; they are not code paths and stay as they are.
-    if (old !== o.repo) {
-      next = linux
-        ? next.replace(/^WorkingDirectory=.*$/m, () => `WorkingDirectory=${o.repo}`)
-          .replace(/^ExecStart=(\S+[ \t]+)(?:"([^"]*)"|'([^']*)'|(\S+))(?=[ \t]|$)/m,
-            (whole, command, double, single, plain) => {
-              if ((double ?? single ?? plain) !== path.join(old, 'src/server.mjs')) return whole;
-              const quote = double !== undefined ? '"' : single !== undefined ? "'" : '';
-              return `ExecStart=${command}${quote}${path.join(o.repo, 'src/server.mjs')}${quote}`;
-            })
-        : next.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
-          .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
-    }
     // A plist from an older release lacks the session types that let launchd load it into the user domain.
     const addSessionTypes = !linux && !next.includes('<key>LimitLoadToSessionType</key>');
     if (addSessionTypes) {
@@ -677,7 +719,7 @@ function repointUnit(o, { platform, env, log }) {
     const tmp = `${file}.repoint-${process.pid}`;
     fs.writeFileSync(tmp, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });
     fs.renameSync(tmp, file);
-    log(old === o.repo ? `Updated ${file}: added the launchd session types (${SESSION_TYPES.join(', ')})` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
+    log(old === o.repo ? `Updated ${file}: ${addSessionTypes ? `added the launchd session types (${SESSION_TYPES.join(', ')})` : 'normalized service settings'}` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
   }
   const [userDomain] = launchDomains(process.getuid?.());
   log(linux
