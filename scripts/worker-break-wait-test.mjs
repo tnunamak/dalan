@@ -35,9 +35,9 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       if (step === 'hang') {
         await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
       }
-      const { status, after = 0 } = typeof step === 'string' ? { status: step } : step;
+      const { after = 0, ...reply } = typeof step === 'string' ? { status: step } : step;
       now += after;
-      return { status };
+      return reply;
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
     readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
@@ -90,6 +90,16 @@ for (const active of [true, 'absent', null]) {
   const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}], false, 5,
     {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
   assert.equal((await s.completion).resumable, true, 'after a confirmed reset the ordinary queue bound applies');
+}
+// Validity expiry still reaches the adapter's expiry handling during a break.
+{
+  const timed = {status:'worker_break', break_id:1, until:'2099-01-01T00:00:00Z', until_source:'owner_reported'};
+  const s = scenario([timed, {...timed, after:35}, 'cancelled'], true, 5, {
+    queueWaitMs:20, row:n=>n===3 ? {status:'cancelled',cancelled_reason:'expired'} : {status:'queued',target_worker:'dot'}
+  });
+  assert.equal((await s.completion).expired, true);
+  assert.equal(s.seen.filter(([,text])=>text.includes('child turn remains held')).length, 1);
+  assert.ok(s.seen.some(([,text])=>text.includes('(owner-reported estimate)')));
 }
 // Crossing the bound while the job is still queued returns an honest resumable result.
 {

@@ -35,7 +35,9 @@ async function bridge(home) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
-        return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
+        const admission={start:'queued',worker_state:'no_live_subscription',
+          track_record:{kind:'read-only',window_days:7,n:3,accepted:2,check_passed:1}};
+        return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none', admission } : { verdict: 'accept', reasons: [], warnings: [], admission }));
       }
       res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
     });
@@ -118,6 +120,7 @@ test('on a terminal, submit prints the human lines and no JSON; piped, it prints
     const lines = tty.stdout.replaceAll('\r', '').split('\n');
     assert.ok(lines.includes(`Request ID: ${id}`), tty.stdout);
     assert.ok(lines.includes(WORKER_PROMPT(id)), tty.stdout);
+    assert.match(tty.stdout,/Admission: queued; worker no live subscription; track record for read-only \(n 3, 7 days\): accepted 2, check passed 1/);
     assert.doesNotMatch(tty.stdout, /"status"|"request_id"|[{}]/, 'a terminal shows no JSON receipt');
     const ttyJson = await runTty(['submit', '--brief', 'Say hi.', '--json'], fresh('real'), { DALAN_HOME: home });
     assert.equal(ttyJson.status, 0, ttyJson.stdout);

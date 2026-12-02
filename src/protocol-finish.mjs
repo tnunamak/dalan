@@ -1,6 +1,6 @@
 import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {createResultBindings} from './result-binding.mjs';
+import {createResultBindings,PROVIDER_REFUSAL} from './result-binding.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 function canonical(value) {
   if(value===null||typeof value==='string'||typeof value==='boolean')return value;
@@ -46,7 +46,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       fail('invalid_artifact_ids');
     // Snapshot evidence is server-derived and may be absent on receipt replay.
     // The key binds caller intent; the original report retains its own evidence.
-    const args={outcome,summary,result,artifact_ids:ids};
+    const refusalBinding=ctx.args?.provider_refusal_binding;
+    if((outcome===PROVIDER_REFUSAL)!==!!refusalBinding)fail('provider_refusal_binding_required');
+    const args={outcome,summary,result,artifact_ids:ids,...(refusalBinding?{provider_refusal_binding:refusalBinding}:{})};
     const command={job:id,subject,worker,claim:claimId,epoch:claim.epoch,key:ctx.key,
       expectedRevision:ctx.revision,operation:'finish',args};
     const identity=json(command);
@@ -62,9 +64,12 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       return {...saved.value,revision:saved.revision};
     }
     if(store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id))fail('original_finish_key_required');
-    let parsed;try{parsed=JSON.parse(result);}catch{fail('invalid_result_json');}
-    if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||
-      typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
+    let binding=refusalBinding;
+    if(!binding) {
+      try{binding=JSON.parse(result);}catch{fail('invalid_result_json');}
+    }
+    if(!binding||typeof binding!=='object'||Array.isArray(binding)||
+      typeof binding.source!=='string'||typeof binding.policy!=='string')fail('binding_mismatch');
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
         const refs=ids.map(selected=>nativeArtifact(store,id,claimId,claim.epoch,selected));
@@ -86,7 +91,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           }});
         const effective=store.finishPatchOutcome(id,claimId,outcome,summary);
         const bound=bindings.bind({job:id,subject,worker,claim:claimId,epoch:claim.epoch,
-          source:parsed.source,policy:parsed.policy,...effective,result,artifacts:refs},()=>{
+          source:binding.source,policy:binding.policy,...effective,result,artifacts:refs},()=>{
             // A newly committed report cannot already have an owner decision.
             store.assertQuestionsResolved(id,claimId,outcome);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;

@@ -1,3 +1,4 @@
+export const PROVIDER_REFUSAL='refused_by_provider';
 const fail=c=>{throw Object.assign(new Error(c),{code:c});};
 const str=v=>typeof v==='string'&&v.length>0;
 const nat=v=>Number.isSafeInteger(v)&&v>=0;
@@ -26,7 +27,7 @@ export function createResultBindings({db,authorize,readIntent,readArtifact,readT
   if(!db.isTransaction)fail('transaction_required');
   const {job,subject,worker,claim,epoch,source,policy,outcome,summary,result,artifacts}=input;
   if(![job,subject,worker,claim,source,policy].every(str)||!nat(epoch)||epoch<1||
-    !['completed','blocked','failed'].includes(outcome)||typeof summary!=='string'||typeof result!=='string'||!Array.isArray(artifacts))fail('invalid_result');
+    !['completed','blocked','failed',PROVIDER_REFUSAL].includes(outcome)||typeof summary!=='string'||typeof result!=='string'||!Array.isArray(artifacts))fail('invalid_result');
   const old=db.prepare('SELECT * FROM immutable_result_bindings WHERE job=?').get(job);
   // The retained-receipt branch must bind original worker/subject/claim, not require live lease.
   if(authorize({job,subject,worker,claim,epoch,mode:old?'receipt':'live'})!==true)fail('unauthorized');

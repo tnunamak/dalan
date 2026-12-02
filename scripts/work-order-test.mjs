@@ -162,9 +162,24 @@ try {
       assert.deepEqual(cut(),{worker:'dot',kind:'review',window_days:7,min_samples:QUEUE_WINDOW.minSamples,
         claimed:summary(6,3000,6000),started:thin(3),
         censored:{expired_unclaimed:1,cancelled_unclaimed:1,claimed_not_started:0,finished_unobserved_start:0}});
-      claimed(7000,1000); claimed(8000,1000);
+      const read=claimed(7000);
+      clock+=1000;
+      hist.recordToolActivity(read.id,'local-principal','dot','read_file',{workspace:true,error:'fixture denied'});
+      hist.recordToolActivity(read.id,'local-principal','dot','read_file',{workspace:true,successfulReadClaim:'stale-grant'});
+      assert.deepEqual(cut().started,thin(3),'failed and stale reads do not start work');
+      hist.recordToolActivity(read.id,'local-principal','dot','read_file',{workspace:true,successfulReadClaim:read.grant.claim_id});
+      clock+=3000;
+      hist.recordToolActivity(read.id,'local-principal','dot','list_files',{workspace:true,successfulReadClaim:read.grant.claim_id});
+      hist.progress(read.id,read.grant.claim_id,'Later substantive progress','local-principal',false,'dot');
+      assert.equal(hist.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND reason='workspace_read'").get(read.id).n,1);
+      claimed(8000,1000);
       assert.deepEqual(cut().started,summary(5,6000,9000));
+      // A reclaimed epoch resets the current claim activity but preserves the first observed start.
       clock+=2*3600000;
+      hist.abandon(read.id,{actor:'system',reason:'lease_expired'});
+      assert.notEqual(hist.claim(read.id,'fixture','local-principal',50).claim_id,read.grant.claim_id);
+      assert.deepEqual(cut().started,summary(5,6000,9000));
+
       assert.deepEqual(cut().censored,{expired_unclaimed:1,cancelled_unclaimed:1,claimed_not_started:3,finished_unobserved_start:0});
       // A job that finished without a worker note did start; only its start time is unknown.
       const quiet=claimed(1000); hist.finish(quiet.id,quiet.grant.claim_id,'completed','done','done');
@@ -224,6 +239,20 @@ try {
       assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:1,oldest_age_ms:0});
       assert.equal(snapshot.admissionAnswer('dot','review','background').ahead.count,3);
       assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,0);
+      snapshot.subscribe('fixture-subscription','http://127.0.0.1/fixture','fixture-verify-key',iso(at+86400000));
+      const live=snapshot.admissionAnswer('dot','review','normal');
+      assert.equal(live.worker_state,'live');
+      assert.equal(live.start,'queued','a live subscription and available capacity do not reserve this job');
+      const forecastEnd=iso(at+60000);
+      snapshot.setBreak('fixture owner break',null,forecastEnd);
+      const onBreak=snapshot.admissionAnswer('dot','review','normal');
+      assert.equal(onBreak.worker_state,'break');
+      assert.equal(onBreak.until,forecastEnd);
+      assert.equal(onBreak.until_source,'owner_reported');
+      at+=60001;
+      const pastForecast=snapshot.admissionAnswer('dot','review','normal');
+      assert.equal(pastForecast.worker_state,'break','a forecast is not an observed recovery');
+      assert.equal(pastForecast.until,null);
       snapshot.setPause('fixture pause');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').worker_state,'paused');
     } finally { snapshot.db.close(); }
@@ -296,7 +325,7 @@ try {
       assert.equal(got.check_passed,2);
       assert.deepEqual(got.claim_to_report,{source:'final_claim_to_report',n:10,min_samples:5,p50_ms:60000});
       assert.deepEqual(record.trackRecord('dot','build').claim_to_report,{source:'final_claim_to_report',n:1,min_samples:5,p50_ms:null});
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,outcomes:{
+      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_duration:{source:'unobserved',n:0,p50_ms:null},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
       }});

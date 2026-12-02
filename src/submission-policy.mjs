@@ -415,6 +415,19 @@ export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
     return hardSensitiveRepoPath(ancestor)||(!codeFile.test(file)&&softName(ancestor));
   });
 }
+// The submitted allow-list records exact approvals. For raw downloads the
+// corresponding exception must still exist, and a hard name is always withheld.
+export function scopedInputPolicy(assignment, repo) {
+  const { sensitive_paths, exceptions } = loadPolicy();
+  const exact = new Set(assignment.scope_paths);
+  const approved = new Set(exceptions.filter(entry=>entry.github_repo===repo&&exact.has(entry.path)).map(entry=>entry.path));
+  return file => {
+    const parts = file.split('/');
+    if(parts.some((_,i)=>hardSensitiveRepoPath(parts.slice(0,i+1).join('/')))) return false;
+    return approved.has(file)||!withheldRepoPath(file,sensitive_paths);
+  };
+}
+
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
   try { const policy=loadPolicy();return {paths:policy.sensitive_paths,sourceExemptions:policy.sandbox_source_exemptions,error:null}; } catch(error) { return {paths:[],sourceExemptions:[],error:error.message}; }
@@ -479,7 +492,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   const exception=sensitiveScopeOverride===null?null:p.exceptions.find(e=>e.id===sensitiveScopeOverride&&e.github_repo===input?.github_repo);
   if(sensitiveScopeOverride!==null&&!exception) throw new Error('unknown sensitive scope override');
   // Shared facts keep the directory exclusion policy and the explicit path refusal aligned.
-  const hardSensitive=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+  const hardSensitive=hardSensitiveRepoPath;
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
   const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':policyEntry(file)?'listed in the submission policy sensitive_paths':'name matches the credential, auth or signing lint';
   const sensitiveRefusal=file=>{
@@ -489,7 +502,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   };
   function inspectPath(file) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
-    if(hardSensitive(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    if(file.split('/').some((_,i,parts)=>hardSensitive(parts.slice(0,i+1).join('/')))) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
     if((softName(file)||policyEntry(file))&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
   for(const file of scope) inspectPath(file);
@@ -537,8 +550,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       }
     }
   }
-  const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
-  const withholdImplementation=rendered.execution_scope==='implementation'&&(repositoryImplementation||excludeSensitive);
+  const withholdImplementation=rendered.execution_scope==='implementation';
   const dropped=[];let narrowedScope=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
@@ -556,7 +568,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
       const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
       const diff=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-textconv','--binary',input.base_sha,input.head_sha]):'';
-      const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
+      const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-renames','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
       const regularFiles=tree.filter(entry=>entry.mode==='100644'||entry.mode==='100755').map(entry=>entry.path);
       return {files,diff,diffFiles,symlinks,regularFiles};
     })();
@@ -693,27 +705,21 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
-      if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
-      }
-      if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
-        dropped.push({path:file,reason:'soft sensitive name (dropped, not refused)'});continue;
-      }
-      try { inspectPath(file); }
-      catch(error) {
-        if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
-        if(!excludeSensitive) throw error;
-        dropped.push({path:file,reason:sensitiveReason(file)});
+      if(withheldRepoPath(file,p.sensitive_paths)) {
+        const reason=!withholdImplementation&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)
+          ?'soft sensitive name (dropped, not refused)'
+          :isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)';
+        dropped.push({path:file,reason});
       }
     }
     for(const file of scan.files.filter(f=>scope.includes(f))) inspectPath(file);
-    // Whole-repository implementations physically withhold unnamed links.
+    // Implementations physically withhold unnamed links.
     // Read-only exclusion still narrows scope. An explicitly named link refuses.
     const explicit=new Set(scope.map(outputPathKeys[3]));
     for(const file of scan.symlinks||[]) {
       if(!within(file,scope)) continue;
       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
-      if(repositoryImplementation||(excludeSensitive&&rendered.execution_scope!=='implementation')) {
+      if(withholdImplementation||excludeSensitive) {
         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
       }
     }
@@ -729,7 +735,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     };
     for(const file of scan.diffFiles) inspectPatchPath(file);
     if(input.input_patch) {
-      if(/^new (?:file )?mode 120000$/m.test(input.input_patch)) throw new Error('symlink in input patch scope');
+      if(/^(?:new file mode|old mode|new mode) (120000|160000)$/m.test(input.input_patch)) throw new Error('symlink or submodule in input patch scope');
+      if(/^(?:rename|copy) (?:from|to) /m.test(input.input_patch)) throw new Error('rename or copy in input patch scope');
       const parsed=spawnSync('git',['apply','--numstat','-z','-'],{input:input.input_patch,encoding:'utf8',timeout:10000,maxBuffer:1048576,env:gitEnv()});
       if(parsed.error) throw infrastructureError('input patch scanner unavailable');
       if(parsed.status!==0||!parsed.stdout) throw new Error('incomplete input patch; scanner failed');

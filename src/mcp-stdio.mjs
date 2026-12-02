@@ -1,3 +1,5 @@
+import {projectAdmission, projectAdmissionReply} from './admission-view.mjs';
+export {projectAdmission};
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -5,6 +7,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { PROVIDER_REFUSAL } from './result-binding.mjs';
+import { parseRequiredCapabilities } from './execution.mjs';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
@@ -55,7 +59,7 @@ export const TOOLS = [
       note: { type: 'string', description: 'Optional note explaining the verdict.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
-    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. Returns the new request_id and verdict.',
+    description: 'Submit a new job to correct an earlier job you submitted. The earlier result becomes stale. Use dalan_cancel separately to withdraw the earlier job. The successor queues independently. Returns the new request_id and verdict.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['revises', 'assignment'], properties: {
       revises: requestId, ...submitProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -150,8 +154,21 @@ export function cliError(run, label) {
 }
 
 function capped(value) {
-  const text = JSON.stringify(redactOutput(value));
+  const clean = redactOutput(value);
+  const text = JSON.stringify(clean);
   if (Buffer.byteLength(text) <= RESULT_CAP_BYTES) return { text, structured: JSON.parse(text) };
+  // A provider refusal is the terminal payload. A large brief or expanded JSON
+  // escapes can exceed the ordinary cap even when the refusal itself is bounded.
+  const refusal = clean?.report?.outcome === PROVIDER_REFUSAL && typeof clean.report.result === 'string'
+    ? {report: Object.fromEntries(['outcome', 'result', 'receipt_id'].filter(key => Object.hasOwn(clean.report, key)).map(key => [key, clean.report[key]]))}
+    : clean?.outcome === PROVIDER_REFUSAL && typeof clean.report_result === 'string'
+      ? {outcome: clean.outcome, report_result: clean.report_result} : null;
+  if (refusal) {
+    const structured = {request_id: clean.request_id ?? null, status: clean.status, ...refusal, details_omitted: true};
+    const compact = JSON.stringify(structured);
+    // At most six serialized bytes per input byte for an 8,000-byte refusal.
+    if (Buffer.byteLength(compact) <= 48 * 1024) return {text: compact, structured};
+  }
   const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
@@ -160,30 +177,9 @@ function capped(value) {
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
-  const { text, structured } = capped(value);
+  const { text, structured } = capped(projectAdmissionReply(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
-
-const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
-const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
-const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
-  ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
-  ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
-export function projectAdmission(admission) {
-  const answer = pick(admission, ['start', 'worker_state', 'until', 'until_source', 'at']);
-  if (admission.ahead) answer.ahead = pick(admission.ahead, ['count', 'oldest_age_ms']);
-  if (admission.latency) {
-    const latency = admission.latency;
-    answer.latency = pick(latency, ['worker', 'kind', 'window_days', 'min_samples']);
-    if (latency.censored) answer.latency.censored = pick(latency.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
-    for (const key of ['claimed', 'started']) if (latency[key]) answer.latency[key] = pick(latency[key], ['n', 'p50_ms', 'p90_ms', 'insufficient_history']);
-  }
-  if (admission.track_record) answer.track_record = recordProjection(admission.track_record);
-  if (admission.claim_to_report) answer.claim_to_report = claimDurationProjection(admission.claim_to_report);
-  return answer;
-}
-const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
-  ...(value.track_record ? { track_record: recordProjection(value.track_record) } : {}) });
 
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -199,14 +195,17 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.worker) flags.push('--worker', args.worker);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
-  if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
+  let capabilities;
+  try { capabilities = parseRequiredCapabilities(args.requirements); }
+  catch (error) { throw fail(error.message); }
+  if (capabilities) flags.push('--require-capability', capabilities.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : value), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
+  if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
-  if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
+  if (error.value !== undefined) error.value = forecast && error.value.verdict ? forecastAnswer(error.value) : error.value;
   return asResult(error);
 }
 
@@ -228,6 +227,7 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
+    if (value?.outcome === PROVIDER_REFUSAL) value.request_id ??= args.request_id;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
   },
   async dalan_result(args) {

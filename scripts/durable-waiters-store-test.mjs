@@ -162,7 +162,7 @@ try {
 // Exercise the actual server wait handlers with controlled storage and a deferred destination.
 {
   const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const begin=src.indexOf('const terminalWaiters=new Map();');
+  const begin=src.indexOf('function terminalWaitReply(');
   const end=src.indexOf('// Put the next acquisition',begin);
   assert.ok(begin>=0&&end>begin);
   const breakBegin=src.indexOf('function activeBreakWait(row) {');
@@ -223,4 +223,60 @@ try {
   assert.equal(faultReq.listenerCount('aborted'),0);
   assert.equal(faultRes.listenerCount('close'),0);
 }
+// A failed summary must not consume a result or strand the notification claim.
+{
+  const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const from=src.indexOf('function terminalWaitReply(');
+  const to=src.indexOf('// Put the next acquisition',from);
+  const notifyFrom=src.indexOf('function notifyAttachedWaiter(');
+  const notifyTo=src.indexOf('// Cancel queued assignments',notifyFrom);
+  assert.ok(from>=0&&to>from&&notifyFrom>=0&&notifyTo>notifyFrom);
+  const handlers=src.slice(notifyFrom,notifyTo)+src.slice(from,to)+'\n;({attachTerminalWaiter,attachWaiter,notifyAttachedWaiter})';
+  for(const path of ['secondary','immediate','post-destination','deadline','attention']) {
+    const replies=[],timers=[],waiters=new Map(),calls=[];
+    let status=path==='immediate'?'finished':'claimed',failSummary=true,offerAttention=false;
+    const report={status:'finished',report_summary:'original report',outcome:'provider_refusal',report_result:'exact refusal text'};
+    const store={
+      get:()=>({request_id:'fixture',status,target_worker:'dot',delivery_mode:'none'}),
+      recordFetched:()=>calls.push('fetched'),
+      recordConsumed:()=>calls.push('consumed'),
+      claimWaiterDelivery:()=>offerAttention?{id:'fixture-delivery'}:null,
+      releaseWaiterDelivery:()=>calls.push('released'),
+      settleWaiterDelivery:()=>calls.push('settled'),
+    };
+    let resolveDestination;
+    const destination=path==='post-destination'?new Promise(resolve=>{resolveDestination=resolve;}):{};
+    const {attachTerminalWaiter,attachWaiter,notifyAttachedWaiter}=runInNewContext(handlers,{
+      store,waiters,performance:{now:()=>0},queuedRepositoryBlocker:()=>null,activeBreakWait:()=>null,
+      destinations:{for:()=>destination},readEnv:()=>undefined,runDrain:()=>{},
+      json:(res,code,value)=>{replies.push([code,value]);res.emit('finish');},
+      waitSummary:()=>{if(failSummary){failSummary=false;throw Error('fixture summary read failed');}return report;},
+      setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
+    });
+    const request=()=>new EventEmitter(), response=()=>new EventEmitter();
+    if(path==='immediate') await assert.rejects(attachWaiter(request(),response(),'fixture',1000),/fixture summary read failed/);
+    else if(path==='post-destination') {
+      const attached=attachWaiter(request(),response(),'fixture',1000);
+      status='finished';resolveDestination({});
+      await assert.rejects(attached,/fixture summary read failed/);
+    } else if(path==='secondary') {
+      attachTerminalWaiter(request(),response(),'fixture',1000,true);
+      status='finished';timers.shift()();
+    } else {
+      await attachWaiter(request(),response(),'fixture',1000);
+      status='finished';
+      if(path==='attention'){offerAttention=true;notifyAttachedWaiter('fixture');}
+      else timers.shift()();
+    }
+    assert.deepEqual(calls,path==='attention'?['released']:[],path+' left consumption and delivery intact');
+    assert.equal(waiters.size,0,path+' detached the failed waiter');
+    await attachWaiter(request(),response(),'fixture',1000,false);
+    assert.deepEqual(replies.at(-1),[200,report],path+' preserves typed refusal');
+    assert.equal(calls.filter(c=>c==='consumed').length,0,path+' peek is not consumption');
+    await attachWaiter(request(),response(),'fixture',1000,true);
+    assert.deepEqual(replies.at(-1),[200,report],path+' can retry the result');
+    assert.equal(calls.filter(c=>c==='consumed').length,1,path+' consumes exactly once');
+  }
+}
+
 await import('./protocol-delivery-driver-test.mjs');
