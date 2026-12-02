@@ -18,9 +18,9 @@ import { fileURLToPath } from 'node:url';
     fs.writeFileSync(file,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
   };
   const moduleUrl=new URL('../src/submission-policy.mjs',import.meta.url).href;
-  const examine=(home, serviceHome=service)=>{
+  const examine=(home, serviceHome=service, setup='')=>{
     const result=spawnSync(process.execPath, ['--input-type=module','-e',
-      'const {sensitivePolicyPaths}=await import(process.argv[1]); console.log(JSON.stringify(sensitivePolicyPaths()));',moduleUrl],
+      setup+'\nconst {sensitivePolicyPaths}=await import(process.argv[1]); console.log(JSON.stringify(sensitivePolicyPaths()));',moduleUrl],
       {env:{...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:serviceHome},encoding:'utf8'});
     assert.equal(result.status,0,result.stderr);
     return JSON.parse(result.stdout);
@@ -32,6 +32,36 @@ import { fileURLToPath } from 'node:url';
     const alias=path.join(root,'service-alias');
     fs.symlinkSync(service,alias,'dir');
     assert.deepEqual(examine(service,alias),examine(service),'a home alias selects the identical private policy');
+    // Rotate an inert policy immediately after the reader validates the file.
+    const replacement=policyPath(service)+'.next';
+    fs.writeFileSync(replacement,JSON.stringify({version:1,sensitive_paths:['rotated-fixture']}),{mode:0o644});
+    fs.chmodSync(replacement,0o644);
+    const rotateAfterValidation=`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const policy=path.join(process.env.DALAN_HOME,'.config','dot-bridge','submission-policy.json');
+      const {openSync,fstatSync,readFileSync}=fs;
+      let policyFd, rotated=false;
+      const rotate=()=>{if(!rotated){fs.renameSync(policy+'.next',policy);rotated=true;}};
+      fs.openSync=(file,...args)=>{
+        const fd=openSync(file,...args);
+        if(file===policy)policyFd=fd;
+        return fd;
+      };
+      fs.fstatSync=(fd,...args)=>{
+        const stat=fstatSync(fd,...args);
+        if(fd===policyFd)rotate();
+        return stat;
+      };
+      fs.readFileSync=(file,...args)=>{
+        if(file===policy)rotate();
+        return readFileSync(file,...args);
+      };
+    `;
+    assert.deepEqual(examine(owner,service,rotateAfterValidation),{paths:['private-fixture'],sourceExemptions:[],error:null});
+    assert.match(examine(owner).error,/mode 0600/,'the next read checks permissions on the replacement');
+    fs.rmSync(policyPath(service));
+    install(service,['private-fixture']);
     fs.mkdirSync(path.dirname(policyPath(owner)),{recursive:true});
     fs.symlinkSync(policyPath(owner),policyPath(owner));
     assert.deepEqual(examine(owner),{paths:['private-fixture'],sourceExemptions:[],error:null},
