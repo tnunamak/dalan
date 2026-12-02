@@ -902,10 +902,13 @@ test('t3_post never falls back to owner posting: a failing t3-post leaves every 
   });
 });
 
-// ---- Pending reservations carry a lease (handler timeout + margin) so a crash cannot lose the write forever --------
+// ---- Pending reservations, read takeover, and unresolved write protection ----
 const LEASE_MS = LIMITS.idempotencyLeaseMs;
-const sendWith = (registry, key, worker = 'dot') => registry.callTool({ worker, tool: 'echo_tool', class: 'write', args: { text: 'x' }, schema_hash: hashOf(registry, worker, 'echo_tool'), idempotency_key: key });
-// A handler that never finishes in time: the call is abandoned the way a crashed process abandons it.
+const sendWith = (registry, key, worker = 'dot') => {
+  const tool = registry.listTools(worker).tools.find(t => t.name === 'echo_tool');
+  return registry.callTool({ worker, tool: 'echo_tool', class: tool.class, args: { text: 'x' }, schema_hash: tool.schema_hash, idempotency_key: key });
+};
+// Hold the first write open to test unresolved outcomes on either side of expiry.
 function hangingFixture() {
   const state = { runs: 0, hang: true, gates: [] };
   const handler = { run: async () => { state.runs++; if (state.hang) await new Promise(resolve => state.gates.push(resolve)); return { run: state.runs }; } };
@@ -931,17 +934,16 @@ test('lease: a retry inside the lease is refused as in progress and the handler 
   assert.equal(state.runs, 1);
 });
 
-test('lease: a retry after the lease runs the handler once and stores the result', async () => {
+test('lease: a retry after write expiry reports uncertainty while the original can settle', async () => {
   const { registry, state, time, store } = hangingFixture();
-  void sendWith(registry, 'crash').catch(() => {});
+  const first = sendWith(registry, 'crash');
   time.ms += LEASE_MS + 1;
-  state.hang = false;
-  const retry = await sendWith(registry, 'crash');
-  assert.equal(retry.ok, true);
-  assert.equal(state.runs, 2);
-  assert.equal(store.db.prepare("SELECT state FROM tool_idempotency WHERE key='crash'").get().state, 'done');
+  await assert.rejects(sendWith(registry, 'crash'), { code: 'outcome_uncertain' });
+  assert.equal(state.runs, 1);
+  assert.equal(rowState(store, 'crash').state, 'pending');
+  state.gates[0]();
+  await first;
   assert.equal((await sendWith(registry, 'crash')).replayed, true);
-  assert.equal(state.runs, 2);
 });
 
 // A handler whose every attempt has its own gate and its own result, so a late finisher is told apart from the taker.
@@ -954,7 +956,7 @@ function attemptFixture() {
     return { attempt: id };
   } };
   const f = fixture({ handlers: { echo: handler } });
-  f.registry.register(spec({ class: 'write' })); f.registry.grant('echo_tool', 'dot');
+  f.registry.register(spec()); f.registry.grant('echo_tool', 'dot');
   return { ...f, attempts };
 }
 const rowState = (store, key) => store.db.prepare('SELECT state, outcome FROM tool_idempotency WHERE key=?').get(key);
@@ -995,7 +997,7 @@ test('lease: two takers after expiry, both past the stale lookup, exactly one ru
   const hooks = { afterIdempotencyLookup: () => arm ? new Promise(resolve => waiting.push(resolve)) : undefined };
   const make = () => createToolRegistry({ store: new Store(dbPath), now: () => time.ms, handlers, hooks });
   const a = make(), b = make(), c = make();
-  a.register(spec({ class: 'write' })); a.grant('echo_tool', 'dot');
+  a.register(spec()); a.grant('echo_tool', 'dot');
   void sendWith(a, 'race').catch(() => {});
   assert.equal(runs, 1);
   time.ms += LEASE_MS + 1;
@@ -1054,7 +1056,7 @@ test('lease: a completed result replays inside the lease, after it, and until th
   assert.equal(state.runs, 2, 'forgotten after the TTL');
 });
 
-test('lease: a database with the old table shape gains the column and an old pending row counts as expired', async () => {
+test('lease: a database with the old table shape gains the column and an old pending read counts as expired', async () => {
   const dbPath = path.join(scratch, `bridge-${counter++}.db`);
   const first = new Store(dbPath);
   first.db.exec('DROP TABLE tool_idempotency; CREATE TABLE tool_idempotency (worker TEXT NOT NULL, tool TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN (\'pending\',\'done\')), outcome TEXT, created_at TEXT NOT NULL, PRIMARY KEY(worker,tool,key))');
@@ -1065,7 +1067,7 @@ test('lease: a database with the old table shape gains the column and an old pen
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 75);
   let runs = 0;
   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
-  registry.register(spec({ class: 'write' })); registry.grant('echo_tool', 'dot');
+  registry.register(spec()); registry.grant('echo_tool', 'dot');
   assert.equal((await sendWith(registry, 'old')).ok, true);
   assert.equal(runs, 1);
   new Store(dbPath).db.close();

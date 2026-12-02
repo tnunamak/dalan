@@ -6,8 +6,10 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import path, { join, resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { test } from 'node:test';
+import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
@@ -16,6 +18,29 @@ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+await test('Git can mark more omitted paths than a single argument vector can hold',t=>{
+  // Insert tracked empty blobs directly, so the fixture needs only one index.
+  const dir=fs.mkdtempSync(join(homedir(),'.tmp','dalan-withhold-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const omitted=Array.from({length:11000},(_,i)=>`-withhold-${'long name '.repeat(19)}${i}`);
+  const git=(args,options={})=>{
+    const result=spawnSync('git',args,{encoding:'utf8',maxBuffer:8*1024*1024,...options});
+    if(result.error)throw result.error;
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout;
+  };
+  git(['-C',dir,'init','-q']);
+  const sha=git(['-C',dir,'hash-object','-w','--stdin'],{input:''}).trim();
+  git(['-C',dir,'update-index','-z','--index-info'],{input:omitted.map(file=>`100644 ${sha}\t${file}\0`).join('')});
+  const workspace=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const source=workspace.slice(workspace.indexOf('function withholdExcludedPaths('),workspace.indexOf('export function excludedPathsAbsent('));
+  const withhold=runInNewContext(source+'\nwithholdExcludedPaths',{fs,path,git,relative:file=>file});
+  withhold(dir,{execution_scope:'implementation',scope_paths:['.'],scope_excluded:omitted.map(file=>({path:file}))});
+  const marked=git(['-C',dir,'ls-files','-v','-z']).split('\0').filter(Boolean);
+  assert.equal(marked.length,omitted.length);
+  assert.ok(marked.every(record=>record.startsWith('S ')));
+});
 
 // A misspelled classification must not let this source tree run or expose the data fixture.
 {
@@ -60,6 +85,19 @@ const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope
     put(extra);
     assert.equal(excludedPathsAbsent(checkRoot, assignment), false, 'unlisted withheld data invalidates the live proof');
   } finally { fs.rmSync(checkRoot,{recursive:true,force:true}); }
+}
+
+// A symlinked ancestor cannot prove that an excluded path is absent.
+{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-scope-unreadable-'));
+  const outside=fs.mkdtempSync(join(tmpdir(),'dalan-scope-outside-'));
+  try {
+    fs.symlinkSync(outside,join(root,'blocked'));
+    assert.equal(excludedPathsAbsent(root,{scope_excluded:[{path:'blocked/key.pem'}]}),false);
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+    fs.rmSync(outside,{recursive:true,force:true});
+  }
 }
 
 // Overflow is a plain client error, through the same git helper used by scanInput.
@@ -182,11 +220,13 @@ const many = Array.from({ length: 300 }, (_, i) => `big/d${i}/auth-token.json`).
 assert.throws(() => narrowScope(['big'], many, many.filter(f => f.endsWith('auth-token.json'))), /would need \d+ scope entries.*submit a narrower scope/s);
 // at submit, a scope too sprawling to narrow is refused, not kept broad: an exact-path exclusion can miss a case alias on macOS
 assert.throws(() => validateSubmission(task(['big']), { scanInput: () => ({ files: many, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "big".*submit a narrower scope/s);
+const manyRootFiles = Array.from({ length: 250 }, (_, i) => [`d${i}/auth_token.json`, `d${i}/ok.js`]).flat();
+assert.throws(() => validateSubmission(task(['.']), { scanInput: () => ({ files: manyRootFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "\.".*submit a narrower scope/s);
 // a symlink in a directory scope is dropped (the workspace never follows it) under excludeSensitive; refused without it
-{ const linkScan = () => ({ files: ['web/a.js', 'web/link'], diffFiles: [], diff: '', symlinks: ['web/link'] });
+{ const linkScan = () => ({ files: ['web/a.js', 'web/Link'], diffFiles: [], diff: '', symlinks: ['web/Link'] });
   const r = validateSubmission(task(['web']), { scanInput: linkScan, excludeSensitive: true });
-  assert.deepEqual(r.scope_paths, ['web/a.js']); assert.match(r.scope_excluded[0].reason, /symlink/);
-  assert.throws(() => validateSubmission(task(['web']), { scanInput: linkScan }), /symlink in repository scope: web\/link/); }
+  assert.deepEqual(r.scope_paths, ['web/a.js']); assert.equal(r.scope_excluded[0].path, 'web/Link'); assert.match(r.scope_excluded[0].reason, /symlink/);
+  assert.throws(() => validateSubmission(task(['web']), { scanInput: linkScan }), /symlink in repository scope: web\/Link/); }
 console.log('PASS scope narrowing: sensitive files drop from a directory scope with reasons; named paths and empty scopes still refuse; a sprawling scope is refused');
 
 // ---- e2e through the server and CLI, on a fixture repository: the flag, the recorded reason, a retry of the same request

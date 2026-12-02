@@ -49,7 +49,7 @@ assert.deepEqual(fs.readFileSync(latinName), latinBefore, 'refusal leaves the fi
 
 // Inject a closed inspector using a valid fixture patch.
 const inspector = path.join(base, 'inspect-git');
-fs.writeFileSync(inspector, "#!/bin/sh\napply=no; inspection=no; reverse=no; read_only=no\nfor arg do\n  [ \"$arg\" = apply ] && apply=yes\n  [ \"$arg\" = --numstat ] && inspection=yes\n  [ \"$arg\" = --reverse ] && reverse=yes\n  [ \"$arg\" = --check ] && read_only=yes\ndone\nif [ \"$inspection\" = yes ] && { [ \"$FAIL_INSPECTION\" = forward ] || [ \"$reverse\" = yes ]; }; then\n  printf '%s\\n' 'synthetic inspector refused' >&2\n  exit 9\nfi\nif [ \"$apply\" = yes ] && [ \"$inspection\" != yes ] && [ \"$read_only\" != yes ]; then\n  printf '%s\\n' write >> \"$WRITE_TRACE\"\nfi\nexec git \"$@\"\n", { mode: 0o700 });
+fs.writeFileSync(inspector, "#!/bin/sh\napply=no; inspection=no; reverse=no; read_only=no\nfor arg do\n  [ \"$arg\" = apply ] && apply=yes\n  [ \"$arg\" = --numstat ] && inspection=yes\n  [ \"$arg\" = --reverse ] && reverse=yes\n  [ \"$arg\" = --check ] && read_only=yes\ndone\nif [ \"$inspection\" = yes ] && { { [ \"$FAIL_INSPECTION\" = forward ] && [ \"$reverse\" != yes ]; } || { [ \"$FAIL_INSPECTION\" = reverse ] && [ \"$reverse\" = yes ]; }; }; then\n  printf '%s\\n' 'synthetic inspector refused' >&2\n  exit 9\nfi\nif [ \"$apply\" = yes ] && [ \"$inspection\" != yes ] && [ \"$read_only\" != yes ]; then\n  printf '%s\\n' write >> \"$WRITE_TRACE\"\nfi\nexec git \"$@\"\n", { mode: 0o700 });
 const writeTrace = path.join(base, 'apply-write.trace');
 const worktreeSnapshot = dir => ({
   head: git(dir, 'rev-parse', 'HEAD'),
@@ -67,7 +67,7 @@ for (const direction of ['forward', 'reverse']) {
     env: { ...process.env, DALAN_GIT: inspector, FAIL_INSPECTION: direction, WRITE_TRACE: writeTrace } }),
   /git apply --numstat failed: synthetic inspector refused/);
   assert.deepEqual(worktreeSnapshot(checkout), before);
-  assert.equal(fs.existsSync(writeTrace), false, 'inspector refusal never begins a write');
+  assert.equal(fs.existsSync(writeTrace), false, 'inspection refusal happens before a git apply invocation');
 }
 
 // A benign rename must record both sides so rollback can restore the old file.
@@ -384,15 +384,17 @@ try {
   evidenceSha = sha('lie'); let r = await run('apply', RID, '--dir', cli);
   assert.notEqual(r.code, 0); assert.match(r.stderr, /sha256 does not match/); assert.equal(decided.length, 0); assert.equal(fs.existsSync(path.join(cli, 'new.txt')), false);
   evidenceSha = sha(PATCH);
-  const beforeInspection = worktreeSnapshot(cli);
-  const refusedInspection = await runWithEnv({
-    DALAN_GIT: inspector, FAIL_INSPECTION: 'reverse', WRITE_TRACE: writeTrace,
-  }, 'apply', RID, '--dir', cli);
-  assert.notEqual(refusedInspection.code, 0);
-  assert.match(refusedInspection.stderr, /synthetic inspector refused/);
-  assert.equal(decided.length, 0, 'no apply receipt is recorded');
-  assert.equal(fs.existsSync(writeTrace), false);
-  assert.deepEqual(worktreeSnapshot(cli), beforeInspection);
+  for (const direction of ['forward', 'reverse']) {
+    const beforeInspection = worktreeSnapshot(cli);
+    const refusedInspection = await runWithEnv({
+      DALAN_GIT: inspector, FAIL_INSPECTION: direction, WRITE_TRACE: writeTrace,
+    }, 'apply', RID, '--dir', cli);
+    assert.notEqual(refusedInspection.code, 0, `${direction} inspection refusal exits nonzero`);
+    assert.match(refusedInspection.stderr, /synthetic inspector refused/);
+    assert.equal(decided.length, 0, 'no apply receipt is recorded');
+    assert.equal(fs.existsSync(writeTrace), false, 'inspection refusal happens before a git apply invocation');
+    assert.deepEqual(worktreeSnapshot(cli), beforeInspection);
+  }
   // base not an ancestor of HEAD: refused with the reason
   const elsewhere = repo('elsewhere'); write(elsewhere, 'a.txt', 'one\ntwo\n'); commit(elsewhere, 'unrelated');
   r = await run('apply', RID, '--dir', elsewhere);

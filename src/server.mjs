@@ -605,15 +605,56 @@ function sweepStaleLeases() {
   return ids;
 }
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
+// Each worker notification has one durable delivery owner. Extra HTTP waits
+// observe the same terminal row without competing to settle that delivery.
+const terminalWaiters=new Map();
+function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
+  const count=terminalWaiters.get(requestId)??0;
+  if(count>=7)return json(res,429,{error:'too many waits for this job'});
+  terminalWaiters.set(requestId,count+1);
+  const deadline=performance.now()+timeoutMs;
+  let timer,closed=false;
+  const detach=()=>{
+    if(closed)return;
+    closed=true;clearTimeout(timer);
+    const left=(terminalWaiters.get(requestId)??1)-1;
+    if(left)terminalWaiters.set(requestId,left);else terminalWaiters.delete(requestId);
+    req.off('aborted',detach);res.off('close',detach);
+  };
+  const poll=()=>{
+    if(closed)return;
+    let terminal=false;
+    try { terminal=['finished','cancelled'].includes(store.get(requestId).status); } catch { /* retry until our own deadline */ }
+    if(terminal) {
+      detach();store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+      return json(res,200,waitSummary(requestId));
+    }
+    const left=deadline-performance.now();
+    if(left<=0) {
+      detach();return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
+    }
+    timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
+  };
+  req.once('aborted',detach);res.once('close',detach);
+  if(req.aborted||res.destroyed)detach();else poll();
+}
+
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
   if(['finished','cancelled'].includes(immediate.status)) { store.recordFetched(requestId);if(consume) store.recordConsumed(requestId,'wait'); return json(res,200,waitSummary(requestId)); }
-  if(waiters.has(requestId)) return json(res,409,{error:'waiter already attached'});
+  if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const queueBlocker=queuedRepositoryBlocker(immediate);
   if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker});
   // `none` has no fallback delivery channel, so a newly attached waiter must
   // also observe attention recorded before it attached.
   const destination=await destinations.for(immediate.delivery_mode);
+  if(req.aborted||res.destroyed)return;
+  const current=store.get(requestId);
+  if(['finished','cancelled'].includes(current.status)) {
+    store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+    return json(res,200,waitSummary(requestId));
+  }
+  if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const waiter={res,timer:null,consume,cursor:immediate.delivery_mode==='none'||destination.quietReason(immediate)?0:store.deliveryCursor(requestId)};
   const detach=()=>{
     if(waiters.get(requestId)!==waiter) return;
@@ -1569,7 +1610,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{last_registry_change:toolRegistry.lastChange(),...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,owner_waiter_count:waiters.size,loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{last_registry_change:toolRegistry.lastChange(),...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);

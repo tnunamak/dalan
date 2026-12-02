@@ -231,6 +231,25 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
     gozar: bridgeGozar, env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
     spawn, waitForSocket: async () => true,
   });
+  // Unit preflight must use the receipt it checked, even if a later pathname read fails.
+  {
+    const receiptFile = path.join(config, 'service-install.json');
+    const readFile = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = (target, ...options) => {
+      if (target === receiptFile && ++reads === 3) throw new Error('unchecked receipt reopened');
+      return readFile(target, ...options);
+    };
+    try {
+      const preflight = await installService({ home, origin: route.origin, target: route.target, port: 8787, lanPort: 8787,
+        workers: ['dot', 'muse', 'duet-default', 'duet-dondo'], writeUnitsOnly: true }, {
+        env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
+        spawn: () => assert.fail('preflight must not run service commands'),
+      });
+      assert.equal(preflight.started, false);
+      assert.equal(reads, 0, 'the receipt is read through its verified descriptor');
+    } finally { fs.readFileSync = readFile; }
+  }
   const createRuntimeFixture = () => spawnSync(process.execPath, ['--input-type=module', '-e', `
     import path from 'node:path';
     import { hostGitEnv } from ${JSON.stringify(new URL('../src/projects.mjs', import.meta.url).href)};

@@ -2801,16 +2801,29 @@ export class Store {
     if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
     for(const item of assignments) seen.run(at,item.request_id);
-    const touch=this.db.prepare("UPDATE assignments SET eligible_since=COALESCE(eligible_since,?1),listed_count=listed_count+(last_listed_at IS NULL OR last_listed_at<=?3),last_listed_at=CASE WHEN last_listed_at IS NULL OR last_listed_at<=?3 THEN ?1 ELSE last_listed_at END,skipped_at=CASE WHEN skipped_at IS NULL AND eligible_since IS NOT NULL AND eligible_since<=?4 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued'");
-    for(const item of assignments.slice(0,freeLanes)) touch.run(at,item.request_id,cutoff,due);
+    // A claim engaged in workspace work remains busy while live. A heartbeat by
+    // itself earns only one lease after acquisition or a recorded resume.
+    const busy=this.db.prepare(`SELECT c.*,(SELECT e.at FROM lifecycle_events e
+      WHERE e.request_id=c.request_id AND e.claim_id=c.claim_id AND e.type='claimed' AND e.reason='resume'
+      ORDER BY e.rowid DESC LIMIT 1) AS resumed_at
+      FROM claims c JOIN assignments a USING(request_id)
+      WHERE a.status='claimed' AND c.state='active' AND c.worker=?`).all(worker)
+      .some(claim=>!this.leaseExpired(claim)&&(claim.first_workspace_tool_at!=null||
+        now<Date.parse(claim.resumed_at??claim.claimed_at)+this.claimLeaseMs(claim)));
+    if(busy) {
+      const reset=this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=? AND status='queued'");
+      for(const item of assignments) reset.run(item.request_id);
+    }
+    const touch=this.db.prepare("UPDATE assignments SET eligible_since=CASE WHEN ?5 THEN NULL ELSE COALESCE(eligible_since,?1) END,listed_count=listed_count+(last_listed_at IS NULL OR last_listed_at<=?3),last_listed_at=CASE WHEN last_listed_at IS NULL OR last_listed_at<=?3 THEN ?1 ELSE last_listed_at END,skipped_at=CASE WHEN NOT ?5 AND skipped_at IS NULL AND eligible_since IS NOT NULL AND eligible_since<=?4 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued'");
+    for(const item of assignments.slice(0,freeLanes)) touch.run(at,item.request_id,cutoff,due,Number(busy));
   }); }
-  // A claim of one assignment passes over every queued one listed before it that the worker saw a moment ago.
+  // A claim passes over recently seen queued peers ahead of it only in the same execution class.
   recordPassedOver(claimedId,worker='dot') {
     const now=this.nowMs(), at=iso(now), seenAfter=iso(now-PASSED_SEEN_MS);
     const order=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.blocked).map(x=>x.request_id);
     const ahead=order.slice(0,Math.max(0,order.indexOf(claimedId)));
-    const pass=this.db.prepare("UPDATE assignments SET passed_over=passed_over+1,skipped_at=CASE WHEN skipped_at IS NULL AND passed_over+1>=?3 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued' AND last_seen_listed_at>=?4");
-    for(const id of ahead) pass.run(at,id,SKIP_AFTER_PASSED,seenAfter);
+    const pass=this.db.prepare("UPDATE assignments SET passed_over=passed_over+1,skipped_at=CASE WHEN skipped_at IS NULL AND passed_over+1>=?3 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued' AND last_seen_listed_at>=?4 AND execution=(SELECT execution FROM assignments WHERE request_id=?5)");
+    for(const id of ahead) pass.run(at,id,SKIP_AFTER_PASSED,seenAfter,claimedId);
   }
   skippedByDot() { return this.db.prepare("SELECT request_id,skipped_at at,listed_count,passed_over FROM assignments WHERE status='queued' AND skipped_at IS NOT NULL ORDER BY skipped_at").all(); }
   // Built-in mode only: a fresh epoch is admitted only while the claimant's own
@@ -2939,6 +2952,7 @@ export class Store {
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
     this.setClaimDeadlineInTransaction(id,leaseMs);
     if(a.status==='queued') this.recordPassedOver(id,worker);
+    this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
     this.markBatchGrant(id,acquisitionId);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
@@ -2994,11 +3008,15 @@ export class Store {
     return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:workerGuidance,...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
-  abandon(id,{actor='operator',reason='abandoned'}={}) { return this.transaction(() => {
+  abandon(id,{actor='operator',reason='abandoned',fence=null}={}) { return this.transaction(() => {
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(a.status==='finished'||a.status==='cancelled') throw new Error('assignment is terminal');
     if(!old||a.status!=='claimed') throw new Error('no active claim');
+    if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
+      old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
+      old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
+      !this.leaseExpired(old)||this.heldAfterStart(old))) return null;
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
@@ -3356,11 +3374,14 @@ export class Store {
   // Returns the abandoned request ids.
   sweepStaleLeases(limit=20) {
     const done=[];
-    const stale=this.db.prepare("SELECT c.request_id,c.worker,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all()
+    const stale=this.db.prepare("SELECT c.request_id,c.claim_id,c.epoch,c.worker,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all()
       .filter(c=>!this.heldAfterStart(c))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
-    for(const {request_id} of stale) {
-      try { this.abandon(request_id,{actor:'system',reason:'lease_expired'}); done.push(request_id); }
+    for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
+      try {
+        const fence={claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms};
+        if(this.abandon(request_id,{actor:'system',reason:'lease_expired',fence})) done.push(request_id);
+      }
       catch(e) { if(!/uncertain_delivery|no active claim|terminal/.test(e.message)) throw e; }
     }
     return done;

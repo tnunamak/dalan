@@ -23,6 +23,45 @@ const fresh=(name,options={})=>{const s=new Store(join(home,`${name}.db`),{now:(
 const seed=(s,n)=>{for(let i=0;i<n;i++){const id=`seed_${i}`;s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');s.claim(id,'dot','local-principal',6);}};
 const asLearned=(s,id)=>s.db.prepare("UPDATE assignments SET valid_until_source='queue_p90' WHERE request_id=?").run(id);
 try {
+  // Renewing between selection and abandonment leaves the current lease in place.
+  {
+    const s=fresh('stale-fence-renew');
+    s.submit(payload('renewed_job'),{mode:'none'},'','owner');
+    const grant=s.claim('renewed_job','worker','local-principal',6);
+    now+=HOUR+1;
+    const abandon=s.abandon.bind(s);
+    s.abandon=(id,options)=>{
+      const deadline=now+HOUR;
+      s.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
+        .run(iso(deadline),s.leaseBootId,s.monotonicDeadlineFor(deadline),id);
+      return abandon(id,options);
+    };
+    assert(!s.sweepStaleLeases().includes('renewed_job'),'renewed lease was incorrectly swept');
+    assert(s.get('renewed_job').status==='claimed','renewed job did not keep its claim');
+    assert(s.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get('renewed_job').claim_id===grant.claim_id,'renewed claim identity changed');
+    s.abandon=abandon;
+    now+=HOUR+1;
+    assert(s.sweepStaleLeases().includes('renewed_job'),'unchanged expired lease was not swept');
+    assert(s.get('renewed_job').status==='queued','unchanged expired lease was not requeued');
+    s.db.close();
+    log('stale sweep skips a renewal and still sweeps an unchanged expiry');
+  }
+
+  // The same request can have a new grant by the time the sweep acts.
+  {
+    const s=fresh('stale-fence-epoch');
+    s.submit(payload('replaced_job'),{mode:'none'},'','owner');
+    const grant=s.claim('replaced_job','worker','local-principal',6);
+    const fence=s.db.prepare('SELECT claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms FROM claims WHERE request_id=?').get('replaced_job');
+    now+=HOUR+1;
+    const next=s.resume('replaced_job');
+    assert(next.epoch===grant.epoch+1,'fixture did not replace the grant');
+    assert(s.abandon('replaced_job',{actor:'system',reason:'lease_expired',fence})===null,'old epoch did not skip safely');
+    assert(s.get('replaced_job').status==='claimed','old epoch withdrew the replacement claim');
+    assert(s.abandon('replaced_job')?.status==='queued','manual abandonment did not remain available');
+    s.db.close();
+    log('stale fence cannot withdraw a replacement, but manual abandonment still works');
+  }
   // A1. Learned deadline requeues instead of cancelling.
   {
     const s=fresh('a1');
@@ -147,6 +186,8 @@ try {
   // and it lists ahead of a newer job. Before, the old eligible_since survived the requeue and re-marked it at once.
   {
     const s=fresh('window');seed(s,5);
+    // The seeded claims only supply queue history. Release them: a worker still holding live claims is busy, and a busy worker's listings are not refusals.
+    for(const c of s.db.prepare("SELECT request_id,claim_id FROM claims WHERE request_id LIKE 'seed_%'").all()) s.finish(c.request_id,c.claim_id,'completed','done','done');
     s.submit(payload('window_job',iso(now+HOUR)),{mode:'none'},'','owner');asLearned(s,'window_job');
     s.recordListed(s.listPending('dot'),6);
     now+=11*MIN; s.recordListed(s.listPending('dot'),6);

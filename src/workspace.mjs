@@ -450,28 +450,33 @@ function withholdExcludedPaths(dir,assignment) {
   }
   const tracked=new Set(git(['-C',dir,'ls-files','-z']).split('\0').filter(Boolean));
   const omitted=excluded.filter(file=>tracked.has(file));
-  if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','--',...omitted]);
+  if(omitted.length) git(['-C',dir,'update-index','--skip-worktree','-z','--stdin'],{input:omitted.join('\0')+'\0'});
 }
 export function excludedPathsAbsent(dir,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   if(!dir) return false;
-  const policy=sensitivePolicyPaths();
-  if(policy.error) return false;
-  for(const entry of assignment.scope_excluded) {
-    const file=relative(entry.path),parent=path.posix.dirname(file);
-    if(parent!=='.') safePath(dir,parent);
-    try { fs.lstatSync(path.join(dir,file));return false; } catch(error) { if(error.code!=='ENOENT') return false; }
+  try {
+    const policy=sensitivePolicyPaths();
+    if(policy.error) return false;
+    for(const entry of assignment.scope_excluded) {
+      const file=relative(entry.path),parent=path.posix.dirname(file);
+      if(parent!=='.') safePath(dir,parent);
+      try { fs.lstatSync(path.join(dir,file));return false; } catch(error) { if(error.code!=='ENOENT') return false; }
+    }
+    // Check the current policy too, including ignored and generated files. A new
+    // sensitive file or policy change invalidates the proof rather than unmasking it.
+    const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
+      if(entry.name==='.git') return true;
+      const file=base?`${base}/${entry.name}`:entry.name;
+      const directory=entry.isDirectory();
+      if(withheldRepoPath(file,policy.paths,{directory})) return false;
+      return !directory||walk(file);
+    });
+    return walk('');
+  } catch {
+    // An unreadable path cannot prove that excluded sensitive data is absent.
+    return false;
   }
-  // Check the current policy too, including ignored and generated files. A new
-  // sensitive file or policy change invalidates the proof rather than unmasking it.
-  const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
-    if(entry.name==='.git') return true;
-    const file=base?`${base}/${entry.name}`:entry.name;
-    const directory=entry.isDirectory();
-    if(withheldRepoPath(file,policy.paths,{directory})) return false;
-    return !directory||walk(file);
-  });
-  return walk('');
 }
 // The same proof as excludedPathsAbsent, made from the pinned tree for callers with no checkout. Withholding removes exactly the paths in
 // scope_excluded, so the proof holds when no other file in the pinned tree is withheld under the current policy.
@@ -609,15 +614,21 @@ export class Workspace {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
-    if(p) safePath(dir,p,true);
-    const listed=guardedFiles(dir,p,limit,scope,cursor);
-    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    const missing=p&&!fs.lstatSync(safePath(dir,p),{throwIfNoEntry:false});
     const outputs=outputsOf(a.assignment);
-    if(!cursor&&outputs.size) reply.creatable=[...outputs].filter(output=>{
+    const creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
       if(!inScope(output,scope)||(p&&!output.startsWith(p+'/'))) return false;
       try { fs.lstatSync(safePath(dir,output)); return false; }
       catch(error) { return error.code==='ENOENT'; }
-    }).sort();
+    }).sort():undefined;
+    if(missing) {
+      if(!creatable?.length) throw new Error('file not found');
+      if(cursor) throw new Error('cursor not found: list again from the start');
+      return {files:[],truncated:false,creatable};
+    }
+    const listed=guardedFiles(dir,p,limit,scope,cursor);
+    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    if(creatable) reply.creatable=creatable;
     return reply;
   }
   read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
