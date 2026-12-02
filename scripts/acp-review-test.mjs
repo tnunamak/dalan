@@ -1046,6 +1046,7 @@ registerCase(43, async () => fixture(async f => {
     else assert.match(message, /claim-to-report duration ~4 min \(claim to report, n 8\)/);
     if (worker_state === 'break') assert.match(message, /worker break estimated end 2099-01-01T00:00:00Z \(owner-reported\).*4 min/);
     if (worker_state === 'live') assert.match(message, /expired unclaimed 6.*claimed not started 4/);
+    if (worker_state !== 'no_live_subscription') assert.match(message, /3 jobs ahead \(oldest 4 min\)/);
     f.finish(id, 'forecasted');
     assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
   }
