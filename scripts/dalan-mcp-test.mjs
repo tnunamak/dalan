@@ -13,7 +13,10 @@ import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
-import { handleFrame, main } from '../src/mcp-stdio.mjs';
+import { handleFrame, main, TOOLS } from '../src/mcp-stdio.mjs';
+const answerQuestion = TOOLS.find(tool => tool.name === 'dalan_answer').inputSchema.properties.question_id;
+assert.equal(new RegExp(answerQuestion.pattern).test('-q1'), false, 'question IDs must not start with a dash');
+assert.match(TOOLS.find(tool => tool.name === 'dalan_submit').inputSchema.properties.assignment.description, /cannot start with a dash/);
 
 // BEGIN invalid identifier fixture
 for (const id of [true, false, {}]) {

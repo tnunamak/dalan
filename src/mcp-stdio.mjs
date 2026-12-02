@@ -17,7 +17,7 @@ const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
 
 const submitProperties = {
-  assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
+  assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
     required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' } } },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Execution capability for the job.' }
