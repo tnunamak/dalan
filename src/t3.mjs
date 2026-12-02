@@ -9,7 +9,7 @@ import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
 export const marker = id => `[dot-bridge event ${id}]`;
 // A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
-export const preAcceptAuthRejection = error => error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? '');
+export const preAcceptAuthRejection = error => !error?.cleanupError && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
 export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
 export const t3Origin = 'http://127.0.0.1:3773';
 
@@ -56,13 +56,21 @@ export function callT3(args,input='',options={}) {
     child.stdin.on('error',()=>{});
     child.on('close',async (code,signal)=>{
       clearTimeout(timer);
+      let cleanupError;
       if(processGroupId) {
-        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
-        try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
+        try {
+          try { process.kill(-processGroupId,'SIGKILL'); }
+          catch(error) { if(error.code!=='ESRCH') throw error; }
+          await settleProcessGroup(processGroupId);
+        } catch(error) { cleanupError=error; }
       }
-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
-      if(limitError)return reject(limitError);
-      if(spawnError)return reject(spawnError);
+      const rejectPrimary=primary=>{
+        if(cleanupError) primary.cleanupError=cleanupError;
+        reject(primary);
+      };
+      if(timedOut)return rejectPrimary(new Error(`t3code timeout after ${timeoutMs}ms`));
+      if(limitError)return rejectPrimary(limitError);
+      if(spawnError)return rejectPrimary(spawnError);
       if(code!==0) {
         let parsed;
         try { parsed=JSON.parse(output||error); } catch {}
@@ -71,8 +79,9 @@ export function callT3(args,input='',options={}) {
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
-        return reject(err);
+        return rejectPrimary(err);
       }
+      if(cleanupError)return reject(cleanupError);
       try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
       catch(e){reject(e);}
     });
