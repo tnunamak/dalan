@@ -42,7 +42,7 @@ const isReplyRecord = value => value !== null && typeof value === 'object' && !A
 function validAdminVerdict(value) {
   return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
     Array.isArray(value.reasons) && value.reasons.every(reason =>
-      isReplyRecord(reason) && typeof reason.message === 'string' &&
+      isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
       (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
@@ -71,7 +71,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
         const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
-        if (!isReplyRecord(value) || (admission && Object.hasOwn(value, 'verdict') && !validAdminVerdict(value))) {
+        const previewSuccess = url.pathname === '/submit-preview' && res.statusCode >= 200 && res.statusCode < 300;
+        if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
           return fail(new Error('invalid admin response'));
         }
         if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
