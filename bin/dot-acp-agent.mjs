@@ -309,13 +309,14 @@ async function runTurn(s, ctl, text, say, client) {
       : JSON.stringify(admission ?? {status:attached?'attached':'queued'});
     const waitLine = !attached && ctl.pending.expectedWaitLine ? `\n${ctl.pending.expectedWaitLine}` : '';
     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${waitLine}\n\n`);
-    for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
+    for (const [type, message] of ctl.observations.splice(0)) { if (ctl.cancelled) break; await say(type, message); }
     // A cancel that arrived while acquire was submitting found nothing to cancel; cancel the job it created now.
     if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
       if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
+      if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }
       await say('agent_thought_chunk', `${ctl.pending.rid} expired unclaimed; resubmitting\n`);
       ctl.pending = null;
       publishPending(s, ctl);
@@ -334,6 +335,7 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   } catch (e) {
     state = Number.isInteger(e.http_status) ? `status unavailable (HTTP ${e.http_status})` : 'bridge unreachable';
   }
+  if (ctl.cancelled) return reply;
   const age = Math.round((Date.now() - ctl.pending.startedAt) / 1000);
   await say('agent_thought_chunk', `worker ${state}, ${age < 120 ? `${age} s` : `${Math.round(age / 60)} min`}${note}\n`);
   return reply;
@@ -445,7 +447,7 @@ async function waitLoop(s, ctl, say, client) {
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
   const progress = row.progress ?? [];
-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
+  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) { if (ctl.cancelled) return; await say('agent_message_chunk', `${event.note}\n\n`); }
   ctl.pending.progress_count = progress.length;
   publishPending(s, ctl);
 }
