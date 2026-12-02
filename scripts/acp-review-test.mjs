@@ -965,6 +965,45 @@ cases.set(43,async()=>fixture(async f=>{
   assert.match(a.rawText('agent_message_chunk').split('\n')[0],/claimed.*accepted 2.*check passed 1/);
   assert.equal(reads,1,'history is fetched once at attachment, not on each poll');assert.equal(submits,0);
 }));
+cases.set(44,async()=>fixture(async f=>{
+  const rid='review_restart_history',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  let historyReads=0;
+  f.hook(async({url,res,rid:found,body,json})=>{
+    if(url.pathname==='/submit') {f.rows.set(found,{assignment:body.assignment,status:'queued'});json(res,{status:'queued',admission:{start:'queued',ahead:{count:3}}});return true;}
+    if(url.pathname==='/get'&&url.searchParams.get('admission')==='1'&&f.rows.has(found)) {
+      historyReads++;json(res,{...f.rows.get(found),admission:{status:f.rows.get(found).status,track_record:{n:4,window_days:7,kind:'read-only',accepted:2,check_passed:1}}});return true;
+    }
+    return false;
+  });
+  a.prompt(sid,`[dot-decision:${rid}]\nRestart history fixture`);
+  await waitFor(async()=>!!(await f.state(sid))?.pending?.admission?.ahead,'queued summary saved');
+  a.kill('SIGKILL');await a.exited;f.finish(rid,'RESTART HISTORY RESULT');
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+  assert.equal(result.result.stopReason,'end_turn');
+  assert.match(b.rawText('agent_message_chunk').split('\n')[0],/finished.*accepted 2/);
+  assert.doesNotMatch(b.rawText('agent_message_chunk'),/queued|3 jobs ahead/);assert.equal(historyReads,1);
+}));
+cases.set(45,async()=>fixture(async f=>{
+  const rid='review_private_history',privateValue='C1_PRIVATE_PERSISTENCE_SENTINEL';
+  const contaminated={start:'queued',host_spend:privateValue,track_record:{n:2,accepted:{host_spend:privateValue}}};
+  f.hook(async({url,res,rid:found,body,json})=>{
+    if(url.pathname!=='/submit')return false;
+    f.rows.set(found,{assignment:body.assignment,status:'queued'});json(res,{status:'queued',admission:contaminated});return true;
+  });
+  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  a.prompt(sid,`[dot-decision:${rid}]\nPrivate history fixture`);
+  await waitFor(async()=>!!(await f.state(sid))?.pending?.admission?.start,'admission saved');
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'project before writing private session JSON');
+  a.kill('SIGKILL');await a.exited;
+  const saved=await f.state(sid);saved.pending.admission=contaminated;
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(saved));
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  const pending=b.prompt(sid,'Continue where you left off.');
+  await waitFor(()=>b.rawText('agent_message_chunk').includes(rid),'legacy admission loaded and published');
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'legacy data is sanitized before the next owned write');
+  f.finish(rid,'PRIVATE HISTORY RESULT');assert.equal((await bounded(pending)).result.stopReason,'end_turn');
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

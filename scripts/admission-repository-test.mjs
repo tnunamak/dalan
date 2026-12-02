@@ -26,6 +26,11 @@ test('admission describes the actual pinned input, packed text and omitted local
   assert.deepEqual(untracked.visibility.omitted_paths,[{path:'new note.txt',reason:'untracked'}]);
   assert.match(untracked.repositoryContext,/new note\.txt.*untracked/);
   assert.doesNotMatch(untracked.assignment.brief,/UNTRACKED_FIXTURE_TEXT/);
+  fs.unlinkSync(join(work,'new note.txt'));fs.writeFileSync(join(work,'tracked.bin'),Buffer.from([0,2]));
+  const binaryOnly=await prepare();
+  assert.equal(binaryOnly.visibility.mode,'pushed_only');assert.deepEqual(binaryOnly.visibility.included_paths,[]);
+  assert.doesNotMatch(binaryOnly.repositoryContext,/includes a packed text diff/);
+  fs.writeFileSync(join(work,'tracked.bin'),Buffer.from([0,1]));fs.writeFileSync(join(work,'new note.txt'),'UNTRACKED_FIXTURE_TEXT\n');
   fs.renameSync(join(work,'new note.txt'),join(work,'new-note.txt'));
   fs.writeFileSync(join(work,'README.md'),'changed\n');fs.writeFileSync(join(work,'tracked.bin'),Buffer.from([0,2]));
   fs.writeFileSync(join(work,'.env'),'SYNTHETIC_PLACEHOLDER=1\n');fs.symlinkSync('README.md',join(work,'local-link'));

@@ -3,6 +3,7 @@
 // This test runs the real stdio process against a hermetic bridge in a temp home. A built-in demo worker, reached
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { adminRequest } from '../src/acp-bridge.mjs';
@@ -328,6 +329,36 @@ try {
   assert.equal(attached.admission.start,undefined,'a finished attachment must not claim it is queued');
   assert.deepEqual(attached.admission.track_record,countedRecord,'authenticated attachment uses the same measured record');
   assert.equal(textOf(await call('dalan_result',{request_id:requestId})).admission,undefined,'ordinary polling does not fetch history');
+  // Inject inert malformed accounting at the actual admin -> CLI -> MCP boundary.
+  const socket=adminSocketPath(dataDir),realSocket=path.join(path.dirname(socket),'r'+randomUUID().slice(0,6)+'.s');
+  const privateMarker='C1_MALFORMED_REPLY_SENTINEL';
+  const proxy=http.createServer((req,res)=>{
+    const upstream=http.request({socketPath:realSocket,path:req.url,method:req.method,headers:req.headers,agent:false},reply=>{
+      let body='';reply.on('data',chunk=>{body+=chunk;});reply.on('end',()=>{
+        const value=JSON.parse(body);
+        if(value.admission) {
+          value.new_host_accounting={host_spend:privateMarker};
+          value.admission.track_record.accepted={host_spend:privateMarker};
+          value.budget={window:'rolling_24h',calls_cap:50,bytes_cap:1024,host_spend:privateMarker};
+        }
+        res.writeHead(reply.statusCode,{'content-type':'application/json'});res.end(JSON.stringify(value));
+      });
+    });upstream.on('error',error=>{res.writeHead(500);res.end(JSON.stringify({error:error.message}));});req.pipe(upstream);
+  });
+  fs.renameSync(socket,realSocket);
+  try {
+    await new Promise((resolve,reject)=>{proxy.once('error',reject);proxy.listen(socket,resolve);});
+    const noisyCli=await cli(['forecast','--stdin','--execution','none','--json'],JSON.stringify(countedAssignment));
+    assert.equal(noisyCli.code,0,noisyCli.stderr);assert.doesNotMatch(noisyCli.stdout,new RegExp(privateMarker));
+    const cleanCli=JSON.parse(noisyCli.stdout);assert.equal(cleanCli.budget.calls_cap,50);
+    assert.equal(cleanCli.admission.track_record.accepted,undefined);
+    const noisyMcp=await call('dalan_forecast',{assignment:countedAssignment,execution:'none'});
+    assert.notEqual(noisyMcp.isError,true,JSON.stringify(noisyMcp));assert.doesNotMatch(JSON.stringify(noisyMcp),new RegExp(privateMarker));
+  } finally {
+    if(proxy.listening)await new Promise(resolve=>proxy.close(resolve));
+    fs.renameSync(realSocket,socket);
+  }
+
 
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.

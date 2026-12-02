@@ -77,9 +77,13 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: publicPending(s.pending), cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
-const readSession = id => readJsonPrivate(sessionFile(id));
+const publicPending = pending => pending ? {...pending, admission:projectAdmission(pending.admission)} : pending;
+const readSession = id => {
+  const saved=readJsonPrivate(sessionFile(id));
+  return saved ? {...saved,pending:publicPending(saved.pending)} : saved;
+};
 // Independent of the session lock: never overwrite another process's live session record.
 const cancellationFile = id => `${sessionFile(id)}.cancel`;
 
@@ -140,7 +144,7 @@ async function acquire(s, parsed, ctl) {
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
-      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: row.admission ?? {status:row.status, execution:row.execution}, repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment), validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
+      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: projectAdmission(row.admission ?? {status:row.status, execution:row.execution}), repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment), validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
@@ -181,7 +185,7 @@ async function acquire(s, parsed, ctl) {
     ctl.pending = intent;
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
-    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
+    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = projectAdmission(admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}); }
     catch (e) {
       if (e.message === 'request_id conflict') {
         if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
@@ -308,7 +312,7 @@ async function runTurn(s, ctl, text, say, client) {
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid);
+    const row = await readRow(ctl.pending.rid, undefined, true);
     if (!row) {
       const { rid, validUntil } = ctl.pending;
       if (Date.parse(validUntil ?? '') <= Date.now()) {
@@ -323,9 +327,9 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
-      ctl.pending.admission = row.admission ?? { status: row.status, execution: row.execution };
       delete ctl.pending.submission_pending;
     }
+    ctl.pending.admission = projectAdmission(row.admission ?? {status:row.status,execution:row.execution});
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
   }

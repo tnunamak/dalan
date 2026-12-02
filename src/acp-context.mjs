@@ -140,5 +140,5 @@ export async function packRepoDiffWithContext(cwd, assignment, base, noRepoNote)
     return fallback(sizeError(error) ? 'diff exceeds assignment limits' : 'submission policy rejected local context');
   }
   // The bridge owns scope_excluded and will repeat admission itself; never send the locally narrowed result.
-  return {assignment:out,visibility:{base_sha:base,mode:'packed_text',included_paths:included,omitted_paths:omissions,ignored:'not_enumerated'}};
+  return {assignment:out,visibility:{base_sha:base,mode:included.length?'packed_text':'pushed_only',included_paths:included,omitted_paths:omissions,ignored:'not_enumerated'}};
 }

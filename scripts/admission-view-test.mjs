@@ -18,9 +18,9 @@ test('public admission keeps measured facts and drops nested worker-host account
   assert.doesNotMatch(JSON.stringify(projectAdmission(noisy)),/C1_PRIVATE_HOST_ACCOUNTING/);
 });
 test('claim spans do not become hosted-session measurements and bridge throttles remain distinct', () => {
-  const value={budget:{tool_calls_limit:50},admission:{worker_state:'no_live_subscription',track_record:{n:0,session_duration:{source:'unobserved',n:0,p50_ms:null,host_spend:privateValue}}}};
+  const value={budget:{calls_cap:50},admission:{worker_state:'no_live_subscription',track_record:{n:0,session_duration:{source:'unobserved',n:0,p50_ms:null,host_spend:privateValue}}}};
   const result=projectAdmissionReply(value);
-  assert.deepEqual(result.budget,{tool_calls_limit:50});
+  assert.deepEqual(result.budget,{calls_cap:50});
   assert.deepEqual(result.admission.track_record.session_duration,{source:'unobserved',n:0,p50_ms:null});
   assert.deepEqual(projectAdmission(null),{});
   assert.deepEqual(projectAdmissionReply({admission:[],track_record:null}),{admission:{},track_record:{}});
@@ -31,4 +31,23 @@ test('live, break and missing subscriptions retain state without worker-host spe
     const admission={start:'queued',worker_state,until:null,track_record:{worker:'dot',kind:'review',n:0,accepted:0,check_passed:0,outcomes:{}},worker_host_budget:privateValue};
     assert.deepEqual(projectAdmissionReply({admission}).admission,{start:'queued',worker_state,until:null,track_record:{worker:'dot',kind:'review',n:0,accepted:0,check_passed:0,outcomes:{}}});
   }
+});
+
+test('malformed measured leaves and new envelope accounting are not public admission facts',()=>{
+  const bad={host_spend:privateValue};
+  const result=projectAdmissionReply({verdict:'admissible',new_host_accounting:bad,
+    budget:{window:'rolling_24h',calls_used:1,calls_cap:50,bytes_used:64,bytes_cap:1024,remaining_fraction:0.98,host_spend:privateValue},
+    admission:{start:'queued',ahead:{count:bad},latency:{claimed:{n:bad,p50_ms:bad}},
+      track_record:{worker:bad,kind:bad,n:3,accepted:bad,outcomes:{landed:bad},claim_to_report:{source:bad,n:bad,p50_ms:bad}}}});
+  assert.doesNotMatch(JSON.stringify(result),new RegExp(privateValue));
+  assert.equal(result.admission.track_record.n,3);
+  assert.equal(result.admission.track_record.accepted,undefined);
+  assert.equal(result.budget.calls_cap,50);
+});
+
+test('bounded admission retains scope, deadline, destination authority and correction receipts',()=>{
+  const value={request_id:'fixture_receipt',status:'queued',admission:{start:'queued'},
+    normalized_scope:{execution_scope:'read-only',scope_paths:['src/']},valid_until:{value:null,source:'insufficient_history'},warnings:['fixture'],
+    destination_approval:{revision:'fixture-revision'},destination_changed:{reason:'fixture'},withdraw_prior:true,revision:1};
+  assert.deepEqual(projectAdmissionReply(value),value);
 });
