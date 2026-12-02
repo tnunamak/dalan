@@ -13,6 +13,16 @@ import { fileURLToPath } from 'node:url';
 // exits 0 silently -- a false success with no checks run.
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+test('runner remains importable when argv names a non-file argument', () => {
+  const cli = spawnSync(process.execPath, [
+    '--input-type=module', '-e',
+    'console.log(typeof (await import("./scripts/conformance/runner.mjs")).runTrace)',
+    '--', 'conformance-arg-does-not-exist',
+  ], { cwd: repo, encoding: 'utf8', timeout: 5_000 });
+  assert.equal(cli.status, 0, cli.stderr || cli.stdout);
+  assert.equal(cli.stdout.trim(), 'function');
+});
+
 test('runner runs when invoked through a symlinked path', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nr-4e9f9225-'));
   try {

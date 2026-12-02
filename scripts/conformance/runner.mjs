@@ -143,4 +143,7 @@ async function main() {
 }
 import { createHash } from 'node:crypto';
 function sha(b) { return createHash('sha256').update(b).digest('hex'); }
-if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });
+let entryPath;
+try { entryPath = process.argv[1] && fs.realpathSync(process.argv[1]); }
+catch { /* Imported modules can receive an argv[1] that is not a file. */ }
+if (entryPath && pathToFileURL(entryPath).href === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });
