@@ -20,6 +20,7 @@
   "node --test scripts/dalan-upgrade-repos-test.mjs",
   "node --test scripts/upgrade-drain-test.mjs",
   "node --test scripts/upgrade-drain-quiescent-test.mjs",
+  "node --test src/nr-b6cee9c5.test.mjs",
   "node scripts/quiesce-restart-test.mjs",
   "node scripts/quiesce-drain-abort-test.mjs",
   "node scripts/quiesce-admission-test.mjs",
