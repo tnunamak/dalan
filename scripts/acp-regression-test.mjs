@@ -180,7 +180,7 @@ try {
   await step('a resident session load replays its completed turn without new work', async () => {
     const source = fs.readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
     const start = source.indexOf('  .onRequest(acp.methods.agent.session.load,');
-    const end = source.indexOf('  // Interrupt the requester', start);
+    const end = source.indexOf('  // ACP cancel is a local interruption', start);
     assert.ok(start >= 0 && end > start);
     const finished = { work_id: 'fixture-completed', terminal: { text: 'saved answer' },
       later_host_task_ids: [], later_prompt_request_ids: [] };
@@ -336,7 +336,7 @@ try {
       const lockFile = `${sessionPath(bridge.paths().stateDir, sid)}.lock`;
       const rival = await acquireLock(lockFile);
       try {
-        adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+        adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid, _meta:{dalanControl:{intent:'withdraw_work',scope:`job:${rid}`}} } }) + '\n');
         await sleep(350);
         assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       } finally { rival.release(); }
@@ -365,7 +365,7 @@ try {
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       const submitted = submits;
       rival = await acquireLock(`${sessionPath(bridge.paths().stateDir, sid)}.lock`);
-      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }) + '\n');
+      adapter.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid, _meta:{dalanControl:{intent:'withdraw_work',scope:`job:${rid}`}} } }) + '\n');
       await sleep(850);
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       const old = adapter.child;
