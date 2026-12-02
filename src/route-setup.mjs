@@ -153,7 +153,8 @@ export async function runRouteSetup({ gozar, candidate, home, env, ...interactio
   catch (error) {
     if (error.code !== 'route_not_found') throw error;
     const initial = candidate.setup.actions[0];
-    if (!initial) return false;
+    if (!initial) throw Object.assign(new Error('No initial Gozar setup action is available; refresh the setup status before trying again.'),
+      { code: 'setup_initial_action_unavailable' });
     view = await gozar.runSetupAction({ ...ref, expectedSetupRevision: 0,
       expectedConfigurationRevision: candidate.configuration.revision, actionId: initial.id });
   }
