@@ -434,7 +434,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   try {
     if (!await cleanupTrial()) {
       startupCleanupFailed = true;
-      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above, then retry ${cli} try --home ${shellHome}.`);
+      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
     }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
