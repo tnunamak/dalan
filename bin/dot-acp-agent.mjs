@@ -315,6 +315,7 @@ async function runTurn(s, ctl, text, say, client) {
   if (ctl.pending) {
     const row = await readRow(ctl.pending.rid, undefined, true);
     if (!row) {
+      if (!ctl.pending.submission_pending) throw refuse(`assignment ${ctl.pending.rid} disappeared from the bridge`,{failure_type:'adapter_error',failure_type_source:'dot_acp_bridge_response'});
       const { rid, validUntil } = ctl.pending;
       if (Date.parse(validUntil ?? '') <= Date.now()) {
         // The authoritative lookup still found no row after its admission window.

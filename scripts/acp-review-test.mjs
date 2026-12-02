@@ -1186,6 +1186,31 @@ registerCase(50,async()=>fixture(async f=>{
   assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'completed legacy receipts are sanitized on replay too');
 
 }));
+registerCase(51,async()=>fixture(async f=>{
+  const rid='review_confirmed_missing',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  let submits=0;
+  f.hook(async({url})=>{if(url.pathname==='/submit')submits++;return false;});
+  a.prompt(sid,`[dot-decision:${rid}]\nRetain the confirmed work after a bridge restore.`);
+  await waitFor(async()=>{const saved=await f.state(sid);return saved?.pending?.rid===rid&&!saved.pending.submission_pending&&a.rawText('agent_message_chunk').includes(rid);},'confirmed work saved');
+  a.kill('SIGKILL');await a.exited;
+  const original=f.rows.get(rid);f.rows.delete(rid);
+  const saved=await f.state(sid);saved.pending.validUntil='2000-01-01T00:00:00Z';
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(saved));
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  for(let attempt=0;attempt<2;attempt++) {
+    const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+    assert.match(result.error?.message??'',new RegExp(`assignment ${rid} disappeared`));
+    assert.equal(result.error?.data?.failure_type,'adapter_error');
+    assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
+    assert.equal((await f.state(sid))?.pending?.rid,rid,'confirmed identity survives a missing bridge row');
+    assert.equal(submits,1,'a continuation cannot submit different work');
+  }
+  f.rows.set(rid,original);f.finish(rid,'RESTORED ORIGINAL RESULT');
+  const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+  assert.equal(result.result.stopReason,'end_turn');
+  assert.match(b.rawText('agent_message_chunk'),/RESTORED ORIGINAL RESULT/);
+  assert.equal(submits,1);
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
