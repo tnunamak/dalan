@@ -9,7 +9,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { packRepoDiffWithContext, stripPacked } from './acp-context.mjs';
+import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
 import { submissionLimits } from './submission-policy.mjs';
@@ -391,30 +391,19 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
   let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
-  let visibility;
-  if (context.packBase) {
-    const packed=await packRepoDiffWithContext(cwd,assignment,context.packBase,NO_REPO_NOTE);
-    assignment=packed.assignment;visibility=packed.visibility;
-  } else if (context.untracked && !build) assignment={...assignment,brief:`${UNTRACKED_NOTE}\n\n${assignment.brief}`};
-  else if (context.note) assignment={...assignment,brief:`${context.note}\n\n${assignment.brief}`};
-  const input=assignment.inputs[0];
-  if (!visibility && input && cwd && !(named?.inputs && !build)) {
-    const {stdout}=await execFileAsync('git',['-C',cwd,'ls-files','--others','--exclude-standard','-z'],{encoding:'utf8',timeout:15000,maxBuffer:4*1024*1024});
-    visibility={base_sha:input.head_sha,mode:'pushed_only',included_paths:[],
-      omitted_paths:stdout.split('\0').filter(Boolean).map(file=>({path:file,reason:'untracked'})),ignored:'not_enumerated'};
+  if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
+  else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
+  else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
+  const input = assignment.inputs[0];
+  if (!input) {
+    const base = context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : '';
+    return { assignment, repositoryContext: `No repository input was submitted.${base} The worker sees only the local material included in the brief.` };
   }
-  const lines=[input
-    ? `Repository input: ${input.github_repo} at ${named?.inputs && !build ? 'pinned' : 'pushed'} commit ${input.head_sha ?? input.base_sha}.`
-    : `No repository input was submitted.${context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : ''} The worker sees only material included in the brief.`];
-  if (visibility) {
-    lines.push(visibility.mode==='packed_text' ? 'The brief includes a packed text diff.'
-      : visibility.mode==='text_only' ? 'Local file contents were not packed; the brief lists context limits.' : 'No local diff was included.');
-    lines.push('Local binary, sensitive, symlink and ignored changes are unseen.');
-    const omitted=visibility.omitted_paths;
-    if (omitted.length) lines.push(`Unseen local paths: ${omitted.slice(0,20).map(item=>`${JSON.stringify(item.path)} (${item.reason})`).join(', ')}${omitted.length>20 ? `; ${omitted.length-20} more` : ''}.`);
-    lines.push('Ignored checkout-only files are not included; their names were not enumerated.');
-  } else if (input) lines.push('The local checkout was not inspected for this pinned request; only the repository input and supplied brief are sent.');
-  return {assignment,repositoryContext:lines.join(' '),visibility};
+  const revision = named?.inputs && !build ? 'pinned' : 'pushed';
+  const visibility = context.packBase
+    ? 'The brief includes a packed text diff. Local binary, sensitive, symlink, and ignored changes are unseen.'
+    : 'No local diff was included. Untracked and other checkout-only work is unseen.';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${input.head_sha}. ${visibility}` };
 }
 
 // ---------------------------------------------------------------- build tasks

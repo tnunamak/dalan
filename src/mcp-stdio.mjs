@@ -1,5 +1,3 @@
-import {projectAdmission, projectAdmissionReply} from './admission-view.mjs';
-export {projectAdmission};
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -162,9 +160,30 @@ function capped(value) {
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
-  const { text, structured } = capped(projectAdmissionReply(value));
+  const { text, structured } = capped(value);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
+
+const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
+const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
+  ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
+  ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
+export function projectAdmission(admission) {
+  const answer = pick(admission, ['start', 'worker_state', 'until', 'until_source', 'at']);
+  if (admission.ahead) answer.ahead = pick(admission.ahead, ['count', 'oldest_age_ms']);
+  if (admission.latency) {
+    const latency = admission.latency;
+    answer.latency = pick(latency, ['worker', 'kind', 'window_days', 'min_samples']);
+    if (latency.censored) answer.latency.censored = pick(latency.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
+    for (const key of ['claimed', 'started']) if (latency[key]) answer.latency[key] = pick(latency[key], ['n', 'p50_ms', 'p90_ms', 'insufficient_history']);
+  }
+  if (admission.track_record) answer.track_record = recordProjection(admission.track_record);
+  if (admission.claim_to_report) answer.claim_to_report = claimDurationProjection(admission.claim_to_report);
+  return answer;
+}
+const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
+  ...(value.track_record ? { track_record: recordProjection(value.track_record) } : {}) });
 
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -185,9 +204,9 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
+  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : value), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
-  if (error.value !== undefined) error.value = forecast && error.value.verdict ? forecastAnswer(error.value) : error.value;
+  if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return asResult(error);
 }
 

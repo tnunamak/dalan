@@ -1357,15 +1357,6 @@ export class Store {
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
       latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
   }
-  // Optional owner attachment evidence; ordinary status polling does not run history queries.
-  admissionFor(id) {
-    const row=this.db.prepare(`SELECT a.target_worker,a.priority,a.status,a.execution,${queueKindSql} kind
-      FROM assignments a WHERE a.request_id=?`).get(id);
-    if(!row)return null; // A pull-only work order has not selected a worker lane yet.
-    const answer=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[id]});
-    if(row.status!=='queued') {delete answer.start;delete answer.ahead;}
-    return {...answer,status:row.status,execution:row.execution};
-  }
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1410,8 +1401,7 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,
-      session_duration:{source:'unobserved',n:0,p50_ms:null}};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {

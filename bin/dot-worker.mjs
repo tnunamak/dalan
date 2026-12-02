@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import {projectAdmissionReply} from '../src/admission-view.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
@@ -577,8 +576,7 @@ async function main() {
         if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
       }
-      result=projectAdmissionReply(result);
-      for(const w of Array.isArray(result?.submission_warnings)?result.submission_warnings.filter(w=>typeof w==='string'):[]) console.error(`dalan: WARNING: ${w}`);
+      for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}`); earlyId=true; }
@@ -942,7 +940,6 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
-  result=projectAdmissionReply(result);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }
