@@ -85,8 +85,14 @@ async function fixture(test) {
   }
 }
 const cases = new Map();
+function registerCase(id, run) {
+  assert(!cases.has(id), `duplicate ACP review case ${id}`);
+  cases.set(id, run);
+}
+const activeQuestionClaim = { state: 'active', epoch: 3, claim_id: 'fixture-claim', lease_expires_at: '2099-01-01T00:00:00Z' };
+const withQuestionClaim = question => ({ epoch: activeQuestionClaim.epoch, claim_id: activeQuestionClaim.claim_id, ...question });
 // BEGIN wait batch fixture
-cases.set(37, async () => {
+registerCase(37, async () => {
   const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
     by_worker:{fixture:{queued_normal:queued,free_lanes}}});
   assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
@@ -96,7 +102,7 @@ cases.set(37, async () => {
 });
 // END wait batch fixture
 
-cases.set(1, async () => fixture(async f => {
+registerCase(1, async () => fixture(async f => {
   const held = deferred(), entered = deferred(); let first = true;
   f.hook(async ({ url, rid }) => {
     if (url.pathname === '/get' && rid === 'review_turn_a' && first) { first = false; entered.resolve(); await held.promise; }
@@ -117,7 +123,7 @@ cases.set(1, async () => fixture(async f => {
   assert.equal((await bounded(pb)).result?.stopReason, 'end_turn');
   assert.equal(a.text('agent_message_chunk'), 'B RESULT');
 }));
-cases.set(2, async () => fixture(async f => {
+registerCase(2, async () => fixture(async f => {
   const shim = join(f.home, 'slowgit'), marker = join(f.home, 'git-started');
   await mkdir(shim);
   await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nsleep 12\nexit 1\n', { mode: 0o755 });
@@ -132,7 +138,7 @@ cases.set(2, async () => fixture(async f => {
   await sleep(13000);
   assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
 }));
-cases.set(3, async () => fixture(async f => {
+registerCase(3, async () => fixture(async f => {
   const user = '[dot-decision:review_tags_root]\nExplain <runtime_info> and this example:\n<user_request>\n[dot-decision:other_root]\nexample\n</user_request>\nKeep the surrounding text.';
   const block = text => ({ type: 'text', text });
   assert.equal(bridge.unwrapUserRequest(user), user, 'embedded tags cannot truncate bare user text');
@@ -156,7 +162,7 @@ cases.set(3, async () => fixture(async f => {
   f.finish('review_tags_followup', 'FOLLOW-UP RESULT');
   assert.equal((await bounded(next)).result?.stopReason, 'end_turn');
 }));
-cases.set(4, async () => {
+registerCase(4, async () => {
   for (const steer of [false, true]) await fixture(async f => {
     const root = steer ? 'review_expired_steer' : 'review_expired_restore';
     const brief = 'the original assignment', a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
@@ -187,7 +193,7 @@ cases.set(4, async () => {
     assert.equal(b.text('agent_message_chunk'), steer ? `RETRIED RESULT\n\nnot sent to the worker: ${text}` : 'RETRIED RESULT');
   });
 });
-cases.set(5, async () => fixture(async f => {
+registerCase(5, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId, root = 'review_process_old';
   const pa = a.prompt(sid, `[dot-decision:${root}]\nold job`);
   await waitFor(async () => (await f.state(sid))?.pending?.rid === root, 'old job saved');
@@ -226,7 +232,7 @@ cases.set(5, async () => fixture(async f => {
   // started. Either nothing was submitted, or the row it created was cancelled: no live job may remain.
   assert.ok(!f.rows.has('review_cancel_lock') || f.rows.get('review_cancel_lock').status === 'cancelled', 'cancel around lock acquisition leaves no live job');
 }));
-cases.set(6, async () => fixture(async f => {
+registerCase(6, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const p = a.prompt(sid, '[dot-decision:review_external_cancel]\nfirst job');
   await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_external_cancel', 'first job persisted');
@@ -239,7 +245,7 @@ cases.set(6, async () => fixture(async f => {
   f.finish('review_after_cancel', 'NEXT RESULT');
   assert.equal((await bounded(next)).result?.stopReason, 'end_turn');
 }));
-cases.set(7, async () => fixture(async f => {
+registerCase(7, async () => fixture(async f => {
   const file = join(f.home, 'admission.db'), store = new Store(file);
   const payload = id => ({ schema_version: 1, request_id: id, brief: 'admission race', inputs: [], expected_output: 'test', execution_scope: 'read-only' });
   const args = id => [payload(id), { mode: 'none' }, '', 'owner', false, null, 'normal', { source: 'agent' }, payload(id), 10];
@@ -272,7 +278,7 @@ cases.set(7, async () => fixture(async f => {
   assert.equal(cap, 3, 'adapter forwards its cap to atomic admission (which counts only same-priority work)');
   a.cancel(sid); await bounded(p);
 }));
-cases.set(8, async () => fixture(async f => {
+registerCase(8, async () => fixture(async f => {
   // These requests connect successfully but receive no headers/body. Each route has an absolute deadline.
   f.hook(async () => true);
   for (const route of ['/status', '/get?id=missing', '/submit', '/owner-states', '/wait?id=missing&timeout=1']) {
@@ -289,7 +295,7 @@ cases.set(8, async () => fixture(async f => {
   assert.ok(Date.now() - start >= 1000, 'long poll gets its requested interval before timing out');
   assert.equal((await f.state(sid))?.pending.rid, 'review_stalled_wait', 'outage retains recovery state');
 }));
-cases.set(9, async () => fixture(async f => {
+registerCase(9, async () => fixture(async f => {
   const git = (...args) => {
     const r = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr); return r.stdout.trim();
@@ -306,7 +312,7 @@ cases.set(9, async () => fixture(async f => {
   assert.deepEqual((await repoInputs(f.cwd)).inputs, [{ github_repo: 'example/selected', base_sha: head, head_sha: head }]);
 }));
 // bridgeRefusal holds only on evidence: a pause or an owner-confirmed break. An inferred break and reached usage estimates hold nothing.
-cases.set(10, async () => {
+registerCase(10, async () => {
   const brk = source => ({ active: true, since: '2026-10-11T00:00:00.000Z', source });
   assert.equal(bridge.bridgeRefusal({ counts: [] }, 5), null);
   assert.equal(bridge.bridgeRefusal({ counts: [], worker_break: brk('owner') }, 5), 'worker_break active since 2026-10-11T00:00:00.000Z');
@@ -338,23 +344,21 @@ cases.set(10, async () => {
   assert.equal(bridge.bridgeRefusal(scoped({ queued_live: 12, queued_normal: 0 }), 10, 'dot'), null);
 });
 // P5: ACP form elicitation mirrors T3's acp_titled_multiselect fixture at 3dbefda28.
-cases.set(11, async () => fixture(async f => {
+registerCase(11, async () => fixture(async f => {
+  const rid = 'review_question';
   let answer, answered = false;
-  f.hook(async ({url, res, json, body}) => {
-    if (url.pathname === '/questions') { json(res,{questions:answered?[]:[{question_id:'format',text:'Which format?',purpose:'clarification'}]}); return true; }
-    if (url.pathname === '/answer') {
+  questionFixture(f, rid, () => answered ? [] : [{question_id:'format',text:'Which format?',purpose:'clarification'}], {
+    onAnswer: async ({res, json, body}) => {
       answer = body; answered = true;
-      const journal = JSON.parse(await readFile(join(f.home,'state','answers','review_question.answers','format.json'),'utf8'));
+      const journal = JSON.parse(await readFile(join(f.home,'state','answers',`${rid}.answers`,'format.json'),'utf8'));
       assert.equal(journal.state,'prepared');
       assert.equal(body.command_key,'answer:format');
       json(res,{answered:true}); return true;
-    }
-    if (url.pathname === '/wait' && !answered) { await sleep(20); json(res,{status:'question'}); return true; }
-    return false;
+    },
   });
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   let settled = false;
-  const p = a.prompt(sid,'[dot-decision:review_question]\npriority: background\nrequires: identified_questions, shell\nAnswer a question').then(r => {settled=true;return r;});
+  const p = a.prompt(sid,`[dot-decision:${rid}]\npriority: background\nrequires: identified_questions, shell\nAnswer a question`).then(r => {settled=true;return r;});
   await waitFor(() => a.requests.length,'elicitation');
   const req = a.requests[0];
   assert.equal(req.method,'elicitation/create');
@@ -367,13 +371,13 @@ cases.set(11, async () => fixture(async f => {
   await sleep(50); assert.equal(answer,undefined);
   a.respond(req.id,{action:'accept',content:{answer:'JSON'}});
   await waitFor(() => answered,'answer written');
-  await waitFor(async () => JSON.parse(await readFile(join(f.home,'state','answers','review_question.answers','format.json'),'utf8')).state === 'committed','receipt committed');
+  await waitFor(async () => JSON.parse(await readFile(join(f.home,'state','answers',`${rid}.answers`,'format.json'),'utf8')).state === 'committed','receipt committed');
   assert.equal(answer.text,'JSON'); assert.equal(settled,false);
   assert.equal(a.requests.length,1,'one elicitation for the accepted question');
-  f.finish('review_question','ANSWER RESULT');
+  f.finish(rid,'ANSWER RESULT');
   assert.equal((await bounded(p)).result.stopReason,'end_turn');
 }));
-cases.set(12, async () => fixture(async f => {
+registerCase(12, async () => fixture(async f => {
   let cancelBody;
   f.hook(async ({url, body, res, json}) => {
     if (url.pathname !== '/cancel') return false;
@@ -388,7 +392,7 @@ cases.set(12, async () => fixture(async f => {
   assert.equal(cancelBody.id,'review_claimed');
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: stop_requested; work_id: review_claimed/);
 }));
-cases.set(13, async () => fixture(async f => {
+registerCase(13, async () => fixture(async f => {
   let polls=0;
   f.hook(async ({url,res,json}) => {
     if (url.pathname !== '/wait') return false;
@@ -402,7 +406,7 @@ cases.set(13, async () => fixture(async f => {
   f.hook(async()=>false);f.finish('review_long_break','AFTER BREAK');
   assert.equal((await bounded(p)).result.stopReason,'end_turn');
 }));
-cases.set(14, async () => fixture(async f => {
+registerCase(14, async () => fixture(async f => {
   let submits=0;
   f.hook(async({url})=>{if(url.pathname==='/submit')submits++;return false;});
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
@@ -422,23 +426,27 @@ cases.set(14, async () => fixture(async f => {
   assert.equal((await bounded(c.prompt(sid,'Retrieve review_recovery'))).result.stopReason,'end_turn');
   assert.equal(c.text('agent_message_chunk'),'STORED TERMINAL');assert.equal(submits,1);
 }));
-cases.set(15, async () => fixture(async f => {
+registerCase(15, async () => fixture(async f => {
+  const rid = 'review_human';
   let submitted;
   f.hook(async({url,body,res,json})=>{
     if(url.pathname==='/submit')submitted=body;
-    if(url.pathname==='/questions'){json(res,{questions:[{question_id:'consent',purpose:'human_decision',text:'Approve?'}]});return true;}
-    if(url.pathname==='/wait'){await sleep(20);json(res,{status:'question'});return true;}
+    if(url.pathname==='/questions'){json(res,{questions:[withQuestionClaim({question_id:'consent',purpose:'human_decision',text:'Approve?'})]});return true;}
+    if(url.pathname==='/wait'){
+      Object.assign(f.rows.get(rid), {status:'claimed',claim:activeQuestionClaim});
+      await sleep(20);json(res,{status:'question'});return true;
+    }
     return false;
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  const p=a.prompt(sid,'[dot-decision:review_human]\npriority: background\nrequires: shell, internet\nTask');
+  const p=a.prompt(sid,`[dot-decision:${rid}]\npriority: background\nrequires: shell, internet\nTask`);
   await waitFor(()=>a.rawText('agent_message_chunk').includes('human owner'),'human message');
   assert.equal(a.requests.length,0);assert.equal(submitted.delivery,'none');
   assert.equal(submitted.background,true);assert.deepEqual(submitted.required_capabilities,['shell','internet']);
   assert.throws(()=>parsePrompt('priority: critical\nTask'),/normal or background/);
   a.cancel(sid);await bounded(p);
 }));
-cases.set(16, async () => fixture(async f => {
+registerCase(16, async () => fixture(async f => {
   let polls=0;
   f.hook(async({url,res,json})=>{
     if(url.pathname !== '/wait')return false;
@@ -455,7 +463,7 @@ cases.set(16, async () => fixture(async f => {
   assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g).length,1);
   f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
 }));
-cases.set(17, async () => fixture(async f => {
+registerCase(17, async () => fixture(async f => {
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   const p=a.send('session/prompt',{sessionId:sid,_meta:{delegatedTaskId:'original-host-task'},prompt:[{type:'text',text:'[dot-decision:review_host_ids]\nTask'}]});
   await waitFor(async()=> (await f.state(sid))?.pending?.original_host_task_id,'host identity persisted');
@@ -468,7 +476,7 @@ cases.set(17, async () => fixture(async f => {
   assert.deepEqual(saved.later_host_task_ids,['later-host-task']);
   assert.equal(f.rows.size,1);
 }));
-cases.set(18, async () => fixture(async f => {
+registerCase(18, async () => fixture(async f => {
   f.hook(async({url,res,json})=>{
     if(url.pathname!=='/cancel')return false;
     json(res,{error:'temporary outage'},503);return true;
@@ -486,15 +494,18 @@ const questionFixture = (f, rid, questions, { onAnswer } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
-    if (url.pathname === '/questions') { json(res, { questions: questions() }); return true; }
+    if (url.pathname === '/questions') { json(res, { questions: questions().map(withQuestionClaim) }); return true; }
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
-    if (url.pathname === '/wait' && row && row.status !== 'finished') { await sleep(20); json(res, { status: 'question' }); return true; }
+    if (url.pathname === '/wait' && row && row.status !== 'finished') {
+      if (row.status === 'queued') Object.assign(row, { status: 'claimed', claim: activeQuestionClaim });
+      await sleep(20); json(res, { status: 'question' }); return true;
+    }
     return false;
   });
   return answers;
 };
 // Muse 1127 defect 2: the job finished while the parent deliberated; the late answer is not posted and the result arrives.
-cases.set(19, async () => fixture(async f => {
+registerCase(19, async () => fixture(async f => {
   const rid = 'review_q_late';
   const answers = questionFixture(f, rid, () => f.rows.get(rid)?.status === 'finished' ? [] : [{ question_id: 'late', text: 'Which?', purpose: 'clarification' }]);
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
@@ -507,7 +518,7 @@ cases.set(19, async () => fixture(async f => {
   assert.match(a.rawText('agent_message_chunk'), /LATE RESULT/);
 }));
 // Muse 1127 defect 1: a refused answer (the bridge says the question is already answered) does not end the turn.
-cases.set(20, async () => fixture(async f => {
+registerCase(20, async () => fixture(async f => {
   const rid = 'review_q_refused';
   let refused = false;
   questionFixture(f, rid, () => refused ? [] : [{ question_id: 'dup', text: 'Which?', purpose: 'clarification' }],
@@ -526,7 +537,7 @@ cases.set(20, async () => fixture(async f => {
   assert.doesNotMatch(a.rawText('agent_message_chunk'), /worker adapter error/);
 }));
 // Muse 1127 defect 3: a second question answered while the parent deliberates on the first is not asked.
-cases.set(21, async () => fixture(async f => {
+registerCase(21, async () => fixture(async f => {
   const rid = 'review_q_two';
   let firstAsked = false;
   const answers = questionFixture(f, rid, () => [
@@ -545,7 +556,7 @@ cases.set(21, async () => fixture(async f => {
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
 // Muse 1127 defect 4: after a restart, a saved but unsent answer is re-sent from the journal, not asked again.
-cases.set(22, async () => fixture(async f => {
+registerCase(22, async () => fixture(async f => {
   const rid = 'review_q_saved';
   const dir = join(f.home, 'state', 'answers', `${rid}.answers`);
   await mkdir(dir, { recursive: true });
@@ -562,7 +573,7 @@ cases.set(22, async () => fixture(async f => {
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
 // Muse 1127 defect 5: a declined question is reported to the parent; the job keeps waiting and the turn stays held.
-cases.set(23, async () => fixture(async f => {
+registerCase(23, async () => fixture(async f => {
   const rid = 'review_q_nope';
   const answers = questionFixture(f, rid, () => [{ question_id: 'nope', text: 'Which?', purpose: 'clarification' }]);
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
@@ -616,9 +627,9 @@ async function terminalReadFixture(f, persistent) {
     assert.equal(result.error,undefined);
   }
 }
-cases.set(24,async()=>fixture(f=>terminalReadFixture(f,false)));
-cases.set(25,async()=>fixture(f=>terminalReadFixture(f,true)));
-cases.set(26, async () => fixture(async f => {
+registerCase(24,async()=>fixture(f=>terminalReadFixture(f,false)));
+registerCase(25,async()=>fixture(f=>terminalReadFixture(f,true)));
+registerCase(26, async () => fixture(async f => {
   const id='review_admission_summary';
   f.hook(async ({url,res,rid,body,json}) => {
     if(url.pathname!=='/submit') return false;
@@ -637,7 +648,7 @@ cases.set(26, async () => fixture(async f => {
   assert.match(first,/not enough history/);
 }));
 // A request id the bridge holds for another owner is a bridge response, not an admission refusal.
-cases.set(27, async () => fixture(async f => {
+registerCase(27, async () => fixture(async f => {
   const rid='review_other_owner';
   f.hook(async ({url,rid:found,res,json}) => {
     if(found!==rid||url.pathname!=='/get') return false;
@@ -649,7 +660,7 @@ cases.set(27, async () => fixture(async f => {
   assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
   assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
 }));
-cases.set(28, async () => {
+registerCase(28, async () => {
   const outer = await mkdtemp(join(tmpdir(), 'acp-long-tmp-'));
   const previous = process.env.TMPDIR;
   try {
@@ -667,7 +678,7 @@ cases.set(28, async () => {
     await rm(outer, { recursive: true, force: true });
   }
 });
-cases.set(29, async () => fixture(async f => {
+registerCase(29, async () => fixture(async f => {
   // The bridge stores the job, but the /submit reply fails (5xx) after the requester cancelled. The retry loop
   // stops at its abort check; the job that did land must still be cancelled, not left queued for a later prompt.
   const cancelled = deferred(); let submits = 0;
@@ -693,7 +704,7 @@ const waitingArgs = (id, waiting = true, priority = 'normal') => {
   const payload = { schema_version: 1, request_id: id, brief: 'waiting caller', inputs: [], expected_output: 'test', execution_scope: 'read-only' };
   return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, null, waiting];
 };
-cases.set(30, async () => fixture(async f => {
+registerCase(30, async () => fixture(async f => {
   const store = new Store(join(f.home, 'waiting.db'));
   try {
     store.submit(...waitingArgs('backlog_one', false)); store.submit(...waitingArgs('backlog_two', false));
@@ -708,7 +719,7 @@ cases.set(30, async () => fixture(async f => {
     assert.throws(() => store.submit(...waitingArgs('invalid_waiting', 'true')), /invalid caller_waiting/);
   } finally { store.db.close(); }
 }));
-cases.set(31, async () => fixture(async f => {
+registerCase(31, async () => fixture(async f => {
   const store = new Store(join(f.home, 'order.db'));
   try {
     store.submit(...waitingArgs('older_backlog', false));
@@ -723,12 +734,12 @@ cases.set(31, async () => fixture(async f => {
     assert.deepEqual(claimed.claims.map(x => x.request_id), expected);
   } finally { store.db.close(); }
 }));
-cases.set(32, async () => {
+registerCase(32, async () => {
   const status = n => ({by_worker:{dot:{queued_normal:12,queued_waiting:n}}});
   assert.equal(bridge.bridgeRefusal(status(0), 10, 'dot', 'normal', true), null);
   assert.match(bridge.bridgeRefusal(status(10), 10, 'dot', 'normal', true), /queue is full \(10 queued/);
 });
-cases.set(33, async () => fixture(async f => {
+registerCase(33, async () => fixture(async f => {
   let body;
   f.hook(async request => { if(request.url.pathname === '/submit') body = request.body; return false; });
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
@@ -736,7 +747,7 @@ cases.set(33, async () => fixture(async f => {
   await waitFor(() => f.rows.has('waiting_marker'), 'waiting submit');
   try { assert.equal(body.caller_waiting, true); } finally { a.cancel(sid); await bounded(p); }
 }));
-cases.set(34, async () => fixture(async f => {
+registerCase(34, async () => fixture(async f => {
   const file = join(f.home, 'migration.db');
   let store = new Store(file);
   try {
@@ -803,10 +814,57 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     await bounded(exited);
   }
 });
-cases.set(35, unsupportedQuestion('review_q_unsupported', -32601, 'Method not found'));
+registerCase(35, unsupportedQuestion('review_q_unsupported', -32601, 'Method not found'));
 // Any other failure to ask must also hold the turn and show the instruction, not end the child turn in error.
-cases.set(37, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
-cases.set(36, async () => fixture(async f => {
+registerCase(44, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
+registerCase(45, async () => {
+  const invalidClaims = [
+    ['missing claim', null],
+    ['inactive claim', { ...activeQuestionClaim, state: 'expired' }],
+    ['expired lease', { ...activeQuestionClaim, lease_expires_at: '2000-01-01T00:00:00Z' }],
+    ['invalid lease', { ...activeQuestionClaim, lease_expires_at: 'invalid' }],
+    ['different epoch', { ...activeQuestionClaim, epoch: 4 }],
+    ['different claim ID', { ...activeQuestionClaim, claim_id: 'replacement-claim' }],
+  ];
+  for (const [reason, claim] of invalidClaims) await fixture(async f => {
+    const rid = 'review_q_stale_claim';
+    let waits = 0;
+    const answers = [];
+    f.hook(async ({ url, body, res, json }) => {
+      const row = f.rows.get(rid);
+      if (url.pathname === '/wait' && row && row.status !== 'finished') {
+        waits++;
+        if (waits === 1) Object.assign(row, { status: 'claimed', claim });
+        if (waits === 2) row.claim = activeQuestionClaim;
+        json(res, { status: 'question' });
+        return true;
+      }
+      if (url.pathname === '/questions') {
+        const question_id = waits === 1 ? 'stale' : 'current';
+        json(res, { questions: [withQuestionClaim({ question_id, text: 'Which format?', purpose: 'clarification' })] });
+        return true;
+      }
+      if (url.pathname === '/answer') {
+        answers.push(body);
+        json(res, { answered: true });
+        return true;
+      }
+      return false;
+    });
+    const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const prompt = a.prompt(sid, `[dot-decision:${rid}]\nAsk about a stale question`);
+    await waitFor(() => a.requests.length, `elicitation after ${reason}`);
+    assert.match(a.requests[0].params.message, /"question_id":"current"/, reason);
+    f.rows.get(rid).claim = null;
+    a.respond(a.requests[0].id, { action: 'accept', content: { answer: 'JSON' } });
+    await waitFor(() => a.rawText('agent_message_chunk').includes('your answer was not sent'), `refused answer after ${reason}`);
+    assert.deepEqual(answers, [], reason);
+    f.finish(rid, 'CURRENT RESULT');
+    assert.equal((await bounded(prompt)).result?.stopReason, 'end_turn', reason);
+    assert.equal(a.requests.length, 1, reason);
+  });
+});
+registerCase(36, async () => fixture(async f => {
   const rid = 'review_q_human';
   const answers = questionFixture(f, rid, () => [
     { question_id:'owner-only', text:'Confirm the scope', purpose:'approval' },
@@ -823,7 +881,7 @@ cases.set(36, async () => fixture(async f => {
   f.finish(rid, 'HUMAN RESULT');
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
-cases.set(38, async () => fixture(async f => {
+registerCase(38, async () => fixture(async f => {
   const rid = 'review_cancel_question_failure';
   const entered = deferred(), cancelled = deferred(), finishCancel = deferred();
   let failures = 0;
@@ -863,7 +921,7 @@ cases.set(38, async () => fixture(async f => {
     finishCancel.resolve();
   }
 }));
-cases.set(39, async () => fixture(async f => {
+registerCase(39, async () => fixture(async f => {
   let submits = 0;
   f.hook(async ({ url, res, json }) => {
     if (url.pathname !== '/submit') return false;
@@ -877,7 +935,7 @@ cases.set(39, async () => fixture(async f => {
   assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
   assert.equal(submits, 3, 'one initial submit and two retries');
 }));
-cases.set(40, async () => fixture(async f => {
+registerCase(40, async () => fixture(async f => {
   const id = 'review_held_steer';
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, `[dot-decision:${id}]\noriginal brief`);
@@ -891,7 +949,7 @@ cases.set(40, async () => fixture(async f => {
   assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
 }));
 
-cases.set(41, async () => fixture(async f => {
+registerCase(41, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const refusal = '  Provider refused this request.\r\n\tPolicy detail — unchanged.  \n\n';
   for (const outcome of ['refused_by_provider', 'blocked']) {
@@ -906,7 +964,7 @@ cases.set(41, async () => fixture(async f => {
   }
 }));
 
-cases.set(42, async () => fixture(async f => {
+registerCase(42, async () => fixture(async f => {
   const git = (...args) => {
     const r = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], {encoding:'utf8'});
     assert.equal(r.status, 0, r.stderr);
@@ -953,7 +1011,7 @@ cases.set(42, async () => fixture(async f => {
   assert.equal(f.rows.has('review_dirty_build'), false);
 }));
 
-cases.set(43, async () => fixture(async f => {
+registerCase(43, async () => fixture(async f => {
   const record = {kind:'review', window_days:7, n:17, accepted:9, check_passed:11,
     outcomes:{landed:3, unable_to_run:2, checks_failed:1, host_budget:555}, host_spend:444,
     claim_to_report:{source:'final_claim_to_report',n:8,p50_ms:240000}};
