@@ -719,7 +719,7 @@ function repointUnit(o, { platform, env, log }) {
     const tmp = `${file}.repoint-${process.pid}`;
     fs.writeFileSync(tmp, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });
     fs.renameSync(tmp, file);
-    log(old === o.repo ? `Updated ${file}: added the launchd session types (${SESSION_TYPES.join(', ')})` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
+    log(old === o.repo ? `Updated ${file}: ${addSessionTypes ? `added the launchd session types (${SESSION_TYPES.join(', ')})` : 'normalized service settings'}` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
   }
   const [userDomain] = launchDomains(process.getuid?.());
   log(linux
