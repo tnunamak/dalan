@@ -455,23 +455,28 @@ function withholdExcludedPaths(dir,assignment) {
 export function excludedPathsAbsent(dir,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   if(!dir) return false;
-  const policy=sensitivePolicyPaths();
-  if(policy.error) return false;
-  for(const entry of assignment.scope_excluded) {
-    const file=relative(entry.path),parent=path.posix.dirname(file);
-    if(parent!=='.') safePath(dir,parent);
-    try { fs.lstatSync(path.join(dir,file));return false; } catch(error) { if(error.code!=='ENOENT') return false; }
+  try {
+    const policy=sensitivePolicyPaths();
+    if(policy.error) return false;
+    for(const entry of assignment.scope_excluded) {
+      const file=relative(entry.path),parent=path.posix.dirname(file);
+      if(parent!=='.') safePath(dir,parent);
+      try { fs.lstatSync(path.join(dir,file));return false; } catch(error) { if(error.code!=='ENOENT') return false; }
+    }
+    // Check the current policy too, including ignored and generated files. A new
+    // sensitive file or policy change invalidates the proof rather than unmasking it.
+    const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
+      if(entry.name==='.git') return true;
+      const file=base?`${base}/${entry.name}`:entry.name;
+      const directory=entry.isDirectory();
+      if(withheldRepoPath(file,policy.paths,{directory})) return false;
+      return !directory||walk(file);
+    });
+    return walk('');
+  } catch {
+    // An unreadable path cannot prove that excluded sensitive data is absent.
+    return false;
   }
-  // Check the current policy too, including ignored and generated files. A new
-  // sensitive file or policy change invalidates the proof rather than unmasking it.
-  const walk=base=>fs.readdirSync(path.join(dir,base),{withFileTypes:true}).every(entry=>{
-    if(entry.name==='.git') return true;
-    const file=base?`${base}/${entry.name}`:entry.name;
-    const directory=entry.isDirectory();
-    if(withheldRepoPath(file,policy.paths,{directory})) return false;
-    return !directory||walk(file);
-  });
-  return walk('');
 }
 // The same proof as excludedPathsAbsent, made from the pinned tree for callers with no checkout. Withholding removes exactly the paths in
 // scope_excluded, so the proof holds when no other file in the pinned tree is withheld under the current policy.
