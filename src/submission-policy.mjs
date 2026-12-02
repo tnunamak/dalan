@@ -438,9 +438,6 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
   const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
-  if(input&&rendered.execution_scope==='implementation'&&!review&&scope.length===1&&
-      /(?:\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)(?:test_.+\.py|[^/]+_test\.(?:go|py))$)/i.test(scope[0]))
-    throw new Error('implementation code pointer is a test file; add the production source file to scope_paths');
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
