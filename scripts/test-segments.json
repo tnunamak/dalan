@@ -200,6 +200,7 @@
   "node --test scripts/question-several-open-test.mjs",
   "node scripts/question-projection-test.mjs",
   "node scripts/question-lifecycle-http-e2e.mjs",
+  "node scripts/answer-receipt-confirmation-test.mjs",
   "node scripts/question-purpose-e2e.mjs",
   "node scripts/answer-journal-e2e.mjs",
   "node scripts/question-relationship-e2e.mjs",
