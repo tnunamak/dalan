@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Store } from './store.mjs';
+
+test('readiness refuses a late success from a probe that ignored its timeout', async () => {
+  // Exercise the production helper on both revisions without starting a service.
+  const source = readFileSync(new URL('./service-update.mjs', import.meta.url), 'utf8');
+  const helper = source.match(/async function probeReady\([\s\S]*?\n}/)?.[0];
+  assert.ok(helper);
+  const probeReady = new Function(helper + '\nreturn probeReady;')();
+  await assert.rejects(probeReady(async () => { await delay(80); return {}; }, '/fixture', {}, 20),
+    /service health check timed out/);
+});
+
+test('failed connection retirement cannot be reported as successful single-row cleanup', () => {
+  const primary = new Error('retirement transaction failed');
+  let single = 0;
+  const fake = {
+    subscriptionConnection: () => ({ builtin: true, connection_id: 'fixture' }),
+    connectionIsLive: () => false,
+    retireConnectionSubscriptions() { throw primary; },
+    retireSubscription() { single++; return ['this one row']; },
+  };
+  assert.throws(() => Store.prototype.retireUnusableSubscription.call(fake, { id: 'fixture' }), error => error === primary);
+  assert.equal(single, 0);
+});
