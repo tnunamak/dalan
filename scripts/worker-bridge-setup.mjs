@@ -525,11 +525,11 @@ function unitsNamingHome(unitDir, home, skip) {
   return { named, unreadable };
 }
 
-// Processes (other than this one) that hold a database of this home open (bridge.db or notify-sent.db, with sidecars): { holders: [{ pid, command }], unknown }.
+// Processes (other than this one) that hold a database of this home open (bridge.db, notify-sent.db or delivery-acks.db, with sidecars): { holders: [{ pid, command }], unknown }.
 // `unknown` is null when the probe ran to the end, or a reason when it could not tell. An empty `holders` with a reason
 // is NOT "nobody holds it": the caller must not act on it.
 export function bridgeDatabaseHolders(home, { spawn = spawnSync, platform = process.platform, procRoot = '/proc' } = {}) {
-  const isDb = file => file.startsWith(`${home}${path.sep}`) && /(^|\/)(bridge|notify-sent)\.db(-wal|-shm)?$/.test(file);
+  const isDb = file => file.startsWith(`${home}${path.sep}`) && /(^|\/)(bridge|notify-sent|delivery-acks)\.db(-wal|-shm)?$/.test(file);
   const holders = new Map();
   let unknown = null;
   if (platform === 'linux') {
