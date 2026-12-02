@@ -160,6 +160,7 @@
   "node --test scripts/gozar-proof-callback-test.mjs",
   "node --test scripts/route-setup-discard-test.mjs",
   "node --test scripts/worker-route-reference-test.mjs",
+  "node --test scripts/setup-retained-route-lookup-journey-test.mjs",
   "node scripts/gozar-migration-e2e.mjs",
   "node --test scripts/provider-neutral-test.mjs",
   "node --test scripts/client-convenience-test.mjs",

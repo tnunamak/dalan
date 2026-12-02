@@ -928,13 +928,6 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     write(reference, JSON.stringify(next));
     ref = next;
   };
-  gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRoute(gozar, ref);
-  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
-    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
-    consent, remember, recovery: ref, external: true,
-  });
-  if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
   const retainedInstall = () => {
     const dir = unitDirFor(platform, env);
     const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
@@ -945,6 +938,22 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     };
     return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
   };
+  gozar ??= await resolveGozar({ env, home, custody });
+  let observed;
+  try {
+    observed = ref && await observeRoute(gozar, ref);
+  } catch (cause) {
+    if (!ref?.handle || !['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'EHOSTUNREACH'].includes(cause?.code)) throw cause;
+    const error = new Error(`Could not confirm the retained route. The previous resource URL is unchanged. Retry the check with: ${publicRetryCommand(o, url)}.`, { cause });
+    error.code = cause.code;
+    error.partialSetup = { phase: 'retained_lookup', ...retainedInstall(), resourceUrlRewritten: false };
+    throw error;
+  }
+  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
+    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
+    consent, remember, recovery: ref, external: true,
+  });
+  if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
   let retained;
   try {
     if (external) requireExternalRoute(view, url, target);
