@@ -147,6 +147,16 @@ for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],
   refused('Edit src/app.js and read ~/.tmp/x.txt',/undeclared instruction path: ~\/\.tmp\/x\.txt/);
   refused('Edit src/app.js and read /etc/hosts',/undeclared instruction path: \/etc\/hosts/);
   refused('Edit src/app.js and read ~/notes.txt',/undeclared instruction path: ~\/notes\.txt/);
+  for(const alias of ['$HOME/', '${HOME}/', '$HOME\\']) {
+    refused('Edit src/app.js and read '+alias+'fixture-notes.txt',/undeclared instruction path: \$HOME\/fixture-notes\.txt/);
+    const note='note: "'+alias+'fixture-notes.txt"';
+    assert.doesNotThrow(()=>ok('Edit src/app.js.\n'+note),'a display note grants no host access');
+  }
+  assert.ok(ok('Edit src/app.js. See $HOME_CONFIG/fixture-notes.txt.').some(w=>w.includes('external path $HOME_CONFIG/fixture-notes.txt')));
+  const readOnly={...task('Read $HOME/fixture-notes.txt.'),execution_scope:'read-only'};
+  const scanHomeName=()=>({...scan(),files:[...files,'$HOME/fixture-notes.txt']});
+  assert.throws(()=>validateSubmission(readOnly,{scanInput:scanHomeName}),/undeclared instruction path/, 'a literal name in the repository does not turn a home path into a scope grant');
+
   refused('Edit src/app.js and read /home/u/.ssh/id_rsa',/hard sensitive path exclusion|undeclared instruction path/);
   refused('Edit src/app.js and read /README.md',/undeclared instruction path: \/README\.md/);
   refused('Edit src/app.js and read /y.ts',/undeclared instruction path: \/y\.ts/);
