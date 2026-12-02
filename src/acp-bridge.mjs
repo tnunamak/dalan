@@ -9,7 +9,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { packRepoDiff, stripPacked } from './acp-context.mjs';
+import { packRepoDiffWithContext, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
 import { submissionLimits } from './submission-policy.mjs';
@@ -308,12 +308,16 @@ export function sizeRefusal(message, requestBytes) {
   return `${head}: ${split}; the limit is ${fmt(limit)}; cut at least ${fmt(cut)} bytes from your request${extra > 0 ? ' (pushing your local work drops the added context)' : ''}`;
 }
 export async function prepareAssignment(request, options, env = process.env) {
+  return (await prepareAssignmentWithContext(request, options, env)).assignment;
+}
+export async function prepareAssignmentWithContext(request, options, env = process.env) {
   try {
-    const assignment = await prepareUnexplained(request, options, env);
+    const prepared = await prepareUnexplained(request, options, env);
+    const assignment = prepared.assignment;
     // The bridge repeats this check; making it here too refuses before the round trip, with the same numbers.
     const total = Buffer.byteLength(assignment.brief);
     if (total > submissionLimits.brief) throw new Error(`brief: ${total} UTF-8 bytes exceeds ${submissionLimits.brief}`);
-    return assignment;
+    return prepared;
   } catch (error) {
     const text = sizeRefusal(error.message, Buffer.byteLength(request.brief));
     if (text) throw new Refusal(text);
@@ -374,10 +378,30 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
-  if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
-  if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
-  return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
+  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
+  let visibility;
+  if (context.packBase) {
+    const packed=await packRepoDiffWithContext(cwd,assignment,context.packBase,NO_REPO_NOTE);
+    assignment=packed.assignment;visibility=packed.visibility;
+  } else if (context.untracked && !build) assignment={...assignment,brief:`${UNTRACKED_NOTE}\n\n${assignment.brief}`};
+  else if (context.note) assignment={...assignment,brief:`${context.note}\n\n${assignment.brief}`};
+  const input=assignment.inputs[0];
+  if (!visibility && input && cwd && !(named?.inputs && !build)) {
+    const {stdout}=await execFileAsync('git',['-C',cwd,'ls-files','--others','--exclude-standard','-z'],{encoding:'utf8',timeout:15000,maxBuffer:4*1024*1024});
+    visibility={base_sha:input.head_sha,mode:'pushed_only',included_paths:[],
+      omitted_paths:stdout.split('\0').filter(Boolean).map(file=>({path:file,reason:'untracked'})),ignored:'not_enumerated'};
+  }
+  const lines=[input
+    ? `Repository input: ${input.github_repo} at ${named?.inputs && !build ? 'pinned' : 'pushed'} commit ${input.head_sha ?? input.base_sha}.`
+    : `No repository input was submitted.${context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : ''} The worker sees only material included in the brief.`];
+  if (visibility) {
+    lines.push(visibility.mode==='packed_text' ? 'The brief includes a packed text diff.'
+      : visibility.mode==='text_only' ? 'Local file contents were not packed; the brief lists context limits.' : 'No local diff was included.');
+    const omitted=visibility.omitted_paths;
+    if (omitted.length) lines.push(`Unseen local paths: ${omitted.slice(0,20).map(item=>`${JSON.stringify(item.path)} (${item.reason})`).join(', ')}${omitted.length>20 ? `; ${omitted.length-20} more` : ''}.`);
+    lines.push('Ignored checkout-only files are not included; their names were not enumerated.');
+  } else if (input) lines.push('The local checkout was not inspected for this pinned request; only the repository input and supplied brief are sent.');
+  return {assignment,repositoryContext:lines.join(' '),visibility};
 }
 
 // ---------------------------------------------------------------- build tasks

@@ -274,7 +274,12 @@ try {
       finish(add('another_kind','build'));
       add('still_queued');
       const got=record.trackRecord('dot','review');
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:12,outcomes:{
+      const {accepted:acceptedCount,check_passed:passingCount,claim_to_report,session_duration,...outcomeRecord}=got;
+      assert.equal(acceptedCount,1);
+      assert.equal(passingCount,1);
+      assert.deepEqual(claim_to_report,{source:'final_claim_to_report',n:9,min_samples:QUEUE_WINDOW.minSamples,p50_ms:0});
+      assert.deepEqual(session_duration,{source:'unobserved',n:0,p50_ms:null});
+      assert.deepEqual(outcomeRecord,{worker:'dot',kind:'review',window_days:7,n:12,outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:1,owner_cancelled:2,finished_unchecked:4,
       }});

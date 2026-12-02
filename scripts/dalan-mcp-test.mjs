@@ -4,7 +4,10 @@
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
+import { adminRequest } from '../src/acp-bridge.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -303,6 +306,29 @@ try {
   assert.deepEqual(result.structuredContent, textOf(result));
   const accepted = await call('dalan_accept', { request_id: requestId, verdict: 'accept', note: 'fixture accepts' });
   assert.notEqual(accepted.isError, true, JSON.stringify(accepted));
+  const countedAssignment={...assignment,request_id:`req_${randomUUID()}`};
+  const countedForecast=await call('dalan_forecast',{assignment:countedAssignment,execution:'none'});
+  assert.notEqual(countedForecast.isError,true,JSON.stringify(countedForecast));
+  const countedRecord=textOf(countedForecast).admission.track_record;
+  assert.equal(countedRecord.accepted,1,'recorded owner acceptance reaches the MCP admission');
+  assert.equal(countedRecord.check_passed,0,'acceptance is not a passing check');
+  assert.equal(countedRecord.n,1);
+  assert.equal(countedRecord.window_days,7);
+  assert.deepEqual(countedRecord.session_duration,{source:'unobserved',n:0,p50_ms:null});
+  const countedCli=await cli(['forecast','--stdin','--execution','none','--json'],JSON.stringify(countedAssignment));
+  assert.equal(countedCli.code,0,countedCli.stderr);
+  assert.deepEqual(JSON.parse(countedCli.stdout).admission.track_record,countedRecord,'CLI and MCP share the public record');
+  assert.equal(typeof textOf(countedForecast).admission.latency.censored.expired_unclaimed,'number');
+  const dataDir=defaultPath(home,'.local/share/dot-bridge');
+  const savedOwner=JSON.parse(fs.readFileSync(path.join(dataDir,'receipts',createHash('sha256').update(requestId).digest('hex')+'.json'),'utf8'));
+  const attachRoute=`/get?id=${encodeURIComponent(requestId)}&peek=1&admission=1`;
+  await assert.rejects(adminRequest(adminSocketPath(dataDir),attachRoute,{token:'wrong-owner'}),/invalid owner capability/);
+  const attached=await adminRequest(adminSocketPath(dataDir),attachRoute,{token:savedOwner.token});
+  assert.equal(attached.admission.status,'finished');
+  assert.equal(attached.admission.start,undefined,'a finished attachment must not claim it is queued');
+  assert.deepEqual(attached.admission.track_record,countedRecord,'authenticated attachment uses the same measured record');
+  assert.equal(textOf(await call('dalan_result',{request_id:requestId})).admission,undefined,'ordinary polling does not fetch history');
+
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.
   const cancelId = `req_${randomUUID()}`;

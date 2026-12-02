@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {projectAdmissionReply} from '../src/admission-view.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
@@ -934,6 +935,7 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
+  result=projectAdmissionReply(result);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }

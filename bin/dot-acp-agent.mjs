@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {projectAdmission} from '../src/admission-view.mjs';
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
@@ -14,7 +15,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignment, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
+  prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -109,8 +110,8 @@ const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), 
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal) {
-  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1`, rid, { signal }); }
+async function readRow(rid, signal, admission = false) {
+  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? "&admission=1" : ""}`, rid, { signal }); }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
@@ -133,13 +134,13 @@ async function acquire(s, parsed, ctl) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
-    const row = await readRow(rid);
+    const row = await readRow(rid, undefined, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
-      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution}, validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
+      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: row.admission ?? {status:row.status, execution:row.execution}, repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment), validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
@@ -149,10 +150,10 @@ async function acquire(s, parsed, ctl) {
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
-      const assignment = await prepareAssignment({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
+      const {assignment,repositoryContext} = await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
-      prepared={body,validUntil}; preparedByAttempt.set(rid,prepared);
+      prepared={body,validUntil,repositoryContext}; preparedByAttempt.set(rid,prepared);
     }
     const {body,validUntil}=prepared;
     try {
@@ -169,11 +170,11 @@ async function acquire(s, parsed, ctl) {
       if(transient(e)&&submitRetries++<SUBMIT_RETRIES) { attempt--; continue; }
       throw e;
     }
-    // Persist only the deterministic work identity, not the request body or capability.
+    // Persist work identity and its caller-facing input boundary, not the request body or capability.
     // A late response may arrive after bounded cancel has released the session lock.
     ctl.abort.signal.throwIfAborted();
     if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
-    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil,
+    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext:prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
@@ -203,7 +204,7 @@ async function acquire(s, parsed, ctl) {
       if (size) throw new Refusal(size);
       throw e;
     }
-    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil,
+    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil:prepared.validUntil,repositoryContext:prepared.repositoryContext,
       expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
@@ -249,12 +250,65 @@ function publishPending(s, ctl) {
   s.pending = ctl.pending;
   saveSession(s);
 }
+function storedRepositoryContext(assignment) {
+  const input=assignment?.inputs?.[0];
+  return input ? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. Local visibility details are unavailable for this saved request; use its original brief.`
+    : 'No repository input was submitted. The worker sees only material included in the brief.';
+}
+
+function admissionText(admission, attached) {
+  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings} = admission ?? {};
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
+  const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key === 'refused_by_provider' ? 'refusal classifications' : key.replaceAll('_', ' ')} ${record[key]}`);
+  const window = days => count(days) ? `, ${days} days` : '';
+  const line = [start === 'now' ? 'starts now' : start === 'queued' ? 'queued' :
+    ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
+  if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
+  if (count(ahead?.count)) {
+    const age = count(ahead.oldest_age_ms) ? ` (oldest ${duration(ahead.oldest_age_ms)})` : '';
+    line.push(`${ahead.count} ${ahead.count === 1 ? 'job' : 'jobs'} ahead${age}`);
+  }
+  for (const [label, sample] of [['claimed', latency?.claimed], ['observed start', latency?.started]]) {
+    if (!count(sample?.n)) continue;
+    const basis = `n ${sample.n}${window(latency.window_days)}`;
+    if (sample.insufficient_history) line.push(`${label}: not enough history (${basis})`);
+    else if (count(sample.p50_ms) && count(sample.p90_ms)) line.push(`${label} p50 ${duration(sample.p50_ms)}, p90 ${duration(sample.p90_ms)} (${basis})`);
+  }
+  const censored = counts(latency?.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
+  if (censored.length) line.push(`censored: ${censored.join(', ')}`);
+  if (worker_state === 'break') {
+    const end = until_source === 'owner_reported' && typeof until === 'string' && Number.isFinite(Date.parse(until)) ? `estimated end ${until} (owner-reported)` : 'end unknown';
+    line.push(`worker break ${end}${count(duration_ms) ? ` (${duration(duration_ms)} elapsed)` : ''}`);
+  } else if (['live', 'paused', 'no_live_subscription'].includes(worker_state)) {
+    line.push(`worker ${worker_state.replaceAll('_', ' ')}`);
+  }
+  if (count(track_record?.n)) {
+    const kind = typeof track_record.kind === 'string' ? ` for ${track_record.kind}` : '';
+    const basis = `n ${track_record.n}${window(track_record.window_days)}`;
+    const outcomes = counts({ ...track_record.outcomes,
+      accepted: track_record.accepted ?? track_record.outcomes?.accepted,
+      check_passed: track_record.check_passed ?? track_record.outcomes?.check_passed,
+    }, ['accepted', 'check_passed', 'landed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']);
+    line.push(`track record${kind} (${basis})${outcomes.length ? `: ${outcomes.join(', ')}` : ''}`);
+  }
+  const timing = admission?.claim_to_report ?? track_record?.claim_to_report;
+  if (count(timing?.n)) {
+    const basis = timing.source === 'final_claim_to_report' ? `claim to report, n ${timing.n}` : `n ${timing.n}`;
+    if (count(timing.p50_ms)) line.push(`claim-to-report duration ~${duration(timing.p50_ms)} (${basis})`);
+    else if (timing.p50_ms === null) line.push(`claim-to-report duration: not enough history (${basis})`);
+  }
+  if (track_record?.session_duration?.source === 'unobserved') line.push('hosted session duration unknown (not observed)');
+  const warnings = Array.isArray(submission_warnings) ? submission_warnings.filter(value => typeof value === 'string') : [];
+  return [`${line.join('; ')}.`, ...warnings.map(warning => `Submission warning: ${warning}`)].join('\n');
+}
+
 async function runTurn(s, ctl, text, say, client) {
   const incoming = parsePrompt(text);
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid) : await readRowOrThrow(ctl.pending.rid);
+    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid);
     if (!row) {
       const { rid, validUntil } = ctl.pending;
       if (Date.parse(validUntil ?? '') <= Date.now()) {
@@ -269,9 +323,10 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
-      ctl.pending.admission = { status: row.status, execution: row.execution };
+      ctl.pending.admission = row.admission ?? { status: row.status, execution: row.execution };
       delete ctl.pending.submission_pending;
     }
+    ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
   }
   for (let expiries = 0; ; expiries++) {
@@ -300,15 +355,12 @@ async function runTurn(s, ctl, text, say, client) {
     ctl.pending.later_host_task_ids ??= [];
     if (ctl.hostTaskId && ctl.hostTaskId !== ctl.pending.original_host_task_id && !ctl.pending.later_host_task_ids.includes(ctl.hostTaskId)) ctl.pending.later_host_task_ids.push(ctl.hostTaskId);
     publishPending(s, ctl);
-    const admission=ctl.pending.admission;
-    const duration=ms=>ms<1000?`${ms} ms`:ms<60000?`${Math.round(ms/1000)} s`:`${Math.round(ms/60000)} min`;
-    const distribution=(label,value,days='')=>value.insufficient_history?`${label}: not enough history (n ${value.n}${days})`:
-      `${label} p50 ${duration(value.p50_ms)}, p90 ${duration(value.p90_ms)} (n ${value.n}${days})`;
-    const line=admission?.start==='queued'&&admission.ahead&&admission.latency?.claimed&&admission.latency?.started
-      ? `queued; ${admission.ahead.count} ${admission.ahead.count===1?'job':'jobs'} ahead${admission.ahead.oldest_age_ms===null?'':` (oldest ${duration(admission.ahead.oldest_age_ms)})`}; ${distribution('claimed',admission.latency.claimed,`, ${admission.latency.window_days} days`)}; ${distribution('observed start',admission.latency.started)}; worker ${admission.worker_state.replaceAll('_',' ')}.`
-      : JSON.stringify(admission ?? {status:attached?'attached':'queued'});
-    const waitLine = !attached && ctl.pending.expectedWaitLine ? `\n${ctl.pending.expectedWaitLine}` : '';
-    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${waitLine}\n\n`);
+    const admission=projectAdmission(ctl.pending.admission);
+    const line=admissionText(admission,attached);
+    const contextLine=ctl.pending.repositoryContext ? `\n${ctl.pending.repositoryContext}` : '';
+    const waitLine = !attached && ctl.pending.expectedWaitLine && !['break','no_live_subscription'].includes(admission?.worker_state)
+      ? `\n${ctl.pending.expectedWaitLine}` : '';
+    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
     // A cancel that arrived while acquire was submitting found nothing to cancel; cancel the job it created now.
     if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }

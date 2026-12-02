@@ -619,22 +619,61 @@ async function terminalReadFixture(f, persistent) {
 cases.set(24,async()=>fixture(f=>terminalReadFixture(f,false)));
 cases.set(25,async()=>fixture(f=>terminalReadFixture(f,true)));
 cases.set(26, async () => fixture(async f => {
-  const id='review_admission_summary';
-  f.hook(async ({url,res,rid,body,json}) => {
-    if(url.pathname!=='/submit') return false;
-    f.rows.set(rid,{assignment:body.assignment,status:'queued'});
-    json(res,{status:'queued',admission:{start:'queued',ahead:{count:3,oldest_age_ms:240000},
-      latency:{window_days:7,claimed:{n:40,p50_ms:80000,p90_ms:300000},started:{n:2,insufficient_history:true}},worker_state:'live'}});
-    return true;
-  });
-  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  const prompt=a.prompt(sid,`[dot-decision:${id}]\nforecast the admission`);
-  await waitFor(()=>f.rows.has(id),'forecast work stored');
-  f.finish(id,'ADMISSION RESULT');
-  assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
-  const first=a.rawText('agent_message_chunk').split('\n')[0];
-  assert.match(first,/3 jobs ahead/);
-  assert.match(first,/not enough history/);
+  let now=Date.parse('2026-12-02T10:00:00Z');
+  const store=new Store(join(f.home,'admission-evidence.db'),{now:()=>now,capacity:20});
+  const add=(id,kind='review')=>{
+    const assignment={schema_version:1,request_id:id,brief:'Offline admission evidence',inputs:[],expected_output:'findings',execution_scope:'read-only'};
+    store.submit(assignment,{mode:'none'},'',id,false,null,'normal',{task_kind:kind},assignment);
+    return id;
+  };
+  const finish=id=>{
+    const grant=store.claim(id,'fixture','local-principal');
+    store.finish(id,grant.claim_id,'completed','fixture','fixture');
+  };
+  try {
+    const accepted=add('c1_accepted_only');finish(accepted);store.decide(accepted,'accepted');
+    const acceptedPassed=add('c1_accepted_passed');finish(acceptedPassed);store.decide(acceptedPassed,'accepted');
+    store.lifecycle(acceptedPassed,'check_passed','system','fixture');
+    const landedPassed=add('c1_landed_passed');finish(landedPassed);store.decide(landedPassed,'applied');
+    store.lifecycle(landedPassed,'check_passed','system','fixture');
+    finish(add('c1_other_kind','build'));
+    now-=240000;add('c1_queued_oldest');now+=120000;add('c1_queued_middle');now+=120000;add('c1_queued_latest');
+    const admission=store.admissionAnswer('dot','review','normal');
+    assert.equal(admission.track_record.accepted,2,'accepted count is independent of check/landed outcomes');
+    assert.equal(admission.track_record.check_passed,2,'passing checks also count when a result landed');
+    assert.equal(admission.track_record.n,3,'a different kind is outside this record');
+    assert.equal(admission.track_record.outcomes.landed,1);
+    assert.equal(admission.ahead.count,3);
+    assert.equal(admission.latency.censored.finished_unobserved_start,3);
+    const attached=store.admissionFor('c1_queued_latest');
+    assert.equal(attached.ahead.count,2,'attachment excludes itself and follows stored queue rank');
+    assert.deepEqual(attached.track_record,admission.track_record);
+    const finished=store.admissionFor(accepted);
+    assert.equal(finished.status,'finished');assert.equal(finished.start,undefined);assert.equal(finished.ahead,undefined);
+
+    const id='review_admission_summary';
+    f.hook(async ({url,res,rid,body,json})=>{
+      if(url.pathname!=='/submit')return false;
+      f.rows.set(rid,{assignment:body.assignment,status:'queued'});
+      json(res,{status:'queued',admission:{...admission,worker_host_budget:'C1_PRIVATE_HOST_SENTINEL',
+        track_record:{...admission.track_record,host_spend:'C1_PRIVATE_HOST_SENTINEL'}}});
+      return true;
+    });
+    const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+    const prompt=a.prompt(sid,`[dot-decision:${id}]\nforecast the admission`);
+    await waitFor(()=>f.rows.has(id),'forecast work stored');
+    f.finish(id,'ADMISSION RESULT');
+    assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+    const first=a.rawText('agent_message_chunk').split('\n')[0];
+    assert.match(first,/3 jobs ahead/);
+    assert.match(first,/not enough history/);
+    assert.match(first,/accepted 2/);
+    assert.match(first,/check passed 2/);
+    assert.match(first,/track record for review \(n 3, 7 days\)/);
+    assert.match(first,/finished unobserved start 3/);
+    assert.match(first,/hosted session duration unknown \(not observed\)/);
+    assert.doesNotMatch(first,/C1_PRIVATE_HOST_SENTINEL/);
+  } finally {store.db.close();}
 }));
 // A request id the bridge holds for another owner is a bridge response, not an admission refusal.
 cases.set(27, async () => fixture(async f => {
@@ -876,6 +915,55 @@ cases.set(39, async () => fixture(async f => {
   assert.equal(result.error?.code, -32000);
   assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
   assert.equal(submits, 3, 'one initial submit and two retries');
+}));
+cases.set(41,async()=>fixture(async f=>{
+  const id='review_pinned_visibility',base='a'.repeat(40);
+  const config=join(f.home,'visibility-policy.json');
+  await writeFile(config,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+  const a=await f.adapter({DOT_ACP_BUILD_OWNERS:'tnunamak',DOT_ACP_REPO_CONFIG:config}),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${id}]\nReview tnunamak/dalan@${base}`);
+  let earlyResult;prompt.then(value=>{earlyResult=value;});
+  await waitFor(()=>f.rows.has(id)||earlyResult,'pinned work stored');
+  assert.equal(earlyResult,undefined,JSON.stringify(earlyResult));
+  assert.equal(f.rows.get(id).assignment.inputs[0].head_sha,base);
+  f.finish(id,'PINNED VISIBILITY RESULT');
+  assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  const message=a.rawText('agent_message_chunk');
+  assert.match(message,new RegExp(`Repository input: tnunamak/dalan at pinned commit ${base}`));
+  assert.match(message,/local checkout was not inspected/i);
+}));
+cases.set(42,async()=>fixture(async f=>{
+  const git=(...args)=>{const result=spawnSync('git',['-c','user.name=fixture','-c','user.email=fixture@example.invalid','-C',f.cwd,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+  git('init','-q','-b','main');await writeFile(join(f.cwd,'README.md'),'fixture base\n');git('add','.');git('commit','-qm','fixture base');
+  const base=git('rev-parse','HEAD');git('remote','add','origin','https://github.com/tnunamak/dalan.git');
+  git('update-ref','refs/remotes/origin/main',base); // Synthetic origin-tracking evidence, no network call.
+  await writeFile(join(f.cwd,'new note.txt'),'UNSEEN_LOCAL_FIXTURE_TEXT');
+  const id='review_local_visibility',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${id}]\nInspect the local checkout.`);
+  let earlyResult;prompt.then(value=>{earlyResult=value;});
+  await waitFor(()=>f.rows.has(id)||earlyResult,'local work stored');assert.equal(earlyResult,undefined,JSON.stringify(earlyResult));
+  assert.equal(f.rows.get(id).assignment.inputs[0].head_sha,base);
+  assert.doesNotMatch(f.rows.get(id).assignment.brief,/UNSEEN_LOCAL_FIXTURE_TEXT/);
+  f.finish(id,'LOCAL VISIBILITY RESULT');assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  const message=a.rawText('agent_message_chunk');
+  assert.match(message,new RegExp(`pushed commit ${base}`));assert.match(message,/new note\.txt.*untracked/);
+}));
+cases.set(43,async()=>fixture(async f=>{
+  const rid='review_existing_history',brief='Attach to existing work';let reads=0,submits=0;
+  const assignment={schema_version:1,request_id:rid,brief,inputs:[],expected_output:'findings',execution_scope:'read-only'};
+  f.rows.set(rid,{assignment,status:'claimed'});
+  f.hook(async({url,res,json})=>{
+    if(url.pathname==='/submit')submits++;
+    if(url.pathname!=='/get'||url.searchParams.get('admission')!=='1')return false;
+    reads++;
+    json(res,{...f.rows.get(rid),admission:{status:'claimed',track_record:{kind:'read-only',n:4,window_days:7,accepted:2,check_passed:1}}});return true;
+  });
+  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${rid}]\n${brief}`);
+  await waitFor(()=>a.rawText('agent_message_chunk').includes(rid),'attached admission message');
+  f.finish(rid,'ATTACHED RESULT');assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  assert.match(a.rawText('agent_message_chunk').split('\n')[0],/claimed.*accepted 2.*check passed 1/);
+  assert.equal(reads,1,'history is fetched once at attachment, not on each poll');assert.equal(submits,0);
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

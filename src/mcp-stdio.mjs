@@ -1,3 +1,4 @@
+import {projectAdmissionReply} from './admission-view.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -154,7 +155,7 @@ function capped(value) {
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
-  const { text, structured } = capped(value);
+  const { text, structured } = capped(projectAdmissionReply(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 

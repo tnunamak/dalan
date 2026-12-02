@@ -1534,6 +1534,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      if(url.searchParams.get('admission')==='1') got.admission=store.admissionFor(requestId);
       if(url.searchParams.get('peek')!=='1') store.recordConsumed(requestId,'get');
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.

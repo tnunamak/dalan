@@ -1355,10 +1355,21 @@ export class Store {
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
       latency:this.admissionEvidence(worker,kind),track_record:this.trackRecord(worker,kind),worker_state,...(worker_state==='break'?{until:workerBreak.until}:{}),at};
   }
+  // Optional owner attachment evidence; ordinary status polling does not run history queries.
+  admissionFor(id) {
+    const row=this.db.prepare(`SELECT a.target_worker,a.priority,a.status,a.execution,${queueKindSql} kind
+      FROM assignments a WHERE a.request_id=?`).get(id);
+    if(!row)return null; // A pull-only work order has not selected a worker lane yet.
+    const answer=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[id]});
+    if(row.status!=='queued') {delete answer.start;delete answer.ahead;}
+    return {...answer,status:row.status,execution:row.execution};
+  }
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
-    const rows=this.db.prepare(`SELECT a.request_id,a.status,r.outcome,
+    const rows=this.db.prepare(`SELECT a.request_id,a.status,r.outcome,r.created_at reported_at,
+      CASE WHEN r.claim_id=c.claim_id AND c.state='active' AND r.late=0 THEN c.claimed_at END claimed_at,
+      EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner') accepted,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied' AND d.actor='owner') applied,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
@@ -1371,9 +1382,15 @@ export class Store {
         a.created_at
       )>=? AND a.target_worker=? AND ${queueKindSql}=? AND a.status IN ('finished','cancelled')`).all(since,worker,kind);
     const outcomes={landed:0,check_passed:0,checks_failed:0,refused_by_provider:0,unable_to_run:0,owner_cancelled:0,finished_unchecked:0};
+    let accepted=0,check_passed=0;
+    const durations=[];
     // Check events from an earlier claim of a re-queued job describe a run that did not produce the result, so only the
     // final claim's events (or owner-side events with no claim) count.
     for(const row of rows) {
+      accepted+=row.accepted;
+      check_passed+=row.check_passed;
+      const duration=Date.parse(row.reported_at)-Date.parse(row.claimed_at);
+      if(row.status==='finished'&&Number.isFinite(duration)&&duration>=0) durations.push(duration);
       // A plain acceptance is a disposition on a report, not evidence that anything landed.
       if(row.integrated||row.applied) outcomes.landed++;
       else if(row.check_passed) outcomes.check_passed++;
@@ -1386,7 +1403,13 @@ export class Store {
         else outcomes.unable_to_run++;
       }
     }
-    return {worker,kind,window_days:days,n:rows.length,outcomes};
+    // The provider session is opaque. The final claim and its report delimit an observed span on this job.
+    durations.sort((a,b)=>a-b);
+    const min_samples=QUEUE_WINDOW.minSamples;
+    const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
+      p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,
+      session_duration:{source:'unobserved',n:0,p50_ms:null}};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {
