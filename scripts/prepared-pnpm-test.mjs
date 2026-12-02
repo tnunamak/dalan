@@ -325,8 +325,17 @@ test('a pinned-base checkout is prepared once in a child; a changed lock or a re
   git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'base');
   const baseSha = git('rev-parse', 'HEAD');
   const { Workspace } = await import('../src/workspace.mjs');
-  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries };
+  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries, path: process.env.PATH };
   Object.assign(process.env, { HOME: home, pnpm_config_registry: registryUrl, pnpm_config_fetch_retries: '0' });
+  // The version check must not depend on the host's pnpm: a shim on PATH answers
+  // --version with the pinned version and records every call, passing anything else
+  // to the real pnpm found before the shim was added.
+  const realPnpm = process.env.PATH.split(path.delimiter).map(part => path.join(part, 'pnpm')).find(candidate => { try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; } });
+  const shimBin = path.join(root, 'pinned-pnpm-bin'), shimLog = path.join(root, 'pinned-pnpm.log');
+  fs.mkdirSync(shimBin, { recursive: true });
+  fs.writeFileSync(path.join(shimBin, 'pnpm'), `#!/bin/sh\necho "ARGS $*" >> '${shimLog}'\nif [ "$1" = "--version" ]; then echo ${pnpmVersion}; exit 0; fi\n${realPnpm ? `exec '${realPnpm}' "$@"` : `echo "no host pnpm for $*" >&2; exit 1`}\n`);
+  fs.chmodSync(path.join(shimBin, 'pnpm'), 0o755);
+  process.env.PATH = `${shimBin}${path.delimiter}${process.env.PATH}`;
   try {
     assert.equal(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), null);
     fs.appendFileSync(path.join(dir, 'pnpm-lock.yaml'), '\n');
@@ -335,9 +344,13 @@ test('a pinned-base checkout is prepared once in a child; a changed lock or a re
     git('checkout', '-q', '--', 'pnpm-lock.yaml');
     await Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
     assert.equal(resolvePreparedPnpm(dir, { cacheDir, env: offlineEnv() }).kind, 'pnpm');
+    const shimCalls = fs.readFileSync(shimLog, 'utf8');
+    assert.match(shimCalls, /^ARGS --version$/m, 'the version check went through the shim, not the host pnpm');
+    assert.match(shimCalls, /^ARGS fetch /m, 'the child fetch went through the shim');
+    assert.match(shimCalls, /^ARGS install /m, 'the child install went through the shim');
     fs.writeFileSync(path.join(dir, '.npmrc'), 'registry=https://evil.example/\n');
     assert.match(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), /\.npmrc/);
-  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
+  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries'], ['path', 'PATH']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
 });
 
 // ---- prune ----
