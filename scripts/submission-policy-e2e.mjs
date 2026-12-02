@@ -148,7 +148,8 @@ try {
     if(file.includes('.')||file.includes('/')) await denied(assignment({brief:`Inspect ${file}`}),/hard sensitive/);
   }
   for(const file of ['signing.key','private-key.json','credentials.json']) await denied(scoped({scope_paths:[file]}),/hard sensitive/);
-  await denied(scoped({scope_paths:['.']}),/hard sensitive/);
+  // Unnamed sensitive files are excluded; an unapproved link still refuses the broad review.
+  await denied(scoped({scope_paths:['.']}),/symlink in repository scope: docs\/abs\.txt/);
   // a name in patch code is a reference, not a read (the patch that changes .env.fixture is refused above)
   assert.equal((await submit(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+// read .env.fixture\n'}]}))).code,200);
   await denied(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+cat ~/.ssh/id_rsa\n'}]}),/hard sensitive/);
