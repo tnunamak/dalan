@@ -100,6 +100,24 @@ function testReplaceTree() {
 try {
   testReplaceTree();
   {
+    const cleanupFailure = { code: 'probe_child_not_stopped', pid: 123 };
+    const f = fixture();
+    const probe = f.seams.probeCandidate;
+    f.seams.probeCandidate = async () => ({ ...await probe(), cleanupFailure });
+    await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), error =>
+      /child did not stop/.test(error.message) && error.cleanupFailure === cleanupFailure);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+    assert.deepEqual(f.events, ['install'], 'no stop, reload or restart');
+    assert.equal(serviceStatus({ home: f.home }).last_result.outcome, 'failed');
+  }
+  {
+    const primary = Object.assign(new Error('fixture primary probe error'), { cleanupFailure: { code: 'probe_child_not_stopped', pid: 123 } });
+    const f = fixture({ probeCandidate: async () => { throw primary; } });
+    await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), error => error === primary);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+    assert.deepEqual(f.events, ['install']);
+  }
+  {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;
     assert.equal(status(), null, 'only an absent result means no update attempt');
