@@ -19,6 +19,11 @@ const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
     required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' } } },
+  task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
+  priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
+  requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
+  repo: { type: 'string', description: 'GitHub owner/repo; supply with base and an empty assignment.inputs.' },
+  base: { type: 'string', description: 'Full pushed commit SHA; supply with repo.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Execution capability for the job.' }
 };
@@ -96,7 +101,8 @@ function validate(tool, args) {
   for (const [key, value] of Object.entries(args)) {
     const spec = properties[key];
     if (spec.type === 'object' ? !value || typeof value !== 'object' || Array.isArray(value)
-      : spec.type === 'integer' ? !Number.isInteger(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
+      : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
+    if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
@@ -158,21 +164,49 @@ const asResult = ({ isError, value, message }) => {
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
+const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
+const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
+  ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
+  ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
+export function projectAdmission(admission) {
+  const answer = pick(admission, ['start', 'worker_state', 'until', 'until_source', 'at']);
+  if (admission.ahead) answer.ahead = pick(admission.ahead, ['count', 'oldest_age_ms']);
+  if (admission.latency) {
+    const latency = admission.latency;
+    answer.latency = pick(latency, ['worker', 'kind', 'window_days', 'min_samples']);
+    if (latency.censored) answer.latency.censored = pick(latency.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
+    for (const key of ['claimed', 'started']) if (latency[key]) answer.latency[key] = pick(latency[key], ['n', 'p50_ms', 'p90_ms', 'insufficient_history']);
+  }
+  if (admission.track_record) answer.track_record = recordProjection(admission.track_record);
+  if (admission.claim_to_report) answer.claim_to_report = claimDurationProjection(admission.claim_to_report);
+  return answer;
+}
+const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
+  ...(value.track_record ? { track_record: recordProjection(value.track_record) } : {}) });
+
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
 async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
+  if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
+  if (args.task !== undefined && ['brief', 'objective', 'stop_rule'].some(field => args.assignment[field] !== undefined)) throw fail('supply task or assignment brief/objective/stop_rule, not both');
+  if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
+  const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
+    ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base }] } : {}) };
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   if (args.worker) flags.push('--worker', args.worker);
   if (args.execution) flags.push('--execution', args.execution);
+  if (args.priority_class === 'background') flags.push('--background');
+  if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
-  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(args.assignment) });
+  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
+  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : value), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
-  if (forecast && error.value !== undefined && error.value.verdict) error.value = forecastAnswer(error.value);
+  if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return asResult(error);
 }
 

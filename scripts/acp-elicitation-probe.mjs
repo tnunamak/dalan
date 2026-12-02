@@ -37,11 +37,13 @@ await fixture(async f => {
     await api.rpc('server.updateSettings', { patch: { providerInstances: providers, enableProviderUpdateChecks: false, enableAgentBrowserAccess: false, automaticGitFetchInterval: 0 } });
     const projectId = randomUUID(), threadId = randomUUID(), rid = 'probe_elicitation';
     await api.mutateProject({ type: 'project.create', commandId: randomUUID(), projectId, title: 'Probe', workspaceRoot: f.cwd, createWorkspaceRootIfMissing: false });
+    const questionGrant = { epoch: 1, claim_id: 'probe-claim' };
+    const claim = { ...questionGrant, state: 'active', lease_expires_at: '2099-01-01T00:00:00Z' };
     let answer;
     f.hook(async ({ url, body, res, json }) => {
-      if (url.pathname === '/questions') { json(res, { questions: answer ? [] : [{ question_id: 'format', text: 'Which format?', purpose: 'clarification' }] }); return true; }
+      if (url.pathname === '/questions') { json(res, { questions: answer ? [] : [{ ...questionGrant, question_id: 'format', text: 'Which format?', purpose: 'clarification' }] }); return true; }
       if (url.pathname === '/answer') { answer = body; json(res, { answered: true }); return true; }
-      if (url.pathname === '/wait' && !answer) { f.rows.get(rid).status = 'claimed'; json(res, { status: 'question' }); return true; }
+      if (url.pathname === '/wait' && !answer) { Object.assign(f.rows.get(rid), { status: 'claimed', claim }); json(res, { status: 'question' }); return true; }
       return false;
     });
     await api.launchThread({ commandId: randomUUID(), threadId, projectId, title: 'Elicitation probe', generateTitle: false, modelSelection: { instanceId: 'probe', model: 'dot', options: [] }, runtimeMode: 'full-access', interactionMode: 'default', workspaceStrategy: { type: 'root' }, initialMessage: { messageId: randomUUID(), text: `[dot-decision:${rid}]\nAnswer the worker question`, attachments: [] } });

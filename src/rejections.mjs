@@ -25,7 +25,10 @@ export function summarizeRejections(lines, sinceMs = 0) {
 // Ordinary CLI text: typed classes carry their stable reason codes so different rules with
 // identical prose stay distinguishable; legacy classes keep their readable prose alone.
 export function formatRejections(summary, { since, accepted }) {
-  const refusedFraction = summary.refused + accepted ? `${Math.round(summary.refused / (summary.refused + accepted) * 100)}%` : 'n/a';
+  // Preserve b8d7a6e:bin/dot-worker.mjs refused_fraction (3 decimals) before its percent display.
+  const total = summary.refused + accepted;
+  const fraction = total ? Math.round(summary.refused / total * 1000) / 1000 : null;
+  const refusedFraction = fraction === null ? 'n/a' : `${Math.round(fraction * 100)}%`;
   return [`submits since ${since}: ${accepted} accepted, ${summary.refused} refused (${refusedFraction})`,
     ...summary.classes.map(c => `${String(c.count).padStart(6)}  ${c.reason}${c.reason_codes ? ` [${c.reason_codes.join(', ')}]` : ''} (${c.distinct_requests} requests) e.g. ${String(c.example).slice(0, 120)}`)].join('\n');
 }

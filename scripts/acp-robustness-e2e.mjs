@@ -25,6 +25,7 @@ import { startAdapter } from './acp-client.mjs';
   const exact = slice('async function acquire(', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
+  const repositoryContext = 'Fixture requester repository context.';
   let saved, submits = 0, settleSubmit, committed = false;
   const dispatched = new Promise(resolve => { settleSubmit = resolve; });
   let returnSubmit;
@@ -34,7 +35,8 @@ import { startAdapter } from './acp-client.mjs';
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
     sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
-    bridgeRefusal: () => null, withExpectedWait: ack => ack, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
+    bridgeRefusal: () => null, withExpectedWait: ack => ack,
+    prepareAssignmentWithContext: async () => ({ assignment: { execution_scope: 'read-only', inputs: [] }, repositoryContext }),
     tokenFor: () => 'fixture', saveSession: session => { saved = JSON.parse(JSON.stringify(session.pending)); },
     call: async (route) => {
       if (route === '/status') return {};
@@ -52,6 +54,7 @@ import { startAdapter } from './acp-client.mjs';
   committed = true; returnSubmit({ status: 'queued' });
   await oldTurn;
   assert.equal(saved?.rid, 'fixture_req', 'pending identity survives without the late response writer');
+  assert.equal(saved.repositoryContext, repositoryContext, 'requester context survives the interrupted submit');
   const nextCtl = { generation: 2, abort: new AbortController(), pending: saved, observations: [], promptRequestId: 'new', cancelled: false };
   const nextSession = { generation: 2, ctl: nextCtl, pending: saved };
   const result = await runTurn(nextSession, nextCtl, 'continue', async () => {});

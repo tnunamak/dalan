@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
-import { createToolRegistry, LIMITS } from '../src/tool-registry.mjs';
+import { createToolRegistry, LIMITS, RegistryError } from '../src/tool-registry.mjs';
 
 function fixture(t, { toolClass = 'write', registryOptions = {}, run } = {}) {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'registry-boundaries-'));
@@ -65,6 +65,28 @@ test('a paused call rechecks grant, enablement and tool definition before dispat
     assert.equal(runs, 0);
     assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM tool_idempotency').get().n, 0);
   }
+});
+
+test('a paused replay cannot return a receipt after its claim is withdrawn', async t => {
+  let claimActive = true, runs = 0, pause, release;
+  const f = fixture(t, { registryOptions: {
+    hooks: { afterIdempotencyLookup: () => pause },
+    handlers: { echo: {
+      authorizeReplay() {
+        if (!claimActive) throw new RegistryError('assignment_refused', 'claim withdrawn');
+        return ['fixture-claim-owner'];
+      },
+      run: () => ({ runs: ++runs }),
+    } },
+  } });
+  assert.deepEqual(await f.registry.callTool(f.request), { ok: true, result: { runs: 1 } });
+  pause = new Promise(resolve => { release = resolve; });
+  const replay = f.registry.callTool(f.request);
+  claimActive = false;
+  release();
+  await assert.rejects(replay, { code: 'assignment_refused', message: 'claim withdrawn' });
+  assert.equal(runs, 1);
+  assert.equal(f.store.db.prepare('SELECT state FROM tool_idempotency').get().state, 'done');
 });
 
 test('the bare registry ignores a wall-clock step while a read holds its lease', async t => {
