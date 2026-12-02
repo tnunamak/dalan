@@ -70,7 +70,7 @@ require('node:module').syncBuiltinESMExports();`);
       assert.match(result.output, /^LATER_SEGMENT_RAN$/m);
       assert.match(result.output, new RegExp('SEGMENT 1/2: FAIL exit='+expected));
       assert.match(result.output, /SEGMENT 2\/2: PASS/);
-      assert.match(result.output, /unreadable skip report/);
+      assert.match(result.output, /unreadable skip report: EIO/);
       assert.doesNotMatch(result.output, /PRIVATE_FIXTURE_PATH/);
     }
   });
@@ -137,6 +137,26 @@ require('node:module').syncBuiltinESMExports();`);
     await assert.rejects(fs.stat(path.dirname(y.tmp)), {code:'ENOENT'});
     assert((await fs.stat(root)).isDirectory(), 'caller home survives cleanup');
   });
+  if (process.platform !== 'win32') await check('unsafe home scratch is refused before a segment runs', async () => {
+    const target = path.join(root, 'scratch-target');
+    await fs.mkdir(target, { mode: 0o700 });
+    for (const kind of ['writable', 'symlink']) {
+      const home = path.join(root, 'unsafe-home-' + kind);
+      const scratch = path.join(home, '.tmp');
+      await fs.mkdir(home, { mode: 0o700 });
+      if (kind === 'writable') {
+        await fs.mkdir(scratch);
+        await fs.chmod(scratch, 0o777);
+      } else {
+        await fs.symlink(target, scratch, 'dir');
+      }
+      const f = await fixture('unsafe-scratch-' + kind, [`${node} -e 'console.log("UNSAFE_SEGMENT_RAN")'`], {HOME:home});
+      const result = await f.ended;
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, /unsafe suite home scratch directory/);
+      assert.doesNotMatch(result.output, /^UNSAFE_SEGMENT_RAN$/m);
+    }
+  });
   await check('bootstrap failure removes roots allocated before setup completed', async () => {
     const record = path.join(root, 'bootstrap-root');
     const preload = path.join(root, 'bootstrap-failure.cjs');
@@ -150,6 +170,40 @@ require('node:module').syncBuiltinESMExports();`);
       await assert.rejects(fs.stat(owned), {code:'ENOENT'});
     } finally { if(owned) await fs.rm(owned,{recursive:true,force:true}); }
   });
+  await check('bootstrap waits for in-flight directory creation before removing roots', async () => {
+    const tmp = path.join(root, 'bootstrap-race-tmp');
+    const home = path.join(root, 'bootstrap-race-home');
+    await fs.mkdir(tmp);
+    await fs.mkdir(home);
+    const preload = path.join(root, 'bootstrap-race.cjs');
+    await fs.writeFile(preload, `const p = require('node:fs').promises;
+const path = require('node:path');
+const { setTimeout } = require('node:timers/promises');
+const { mkdir, rm } = p;
+let creating;
+p.mkdir = (dir, options) => {
+  if (path.basename(dir) === 't') {
+    creating = setTimeout(100).then(() => mkdir(dir, options));
+    return creating;
+  }
+  if (path.basename(dir) === 'l') return Promise.reject(new Error('CONTROL_MKDIR_FAILURE'));
+  return mkdir(dir, options);
+};
+p.rm = async (...args) => {
+  if (creating) await rm(...args);
+  await creating;
+  if (!creating) await rm(...args);
+};
+require('node:module').syncBuiltinESMExports();`);
+    const f = await fixture('bootstrap-race', [`${node} -e 'console.log("BOOTSTRAP_SEGMENT_RAN")'`],
+      {HOME:home, TMPDIR:tmp, NODE_OPTIONS:`--require=${preload}`});
+    const result = await f.ended;
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /CONTROL_MKDIR_FAILURE/);
+    assert.deepEqual(await fs.readdir(tmp), []);
+    assert.deepEqual(await fs.readdir(path.join(home, '.tmp')), []);
+  });
+
   await check('real entry point reports both failures and still executes later commands', async () => {
     const f = await fixture('exits', [`${node} -e 'process.exit(7)'`, `${node} -e 'console.log("LATER_RAN")'`, `${node} -e 'process.exit(9)'`]);
     const result = await f.ended;
@@ -253,6 +307,24 @@ require('node:module').syncBuiltinESMExports();`);
     assert.match(result.output, /^SKIPPED CHECK #1\/1: first synthetic — fixture$/m);
     assert.match(result.output, /^SKIPPED CHECK #1\/1: last synthetic — fixture$/m);
     assert.ok(!result.output.includes('malformed skip report'));
+  });
+
+  if (process.platform !== 'win32') await check('normal shell exit cleans up its background descendants', async () => {
+    const pidFile = path.join(root, 'normal-exit-child.pid');
+    const background = `${node} -e ${quote(`require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`)}`;
+    const command = `${background} </dev/null >/dev/null 2>&1 & while [ ! -s ${quote(pidFile)} ]; do sleep 0.01; done`;
+    const f = await fixture('normal-exit-background', [command]);
+    let pid;
+    try {
+      pid = Number(await waitForFile(pidFile));
+      const result = await f.ended;
+      assert.equal(result.code, 0, result.output);
+      assert.equal(await isRunning(pid), false, 'runner exited with a live background child');
+    } finally {
+      if (pid && await isRunning(pid)) killIfAlive(pid, 'SIGKILL');
+      if (f.child.exitCode === null && f.child.signalCode === null) f.child.kill('SIGKILL');
+      await f.ended;
+    }
   });
 
   if (process.platform !== 'win32') await check('SIGKILL acceptance does not release a still-running owned group', async () => {
