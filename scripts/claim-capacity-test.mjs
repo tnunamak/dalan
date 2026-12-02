@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Per-claimant claim capacity: each subject counts only its own active claims; status keeps the global count.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
@@ -13,6 +13,8 @@ const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE};
 const open=name=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits});
 const payload=id=>({schema_version:1,request_id:id,brief:`capacity ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const submit=(s,...ids)=>{for(const id of ids){s.submit(payload(id),'thread_fake','env_fake','owner');s.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id=?").run(id);}};
+const submitWaiting=(s,id,a=payload(id))=>s.submit(a,'thread_fake','env_fake','owner',false,null,'normal',null,
+  a,null,undefined,null,'host',null,null,null,null,null,null,null,null,null,null,true);
 const klass=(s,id)=>s.liveness().items.find(i=>i.request_id===id)?.class;
 const pass=message=>console.log(`PASS ${message}`);
 
@@ -233,8 +235,7 @@ try {
       grant('f8');
       assert.equal(cap().free_lanes_for_callers,0);
       // A waiting caller queued while every lane is busy: no normal job may take the next lane that frees; the caller gets it.
-      submit(s,'c1','f9','f10');
-      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='c1'").run();
+      submitWaiting(s,'c1');submit(s,'f9','f10');
       assert.deepEqual(ids().slice(0,1),['c1'],'the waiting caller is listed first');
       s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
       assert.ok(!ids().includes('f9'),'the freed lane is held for the waiting caller');
@@ -245,22 +246,24 @@ try {
       assert.ok(ids().includes('f9'));
       grant('f9');
       // Two waiting callers hold two lanes (the reserve), not more.
-      submit(s,'c2','c3');
-      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c2','c3')").run();
+      submitWaiting(s,'c2');submitWaiting(s,'c3');
       s.finish('f3',holds[2].claim_id,'completed','done','done','fixture-subject');
+      s.finish('f4',holds[3].claim_id,'completed','done','done','fixture-subject');
+      assert.equal(s.activeCallerReserve(worker),2);
+      assert.ok(!ids().includes('f10'));
       assert.throws(()=>grant('f10'),/caller reserve/);
-      grant('c2');
+      grant('c2');grant('c3');
       // A caller that is already running holds a lane too: with it running and every lane busy, a second waiting caller still gets the next freed lane.
       const t=new Store(join(dir,`caller-reserve-running-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
       try {
         const [w2]=t.workers.workers.keys();
         t.limits={...t.limits,workerCallerReserve:{[w2]:2},...(named?{workerMaxClaims:{[w2]:8}}:{})};
         const g=id=>t.claim(id,'fixture-worker','fixture-subject',8,null,w2,'fixture-run');
-        submit(t,'rc1','rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8','rc2');
-        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc1'").run();
+        submitWaiting(t,'rc1');
+        submit(t,'rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8');
         g('rc1');
         const rn=['rn1','rn2','rn3','rn4','rn5','rn6','rn7'].map(g);
-        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc2'").run();
+        submitWaiting(t,'rc2');
         t.finish('rn1',rn[0].claim_id,'completed','done','done','fixture-subject');
         assert.throws(()=>g('rn8'),/caller reserve/,'a running caller holds a lane: the freed lane is not a normal job\'s');
         g('rc2');
@@ -268,6 +271,81 @@ try {
     } finally {s.db.close();}
   }
   // END caller reserve fixture
+
+  {
+    const s=open('caller-lease-requeue');
+    try {
+      const [worker]=s.workers.workers.keys();
+      s.limits={...s.limits,workerCallerReserve:{[worker]:1},workerMaxClaims:{[worker]:CAP}};
+      const grant=(id,acquisition,lease=LEASE)=>s.claim(id,'fixture-worker','fixture-subject',CAP,null,worker,acquisition,lease);
+      const listed=()=>s.listPending(worker).map(item=>item.request_id);
+      submitWaiting(s,'requeued');
+      grant('requeued','original',MIN);
+      now+=MIN+1;
+      assert.deepEqual(s.sweepStaleLeases(),['requeued']);
+      assert.equal(s.activeCallerReserve(worker),0);
+      assert.equal(submitWaiting(s,'requeued').duplicate,true,'retry keeps the original waiting intent');
+      submit(s,'running');
+      grant('running','running');
+      const protocol={profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',
+        retain_until_ms:now+LEASE};
+      submitWaiting(s,'protocol-caller',{...payload('protocol-caller'),protocol});
+      assert.equal(s.activeCallerReserve(worker),1);
+      assert.deepEqual(listed(),['protocol-caller']);
+      assert.throws(()=>grant('requeued','next'),/caller reserve/);
+      assert.ok(s.claim('protocol-caller','fixture-worker','fixture-subject',CAP,null,worker,'protocol',LEASE,
+        {key:'claim',revision:1}).claim_id);
+    } finally {s.db.close();}
+  }
+  pass('a lease-requeued caller cannot take a fresh protocol caller’s reserved lane');
+
+  {
+    const file=join(dir,'reserve-migration.db');
+    let s=new Store(file);
+    try {
+      submitWaiting(s,'queued');
+      submitWaiting(s,'claimed');
+      s.claim('claimed','fixture-worker');
+      submit(s,'normal');
+      s.db.exec('ALTER TABLE assignments DROP COLUMN reserve_hold; PRAGMA user_version=75');
+      s.db.close();
+      s=new Store(file);
+      assert.deepEqual(s.db.prepare('SELECT reserve_hold FROM assignments ORDER BY request_id').all().map(row=>row.reserve_hold),
+        [0,0,1],'only queued waiting callers receive a migrated hold');
+    } finally {if(s.db.isOpen)s.db.close();}
+  }
+
+  {
+    const profileFile=join(dir,'reserve-profile.json');
+    writeFileSync(profileFile,'{}');
+    const s=new Store(':memory:',{destinationProfileFile:profileFile});
+    try {
+      const [worker]=s.workers.workers.keys();
+      s.limits={...limits,workerCallerReserve:{[worker]:1},workerMaxClaims:{[worker]:CAP}};
+      for(let i=0;i<500;i++)submitWaiting(s,'waiting_'+i);
+      let loads=0,stats=0;
+      const stat=fs.statSync;
+      s.destinationProfile=()=>{loads++;return s.workers;};
+      const gate=()=>s.assertWorkerClaimSlot(worker,'waiting_0');
+      s.transaction(gate);
+      assert.equal(loads,1);
+      fs.statSync=(file,...args)=>{
+        if(file===profileFile)stats++;
+        return stat(file,...args);
+      };
+      try {
+        const samples=s.transaction(()=>Array.from({length:501},()=>{
+          const start=performance.now();
+          gate();
+          return performance.now()-start;
+        }));
+        assert.equal(stats,samples.length);
+        assert.equal(loads,1);
+        samples.sort((a,b)=>a-b);
+        pass(`500 waiting callers, median gate ${(samples[250]*1000).toFixed(1)} µs, one stat and zero profile loads per call`);
+      } finally {fs.statSync=stat;}
+    } finally {s.db.close();}
+  }
 
   // BEGIN reserve idle minutes fixture
   {

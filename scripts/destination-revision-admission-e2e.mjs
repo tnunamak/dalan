@@ -75,6 +75,8 @@ async function accepted(a){const p=await preview(a);assert.equal(p.status,200,JS
   assert.equal(s.status,200,JSON.stringify(s));return {revision,receipt:s.body};}
 try {
   fs.mkdirSync(config,{recursive:true});fs.mkdirSync(bin);publish();
+  fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({worker_caller_reserve:{alpha:1},
+    worker_max_claims:{alpha:2},max_claimed_outer_assignments:2}),{mode:0o600});
   fs.writeFileSync(path.join(config,'oauth.env'),'OAUTH_ISSUER='+issuer+'\nOAUTH_AUDIENCE='+audience+
     '\nOAUTH_JWKS_URI=http://127.0.0.1:'+jwks.address().port+'/jwks\nOAUTH_ALLOWED_SUBJECTS=owner\n',{mode:0o600});
   git(['init','-q',fixture]);git(['-C',fixture,'config','user.name','Fixture']);
@@ -181,6 +183,18 @@ try {
   assert.ok(legacyClaim.claim_id);assert.equal(legacyClaim.destination_revision,undefined);
   assert.equal((await rpc('claim',{request_id:legacy.request_id,claimant:'legacy'},'legacy')).claim_id,legacyClaim.claim_id);
   assert.equal((await submit(legacy,undefined,'legacy')).body.duplicate,true);
+  publish();
+  const waiting=assignment('req_http_reserve_waiting');
+  const approved=(await preview(waiting)).body.destination_disclosure.revision;
+  const waitingBody={...body(waiting,approved),caller_waiting:true};
+  assert.equal((await admin('/submit',waitingBody)).status,200);
+  publish('Provider B');
+  const normal=assignment('req_http_reserve_normal');
+  await accepted(normal);
+  assert.ok((await rpc('list_pending',{})).assignments.some(a=>a.request_id===normal.request_id));
+  assert.ok((await rpc('claim',{request_id:normal.request_id,claimant:'fixture-worker'})).claim_id);
+  assert.equal((await admin('/submit',waitingBody)).body.duplicate,true);
+
   console.log('PASS destination disclosure and claim admission HTTP; pre-claim disclosure remains possible');
 } finally {
   db?.close();
