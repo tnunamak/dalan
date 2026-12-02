@@ -472,14 +472,28 @@ registerCase(16, async () => fixture(async f => {
     json(res,++polls===1?{status:'progress',note:'Working now'}:polls===2?{status:'ack_message',text:'Read your brief'}:{status:'timeout'});return true;
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  let settled=false;const p=a.prompt(sid,'[dot-decision:review_progress]\nTask').then(r=>{settled=true;return r;});
-  await waitFor(()=>a.rawText('agent_message_chunk').includes('Read your brief'),'progress relay');
-  assert.match(a.rawText('agent_message_chunk'),/Working now/);assert.equal(settled,false);
+  // Fake T3 host: session updates extend the child transcript; only end_turn wakes its parent.
+  const host={childTranscript:[],parentWakeCount:0,childRunning:true};
+  let settled=false;
+  const p=a.prompt(sid,'[dot-decision:review_progress]\nTask').then(r=>{
+    settled=true;
+    if(r.result?.stopReason==='end_turn'&&host.childRunning){host.childRunning=false;host.parentWakeCount++;}
+    return r;
+  });
+  await waitFor(()=>a.rawText('agent_message_chunk').includes('Working now'),'progress relay');
+  host.childTranscript.push(...a.updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text));
+  assert.match(host.childTranscript.join(''),/Working now/);assert.equal(host.parentWakeCount,0);assert.equal(host.childRunning,true);
+  await waitFor(()=>a.rawText('agent_message_chunk').includes('Read your brief'),'ack_message relay');
+  host.childTranscript.push(...a.updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text));
+  assert.match(host.childTranscript.join(''),/Read your brief/);assert.equal(host.parentWakeCount,0);assert.equal(host.childRunning,true);
+  assert.equal(settled,false);
   f.rows.get('review_progress').progress=[{note:'Stored progress',created_at:'2026-01-01T00:00:00Z'}];
   await waitFor(()=>a.rawText('agent_message_chunk').includes('Stored progress'),'stored progress relay');
   await sleep(100);
   assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g).length,1);
   f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
+  if(host.childRunning){host.childRunning=false;host.parentWakeCount++;}
+  assert.equal(host.childRunning,false);assert.equal(host.parentWakeCount,1,'completion creates exactly one parent wake');
 }));
 registerCase(17, async () => fixture(async f => {
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
