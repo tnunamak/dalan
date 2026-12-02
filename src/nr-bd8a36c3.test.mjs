@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { summarizeRejections } from './rejections.mjs';
+import { summarizeRejections, formatRejections } from './rejections.mjs';
 import { runRouteSetup } from './route-setup.mjs';
 
 test('recorded reason codes keep different refusal rules apart despite similar human wording', () => {
@@ -18,6 +18,33 @@ test('recorded reason codes keep different refusal rules apart despite similar h
   assert.deepEqual(report.classes.map(row => [row.reason_codes, row.count]), [
     [['settings_missing'], 2], [['settings_disabled'], 1],
   ]);
+});
+
+test('ordinary rejection text shows stable codes for identical prose and keeps legacy prose', () => {
+  const base = { kind: 'submit_rejected', at: '2026-12-01T10:00:00Z', reason: 'Settings unavailable' };
+  const lines = [
+    { ...base, request_id: 'first', reason_codes: ['settings_missing'] },
+    { ...base, request_id: 'second', reason_codes: ['settings_disabled'] },
+    { ...base, request_id: 'third' },
+  ].map(row => JSON.stringify(row));
+  const text = formatRejections(summarizeRejections(lines), { since: base.at, accepted: 1 });
+  assert.equal(text.split('\n')[0], `submits since ${base.at}: 1 accepted, 3 refused (75%)`);
+  assert.match(text, /Settings unavailable \[settings_missing\] \(1 requests\)/);
+  assert.match(text, /Settings unavailable \[settings_disabled\] \(1 requests\)/);
+  assert.match(text, /Settings unavailable \(1 requests\) e\.g\. Settings unavailable/);
+});
+
+test('rejection text keeps zero totals, count padding and multiple reason codes', () => {
+  const since = '2026-12-01T10:00:00Z';
+  assert.equal(formatRejections(summarizeRejections([]), { since, accepted: 0 }),
+    `submits since ${since}: 0 accepted, 0 refused (n/a)`);
+  const lines = Array.from({ length: 12 }, (_, i) => JSON.stringify({
+    kind: 'submit_rejected', at: since, request_id: `fixture-${i}`,
+    reason: 'Settings unavailable', reason_codes: ['settings_missing', 'settings_disabled'],
+  }));
+  const text = formatRejections(summarizeRejections(lines), { since, accepted: 4 });
+  assert.equal(text.split('\n')[0], `submits since ${since}: 4 accepted, 12 refused (75%)`);
+  assert.equal(text.split('\n')[1], '    12  Settings unavailable [settings_disabled, settings_missing] (12 requests) e.g. Settings unavailable');
 });
 
 test('setup without an available first action is not reported as an owner decline', async t => {
