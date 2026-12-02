@@ -127,13 +127,13 @@ test('purge refuses while a process holds the notification database open', async
   } finally { if (holder && holder.exitCode === null) holder.kill('SIGKILL'); fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('lsof holders include notify-sent.db and its sidecars, narrowly', () => {
+test('lsof holders include notify-sent.db and delivery-acks.db and their sidecars, narrowly', () => {
   const home = '/nonexistent/bridge-home';
-  for (const name of ['bridge.db', 'bridge.db-wal', 'bridge.db-shm', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm']) {
+  for (const name of ['bridge.db', 'bridge.db-wal', 'bridge.db-shm', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm', 'delivery-acks.db', 'delivery-acks.db-wal', 'delivery-acks.db-shm']) {
     const r = darwinProbe(home, lsofResult({ status: 0, stdout: `p4242\ncnode\nn${home}/.local/share/dalan/${name}\n` }));
     assert.deepEqual(r.holders, [{ pid: '4242', command: 'node' }], name);
   }
-  for (const file of [`${home}-two/notify-sent.db`, `${home}/notify-sent.db.bak`, `${home}/xnotify-sent.db`, `${home}/notify-sent.db-wal2`, `${home}/delivery-acks.db`]) {
+  for (const file of [`${home}-two/notify-sent.db`, `${home}-two/delivery-acks.db`, `${home}-two/delivery-acks.db-wal`, `${home}/notify-sent.db.bak`, `${home}/xnotify-sent.db`, `${home}/notify-sent.db-wal2`, `${home}/delivery-acks.db.bak`, `${home}/xdelivery-acks.db`, `${home}/delivery-acks.db-wal2`, `${home}/delivery-acks.db-shm.bak`]) {
     const r = darwinProbe(home, lsofResult({ status: 0, stdout: `p4242\ncnode\nn${file}\n` }));
     assert.deepEqual(r.holders, [], file);
   }
@@ -141,21 +141,21 @@ test('lsof holders include notify-sent.db and its sidecars, narrowly', () => {
   assert.deepEqual(self.holders, [], 'this process is excluded');
 });
 
-test('linux: fake /proc holders include notify-sent.db and its sidecars, narrowly', () => {
+test('linux: fake /proc holders include notify-sent.db and delivery-acks.db and their sidecars, narrowly', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-probe-'));
   try {
     const home = path.join(root, 'h');
     const proc = path.join(root, 'proc');
     fs.mkdirSync(path.join(proc, '4242/fd'), { recursive: true });
     fs.writeFileSync(path.join(proc, '4242/cmdline'), 'node\0server\0');
-    for (const name of ['bridge.db', 'bridge.db-wal', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm']) {
+    for (const name of ['bridge.db', 'bridge.db-wal', 'bridge.db-shm', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm', 'delivery-acks.db', 'delivery-acks.db-wal', 'delivery-acks.db-shm']) {
       const link = path.join(proc, '4242/fd/3');
       fs.rmSync(link, { force: true });
       fs.symlinkSync(path.join(home, '.local/share/dalan', name), link);
       assert.deepEqual(bridgeDatabaseHolders(home, { platform: 'linux', procRoot: proc }).holders,
         [{ pid: '4242', command: 'node server' }], name);
     }
-    for (const target of [path.join(`${home}-two`, 'notify-sent.db'), path.join(home, 'notify-sent.db.bak'), path.join(home, 'xnotify-sent.db')]) {
+    for (const target of [path.join(`${home}-two`, 'notify-sent.db'), path.join(`${home}-two`, 'delivery-acks.db'), path.join(`${home}-two`, 'delivery-acks.db-shm'), path.join(home, 'notify-sent.db.bak'), path.join(home, 'xnotify-sent.db'), path.join(home, 'delivery-acks.db.bak'), path.join(home, 'xdelivery-acks.db'), path.join(home, 'delivery-acks.db-wal2')]) {
       const link = path.join(proc, '4242/fd/3');
       fs.rmSync(link, { force: true });
       fs.symlinkSync(target, link);
