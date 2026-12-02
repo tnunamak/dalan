@@ -1,3 +1,4 @@
+import {assertSubmissionVocabulary,requireNewVocabulary} from './write-vocabulary.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -414,6 +415,8 @@ export class Store {
     this.stamp=()=>new Date(this.nowMs()).toISOString();
     this.startedMs=this.nowMs();
     refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true);
+    this.assertWriter = options.assertWriter ?? (() => {});
+    this.assertWriter();
     this.db = new DatabaseSync(file);
     let storage;
     try {
@@ -450,7 +453,19 @@ export class Store {
   }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
-  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result=fn(); this.db.exec('COMMIT'); return result; } catch(error) { this.db.exec('ROLLBACK'); throw error; } }
+  transaction(fn) {
+    this.assertWriter();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result=fn();
+      this.assertWriter();
+      this.db.exec('COMMIT');
+      return result;
+    } catch(error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   profileModeSeen() { return this.db.prepare("SELECT 1 FROM bridge_state WHERE key='workers_profile_seen'").get()!==undefined; }
   markProfileModeSeen() { this.db.prepare("INSERT INTO bridge_state(key,value) VALUES('workers_profile_seen','1') ON CONFLICT(key) DO NOTHING").run(); }
   // Record one lifecycle event; callers run it inside the transaction of the state change it describes.
@@ -1614,6 +1629,7 @@ export class Store {
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
   submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined) {
+    assertSubmissionVocabulary(payload);
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2143,6 +2159,7 @@ export class Store {
   }
   // Owner mark. Over an active break (e.g. an inferred one) it takes over: source owner, new reason, since if given, fresh snapshot.
   setBreak(reason,since=null,until=undefined) { return this.transaction(() => {
+    if(until!==undefined&&until!==null) requireNewVocabulary();
     if(typeof reason!=='string'||!reason.trim()||reason.length>512) throw new Error('invalid reason');
     const active=this.activeBreak(), now=this.nowMs(), at=since??active?.since??iso(now);
     if(until!==undefined&&until!==null&&(typeof until!=='string'||!(Date.parse(until)>now)))
@@ -3300,6 +3317,7 @@ export class Store {
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
+    if(outcome===PROVIDER_REFUSAL&&!this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) requireNewVocabulary();
     if(this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled')
       return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
     const rollback=[];
@@ -3348,6 +3366,7 @@ export class Store {
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
+    if(outcome===PROVIDER_REFUSAL&&!this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) requireNewVocabulary();
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
     const submittedOutcome=outcome;

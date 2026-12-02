@@ -43,7 +43,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {} }, owner) {
+function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, canPurge = () => true }, owner) {
   const config = loadAsConfig(dir, { allowHttp, loopback });
   // Ownership precedes every key-state write and stays held while this provider can sign.
   owner.pruneKeys(now());
@@ -281,7 +281,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     });
   }
   const callback = provider.callback();
-  const purge = () => { try { const r = store.purge(); if (r.expired || r.stale_clients) log({ kind: 'as_purge', ...r }); } catch { log({ kind: 'as_purge_error' }); } };
+  const purge = () => { if (!canPurge()) return; try { const r = store.purge(); if (r.expired || r.stale_clients) log({ kind: 'as_purge', ...r }); } catch { log({ kind: 'as_purge_error' }); } };
   purge();
   const purgeTimer = setInterval(purge, 600000); purgeTimer.unref();
 
@@ -565,5 +565,5 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     } finally { trace.auth_duration_ms = Math.max(0, Math.round(performance.now() - start)); }
   }
 
-  return { provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
+  return { provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, purge, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
 }

@@ -1,3 +1,4 @@
+import { managedControl } from './activation-admission.mjs';
 import { materialize } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
@@ -25,10 +26,14 @@ const idPattern = /^[-\w]{8,128}$/;
 
 export function paths(env = process.env) {
   const home = os.homedir();
+  const control=managedControl(home);
+  if(control&&(env.DOT_ACP_SECRET_FILE||env.DOT_ACP_STATE_DIR||env.DOT_ACP_SOCKET)) {
+    throw new Error('Managed Dalan ACP uses the selected socket and client storage');
+  }
   return {
     socket: env.DOT_ACP_SOCKET || adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),
-    secretFile: env.DOT_ACP_SECRET_FILE || defaultPath(home,'.config/dot-bridge/acp-secret'),
-    stateDir: env.DOT_ACP_STATE_DIR || defaultPath(home,'.local/state/dot-bridge/acp'),
+    secretFile: control ? path.join(control,'client','acp-secret') : env.DOT_ACP_SECRET_FILE || defaultPath(home,'.config/dot-bridge/acp-secret'),
+    stateDir: control ? path.join(control,'client','acp') : env.DOT_ACP_STATE_DIR || defaultPath(home,'.local/state/dot-bridge/acp'),
   };
 }
 

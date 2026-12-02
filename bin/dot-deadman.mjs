@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { managedControl } from '../src/activation-admission.mjs';
 import { readEnv } from '../src/env.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,6 +9,8 @@ import { createDeadmanFromEnv, readDeadmanStatus } from '../src/deadman.mjs';
 if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('dalan-deadman requires Node 24+');
 
 const [command = 'serve', ...args] = process.argv.slice(2);
+const control=managedControl(os.homedir());
+if(control && command!=='heartbeat') throw new Error('Deadman server state must use an independent HOME');
 const envFile = process.env.DOT_DEADMAN_ENV || path.join(os.homedir(), '.config/dot-deadman/env');
 
 function loadEnv() {
@@ -25,7 +28,7 @@ function loadEnv() {
 }
 
 async function heartbeat() {
-  const file = readEnv('DALAN_HEALTH_FILE');
+  const file = control ? path.join(control,'client','health.json') : readEnv('DALAN_HEALTH_FILE');
   const url = process.env.DOT_DEADMAN_URL;
   const token = process.env.DOT_DEADMAN_TOKEN;
   if (!file || !url || !token) throw new Error('heartbeat requires health file, URL, and bearer token');

@@ -1,3 +1,4 @@
+import {assertL0Identity} from './write-vocabulary.mjs';
 import { canonicalValue as canonical, canonicalJson as json, assertClaimAuthority, decide } from '../packages/job-core/index.mjs';
 
 // Parent transaction owns native mutation, revision and immutable receipt.
@@ -29,6 +30,7 @@ export function createClaimCommands({db,authorize,clock=Date.now,maxLeaseMs=3600
   }
   function execute(command,mutate,{leaseCapMs=maxLeaseMs}={}) {
     tx();
+    assertL0Identity(command);
     const {job,subject,worker,claim,epoch,operation,key,expectedRevision,args}=command;
     if(![job,subject,worker,claim,operation,key].every(str)||!nat(epoch)||epoch<1||!nat(expectedRevision)||typeof mutate!=='function')fail('invalid_command');
     const now=clock();if(!nat(now))fail('invalid_clock');

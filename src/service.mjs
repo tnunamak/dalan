@@ -1,3 +1,4 @@
+import { refuseManagedMutation } from './activation-admission.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -738,6 +739,11 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
 
 export async function serviceMain(argv, seams = {}) {
   const [action, ...args] = argv;
+  const explicitHome = args.find(value => value.startsWith('--home='))?.slice(7)
+    ?? (args.includes('--home') ? args[args.indexOf('--home')+1] : undefined);
+  if (action && !['help','--help'].includes(action)) {
+    refuseManagedMutation(path.resolve(explicitHome ?? serviceHomeFor(seams.env ?? process.env)), 'stock service command');
+  }
   if (action === 'migrate-workers') {
     const { migrationMain } = await import('./service-migrate-workers.mjs');
     return migrationMain(args);

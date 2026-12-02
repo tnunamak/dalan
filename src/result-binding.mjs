@@ -1,3 +1,4 @@
+import {assertL0Identity,requireNewVocabulary} from './write-vocabulary.mjs';
 export const PROVIDER_REFUSAL='refused_by_provider';
 const fail=c=>{throw Object.assign(new Error(c),{code:c});};
 const str=v=>typeof v==='string'&&v.length>0;
@@ -24,6 +25,8 @@ export function terminalAuthority(native){
 export function createResultBindings({db,authorize,readIntent,readArtifact,readTerminal}){
  if([authorize,readIntent,readArtifact,readTerminal].some(f=>typeof f!=='function'))fail('callbacks_required');
  function bind(input,publish){
+  assertL0Identity(input);
+  if(input?.outcome===PROVIDER_REFUSAL&&!db.prepare('SELECT 1 FROM immutable_result_bindings WHERE job=?').get(input.job)) requireNewVocabulary();
   if(!db.isTransaction)fail('transaction_required');
   const {job,subject,worker,claim,epoch,source,policy,outcome,summary,result,artifacts}=input;
   if(![job,subject,worker,claim,source,policy].every(str)||!nat(epoch)||epoch<1||

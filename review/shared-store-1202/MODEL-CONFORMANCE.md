@@ -1,0 +1,18 @@
+The bounded model passes 1,934 distinct / 5,384 generated states, depth 24. It starts with OLD serving and includes candidate startup writes before admission, failure without any candidate admission, authority death, two runtime faults, one accepted job/receipt, active claim/lease, question, answer, consumed answer and owner note. Vocabulary compatibility is derived from minimum reader and written vocabulary. It does not force rollback by fairness: failure chooses a compatible recovery target, and fairness requires the recovery stages to make progress.
+
+`CompatibleTargetExists` checks every reachable state. `RecoveryAdmits` requires every reachable unserved or failed state to reach actual modeled admission under bounded faults and fair recovery. It makes no wall-clock promise. L1 feature-off retains minimum reader 1. There is no backup-restore action.
+
+| Model action/property | Implementation boundary | Qualification |
+| --- | --- | --- |
+| Drain, Stop, Select, Boot, Admit | Native quiesce counters, identified unit/cgroup stop, fixed-inode lease, durable journal, activation admission | Real private-systemd happy/authority cuts; real native HTTP admission follows readiness. The controller's readiness API is a non-storing preview, not itself a submitted job |
+| Seed | Server handler construction and registry initializeWorkerTools, register and seed markers | Native candidate L0 killed after boot seeding; unsupported rows absent before any admission |
+| Advance, Disable, L1Write | Controller vocabulary restart and monotone atomic journal; per-shape Store/registry/protocol gates | Kill after parent fsync of L1 journal, timer recovery, candidate feature-off, actual subsequent admissions |
+| Commit, NoStaleCommit | Main Store transactions; added AsStore/Ack commit fences; registry statement fences; lifetime exclusion for remaining effects | Actual auth/ack transaction rollback and async registry settlement tests. Model commit is not a proof of every filesystem or SQL operation |
+| NoLostAcceptedWork, InflightCustody | Same native data root, claims/questions/notes retained across exact OLD/candidate open | Native differential corpus checks the same grant, lease and answer across switchback. It does not assert remote worker termination |
+| NoDuplicateEffect | One retained local receipt identity | Scope is local deduplication. Native outbox/receiver test checks one crash trace separately; no distributed exactly-once assertion |
+| OnlyOneWriter | Kernel flock and complete managed-unit settlement before writer selection | Native writer contention and fd/inode tests; model assumes atomic lock acquisition/release |
+| MinReaderMonotone, VocabularyFloor, NoOldAfterL1 | Journal publication rejects decreases and L1/OLD; managed OLD refuses L1; recovery derives target from durable level | Real private-systemd L1 authority death, process restart and bounded malformed-config crash loop; component publication assertions |
+
+All four deliberate defects fail: OLD selection after L1 -> NoOldAfterL1; stale callback without fence -> NoStaleCommit; disabled recovery -> RecoveryAdmits; boot-seeding bypass -> VocabularyFloor. Full shortest traces remain in rawlogs. The check uses cached everystate 0.4.2, two workers, nice 19, one model at a time under the host governor. No package installation occurs.
+
+Not modeled: multiple work identities, actual receiver protocols, wall-clock deadlines, cross-store atomicity, power loss, filesystem loss, host-check supervisor internals, auth-code races or the details of SQL migrations. A candidate that shares a permanent serving-code defect with its feature-off binary is not recovered by selecting that same binary. Online per-store disaster backup remains a separate pre-window gate.

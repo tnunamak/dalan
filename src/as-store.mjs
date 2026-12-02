@@ -1,3 +1,4 @@
+import {assertManagedWriter} from './writer-authority.mjs';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
@@ -35,6 +36,7 @@ export function openAsValue(key, value, context) {
 }
 export class AsStore {
   constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 } } = {}) {
+    assertManagedWriter();
     this.now = now;
     this.file = file;
     this.limits = limits;
@@ -191,8 +193,9 @@ export class AsStore {
 
   close() { this.db.close(); }
   tx(fn) {
+    assertManagedWriter();
     this.db.exec('BEGIN IMMEDIATE');
-    try { const out = fn(); this.db.exec('COMMIT'); return out; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    try { const out = fn(); assertManagedWriter(); this.db.exec('COMMIT'); return out; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   refreshReceipt(token) {

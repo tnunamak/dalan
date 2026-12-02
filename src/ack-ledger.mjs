@@ -1,3 +1,4 @@
+import {assertManagedWriter} from './writer-authority.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ const digest=value=>createHash('sha256').update(value).digest('hex');
 // cannot erase positive transport acknowledgments.
 export class AckLedger {
   constructor(file) {
+    assertManagedWriter();
     fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
     const existed=fs.existsSync(file);
     if(existed&&(fs.statSync(file).mode&0o777)!==0o600) throw new Error('acknowledgment ledger must be mode 0600');
@@ -33,9 +35,11 @@ export class AckLedger {
     return !!this.db.prepare('SELECT 1 FROM acknowledgments WHERE event_id=? AND body_sha256=? AND binding_sha256=?').get(key.eventId,key.bodySha256,key.bindingSha256);
   }
   record(key,at=new Date().toISOString()) {
+    assertManagedWriter();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('INSERT INTO acknowledgments(event_id,body_sha256,binding_sha256,acknowledged_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING').run(key.eventId,key.bodySha256,key.bindingSha256,at);
+      assertManagedWriter();
       this.db.exec('COMMIT');
     } catch(error) { this.db.exec('ROLLBACK'); throw new Error(`acknowledgment ledger write failed: ${error.message}`,{cause:error}); }
   }

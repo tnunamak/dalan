@@ -1,0 +1,391 @@
+diff --git a/controller/inspect-state.mjs b/controller/inspect-state.mjs
+--- a/controller/inspect-state.mjs
++++ b/controller/inspect-state.mjs
+@@ -3,19 +3,14 @@
+ import { spawnSync } from 'node:child_process';
+ import { pathToFileURL } from 'node:url';
+ 
+-const [mode, root, target] = process.argv.slice(2);
++const [mode, root] = process.argv.slice(2);
+ const config = JSON.parse(fs.readFileSync(path.join(root,'config.json'),'utf8'));
+ const journal = JSON.parse(fs.readFileSync(path.join(root,'journal.json'),'utf8'));
+ const old = journal.old ?? journal.writer;
+ const home = old.home;
+ const roots = ['.config/dalan','.local/share/dalan','.local/state/dalan','.tmp/dalan','.dalan','resource-url'];
+-const shared = ['.npm','.cache','.t3','versions','releases'];
+ const data = path.join(home, config.data_dir);
+ const conf = path.join(home, config.config_dir);
+-const inc = (file, flags) => {
+-  const fd = fs.openSync(file, flags);
+-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+-};
+ const stat = file => {
+   try { return fs.lstatSync(file); }
+   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+@@ -62,80 +57,8 @@
+ }
+ if (stat(path.join(home,'update-transaction.json'))) throw new Error('Stock updater has unfinished recovery');
+ 
+-const policy = config.inventory;
+-const budget = Number(policy?.copy_seconds);
+-const throughput = Number(policy?.bytes_per_second);
+-const entryRate = Number(policy?.entries_per_second);
+-if (!(budget > 0 && budget <= 26 && throughput > 0 && entryRate > 0)) throw new Error('Missing calibrated inventory policy');
+-const device = fs.statSync(home).dev;
+-let bytes = 0;
+-let entries = 0;
+-let snapshot = false;
+-function walk(relative) {
+-  const from = path.join(home,relative);
+-  const info = stat(from);
+-  if (!info) return;
+-  if (relative === path.join(config.data_dir,'admin.sock') && info.isSocket()) return;
+-  if (info.dev !== device || info.uid !== process.getuid()) throw new Error('Snapshot member crosses mount or owner');
+-  const to = snapshot && path.join(target,relative);
+-  const bits = info.mode & 0o777;
+-  entries += 1;
+-  bytes += info.isFile() ? info.size : 0;
+-  if (bytes / throughput + entries / entryRate > budget) throw new Error('Inventory exceeds rehearsed per-attempt copy budget');
+-  if (info.isDirectory()) {
+-    if (to) fs.mkdirSync(to,{mode:bits});
+-    for (const name of fs.readdirSync(from)) walk(path.join(relative,name));
+-    if (to) { fs.utimesSync(to,info.atime,info.mtime); inc(to,'r'); }
+-  } else if (info.isFile() && info.nlink === 1) {
+-    if (to) {
+-      fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
+-      if (config.test_parent && fs.existsSync(path.join(root,'private-test'))
+-          && process.env.DALAN_PRIVATE_FAULT==='snapshot-copy') {
+-        console.log(JSON.stringify({event:'fault-cut',point:'snapshot-copy'}));
+-        process.kill(process.ppid,'SIGKILL');
+-        process.kill(process.pid,'SIGSTOP');
+-      }
+-      fs.chmodSync(to,bits);
+-      fs.utimesSync(to,info.atime,info.mtime);
+-      inc(to,'r');
+-    }
+-  } else if (info.isSymbolicLink()) {
+-    const link = fs.readlinkSync(from);
+-    const destination = path.resolve(path.dirname(from),link);
+-    const valid = !path.isAbsolute(link) && roots.some(base=>{
+-      const allowed = path.join(home,base);
+-      return destination===allowed || destination.startsWith(allowed+path.sep);
+-    });
+-    if (!valid) throw new Error('Snapshot has a symlink outside the generation roots');
+-    if (to) fs.symlinkSync(link,to);
+-  } else {
+-    throw new Error('Snapshot contains a socket, special file or hard link');
+-  }
+-}
+-for (const relative of roots) walk(relative);
+-const free = fs.statfsSync(root);
+-if (bytes * 2 + 64 * 1024 * 1024 > free.bavail * free.bsize) throw new Error('Insufficient free disk for a verified staged generation');
+-console.log(JSON.stringify({event:'inventory',bytes,entries,estimated_copy_seconds:bytes/throughput+entries/entryRate}));
+-if (mode === 'preflight') process.exit(0);
+-if (mode !== 'snapshot' || path.dirname(target) !== path.join(root,'generations')) throw new Error('Invalid snapshot target');
+-
+-const started = performance.now();
+-const total = {bytes,entries};
+-bytes = entries = 0;
+-snapshot = true;
+-fs.mkdirSync(target,{mode:0o700});
+-for (const name of ['.config','.local','.local/share','.local/state','.tmp']) fs.mkdirSync(path.join(target,name),{mode:0o700});
+-for (const relative of roots) walk(relative);
+-for (const name of shared) if (stat(path.join(home,name))) fs.symlinkSync(path.join(home,name),path.join(target,name));
+-fs.symlinkSync(config.releases.candidate,path.join(target,'current'));
+-fs.writeFileSync(path.join(target,'.dalan-managed-home'),'managed\n',{mode:0o600,flag:'wx'});
+-inc(path.join(target,'.dalan-managed-home'),'r');
+-for (const name of ['.config','.local/share','.local/state','.local','.tmp','']) inc(path.join(target,name),'r');
+-inc(path.dirname(target),'r');
+-if (total.bytes !== bytes || total.entries !== entries) throw new Error('Source inventory changed while copying');
+-const result = spawnSync(process.execPath,[path.join(config.releases.candidate,'src/restore-check.mjs'),
+-  path.join(target,config.data_dir),path.join(target,config.config_dir)],{
+-    env:{PATH:'/usr/bin:/bin',HOME:target},encoding:'utf8',timeout:Math.max(50,Math.floor(26_000-(performance.now()-started))),killSignal:'SIGKILL',
+-  });
+-if (result.status !== 0) throw new Error('Native trial restore check failed');
+-console.log(JSON.stringify({event:'snapshot-complete',bytes,entries,elapsed_ms:Math.round(performance.now()-started)}));
++// Shared stores require no copy-rate calibration or snapshot path. Backups qualify separately.
++if(mode!=='preflight') throw new Error('shared-store controller does not copy data');
++if(path.dirname(home)!==path.join(root,'generations')||fs.realpathSync(home)!==home)
++  throw new Error('shared-store physical root differs');
++console.log(JSON.stringify({event:'shared-store-preflight',home}));
+diff --git a/controller/install.py b/controller/install.py
+--- a/controller/install.py
++++ b/controller/install.py
+@@ -170,7 +170,7 @@
+         tmp.replace(current)
+         sync(old)
+         if not control.journal.exists():
+-            atomic(control.journal,{"phase":"old","writer":handoff["writer"]})
++            atomic(control.journal,{"phase":"old","writer":handoff["writer"],"minimum_reader":0,"feature_writes":False})
+ 
+ 
+ def rollback_existing(control):
+diff --git a/controller/promotion.py b/controller/promotion.py
+--- a/controller/promotion.py
++++ b/controller/promotion.py
+@@ -9,6 +9,7 @@
+ import re
+ import signal
+ import socket
++import sqlite3
+ import subprocess
+ import sys
+ import time
+@@ -20,7 +21,6 @@
+ 
+ PHASES = {"old", "armed", "stop", "stage", "candidate"}
+ AUTHORITY_SECONDS = 70
+-COPY_SECONDS = 26
+ RECOVERY_SECONDS = 14
+ GLOBAL_SECONDS = 120
+ 
+@@ -60,6 +60,14 @@
+ 
+ 
+ def atomic(file, value, label=None):
++    if file.name == "journal.json":
++        level = value.get("minimum_reader", 0)
++        if type(level) is not int or level not in (0, 1) or (value.get("feature_writes", False) and level != 1):
++            raise Unconfirmed("invalid vocabulary advance")
++        if level==1 and value["writer"]["release"]!="candidate":
++            raise Unconfirmed("OLD cannot be selected after L1")
++        if file.exists() and level < read(file).get("minimum_reader", 0):
++            raise Unconfirmed("minimum reader cannot decrease")
+     temp = file.with_name(f".{file.name}.{uuid4().hex}")
+     try:
+         with temp.open("x") as stream:
+@@ -152,12 +160,29 @@
+                 raise Unconfirmed("invalid journal writer")
+         if state["phase"] == "candidate" and state["decision"]["epoch"] != state["writer"]["epoch"]:
+             raise Unconfirmed("invalid candidate decision")
++        level = state.get("minimum_reader", 0)
++        if level not in (0, 1) or not isinstance(state.get("feature_writes", False), bool):
++            raise Unconfirmed("invalid durable vocabulary")
++        if state.get("feature_writes", False) and level != 1:
++            raise Unconfirmed("feature writes require reader L1")
++        if level == 1 and state["writer"]["release"] != "candidate":
++            raise Unconfirmed("OLD is permanently retired after L1")
+         return state
+ 
+     def point(self, writer):
+         target = Path(writer["home"])
+         if target.resolve(strict=True) != target or not target.is_dir():
+             raise Unconfirmed("invalid generation directory")
++        current = target / "current"
++        release = self.config["releases"][writer["release"]]
++        if not current.is_symlink() or os.readlink(current) != release:
++            link = target / (".current-" + uuid4().hex)
++            try:
++                link.symlink_to(release)
++                link.replace(current)
++                sync(target)
++            finally:
++                link.unlink(missing_ok=True)
+         if self.home.is_symlink() and self.home.resolve() == target:
+             return
+         if self.home.exists() and not self.home.is_symlink():
+@@ -245,23 +270,47 @@
+                 return None
+         return before if manager.capture(unit, deadline) == before else None
+ 
+-    def holder_report(self, deadline, *, reopening):
+-        try:
+-            result = subprocess.run([self.config["node"], str(Path(__file__).with_name("inspect-state.mjs")),
+-                                     "holders", str(self.root)],
+-                                    timeout=min(2, remaining(deadline)), check=False)
+-            event("advisory-holder-scan", reopening=reopening, exit=result.returncode)
+-        except (OSError, subprocess.TimeoutExpired) as error:
+-            event("advisory-holder-scan", reopening=reopening, error=type(error).__name__)
+-
+     def preflight(self, deadline):
+         command([self.config["node"], str(Path(__file__).with_name("inspect-state.mjs")),
+                  "preflight", str(self.root)], phase_deadline(deadline, 8))
+ 
+-    def copy(self, writer, deadline, fd):
+-        command([self.config["node"], str(Path(__file__).with_name("inspect-state.mjs")),
+-                 "snapshot", str(self.root), writer["home"]],
+-                phase_deadline(deadline, COPY_SECONDS), pass_fds=(fd,))
++    def drain_or_prove_absent(self, manager, writer, deadline):
++        # Called under activation ownership: no replacement invocation can start during this proof.
++        try:
++            drain_by=phase_deadline(deadline,4)
++            code, report=self.admin("/quiesce",drain_by,{"on":True})
++            if code!=200 or not report.get("on"):
++                raise Unconfirmed("committed writer did not accept drain")
++            def drained():
++                code, report=self.admin("/quiesce",drain_by)
++                return code==200 and report.get("on") and all(report[key]==0 for key in
++                    ("admitted_in_flight","delivery_in_flight","host_checks_unverified"))
++            await_condition(drained,drain_by)
++            return
++        except (Unconfirmed,OSError,http.client.HTTPException,TimeoutError):
++            pass
++        unit=self.unit(writer["instance"])
++        current=status(manager,unit,deadline)
++        if current and (int(current.get("MainPID",0))!=0 or
++                current["ActiveState"] not in {"inactive","failed"} and current.get("SubState")!="auto-restart"):
++            raise Unconfirmed("live committed writer has no confirmed drain")
++        if any(job[1]==unit for job in manager.jobs(deadline)):
++            raise Unconfirmed("committed writer has a pending job")
++        if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
++            raise Unconfirmed("unified cgroup mount unavailable")
++        group=str(current.get("ControlGroup","")) if current else ""
++        if group:
++            if not group.startswith("/") or group=="/" or ".." in Path(group).parts:
++                raise Unconfirmed("invalid absent-writer cgroup")
++            events=Path("/sys/fs/cgroup")/group.lstrip("/")/"cgroup.events"
++            if events.exists() and dict(line.split() for line in events.read_text().splitlines()).get("populated")!="0":
++                raise Unconfirmed("committed writer cgroup remains populated")
++        # A dead bridge is not evidence that an independently hosted check stopped.
++        file=Path(writer["home"])/self.config["data_dir"]/"bridge.db"
++        with contextlib.closing(sqlite3.connect(file.as_uri()+"?mode=ro",uri=True)) as db:
++            pending=db.execute("SELECT count(*) FROM check_jobs WHERE status='running' OR stop_verified IS NOT 1").fetchone()[0]
++        if pending:
++            raise Unconfirmed("host checks lack stop proof")
+ 
+     def reconcile(self, manager, state, deadline):
+         cut("restore-before-reconcile")
+@@ -270,24 +319,43 @@
+         if phase == "candidate":
+             sync(self.journal)
+             sync(self.root)
+-        elif phase != "old":
+-            # Old intent may already have been delivered. Never reuse that name.
+-            for key in ("writer", "old", "staged"):
+-                if key in state:
+-                    quiet(manager, self.unit(state[key]["instance"]), deadline)
+-            with lease(self.root, "writer.lock", deadline):
+-                cut("restore-with-lock")
+-                self.holder_report(deadline, reopening=True)
+-                cut("restore-after-holder-scan")
+-                if self.marker.exists():
+-                    self.marker.replace(self.root / ("quarantined-" + uuid4().hex + ".json"))
+-                    sync(self.root)
+-                writer = dict(state["old"], instance=uuid4().hex)
+-                self.point(writer)
+-                cut("restore-after-pointer")
+-                state = dict(state, phase="old", writer=writer)
+-                atomic(self.journal, state, "restore-journal")
+-                manager.units |= {self.unit(writer["instance"])}
++            try:
++                ready_by=phase_deadline(deadline,2)
++                live=await_condition(lambda:self.ready(manager,writer["instance"],ready_by),ready_by)
++                if live:
++                    if self.needs_resolution(live):
++                        atomic(self.root/"resolution.json",{"phase":"candidate","writer":writer,
++                            "unit":live.unit,"invocation":live.invocation,"recovery":os.environ.get("INVOCATION_ID"),
++                            "elapsed_s":((monotonic_us()-state["began"])/1_000_000
++                                if state.get("began") and state.get("boot")==manager.boot else None)})
++                    return
++            except (Unconfirmed, OSError, dbus.DBusException, TimeoutError):
++                pass
++            phase = "stage"
++        if phase != "old":
++            with lease(self.root,"activation.lock",deadline):
++                if state["phase"]=="candidate":
++                    self.drain_or_prove_absent(manager,writer,deadline)
++                # Old intent may already have been delivered. Never reuse that name.
++                for key in ("writer", "old", "staged"):
++                    if key in state:
++                        quiet(manager, self.unit(state[key]["instance"]), deadline)
++                with lease(self.root, "writer.lock", deadline):
++                    cut("restore-with-lock")
++                    cut("restore-after-holder-scan")
++                    if self.marker.exists():
++                        self.marker.replace(self.root / ("quarantined-" + uuid4().hex + ".json"))
++                        sync(self.root)
++                    target = "candidate" if state.get("minimum_reader",0) == 1 else "old"
++                    writer = dict(state["writer"], release=target, epoch=uuid4().hex, instance=uuid4().hex)
++                    self.point(writer)
++                    cut("restore-after-pointer")
++                    state = dict(state, phase="candidate" if target=="candidate" else "old", writer=writer,
++                                 feature_writes=False)
++                    if target=="candidate":
++                        state["decision"]={"epoch":writer["epoch"],"invocation":None,"unit":self.unit(writer["instance"])}
++                    atomic(self.journal, state, "restore-journal")
++                    manager.units |= {self.unit(writer["instance"])}
+         if self.home.resolve() != Path(writer["home"]):
+             with lease(self.root, "writer.lock", deadline):
+                 self.point(writer)
+@@ -329,10 +397,11 @@
+             raise Unconfirmed("baseline admission preview did not qualify")
+         cut("before-arm")
+         new = dict(release="candidate", epoch=uuid4().hex, instance=uuid4().hex,
+-                   home=str(self.generations / uuid4().hex))
++                   home=old["home"])
+         manager.units |= {self.unit(new["instance"])}
+-        state = dict(phase="armed", writer=old, old=old, staged=new, boot=manager.boot,
+-                     began=monotonic_us())
++        state = dict(state, phase="armed", writer=old, old=old, staged=new, boot=manager.boot,
++                     began=monotonic_us(), minimum_reader=state.get("minimum_reader",0),
++                     feature_writes=False)
+         (self.root / "resolution.json").unlink(missing_ok=True)
+         atomic(self.journal, state, "armed")
+         cut("after-arm")
+@@ -366,9 +435,10 @@
+         cut("after-receipt")
+         with lease(self.root, "writer.lock", phase_deadline(deadline, 3)) as fd:
+             cut("clearance-with-lock")
+-            self.holder_report(deadline, reopening=False)
+             cut("after-clearance")
+-            self.copy(new, deadline, fd)
++            # Shared-store promotion: no snapshot, byte comparison or restore in this window.
++            if new["home"] != old["home"]:
++                raise Unconfirmed("shared-store inode root changed")
+             cut("after-snapshot")
+             self.point(new)
+             cut("stage-after-pointer")
+@@ -391,6 +461,30 @@
+         atomic(self.journal, state, "commit")
+         cut("after-commit")
+         event("candidate-decision", epoch=new["epoch"], invocation=candidate.invocation)
++
++    def vocabulary(self, manager, state, deadline, enable):
++        if state["phase"] != "candidate":
++            raise Unconfirmed("vocabulary release requires selected candidate")
++        # Drain and named process settlement precede restart. The durable advance is irreversible.
++        drain_by=phase_deadline(deadline,7)
++        code, report=self.admin("/quiesce",drain_by,{"on":True})
++        if code!=200 or not report.get("on"):
++            raise Unconfirmed("could not quiesce candidate")
++        def drained():
++            code, report=self.admin("/quiesce",drain_by)
++            return code==200 and report.get("on") and all(report[key]==0 for key in
++                ("admitted_in_flight","delivery_in_flight","host_checks_unverified"))
++        await_condition(drained,drain_by)
++        quiet(manager,self.unit(state["writer"]["instance"]),deadline)
++        with lease(self.root,"writer.lock",deadline):
++            writer=dict(state["writer"],instance=uuid4().hex,epoch=uuid4().hex)
++            state=dict(state,writer=writer,minimum_reader=1 if enable else state.get("minimum_reader",0),
++                       feature_writes=enable,
++                       decision={"epoch":writer["epoch"],"invocation":None,"unit":self.unit(writer["instance"])})
++            atomic(self.journal,state,"vocabulary")
++            manager.units |= {self.unit(writer["instance"])}
++        start(manager,self.unit(writer["instance"]),deadline)
++        await_condition(lambda:self.ready(manager,writer["instance"],deadline),deadline)
+ 
+ 
+ def phase_deadline(deadline, seconds):
+@@ -497,9 +591,9 @@
+             cut("post-before-dispatch")
+             subprocess.run(["/usr/bin/systemctl", "--user", "--no-block", "start",
+                             f"{control.prefix}-recover.service"], timeout=2, check=True)
+-        elif mode in {"promote", "recover", "preflight"}:
++        elif mode in {"promote", "recover", "preflight", "enable-l1", "feature-off"}:
+             begin = monotonic_us()
+-            deadline = begin + (AUTHORITY_SECONDS if mode == "promote" else RECOVERY_SECONDS) * 1_000_000
++            deadline = begin + (AUTHORITY_SECONDS if mode in {"promote","enable-l1","feature-off"} else RECOVERY_SECONDS) * 1_000_000
+             lock_by = phase_deadline(deadline, 1) if mode == "promote" else None
+             with lease(control.root, "transition.lock", lock_by):
+                 control.require_runtime_ownership()
+@@ -515,7 +609,9 @@
+                             event("restoration-target-elapsed", phase=state["phase"])
+                     adapter = PrivateUserSystemd if control.test and os.environ.get("DALAN_SYSTEMD_PEER") else UserSystemd
+                     with adapter(units, deadline) as manager:
+-                        if mode == "promote":
++                        if mode in {"enable-l1","feature-off"}:
++                            control.vocabulary(manager,state,deadline,mode=="enable-l1")
++                        elif mode == "promote":
+                             control.transition(manager, state, deadline)
+                         else:
+                             control.reconcile(manager, state, deadline)

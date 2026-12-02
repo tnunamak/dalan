@@ -55,10 +55,18 @@ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream, beginMcpEventStream } from './mcp-sse.mjs';
 
+import {newVocabularyWrites,vocabularyState} from './write-vocabulary.mjs';
+import { activationAdmission } from './activation-admission.mjs';
+
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
+const activation=activationAdmission(home);
+activation?.verifyBoot();
+const windowOpen=()=>activation?.pending()||updateWindowOpen();
+let startingActivation=activation?.pending() ?? false;
+const serviceUpdating=()=>startingActivation||windowOpen();
 const configDir = defaultPath(home,'.config/dot-bridge');
 const dataDir = defaultPath(home,'.local/share/dot-bridge');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
@@ -146,6 +154,7 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   process.exit(1);
 }
 const store = new Store(path.join(dataDir, 'bridge.db'),{
+  assertWriter:activation?.assertWrite,
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
@@ -182,7 +191,7 @@ logShutdownSignals(log);
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   t3_post:t3PostHandler,
-  worker_refusal:{
+  ...(vocabularyState().minimum_reader===1?{worker_refusal:{
     effectClass:'write',
     validateConfig(_config,{name}) {
       if(![refusalRegistration.name,protocolRefusalRegistration.name].includes(name))
@@ -211,8 +220,8 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
       } catch(error) { throw assignmentRegistryRefusal(error); }
       return [subject,connection];
     },
-  },
-  scoped_input_artifact:{
+  }}:{}),
+  ...(vocabularyState().minimum_reader===1?{scoped_input_artifact:{
     effectClass:'read',
     validateConfig(_config,{name}) {
       if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
@@ -248,8 +257,8 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         return result;
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
-  },
-  worker_question:{
+  }}:{}),
+  ...(vocabularyState().minimum_reader===1?{worker_question:{
     effectClass:'write',
     // The Store deduplicates question creation and answer consumption under the original grant.
     recoverPendingWrite:true,
@@ -270,7 +279,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
       } catch(error) { throw assignmentRegistryRefusal(error); }
       return [subject,builtin?(connection_id??''):null];
     },
-  },
+  }}:{}),
 },
   audit:entry=>log({kind:'tool_registry',...entry})});
 for(const warning of pathWarnings) {
@@ -296,7 +305,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,
+  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,canPurge:()=>!startingActivation,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
@@ -307,7 +316,7 @@ store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
-const workspace=workspaceEnabled?new Workspace(store):null;
+const workspace=workspaceEnabled?new Workspace(store,!startingActivation):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
   operatorKey,receiptDir:path.join(workspaceRoot(home),'host-receipts'),
   transport:protocolServiceAdapters?.transport,resolveStopEvidence:protocolServiceAdapters?.resolveStopEvidence,
@@ -595,7 +604,7 @@ const scopedInputRegistration={
   handler:{kind:'scoped_input_artifact'},
   inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:524288},sha256:hashField},['request_id','claim_id']),
 };
-if(toolNames.has('list_tools')) {
+if(toolNames.has('list_tools')&&newVocabularyWrites()) {
   const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
   if(catalogProfile==='protocol-v0') specs.push(protocolRefusalRegistration);
   for(const name of [
@@ -1490,10 +1499,9 @@ async function dispatch(message,principal,signal) {
 }
 const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?createServiceVerifier():null;
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
+  if(serviceUpdating()) return refuseDuringUpdate(res);
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
-    // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
-    if(updateWindowOpen()) return refuseDuringUpdate(res);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
     if(as||oauth) normalizeRequestHost(req,new URL(as?as.publicUrl:oauth.OAUTH_AUDIENCE).origin); // a route may send the default port written out (name:443)
@@ -1538,8 +1546,12 @@ const adminServer=http.createServer(async(req,res)=>{
   const requestStartedAt=Date.now();
   let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false;
   try {
-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
-    if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    const url=new URL(req.url,'http://localhost');
+    const qualification = activation?.pending() && req.method==='POST'
+      && url.pathname==='/submit-preview' && req.headers['x-dalan-promotion-preview']==='1';
+    if(qualification) adminOperator(req);
+    if(serviceUpdating()&&!qualification&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
       return json(res,200,await protocolServices.invoke(url.pathname.slice('/protocol/service/'.length),req.headers['x-protocol-service-capability'],body));
@@ -2110,7 +2122,7 @@ let loopbackProbe=null;
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
 function startBackground() {
   if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => watchServicePublication({
-    home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !updateWindowOpen(),
+    home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => { activation?.assertWrite(); return !serviceUpdating(); },
   }));
   store.recoverSends();
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
@@ -2147,7 +2159,18 @@ const sweepStale=()=>{try{const ids=store.sweepStaleDecisions(staleDays);if(ids.
 sweepStale(); setInterval(sweepStale,3600000).unref();
 setInterval(()=>checkAlerts(store,log).catch(e=>log({kind:'alert_error',reason:e.message})),60000).unref();
 }
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
+const startWhenWindowCloses=()=>{
+  if(windowOpen()) {
+    activation?.poll();
+    setTimeout(startWhenWindowCloses,250).unref();
+    return;
+  }
+  if(startingActivation) workspace?.recover();
+  const wasStarting=startingActivation;
+  startBackground();
+  startingActivation=false;
+  if(wasStarting) as?.purge();
+};
 startWhenWindowCloses();
 
 }

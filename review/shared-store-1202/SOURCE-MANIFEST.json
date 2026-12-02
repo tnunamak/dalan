@@ -1,0 +1,303 @@
+{
+  "bases": {
+    "candidate": {
+      "commit": "3d72faace74e182ae72b20556d3ef388152c30de",
+      "tree": "2d3fd455b444ec8ff659257829be03361479b2de"
+    },
+    "managed-old": {
+      "commit": "7f7fcbb49a02574ce010fbfbb79e85ecc84fa594",
+      "tree": "d9af0a06647fe048db7102759bcee834477f2871"
+    }
+  },
+  "files": [
+    {
+      "role": "candidate",
+      "path": "bin/dot-deadman.mjs",
+      "base_sha256": "890e94260d450105dcf8d178072e0fb643867503d03a48e267ce760e6adf9273",
+      "source_sha256": "77819d08ebafaa1b661552efb7e747d94debb1c97ca2d1c8a9eba981a9102bac",
+      "added": 4,
+      "removed": 1
+    },
+    {
+      "role": "candidate",
+      "path": "bin/dot-heartbeat.mjs",
+      "base_sha256": "1c1095c57e0f3a11948c345dbdb284ad530e48954217b6d4b4f4305711e4b3f7",
+      "source_sha256": "31eedb0e16324300a3e945ad5d96e17757eecb91835436a24fd8e8a2b69f8fd1",
+      "added": 5,
+      "removed": 2
+    },
+    {
+      "role": "candidate",
+      "path": "bin/dot-worker.mjs",
+      "base_sha256": "2011ae9895e3f5f0b4fb8ca501e44345c3e71a0885cc3ecdab7a8f5a8e217e02",
+      "source_sha256": "2760e35c66e756c2b2b7ffe0c754e8ea3f861be696616f6e0f3ad6b2a97cf1e9",
+      "added": 12,
+      "removed": 4
+    },
+    {
+      "role": "candidate",
+      "path": "src/ack-ledger.mjs",
+      "base_sha256": "5e328d4718b6d6fadcf60aa9613511501da4809652e063878ffb8dfa998da2b7",
+      "source_sha256": "d96a3b3cfc7a2f84799391267115957aada8e3f3154298ecf012ec67c7d8f475",
+      "added": 4,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/acp-bridge.mjs",
+      "base_sha256": "2a0419613edafd877192e3afaa5018d7fd841297d844bbc9eabf92ac5c4a28b3",
+      "source_sha256": "d36d23b9e45b8b37187896139f1c3253aba125137508411977c7d54a81167e42",
+      "added": 7,
+      "removed": 2
+    },
+    {
+      "role": "candidate",
+      "path": "src/activation-admission.mjs",
+      "base_sha256": null,
+      "source_sha256": "3ef5029727093123ba4b5b9029f1c34509256d065618a31fec95a4f22bde237a",
+      "added": 93,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/as-store.mjs",
+      "base_sha256": "835a11019f1203f3e757341a9e34128361d115157812a0d0177e82024f2fcb89",
+      "source_sha256": "81940306777928d105fbf3fa91c6f3c0839b01a0bf78215897943481f71915e7",
+      "added": 4,
+      "removed": 1
+    },
+    {
+      "role": "candidate",
+      "path": "src/as.mjs",
+      "base_sha256": "ac853a7b229f930b6659995feb8a0fcc209212cd6d727650ddb3fd69e28cba7d",
+      "source_sha256": "684e600219301f525522ad57aadb64e642b16a833e8ec2e1e2201cf8a3130775",
+      "added": 3,
+      "removed": 3
+    },
+    {
+      "role": "candidate",
+      "path": "src/claim-command-ledger.mjs",
+      "base_sha256": "91a27712dec0b8e84a17f2329e26decafe0dbbc1dc57465d3f3bac75dff67fe5",
+      "source_sha256": "27960b36758211022a60b2f1fa027d714f4ca5030d9c0213561a855f278e3e20",
+      "added": 2,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/result-binding.mjs",
+      "base_sha256": "86bbd68bdbb7bb734bb8cf765afd1b1a61de7ee3a37d1395bb82f577fb4823b4",
+      "source_sha256": "110d4de4d08a148783f454dacf77fd128da3a2524002dfb53769f6011a5870ec",
+      "added": 3,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/server.mjs",
+      "base_sha256": "31a85fca82ab2e92511664d222ff4e63685396544b2b7260617f6de7ded18451",
+      "source_sha256": "8cd558ec9080861b9935f9fc26a4461ee2cdbd7a705f2cbae4b82d793ae9811d",
+      "added": 38,
+      "removed": 15
+    },
+    {
+      "role": "candidate",
+      "path": "src/service-update.mjs",
+      "base_sha256": "a8a0d029c40dfdd77fd0f4af56231220370714cecae23a21bd5e877ef6843cf2",
+      "source_sha256": "cd03765f32d06f318a360800e0f97302c67e32839146a2b8ef090443b4db4243",
+      "added": 3,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/service.mjs",
+      "base_sha256": "0d1f2f6e914ebc139cf1e17344e163e6d63f7ca78feb373a258e9f8fea5045cf",
+      "source_sha256": "9695548ef5a585575ba7e021c2dba0885d75ea521e34958082e3401e08b74391",
+      "added": 6,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/store.mjs",
+      "base_sha256": "79a6b3b7c1ac2b54caec01f6c0bf0ca28078c2fc83babe68870fdf3286166c2f",
+      "source_sha256": "3de73ad05b36f398fce753f9bd4d63bcdb7edf23a4fae1bcc178d69d800dc734",
+      "added": 20,
+      "removed": 1
+    },
+    {
+      "role": "candidate",
+      "path": "src/tool-registry.mjs",
+      "base_sha256": "ddbe40cbe5fd10af37743bb3ad83815b0011a8b8814e5acca4f23dfc6cc0ee04",
+      "source_sha256": "211d7cfec0ae24c4b8b77c6e36980c5bdd59e4400526eccb914c9e79193c8473",
+      "added": 42,
+      "removed": 35
+    },
+    {
+      "role": "candidate",
+      "path": "src/workspace.mjs",
+      "base_sha256": "5f34b591f086fb5ec94840ef5337eb43fc4fcd86423db9c87856d16359fba126",
+      "source_sha256": "de7d896ec8f767f569e2999c79433eca8a7d243c7842fd51c4408cadb2eb267b",
+      "added": 12,
+      "removed": 1
+    },
+    {
+      "role": "candidate",
+      "path": "src/write-vocabulary.mjs",
+      "base_sha256": null,
+      "source_sha256": "86274baa70b5b62ffa101aeefda06ccd2632bb1daf2305a88410b4c4579bf1e5",
+      "added": 36,
+      "removed": 0
+    },
+    {
+      "role": "candidate",
+      "path": "src/writer-authority.mjs",
+      "base_sha256": null,
+      "source_sha256": "b6a088345e5e008cb985af90b87f61a62b91f28a372dd0c79f80d130636bb8fc",
+      "added": 6,
+      "removed": 0
+    },
+    {
+      "role": "managed-old",
+      "path": "bin/dot-deadman.mjs",
+      "base_sha256": "890e94260d450105dcf8d178072e0fb643867503d03a48e267ce760e6adf9273",
+      "source_sha256": "77819d08ebafaa1b661552efb7e747d94debb1c97ca2d1c8a9eba981a9102bac",
+      "added": 4,
+      "removed": 1
+    },
+    {
+      "role": "managed-old",
+      "path": "bin/dot-heartbeat.mjs",
+      "base_sha256": "1c1095c57e0f3a11948c345dbdb284ad530e48954217b6d4b4f4305711e4b3f7",
+      "source_sha256": "31eedb0e16324300a3e945ad5d96e17757eecb91835436a24fd8e8a2b69f8fd1",
+      "added": 5,
+      "removed": 2
+    },
+    {
+      "role": "managed-old",
+      "path": "bin/dot-worker.mjs",
+      "base_sha256": "28c702fd48f62248ec0200b0e3d5d8aae48a1c581bba9a9e12652ea6a4886ec1",
+      "source_sha256": "312d9112c6e676027a445529099b8bf4cdc1a4651d3eeff3522510996e4051e7",
+      "added": 12,
+      "removed": 4
+    },
+    {
+      "role": "managed-old",
+      "path": "src/ack-ledger.mjs",
+      "base_sha256": "5e328d4718b6d6fadcf60aa9613511501da4809652e063878ffb8dfa998da2b7",
+      "source_sha256": "d96a3b3cfc7a2f84799391267115957aada8e3f3154298ecf012ec67c7d8f475",
+      "added": 4,
+      "removed": 0
+    },
+    {
+      "role": "managed-old",
+      "path": "src/acp-bridge.mjs",
+      "base_sha256": "98e833e9843d924028b8b53a6e7c793a5d3a3fc0ac7657bf097b1b377caf04f7",
+      "source_sha256": "56e1570e22f4a7257f5af4e40955cd817aabc94537df5e7ece494ac884621976",
+      "added": 7,
+      "removed": 2
+    },
+    {
+      "role": "managed-old",
+      "path": "src/activation-admission.mjs",
+      "base_sha256": null,
+      "source_sha256": "fbeb9ce02b41b33804bdeb8e491c483835508091c5dd2e963f65a87a7450b492",
+      "added": 93,
+      "removed": 0
+    },
+    {
+      "role": "managed-old",
+      "path": "src/as-store.mjs",
+      "base_sha256": "bd244bf0ac60c3a9a6ca1db50ef42456c5780e2288fa006f771a8d2af8214f9d",
+      "source_sha256": "b3c31c4891e25ace14a3bcfeda990f549cc809296693febbf7bce5828cb9a6bc",
+      "added": 4,
+      "removed": 1
+    },
+    {
+      "role": "managed-old",
+      "path": "src/as.mjs",
+      "base_sha256": "5a3e8c23c4cb231dc84baca3929a8d9de1dabe8be7198c728117a9023247dca2",
+      "source_sha256": "1e361030535c2a0aeaeb39c0ae4f572a7510e50f25d16261ac052c90620e119d",
+      "added": 3,
+      "removed": 3
+    },
+    {
+      "role": "managed-old",
+      "path": "src/server.mjs",
+      "base_sha256": "deec51ac351972ef607b5e6a4b32de1887e3e0a4a8cec57cc4d0ed6cbe23e1fc",
+      "source_sha256": "14ebe8fae30d9231bb636739d22aef00228a117c2c7d80b4fca5faa6d4459ad4",
+      "added": 30,
+      "removed": 8
+    },
+    {
+      "role": "managed-old",
+      "path": "src/service-update.mjs",
+      "base_sha256": "8c5e8ee015f0cec838195037fe2453f37a997fbd03d553b0fdcb25b704e93674",
+      "source_sha256": "e347aab2a0ef6139fce9b2690b91124ebb8f0dead94cb4b597d3f2161c777ac6",
+      "added": 3,
+      "removed": 0
+    },
+    {
+      "role": "managed-old",
+      "path": "src/service.mjs",
+      "base_sha256": "5696efc8b3b44e4d4cf859c6a739b8bf26a3a2e9643038031db74216b7e0c18a",
+      "source_sha256": "c6eb6210459d259dc0055668ea36b6d70d5dc5edfd9c8fedf7dcf5beba247645",
+      "added": 6,
+      "removed": 0
+    },
+    {
+      "role": "managed-old",
+      "path": "src/store.mjs",
+      "base_sha256": "32453af6194d9698119ab81571ab2cf1d95731ab8d12f5605921000e833fd125",
+      "source_sha256": "7ed9217c9222dc848bce6c8da5d23cdcb7838821efcfeb5c1047860cc92061d4",
+      "added": 15,
+      "removed": 1
+    },
+    {
+      "role": "managed-old",
+      "path": "src/tool-registry.mjs",
+      "base_sha256": "4208e7e9e4befedb3593b0032374c6ca6673d8f21153a75f7165b7434d2d5098",
+      "source_sha256": "18af4e4ee7a89164b070718f889055d6558e93bbec79ee58cc309183511fcc75",
+      "added": 31,
+      "removed": 32
+    },
+    {
+      "role": "managed-old",
+      "path": "src/workspace.mjs",
+      "base_sha256": "d87c7090bc49079b6a14b3cc9ae4dbe0a6f001ff1c993b0aa346cd5c061cc3d5",
+      "source_sha256": "16c1818f2db77e293df8331f6e006f79c4f1b6f1a7aae04a71e71ce5245b00f3",
+      "added": 12,
+      "removed": 1
+    },
+    {
+      "role": "managed-old",
+      "path": "src/writer-authority.mjs",
+      "base_sha256": null,
+      "source_sha256": "b6a088345e5e008cb985af90b87f61a62b91f28a372dd0c79f80d130636bb8fc",
+      "added": 6,
+      "removed": 0
+    },
+    {
+      "role": "controller",
+      "path": "inspect-state.mjs",
+      "base_sha256": "d1639c0bb2ee884139e97125b45e307f42eec59ea33631ed43ef7de3ed9c14e2",
+      "source_sha256": "6adefcc13d25ea3f18fcd066738f081e415c3264d772dc7f6574404fd8316e96"
+    },
+    {
+      "role": "controller",
+      "path": "install.py",
+      "base_sha256": "a15029fba16b28cfd6ae8b05045f9910ef6dc69b22decb034ae6fa2086b00f8a",
+      "source_sha256": "a997283e26539a7084a425d5ef5c49c6ec1ad8e2abcb90341d45ec7d9542456a"
+    },
+    {
+      "role": "controller",
+      "path": "promotion.py",
+      "base_sha256": "efdfa1898ddc710b13f906a574197087e57cb2da4fccb2c6e7f79aeecf576bba",
+      "source_sha256": "426e78386fe3ec17106437ee2bd98aa7cf11e0f88eae95659692f7f26513a9bf"
+    },
+    {
+      "role": "controller",
+      "path": "systemd_activation.py",
+      "base_sha256": "92e7e3d69fcf7834253651bee884f569144b7b80e2c1ecf92385ea5268ca701c",
+      "source_sha256": "92e7e3d69fcf7834253651bee884f569144b7b80e2c1ecf92385ea5268ca701c"
+    }
+  ],
+  "controller_base": "FIRST-CUTOVER-AUTORECOVER-1202/controller"
+}

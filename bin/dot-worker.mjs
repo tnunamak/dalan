@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { managedControl, refuseManagedMutation } from '../src/activation-admission.mjs';
 import {formatAdmission, projectAdmissionReply, projectStatus} from '../src/admission-view.mjs';
 import {redactSinkText} from '../src/redaction.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from '../src/paths.mjs';
@@ -53,7 +54,10 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
-const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root);
+const control=managedControl(home);
+const clientData=control ? path.join(control,'client') : root;
+const receipts=path.join(clientData,'receipts');
 function missingProfileWarning(worker,policy) {
   if(policy?.source==='admitted-history')return `worker "${worker}" uses a persisted exact repository list; no identity profile was created`;
   return `worker "${worker}" has no workers.json; repository jobs are denied until an explicit repository allow-list is configured (docs/operations.md#legacy-repository-policy-migration)`;
@@ -152,7 +156,7 @@ function download(id,output,ownerHeaders) {
   });
 }
 const artifactIdPattern=/^art_[-\w]{8,128}$/;
-function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
+function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(clientData,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
 function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
 function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return path.join(receipts,createHash('sha256').update(id).digest('hex')+'.json'); }
 function storedReceipt(id) {
@@ -169,7 +173,7 @@ function receipt(id) {
 // A row the ACP adapter (T3 worker provider) submitted has no CLI receipt: its owner token is HMAC(acp-secret, request id).
 // Deriving it lets the T3 parent get, download, accept and reject that row. The bridge still checks the token.
 function acpReceipt(id) {
-  const file=process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
+  const file=control ? path.join(clientData,'acp-secret') : process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
   let secret;
   try { if((fs.statSync(file).mode&0o777)!==0o600) return null; secret=fs.readFileSync(file,'utf8').trim(); } catch { return null; }
   if(secret.length<32) return null;
@@ -197,7 +201,7 @@ function indexArtifacts(requestId,result) {
   try { indexArtifactIds(requestId,result); } catch(e) { console.error(`dalan: could not index artifacts: ${e.message}`); }
 }
 function indexArtifactIds(requestId,result) {
-  const index=path.join(root,'artifact-index');fs.mkdirSync(index,{recursive:true,mode:0o700});
+  const index=path.join(clientData,'artifact-index');fs.mkdirSync(index,{recursive:true,mode:0o700});
   for(const entry of [...(result.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.artifact_ids||[]).map(x=>({artifact_id:x})),...(result.checks||[]).map(x=>({artifact_id:x.output_artifact_id})),result.report?.workspace_evidence?.patch_artifact,...(result.report?.workspace_evidence?.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.report?.workspace_evidence?.checks||[]).map(x=>({artifact_id:x.output_artifact_id}))]){
     const id=entry?.artifact_id; if(!id) continue;
     // Ids come from the bridge response. Never let one pick a path or abort the command that already got its result.
@@ -377,6 +381,10 @@ async function main() {
   let result, waitOutput=false, plainOutput=false, earlyId=false;
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
+  if (['init','as-init','as-rotate-keys','connect','prepare-deps'].includes(command)
+      || (command==='worker' && args[0]!=='list') || (command==='wait' && args.includes('--drained'))) {
+    refuseManagedMutation(home, command);
+  }
   switch (command) {
     case 'paths': {
       const selectors={'--workspace-root':()=>workspaceRoot(home),'--config-root':()=>defaultPath(home,'.config/dot-bridge'),'--data-root':()=>root,'--state-root':()=>defaultPath(home,'.local/state/dot-bridge')};

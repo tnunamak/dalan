@@ -1,3 +1,4 @@
+import { refuseManagedMutation } from './activation-admission.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -264,6 +265,7 @@ function restoreFromJournal(home, tx) {
 }
 // Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
 export function recoverService({ home }) {
+  refuseManagedMutation(home, 'service recover');
   home = resolveHome(home);
   if (!fs.existsSync(path.join(home, 'update-transaction.json'))) return { outcome: 'nothing_pending' };
   let release;
@@ -336,6 +338,7 @@ function failedUpdate(error, phase) {
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
+  refuseManagedMutation(home, 'service update');
   // The stamp this operation started at orders its status write against a newer operation's.
   const startedAtMs = Date.now();
   if (check && retry) fail('--retry cannot be used with --check');

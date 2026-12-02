@@ -1,7 +1,9 @@
+import {assertManagedWriter} from './writer-authority.mjs';
 // Owner-managed tool registry. The owner registers tools and grants them to worker identities; a worker can only list
 // and call what was granted to it. Registering, removing or granting never changes the MCP tools/list (this module has no
 // MCP surface). Policy lives here, not in the model-facing dispatch tool: default deny, class match, schema-checked
 // arguments, a closed set of handler kinds, redacted and capped results, and an audit log that never holds argument values.
+import {newVocabularyWrites,requireNewVocabulary,newHandlerKind,assertL0Identity} from './write-vocabulary.mjs';
 import { createHash } from 'node:crypto';
 import { redactOutput, redactSecrets } from './redaction.mjs';
 import { execFile } from 'node:child_process';
@@ -10,6 +12,7 @@ import { compileSchema, validateValue, SchemaError } from './schema-subset.mjs';
 export class RegistryError extends Error {
   constructor(code, message) { super(message ?? code); this.name = 'RegistryError'; this.code = code; }
 }
+const write=statement=>(...args)=>{assertManagedWriter();return statement.run(...args);};
 const refuse = (code, message) => { throw new RegistryError(code, message); };
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
@@ -52,14 +55,13 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   const record = entry => {
     const row = { at: iso(now()), kind: entry.kind, tool: entry.tool ?? null, worker: entry.worker ?? null,
       args_digest: entry.args_digest ?? null, outcome: entry.outcome, schema_hash: entry.schema_hash ?? null };
-    db.prepare('INSERT INTO tool_registry_log(at,kind,tool,worker,args_digest,outcome,schema_hash) VALUES(?,?,?,?,?,?,?)')
-      .run(row.at, row.kind, row.tool, row.worker, row.args_digest, row.outcome, row.schema_hash);
+    write(db.prepare('INSERT INTO tool_registry_log(at,kind,tool,worker,args_digest,outcome,schema_hash) VALUES(?,?,?,?,?,?,?)'))(row.at, row.kind, row.tool, row.worker, row.args_digest, row.outcome, row.schema_hash);
     try { audit?.(row); } catch { /* an audit sink must not break the registry */ }
   };
   const getTool = name => db.prepare('SELECT * FROM registered_tools WHERE name=?').get(name);
   // The registry version moves on every register, remove, grant, revoke, enable and disable, and never goes back.
   const registryVersion = () => db.prepare("SELECT value FROM tool_registry_meta WHERE key='version'").get()?.value ?? 0;
-  const bump = () => db.prepare("INSERT INTO tool_registry_meta(key,value) VALUES('version',1) ON CONFLICT(key) DO UPDATE SET value=value+1").run();
+  const bump = () => write(db.prepare("INSERT INTO tool_registry_meta(key,value) VALUES('version',1) ON CONFLICT(key) DO UPDATE SET value=value+1"))();
   // What a caller pins: everything that decides what the call does, for this caller. It is computed from the live row,
   // so a changed description, schema, class, handler kind or config (target thread, argv template) or grant set moves it.
   // A handler kind that declares an effect class (impl.effectClass) fixes the class of every tool that uses it. A stored row
@@ -78,6 +80,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   const atomically = fn => store.inTransaction(fn);
 
   function register(spec) {
+    if(newHandlerKind(spec?.handler?.kind)) requireNewVocabulary();
     const bad = (code, message) => refuse(code, message);
     if (!spec || typeof spec !== 'object') bad('invalid_tool', 'tool spec must be an object');
     const { name, description, inputSchema, handler } = spec;
@@ -102,8 +105,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const hash = schemaHash({ name, description, input_schema: normalized, class: spec.class, handler: { kind, ...config } });
     // Unsent rows left under this name (by an older build or a crash) belong to no registration and are discarded here.
     atomically(() => {
-      db.prepare('INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,?,?,?,1,?)')
-        .run(name, description, JSON.stringify(normalized), spec.class, JSON.stringify({ kind, ...config }), hash, iso(now()));
+      write(db.prepare('INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,?,?,?,1,?)'))(name, description, JSON.stringify(normalized), spec.class, JSON.stringify({ kind, ...config }), hash, iso(now()));
       dropQueued(name);
       bump();
       record({ kind: 'register', tool: name, outcome: 'ok', schema_hash: hash });
@@ -113,15 +115,15 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // Withdrawing a tool, or a worker's grant, discards the messages that worker queued but never delivered, so they cannot
   // take effect later or be sent to the destination of a tool that reuses the name.
   function dropQueued(tool, worker) {
-    if (worker === undefined) db.prepare('DELETE FROM tool_outbox WHERE tool=? AND sent_at IS NULL').run(tool);
-    else db.prepare('DELETE FROM tool_outbox WHERE tool=? AND worker=? AND sent_at IS NULL').run(tool, worker);
+    if (worker === undefined) write(db.prepare('DELETE FROM tool_outbox WHERE tool=? AND sent_at IS NULL'))(tool);
+    else write(db.prepare('DELETE FROM tool_outbox WHERE tool=? AND worker=? AND sent_at IS NULL'))(tool, worker);
   }
   function remove(name) {
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     atomically(() => {
-      db.prepare('DELETE FROM tool_grants WHERE tool=?').run(name);
-      db.prepare('DELETE FROM registered_tools WHERE name=?').run(name);
+      write(db.prepare('DELETE FROM tool_grants WHERE tool=?'))(name);
+      write(db.prepare('DELETE FROM registered_tools WHERE name=?'))(name);
       dropQueued(name);
       bump();
       record({ kind: 'remove', tool: name, outcome: 'ok', schema_hash: row.schema_hash });
@@ -130,9 +132,10 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   }
   function setEnabled(name, enabled) {
     const row = getTool(name);
+    if(enabled&&row&&newHandlerKind(JSON.parse(row.handler).kind)) requireNewVocabulary();
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     atomically(() => {
-      db.prepare('UPDATE registered_tools SET enabled=? WHERE name=?').run(enabled ? 1 : 0, name);
+      write(db.prepare('UPDATE registered_tools SET enabled=? WHERE name=?'))(enabled ? 1 : 0, name);
       if (!enabled) dropQueued(name);
       bump();
       record({ kind: enabled ? 'enable' : 'disable', tool: name, outcome: 'ok', schema_hash: row.schema_hash });
@@ -142,12 +145,13 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
+    if(kind==='grant'&&newHandlerKind(JSON.parse(row.handler).kind)) requireNewVocabulary();
     if(scope !== undefined && scope !== null && (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) || scope.threads.some(id=>typeof id!=='string'||!id||id.length>128))) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
     if(scope!==undefined && scope!==null && JSON.parse(row.handler).kind!=='t3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
     atomically(() => {
-      if (kind === 'grant' && scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
-      else if (kind === 'grant') db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
-      else { db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?').run(name, worker); dropQueued(name, worker); }
+      if (kind === 'grant' && scope === undefined) write(db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)'))(name,worker,iso(now()));
+      else if (kind === 'grant') write(db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope'))(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
+      else { write(db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?'))(name, worker); dropQueued(name, worker); }
       bump();
       record({ kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash });
     });
@@ -186,7 +190,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const t = now(), recent = (admissions.get(key) ?? []).filter(at => t - at < 60_000);
     if (recent.length >= admissionPerMinute) {
       admissions.set(key, recent);
-      db.prepare("INSERT INTO tool_registry_meta(key,value) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1").run(`admission_refused:${key}`);
+      write(db.prepare("INSERT INTO tool_registry_meta(key,value) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1"))(`admission_refused:${key}`);
       return false;
     }
     recent.push(t); admissions.set(key, recent); return true;
@@ -247,7 +251,10 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     deny(initial);
     const keyError = keyProblem(key, callClass === 'write');
     if (keyError) done('invalid_arguments', new RegistryError('invalid_arguments', keyError));
+    assertL0Identity(args);
     const config = JSON.parse(row.handler);
+    const gated=newHandlerKind(config.kind);
+    if(gated&&!newVocabularyWrites()&&!(key!==undefined&&db.prepare("SELECT 1 FROM tool_idempotency WHERE worker=? AND tool=? AND key=? AND state='done'").get(name,tool,key))) requireNewVocabulary();
     const impl = handlers[config.kind];
     const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context };
     const assertArguments = () => {
@@ -288,7 +295,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const readKey = () => db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
     if (key !== undefined) {
       // Age completed receipts only. Expiring an unresolved write would allow it to execute twice.
-      db.prepare("DELETE FROM tool_idempotency WHERE state='done' AND COALESCE(completed_at, created_at) < ?").run(iso(now() - LIMITS.idempotencyTtlMs));
+      write(db.prepare("DELETE FROM tool_idempotency WHERE state='done' AND COALESCE(completed_at, created_at) < ?"))(iso(now() - LIMITS.idempotencyTtlMs));
       for (;;) {
         const stored = readKey();
         const paused = hooks.afterIdempotencyLookup?.(stored);
@@ -309,7 +316,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
           if (!outcome.retryable) done('replayed_failure', new RegistryError(outcome.code, outcome.message));
           // Free exactly the row we read (outcome, reservation time, lease and completion time). If another caller already
           // replaced it, this changes nothing and we read again instead of erasing theirs.
-          if (db.prepare("DELETE FROM tool_idempotency WHERE worker=? AND tool=? AND key=? AND state='done' AND outcome=? AND created_at=? AND lease_expires_at IS ? AND completed_at IS ?").run(name, row.name, key, stored.outcome, stored.created_at, stored.lease_expires_at, stored.completed_at).changes === 0) continue;
+          if (write(db.prepare("DELETE FROM tool_idempotency WHERE worker=? AND tool=? AND key=? AND state='done' AND outcome=? AND created_at=? AND lease_expires_at IS ? AND completed_at IS ?"))(name, row.name, key, stored.outcome, stored.created_at, stored.lease_expires_at, stored.completed_at).changes === 0) continue;
         }
         break;
       }
@@ -318,20 +325,19 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (rateLimited(`${row.name}\0${name}`)) done('rate_limited', new RegistryError('rate_limited', 'too many calls; retry later'));
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
+    if(gated) requireNewVocabulary();
     const lease = iso(now() + leaseMs(impl));
     const mine = 'WHERE worker=? AND tool=? AND key=? AND state=\'pending\' AND lease_expires_at=?';
-    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(binding===undefined?outcome:{...outcome,binding}), iso(now()), name, row.name, key, lease); };
+    const settle = outcome => { if (key !== undefined) write(db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`))(JSON.stringify(binding===undefined?outcome:{...outcome,binding}), iso(now()), name, row.name, key, lease); };
     // Authorize and claim in one transaction. No handler runs with authority from before the lookup pause.
     if (key !== undefined) {
       const stamp = iso(now());
       const reservation = atomically(() => {
         const authority = latestAuthority();
         if (authority.error) return authority;
-        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR outcome=?)")
-          .run(lease, stamp, name, row.name, key, stamp, pending, pending).changes === 1;
+        const taken = mayRetakePending && write(db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR outcome=?)"))(lease, stamp, name, row.name, key, stamp, pending, pending).changes === 1;
         if (taken) return {};
-        const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING")
-          .run(name, row.name, key, pending, stamp, lease).changes === 1;
+        const inserted = write(db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING"))(name, row.name, key, pending, stamp, lease).changes === 1;
         return inserted ? {} : { blocked: true };
       });
       deny(reservation);
@@ -351,7 +357,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
-        if (key !== undefined) db.prepare(`DELETE FROM tool_idempotency ${mine}`).run(name, row.name, key, lease);
+        if (key !== undefined) write(db.prepare(`DELETE FROM tool_idempotency ${mine}`))(name, row.name, key, lease);
         done(error.code, error);
       }
       const message = redactSecrets(error?.userMessage ?? 'handler failed; retry later').text;
@@ -378,14 +384,14 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       for(const name of names) {
         const definition={name,description:'Job-scoped T3 authority',input_schema:{type:'object',properties:{},additionalProperties:false},
           class:['t3_thread_list','t3_thread_read','t3_thread_wait'].includes(name)?'read':'write',handler:{kind:'t3_control'}};
-        db.prepare(`INSERT OR IGNORE INTO registered_tools(name,description,input_schema,class,handler,schema_hash,created_at)
-          VALUES(?,?,?,?,?,?,?)`).run(name,definition.description,JSON.stringify(definition.input_schema),definition.class,JSON.stringify(definition.handler),schemaHash(definition),iso(now()));
+        write(db.prepare(`INSERT OR IGNORE INTO registered_tools(name,description,input_schema,class,handler,schema_hash,created_at)
+          VALUES(?,?,?,?,?,?,?)`))(name,definition.description,JSON.stringify(definition.input_schema),definition.class,JSON.stringify(definition.handler),schemaHash(definition),iso(now()));
       }
       for(const worker of workers) {
         const key=`t3_initialized:${worker}`;
         if(db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?').get(key)) continue;
         for(const name of names) grant(name,worker);
-        db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)').run(key);
+        write(db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)'))(key);
       }
     });
   }
@@ -398,6 +404,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       const seeded=db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?');
       const mark=db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)');
       for(const spec of specs) {
+        if(newHandlerKind(spec.handler.kind)&&!newVocabularyWrites()) continue;
         const key=`worker_tool:${spec.name}`, existing=getTool(spec.name);
         if(existing && JSON.parse(existing.handler).kind!==spec.handler.kind) {
           conflicts.push(spec.name);
@@ -405,14 +412,14 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         }
         if(!seeded.get(key)) {
           if(!existing) register(spec);
-          mark.run(key);
+          write(mark)(key);
         }
         if(!getTool(spec.name)) continue;
         for(const worker of names) {
           const grantKey=`${key}:${worker}`;
           if(seeded.get(grantKey)) continue;
           grant(spec.name,worker);
-          mark.run(grantKey);
+          write(mark)(grantKey);
         }
       }
       return conflicts;
@@ -480,8 +487,8 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
   // The budget: every post attempt is a row in tool_post_log, whether a call or a timer retry made it.
   const since = ms => db.prepare("SELECT count(*) n FROM tool_post_log WHERE at > ? AND outcome != 'rate_limited'").get(iso(now() - ms)).n;
   const overBudget = () => since(3_600_000) >= hourlyCap || since(86_400_000) >= dailyCap;
-  const logPost = (outcome, tool, worker, kind) => db.prepare('INSERT INTO tool_post_log(at,tool,worker,message_kind,outcome) VALUES(?,?,?,?,?)').run(iso(now()), tool, worker, kind, outcome).lastInsertRowid;
-  const settleLog = (id, outcome) => db.prepare('UPDATE tool_post_log SET outcome=? WHERE id=?').run(outcome, id);
+  const logPost = (outcome, tool, worker, kind) => write(db.prepare('INSERT INTO tool_post_log(at,tool,worker,message_kind,outcome) VALUES(?,?,?,?,?)'))(iso(now()), tool, worker, kind, outcome).lastInsertRowid;
+  const settleLog = (id, outcome) => write(db.prepare('UPDATE tool_post_log SET outcome=? WHERE id=?'))(outcome, id);
 
   // One flush at a time per tool, worker and thread. A flush selects its rows only after it holds the turn, so a message
   // another flush already sent is never selected twice. (One bridge process owns the database.)
@@ -513,23 +520,23 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
       }
       const marks = batch.map(() => '?').join(',');
       // An unresolved dispatch is durable before contacting the receiver.
-      db.prepare(`UPDATE tool_outbox SET uncertain_at=? WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
+      write(db.prepare(`UPDATE tool_outbox SET uncertain_at=? WHERE id IN (${marks})`))(iso(now()), ...batch.map(b => b.row.id));
       try { await post({ threadId, label: worker, text: batch.map(b => b.part).join('\n\n') }); }
       catch (error) {
-        if (error?.exitCode === 3) db.prepare(`UPDATE tool_outbox SET uncertain_at=NULL WHERE id IN (${marks})`).run(...batch.map(b => b.row.id));
+        if (error?.exitCode === 3) write(db.prepare(`UPDATE tool_outbox SET uncertain_at=NULL WHERE id IN (${marks})`))(...batch.map(b => b.row.id));
         if (attempt) settleLog(attempt, 'failed');
         throw error;
       }
-      db.prepare(`UPDATE tool_outbox SET sent_at=?, uncertain_at=NULL WHERE id IN (${marks})`).run(iso(now()), ...batch.map(b => b.row.id));
+      write(db.prepare(`UPDATE tool_outbox SET sent_at=?, uncertain_at=NULL WHERE id IN (${marks})`))(iso(now()), ...batch.map(b => b.row.id));
       if (attempt) settleLog(attempt, 'sent');
       return { sent: batch.length, remaining: rows.length - batch.length };
     });
   }
   // A queued message the timer can never deliver (no thread, or no enabled tool granted to its worker that still points at
   // its thread) is discarded, so it cannot sit in the queue forever or be revived by a later grant.
-  const pruneUndeliverable = () => db.prepare(`DELETE FROM tool_outbox WHERE sent_at IS NULL AND (thread_id = '' OR NOT EXISTS (
+  const pruneUndeliverable = () => write(db.prepare(`DELETE FROM tool_outbox WHERE sent_at IS NULL AND (thread_id = '' OR NOT EXISTS (
     SELECT 1 FROM registered_tools t JOIN tool_grants g ON g.tool=t.name
-    WHERE t.name=tool_outbox.tool AND t.enabled=1 AND g.worker=tool_outbox.worker AND json_extract(t.handler,'$.thread_id')=tool_outbox.thread_id))`).run();
+    WHERE t.name=tool_outbox.tool AND t.enabled=1 AND g.worker=tool_outbox.worker AND json_extract(t.handler,'$.thread_id')=tool_outbox.thread_id))`))();
   // Timer path: retry held messages whose rate window has passed. Returns the number of messages sent.
   async function flushDue() {
     pruneUndeliverable();
@@ -575,7 +582,7 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
       const settle = outcome => settleLog(logId, outcome);
       // A retry under the same key reuses its queued message instead of adding a second one.
       const queued = idempotencyKey ? db.prepare('SELECT 1 FROM tool_outbox WHERE tool=? AND worker=? AND idempotency_key=? AND sent_at IS NULL').get(tool, worker, idempotencyKey) : undefined;
-      if (!queued) db.prepare('INSERT INTO tool_outbox(tool,worker,kind,text,created_at,thread_id,idempotency_key,args_digest) VALUES(?,?,?,?,?,?,?,?)').run(tool, worker, args.kind, args.text, stamp, config.thread_id, idempotencyKey ?? null, digest);
+      if (!queued) write(db.prepare('INSERT INTO tool_outbox(tool,worker,kind,text,created_at,thread_id,idempotency_key,args_digest) VALUES(?,?,?,?,?,?,?,?)'))(tool, worker, args.kind, args.text, stamp, config.thread_id, idempotencyKey ?? null, digest);
       try {
         const result = await flush(tool, worker, config.thread_id);
         if (result.held) { settle('held'); return { queued: true, retry_after_ms: result.retry_after_ms, note: 'held and merged into the next message' }; }
