@@ -18,12 +18,13 @@ import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+import {fetchScopedInput} from './scoped-input-artifact.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
-import { Workspace, NOT_IDENTIFIED } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, scopedInputContains } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
@@ -31,13 +32,13 @@ import { createDestinations } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
-import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
+import { renderAssignment, validateSubmissionAsync, scopedInputPolicy } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { loadCapacity } from './projects.mjs';
+import { loadCapacity, mirrorPath } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -184,23 +185,68 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   worker_refusal:{
     effectClass:'write',
     validateConfig(_config,{name}) {
-      if(name!==refusalRegistration.name) throw new RegistryError('invalid_tool','unknown worker refusal tool');
+      if(![refusalRegistration.name,protocolRefusalRegistration.name].includes(name))
+        throw new RegistryError('invalid_tool','unknown worker refusal tool');
     },
-    async run({args,context}) {
+    async run({tool:name,args,context,idempotencyKey}) {
+      const protocol=name===protocolRefusalRegistration.name;
+      const {source,policy,...finish}=args;
+      const command=protocol?{command_key:`provider-refusal:${idempotencyKey}`,source,policy}:{};
       let receipt;
-      try { receipt=await tool('finish',{...args,outcome:PROVIDER_REFUSAL},context,undefined,undefined,null,refusalFinish); }
+      try {
+        receipt=await tool('finish',{...finish,...command,outcome:PROVIDER_REFUSAL},context,undefined,undefined,null,
+          protocol?protocolRefusalFinish:refusalFinish);
+      }
       catch(error) { throw assignmentRegistryRefusal(error); }
       if(receipt?.deferred) throw new RegistryError('owner_notes_pending',receipt.guidance+' Read with get, then retry with the same idempotency_key.');
       return receipt;
     },
-    authorizeReplay({args,context}) {
+    authorizeReplay({tool:name,args,context}) {
       const {worker,subject,builtin,connection_id}=context, connection=builtin?(connection_id??''):null;
       try {
-        if(store.isProtocolJob(args.request_id)) throw new Error('provider refusal is unavailable for protocol jobs');
+        if((name===protocolRefusalRegistration.name)!==store.isProtocolJob(args.request_id))
+          throw new Error('use the provider refusal tool for this assignment profile');
         const claim=store.assertFinishClaim(args.request_id,args.claim_id,subject,worker);
         store.assertMutationConnection(args.request_id,claim,connection);
       } catch(error) { throw assignmentRegistryRefusal(error); }
       return [subject,connection];
+    },
+  },
+  scoped_input_artifact:{
+    effectClass:'read',
+    validateConfig(_config,{name}) {
+      if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
+    },
+    run({args,context,idempotencyKey}) {
+      // A registry replay would bypass the current pre-download scan.
+      if(idempotencyKey!==undefined) throw new RegistryError('invalid_arguments','omit idempotency_key for scoped input downloads');
+      const {worker,subject,builtin,connection_id}=context;
+      const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+      const authorize=()=>{
+        if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
+        store.assertProtocolAvailable(requestId);
+        const row=store.get(requestId);
+        if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
+        store.assertClaim(requestId,claimId,subject,worker);
+        store.assertWorkerConnection(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
+        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
+        assertRepoAllowed(worker,row.assignment);
+        return row.assignment;
+      };
+      try {
+        const assignment=authorize(), input=assignmentInput(assignment);
+        if(input.head_sha) throw new Error('scoped_input_artifact_requires_base_only');
+        const contains=scopedInputContains(assignment), canDeliver=scopedInputPolicy(assignment,input.github_repo);
+        const result=fetchScopedInput({
+          mirror:mirrorPath(input.github_repo,{worker}), baseSha:input.base_sha,
+          permits:file=>contains(file)&&canDeliver(file), guard:guardArtifactDownload, requestId,
+          offset:args.offset, sha256:args.sha256,
+        });
+        authorize(); // The lease can expire during the blob reads and scan.
+        if(JSON.stringify(redactOutput(result))!==JSON.stringify(result))
+          throw new Error('scoped_input_artifact_encoding_refused');
+        return result;
+      } catch(error) { throw assignmentRegistryRefusal(error); }
     },
   },
   worker_question:{
@@ -532,9 +578,30 @@ const refusalRegistration={
 const refusalFinish={inputSchema:schema({
   ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
 },['request_id','claim_id','result','outcome'])};
+const protocolRefusalRegistration={
+  ...refusalRegistration,
+  name:'finish_protocol_provider_refusal',
+  description:'Finish a protocol assignment when the provider explicitly refuses it. Send exact refusal text as result, and the job binding and current revision separately.',
+  inputSchema:schema({...refusalRegistration.inputSchema.properties,source:string,policy:string,
+    expected_revision:{type:'integer',minimum:0},epoch:{type:'integer',minimum:1}},
+  ['request_id','claim_id','result','source','policy','expected_revision','epoch']),
+};
+const protocolRefusalFinish={inputSchema:schema({...refusalFinish.inputSchema.properties,
+  ...protocolRefusalRegistration.inputSchema.properties,command_key:string},refusalFinish.inputSchema.required)};
+const scopedInputRegistration={
+  name:'fetch_scoped_input',
+  description:'Fetch the approved pinned regular files for a live assignment. Omit idempotency_key. Decode each data_base64 chunk and concatenate until next_offset is null. For subsequent calls pass next_offset as offset and the first sha256. Verify the SHA-256 of the assembled UTF-8 JSON artifact before using it.',
+  class:'read',
+  handler:{kind:'scoped_input_artifact'},
+  inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:524288},sha256:hashField},['request_id','claim_id']),
+};
 if(toolNames.has('list_tools')) {
   const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of toolRegistry.initializeWorkerTools(specs,workers.workers.keys()))
+  if(catalogProfile==='protocol-v0') specs.push(protocolRefusalRegistration);
+  for(const name of [
+    ...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),
+    ...toolRegistry.initializeWorkerTools([scopedInputRegistration],[]),
+  ])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
 function assignmentRegistryRefusal(error) {
@@ -1073,7 +1140,12 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     try {
       const rid=a?.request_id;
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
-        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
+        try {
+          store.recordToolActivity(rid,principal.subject,principal.worker,name,{
+            workspace:disabled.has(name),error,connectionId:principal.builtin?(principal.connection_id??''):null,
+            successfulReadClaim:error===null&&typeof a.claim_id==='string'&&['list_files','read_file'].includes(name)?a.claim_id:null,
+          });
+        } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { admittedInFlight--; }
   }
@@ -1319,7 +1391,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[],
+          ...(registryDefinition===protocolRefusalFinish?{provider_refusal_binding:{source:a.source,policy:a.policy}}:{})}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
@@ -1614,7 +1687,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
-      return json(res,200,{...result,admission:admission(),execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      return json(res,200,{...result,admission:result.duplicate?(store.admissionFor(payload.request_id)??admission()):admission(),execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(url.pathname==='/get') {
@@ -1625,10 +1698,16 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      if(url.searchParams.get('admission')==='1') {
+        const admission=store.admissionFor(requestId);
+        if(admission) got.admission=admission;
+      }
       if(url.searchParams.get('peek')!=='1') store.recordConsumed(requestId,'get');
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;
+      const storedPriority=store.db.prepare('SELECT priority FROM assignments WHERE request_id=?').get(requestId);
+      if(storedPriority) got.priority=storedPriority.priority;
       if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied') return json(res,200,got);
       try { return json(res,200,{...got,check_metadata:workspace.checkMetadataFor(got.assignment,got.target_worker)}); }
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }

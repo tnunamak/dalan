@@ -61,7 +61,17 @@ try {
   launch(true);await waitReady();
   const implementation=submit('implementation',[{github_repo:'example-owner/fixture',base_sha:base}]);
   const claim=await tool('claim',{request_id:implementation,claimant:'allowed'});
-  const files=await tool('list_files',{request_id:implementation,claim_id:claim.claim_id});assert.ok(files.files.includes('hello.txt'),'workspaceAllowed=true grants workspace access');
+  const observedStart=()=>withStore(store=>store.admissionEvidence('dot','implementation').started.n);
+  await tool('get',{request_id:implementation});
+  assert.equal(observedStart(),0,'claim and metadata read do not start work');
+  const missing=await rawTool('read_file',{request_id:implementation,claim_id:claim.claim_id,path:'missing.txt'});
+  assert.equal(missing.isError,true);
+  assert.equal(observedStart(),0,'failed workspace read does not start work');
+  const read=await tool('read_file',{request_id:implementation,claim_id:claim.claim_id,path:'hello.txt'});
+  assert.match(JSON.stringify(read),/workspace fixture/);
+  assert.equal(observedStart(),1,'successful workspace read starts work without a progress message');
+  const files=await tool('list_files',{request_id:implementation,claim_id:claim.claim_id});
+  assert.equal(observedStart(),1,'a later workspace listing adds no sample');assert.ok(files.files.includes('hello.txt'),'workspaceAllowed=true grants workspace access');
   writeWorkers(false);const denied=await rawTool('list_files',{request_id:implementation,claim_id:claim.claim_id});assert.equal(denied.isError,true);assert.match(denied.content[0].text,/capability_not_enabled/,'workspaceAllowed=false denies workspace access');await tool('finish',{request_id:implementation,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'done'});
 
   // A held implementation claim with no workspace grant or workspace effects

@@ -13,6 +13,9 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
+import { transient } from '../src/acp-bridge.mjs';
+import { redactSinkText } from '../src/redaction.mjs';
+import { formatAdmission, projectAdmission } from '../src/admission-view.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -35,7 +38,7 @@ import { startAdapter } from './acp-client.mjs';
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
     sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
-    bridgeRefusal: () => null, withExpectedWait: ack => ack,
+    bridgeRefusal: () => null, transient, formatAdmission, projectAdmission, redactSinkText,
     prepareAssignmentWithContext: async () => ({ assignment: { execution_scope: 'read-only', inputs: [] }, repositoryContext }),
     tokenFor: () => 'fixture', saveSession: session => { saved = JSON.parse(JSON.stringify(session.pending)); },
     call: async (route) => {
@@ -57,7 +60,10 @@ import { startAdapter } from './acp-client.mjs';
   assert.equal(saved.repositoryContext, repositoryContext, 'requester context survives the interrupted submit');
   const nextCtl = { generation: 2, abort: new AbortController(), pending: saved, observations: [], promptRequestId: 'new', cancelled: false };
   const nextSession = { generation: 2, ctl: nextCtl, pending: saved };
-  const result = await runTurn(nextSession, nextCtl, 'continue', async () => {});
+  const messages = [];
+  const result = await runTurn(nextSession, nextCtl, 'continue', async (_kind, message) => messages.push(message));
+  assert.match(messages[0], /re-attached.*Admission: queued; execution none; worker state unknown; track record unavailable/);
+  assert.match(messages[0], /Fixture requester repository context/);
   assert.equal(result.text, 'fixture_req');
   assert.equal(submits, 1, 'resume attaches the same assignment without a second submit');
 }
@@ -74,7 +80,7 @@ import { startAdapter } from './acp-client.mjs';
     const waitLoop = runInNewContext(source.slice(from, to) + '\nwaitLoop', {
       Date: { now: () => now }, HEARTBEAT_MS: 5000, OUTAGE_MS: 1500,
       acp: { RequestError: class extends Error {} }, Refusal: class extends Error {},
-      transient: () => false,
+      transient,
       call: async () => {
         attempts++;
         if (mode === 'recovered' && attempts === 2) return { status: 'finished' };

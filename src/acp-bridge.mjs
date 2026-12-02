@@ -9,9 +9,9 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { packRepoDiff, stripPacked } from './acp-context.mjs';
+import { packRepoDiffWithContext, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
-import { redactLogEntry } from './redaction.mjs';
+import { redactLogEntry, redactSinkText } from './redaction.mjs';
 import { submissionLimits } from './submission-policy.mjs';
 import { readOrCreateSecret, ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
@@ -217,7 +217,7 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
   if (unnamed) throw new Refusal(unnamed, 'worker_unavailable');
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
-  if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
+  if (!callerWaiting && status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
   const workers = status.by_worker;
   const names = Object.keys(workers ?? {});
   if (worker != null && names.length && !Object.hasOwn(workers, worker)) {
@@ -391,19 +391,39 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
   let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
-  if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
-  else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
-  else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
-  const input = assignment.inputs[0];
-  if (!input) {
-    const base = context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : '';
-    return { assignment, repositoryContext: `No repository input was submitted.${base} The worker sees only the local material included in the brief.` };
+  let visibility;
+  if (context.packBase) {
+    const packed=await packRepoDiffWithContext(cwd,assignment,context.packBase,NO_REPO_NOTE);
+    assignment=packed.assignment;visibility=packed.visibility;
+  } else if (context.untracked && !build) assignment={...assignment,brief:`${UNTRACKED_NOTE}\n\n${assignment.brief}`};
+  else if (context.note) assignment={...assignment,brief:`${context.note}\n\n${assignment.brief}`};
+  const input=assignment.inputs[0];
+  const usesNamedInput = named?.inputs && !build;
+  let unknownLocalPaths = false;
+  if (!visibility && cwd && !usesNamedInput && !textOnly && (input || context.note === NO_REPO_NOTE)) {
+    const local = await git(cwd, ['ls-files', '--full-name', '--others', '--exclude-standard', '-z', ':/']);
+    const tracked = input ? null : await git(cwd, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', 'HEAD', '--', ':/']);
+    const omitted_paths = [
+      ...(local.ok ? local.out.split('\0').filter(Boolean).map(file=>({path:file,reason:'untracked'})) : []),
+      ...(tracked?.ok ? tracked.out.split('\0').filter(Boolean).map(file=>({path:file,reason:'tracked change without a pushed input'})) : []),
+    ];
+    visibility={base_sha:input?.head_sha??null,mode:input?'pushed_only':'text_only',included_paths:[],omitted_paths,ignored:'not_enumerated'};
+    unknownLocalPaths = !local.ok || tracked?.ok === false;
   }
-  const revision = named?.inputs && !build ? 'pinned' : 'pushed';
-  const visibility = context.packBase
-    ? 'The brief includes a packed text diff. Local binary, sensitive, symlink, and ignored changes are unseen.'
-    : 'No local diff was included. Untracked and other checkout-only work is unseen.';
-  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${input.head_sha}. ${visibility}` };
+  const lines=[input
+    ? `Repository input: ${input.github_repo} at ${named?.inputs && !build ? 'pinned' : 'pushed'} commit ${input.head_sha ?? input.base_sha}.`
+    : `No repository input was submitted.${context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : ''} The worker sees only material included in the brief.`];
+  if (visibility) {
+    lines.push(visibility.mode==='packed_text' ? 'The brief includes a packed text diff.'
+      : visibility.mode==='text_only' ? 'Local file contents were not packed.' : 'No local diff was included.');
+    lines.push('Local binary, sensitive, symlink and ignored changes are unseen.');
+    const describe = paths => `${paths.slice(0,20).join(', ')}${paths.length>20 ? `; ${paths.length-20} more` : ''}`;
+    if (visibility.included_paths.length) lines.push(`Packed local paths: ${describe(visibility.included_paths.map(file=>JSON.stringify(file)))}.`);
+    if (visibility.omitted_paths.length) lines.push(`Unseen local paths: ${describe(visibility.omitted_paths.map(item=>`${JSON.stringify(item.path)} (${item.reason})`))}.`);
+    if (unknownLocalPaths) lines.push('The local path inventory is incomplete.');
+    lines.push('Ignored checkout-only files are not included; their names were not enumerated.');
+  } else if (input) lines.push('The local checkout was not inspected for this pinned request; only the repository input and supplied brief are sent.');
+  return {assignment,repositoryContext:redactSinkText(lines.join(' ')),visibility};
 }
 
 // ---------------------------------------------------------------- build tasks

@@ -67,7 +67,7 @@ export const COMMANDS = [
   { name: 'forecast', summary: 'Preview a job’s admission without queuing it', usage: 'dalan forecast (--file PATH | --stdin | --brief TEXT) [options]',
     detail: ['Runs the same admission checks as dalan submit --dry-run. Nothing is queued or reserved.', 'Use submit input and worker options. --json prints the admission report.'] },
   { name: 'correct', summary: 'Submit a corrected version of a job', usage: 'dalan correct REQUEST_ID (--file PATH | --stdin | --brief TEXT) [options]',
-    detail: ['Runs dalan submit --revises REQUEST_ID with the remaining submit arguments. It does not cancel the earlier job.'] },
+    detail: ['Queues a linked successor with the remaining submit arguments. Use dalan cancel separately to withdraw the earlier job. Supply the same assignment request_id to recover a lost correction reply.'] },
   { name: 'status', group: 'everyday', summary: 'Show the bridge, queue and worker state', usage: 'dalan status [--explain] [--json]',
     detail: ['Prints the bridge state.', '', 'Options:', '  --explain  describe the state and recent metrics in plain words', '  --json     print JSON', '', 'Example: dalan status, then dalan inbox --all'] },
   { name: 'get', group: 'everyday', summary: 'Show one job (or message) by ID', usage: 'dalan get ID [--json]',

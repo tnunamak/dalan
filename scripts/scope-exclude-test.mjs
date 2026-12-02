@@ -131,13 +131,13 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
   assert.deepEqual(selected.scope_paths,[safe]);
   assert.deepEqual(selected.scope_excluded,[{path:soft,reason:'soft sensitive name (dropped, not refused)'}]);
   assert.ok(warnings.some(note=>note.includes(soft)));
-  assert.throws(()=>validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft,hard])}),/hard sensitive path exclusion/);
+  assert.deepEqual(validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft,hard])}).scope_paths,[safe]);
   assert.throws(()=>validateSubmission(task([soft]),{scanInput:scanDocs([safe,soft])}),/sensitive scope path: docs\/signature\.txt; soft sensitive name: signing/);
-  assert.throws(()=>validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])}),/sensitive scope path/);
+  assert.deepEqual(validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])}).scope_excluded.map(entry=>entry.path),[soft]);
 }
 
-// Without the option a hard name still refuses a directory scope.
-assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }), /(?:sensitive scope path|hard sensitive path exclusion): /);
+// Unnamed sensitive paths are withheld even without the option.
+assert.equal(validateSubmission(task(['codex-rs']), { scanInput: scan }).scope_excluded.length, 3);
 // a code file named for what it handles is not sensitive by name (auth_session.rs, credential-setup.test.ts); config and images still are
 { const code = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'docs/agent-authored/design.md', 'img/auth.png', 'src/auth.json', 'scripts/secrets.sh'];
   const r = validateSubmission(task(['src', 'docs', 'img', 'scripts']), { scanInput: () => ({ files: code, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true });
@@ -210,7 +210,7 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.deepEqual(impl.scope_paths, ['codex-rs']);
   assert.ok(impl.scope_excluded.some(entry => entry.path === 'codex-rs/core/.env'));
   assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
-  assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }), excludeSensitive: true }), /symlink in repository scope/); }
+  assert.equal(validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) }).scope_excluded[0].path, 'codex-rs/link'); }
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/auth_token.json'];
@@ -311,8 +311,9 @@ try {
   }
   assert(ready, stderr);
   const id = `req_${randomUUID()}`, body = JSON.stringify({ schema_version: 1, request_id: id, brief: 'Read the web app and summarize it.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['web'] });
-  const plain = await cli(['submit', '--stdin', '--json'], body);
-  assert.equal(plain.code, 2); assert.equal(JSON.parse(plain.err).verdict,'reject'); assert.match(plain.out + plain.err, /hard sensitive path exclusion: web\/credentials\.json/, 'without the flag the submit is a typed rejection');
+  const explicitlyNamed = JSON.stringify({ ...JSON.parse(body), scope_paths: ['web/credentials.json'] });
+  const plain = await cli(['submit', '--stdin', '--json'], explicitlyNamed);
+  assert.equal(plain.code, 2); assert.equal(JSON.parse(plain.err).verdict,'reject'); assert.match(plain.out + plain.err, /hard sensitive path exclusion: web\/credentials\.json/, 'an explicitly named sensitive file is a typed rejection');
   // a refused submit leaves no local receipt, and the bridge logs the refusal with its reason
   const receiptFor = rid => join(root, 'receipts', createHash('sha256').update(rid).digest('hex') + '.json');
   assert.ok(!fs.existsSync(receiptFor(id)), 'a refused submit kept its local receipt');
@@ -329,7 +330,7 @@ try {
     assert.equal(changed.code, 1); assert.match(changed.out + changed.err, /request_id conflict with local receipt/); }
   { const r = await cli(['rejections', '--json']); assert.equal(r.code, 0, r.err); const j = JSON.parse(r.out);
     assert.ok(j.refused >= 1 && j.accepted >= 1 && j.classes.some(c => c.reason === 'hard sensitive path exclusion'), 'rejections summary: ' + r.out); }
-  const first = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], body);
+  const first = await cli(['submit', '--stdin', '--json'], body);
   assert.equal(first.code, 0, first.err); const result = JSON.parse(first.out);
   assert.deepEqual(result.scope_paths, ['web/app.js', 'web/ok']);
   assert.deepEqual(result.scope_excluded.map(d => d.path), ['web/credentials.json']);
@@ -375,7 +376,7 @@ try {
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md', 'web/app.js', 'web/ok/x.js']);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and /etc/hosts.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
     assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
-  console.log('PASS e2e: --exclude-sensitive narrows a directory scope, records the reason with the assignment, and a retry matches');
+  console.log('PASS e2e: submission narrows a directory scope, records the reason with the assignment, and a retry matches');
 } finally {
   for (const state of attempted) await stopChild(state);
   assert.ok(attempted.every(state => state.closed), 'all attempted services must close');

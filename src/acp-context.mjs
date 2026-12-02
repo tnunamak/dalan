@@ -46,6 +46,9 @@ const sensitiveError = error => /^(?:hard sensitive (?:path|content|patch conten
 const sizeError = error => /^(?:brief|task instructions): \d+ UTF-8 bytes exceeds/.test(error.message);
 
 export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
+  return (await packRepoDiffWithContext(cwd, assignment, base, noRepoNote)).assignment;
+}
+export async function packRepoDiffWithContext(cwd, assignment, base, noRepoNote) {
   const deadline = Date.now() + PACK_DEADLINE_MS;
   const run = (dir, args, options) => git(dir, args, { ...options, deadline });
   // Validate requester text independently: an unsafe brief must not become acceptable by dropping local context.
@@ -66,6 +69,7 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     try { probe(file); }
     catch (error) { if (!sensitiveError(error)) throw error;omitted.add(file); }
   }
+  const skipped = new Map();
   const diagnostics = () => changed.map(file => omitted.has(file) ? `omitted: ${file} (sensitive)` : `changed: ${file}`);
   const fallback = reason => {
     let context = `Context not packed: ${reason}.\nChanged files:`;
@@ -81,9 +85,10 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     if (listed < changed.length) context += `\n${changed.length - listed} more changed file names exceed the brief limit.`;
     const out = { ...textOnly, brief: `${noRepoNote}\n\n${withContext(assignment.brief, context)}` };
     validateSubmission(out);
-    return out;
+    return {assignment:out,visibility:{base_sha:base,mode:'text_only',included_paths:[],
+      omitted_paths:changed.map(file=>({path:file,reason:omitted.has(file)?'sensitive':skipped.get(file)??reason})),ignored:'not_enumerated'}};
   };
-  const chunks = [], skipped = [];
+  const chunks = [], included = [];
   try {
     for (const file of changed) {
       if (omitted.has(file)) continue;
@@ -97,9 +102,10 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
       ]);
       let diff;
       try { diff = new TextDecoder('utf-8', { fatal: true }).decode(raw); }
-      catch { skipped.push(`omitted: ${file} (binary)`);continue; }
-      if (raw.includes(0) || /^Binary files /m.test(diff)) { skipped.push(`omitted: ${file} (binary)`);continue; }
-      if (/^(?:new (?:file )?mode|old mode|deleted file mode) 120000$/m.test(diff)) { skipped.push(`omitted: ${file} (symlink)`);continue; }
+      catch { skipped.set(file,'binary');continue; }
+      if (raw.includes(0) || /^Binary files /m.test(diff)) { skipped.set(file,'binary');continue; }
+      if (/^(?:(?:new (?:file )?mode|old mode|deleted file mode)|index [\da-f]+\.\.[\da-f]+) 120000$/m.test(diff)) { skipped.set(file,'symlink');continue; }
+      if (/^(?:(?:new (?:file )?mode|old mode|deleted file mode)|index [\da-f]+\.\.[\da-f]+) 160000$/m.test(diff)) { skipped.set(file,'submodule');continue; }
       try { probe(file, diff); }
       catch (error) {
         if (sensitiveError(error)) { omitted.add(file);continue; }
@@ -107,6 +113,7 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
         return fallback('submission policy rejected local context');
       }
       chunks.push(diff);
+      if (diff) included.push(file);
       if (Buffer.byteLength(chunks.join('')) > submissionLimits.brief) return fallback('diff exceeds assignment limits');
     }
   } catch (error) {
@@ -116,10 +123,12 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
   const diff = chunks.join('');
   // Choose a fence longer than any run in repository text, so source Markdown cannot close the diff fence.
   const fence = '`'.repeat(Math.max(3, ...[...diff.matchAll(/`+/g)].map(m => m[0].length + 1)));
+  const omissions=[...[...omitted].map(file=>({path:file,reason:'sensitive'})),
+    ...[...skipped].map(([file,reason])=>({path:file,reason}))];
   const context = [
     `The repository checkout is at pushed base ${base}. Apply this unified diff mentally to see the requester's state.`,
     'For checks, use apply_patch if implementation scope permits it; otherwise return a proposed patch/check plan. Binary and sensitive files are omitted.',
-    ...[...omitted].map(file => `omitted: ${file} (sensitive)`), ...skipped,
+    ...omissions.map(item=>`omitted: ${item.path} (${item.reason})`),
     `${fence}diff\n${diff}${fence}`,
   ].join('\n');
   const out = { ...assignment, brief: withContext(assignment.brief, context) };
@@ -134,5 +143,5 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     return fallback(sizeError(error) ? 'diff exceeds assignment limits' : 'submission policy rejected local context');
   }
   // The bridge owns scope_excluded and will repeat admission itself; never send the locally narrowed result.
-  return out;
+  return {assignment:out,visibility:{base_sha:base,mode:included.length?'packed_text':'pushed_only',included_paths:included,omitted_paths:omissions,ignored:'not_enumerated'}};
 }

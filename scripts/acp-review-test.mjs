@@ -630,22 +630,64 @@ async function terminalReadFixture(f, persistent) {
 registerCase(24,async()=>fixture(f=>terminalReadFixture(f,false)));
 registerCase(25,async()=>fixture(f=>terminalReadFixture(f,true)));
 registerCase(26, async () => fixture(async f => {
-  const id='review_admission_summary';
-  f.hook(async ({url,res,rid,body,json}) => {
-    if(url.pathname!=='/submit') return false;
-    f.rows.set(rid,{assignment:body.assignment,status:'queued'});
-    json(res,{status:'queued',admission:{start:'queued',ahead:{count:3,oldest_age_ms:240000},
-      latency:{window_days:7,claimed:{n:40,p50_ms:80000,p90_ms:300000},started:{n:2,insufficient_history:true}},worker_state:'live'}});
-    return true;
-  });
-  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  const prompt=a.prompt(sid,`[dot-decision:${id}]\nforecast the admission`);
-  await waitFor(()=>f.rows.has(id),'forecast work stored');
-  f.finish(id,'ADMISSION RESULT');
-  assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
-  const first=a.rawText('agent_message_chunk').split('\n')[0];
-  assert.match(first,/3 jobs ahead/);
-  assert.match(first,/not enough history/);
+  let now=Date.parse('2026-12-02T10:00:00Z');
+  const store=new Store(join(f.home,'admission-evidence.db'),{now:()=>now,capacity:20});
+  const add=(id,kind='review')=>{
+    const assignment={schema_version:1,request_id:id,brief:'Offline admission evidence',inputs:[],expected_output:'findings',execution_scope:'read-only'};
+    store.submit(assignment,{mode:'none'},'',id,false,null,'normal',{task_kind:kind},assignment);
+    return id;
+  };
+  const finish=id=>{
+    const grant=store.claim(id,'fixture','local-principal');
+    store.finish(id,grant.claim_id,'completed','fixture','fixture');
+  };
+  try {
+    const accepted=add('c1_accepted_only');finish(accepted);store.decide(accepted,'accepted');
+    const acceptedPassed=add('c1_accepted_passed');finish(acceptedPassed);store.decide(acceptedPassed,'accepted');
+    store.lifecycle(acceptedPassed,'check_passed','system','fixture');
+    const landedPassed=add('c1_landed_passed');finish(landedPassed);store.decide(landedPassed,'applied');
+    store.lifecycle(landedPassed,'check_passed','system','fixture');
+    finish(add('c1_other_kind','build'));
+    now-=240000;add('c1_queued_oldest');now+=120000;add('c1_queued_middle');now+=120000;add('c1_queued_latest');
+    const admission=store.admissionAnswer('dot','review','normal');
+    assert.equal(admission.track_record.accepted,2,'accepted count is independent of check/landed outcomes');
+    assert.equal(admission.track_record.check_passed,2,'passing checks also count when a result landed');
+    assert.equal(admission.track_record.n,3,'a different kind is outside this record');
+    assert.equal(admission.track_record.outcomes.landed,1);
+    assert.equal(admission.ahead.count,3);
+    assert.equal(admission.latency.censored.finished_unobserved_start,3);
+    const attached=store.admissionFor('c1_queued_latest');
+    assert.equal(attached.ahead.count,2,'attachment excludes itself and follows stored queue rank');
+    assert.deepEqual(attached.track_record,admission.track_record);
+    const finished=store.admissionFor(accepted);
+    assert.equal(finished.status,'finished');assert.equal(finished.start,undefined);assert.equal(finished.ahead,undefined);
+
+    const id='review_admission_summary';
+    f.hook(async ({url,res,rid,body,json})=>{
+      if(url.pathname!=='/submit')return false;
+      f.rows.set(rid,{assignment:body.assignment,status:'queued'});
+      json(res,{status:'queued',execution:'worker',submission_warnings:['C1 fixture warning'],admission:{...admission,worker_host_budget:'C1_PRIVATE_HOST_SENTINEL',
+        track_record:{...admission.track_record,host_spend:'C1_PRIVATE_HOST_SENTINEL'}}});
+      return true;
+    });
+    const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+    const prompt=a.prompt(sid,`[dot-decision:${id}]\nforecast the admission`);
+    await waitFor(()=>f.rows.has(id),'forecast work stored');
+    f.finish(id,'ADMISSION RESULT');
+    assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+    const first=a.rawText('agent_message_chunk').split('\n')[0];
+    assert.match(first,/3 jobs ahead/);
+    assert.match(first,/not enough history/);
+    assert.match(first,/accepted 2/);
+    assert.match(first,/execution worker/);
+    assert.match(a.rawText('agent_message_chunk'),/Submission warning: C1 fixture warning/);
+    assert.match(first,/check passed 2/);
+    assert.match(first,/track record for review \(n 3, 7 days\)/);
+    assert.match(first,/outcomes: landed 1, check passed 1/,'the independent total and exclusive outcome are labelled separately');
+    assert.match(first,/finished unobserved start 3/);
+    assert.match(first,/hosted session duration unknown \(not observed\)/);
+    assert.doesNotMatch(first,/C1_PRIVATE_HOST_SENTINEL/);
+  } finally {store.db.close();}
 }));
 // A request id the bridge holds for another owner is a bridge response, not an admission refusal.
 registerCase(27, async () => fixture(async f => {
@@ -1000,11 +1042,15 @@ registerCase(42, async () => fixture(async f => {
   assert.match(dirty.assignment.brief, /omitted: omitted\.bin \(binary\)/);
   assert.match(dirty.admission, new RegExp(`pushed commit ${sha}`));
   assert.match(dirty.admission, /packed text diff/i);
+  assert.match(dirty.admission, /Packed local paths: "tracked.txt", "untracked.txt"/);
+  assert.match(dirty.admission, /Unseen local paths: "omitted.bin" \(binary\)/);
   assert.match(dirty.admission, /binary.*sensitive.*symlink.*unseen/i);
   await writeFile(join(f.cwd, 'oversize.txt'), 'é'.repeat(10_000));
   const textOnly = await review('review_text_only_checkout', null);
   assert.match(textOnly.admission, /No repository input was submitted/);
   assert.match(textOnly.admission, new RegExp(`candidate pushed commit was ${sha}`));
+  assert.match(textOnly.admission, /Unseen local paths:.*"oversize.txt".*"tracked.txt".*"untracked.txt"/);
+  assert.doesNotMatch(textOnly.admission, /Packed local paths/);
   const sid = (await a.newSession(f.cwd)).sessionId;
   const build = await bounded(a.prompt(sid, '[dot-decision:review_dirty_build]\n[dot-build] tracked.txt\nedit the checkout'));
   assert.match(build.error?.message, /needs a clean checkout/);
@@ -1021,7 +1067,7 @@ registerCase(43, async () => fixture(async f => {
       submission_warnings:['fixture scope warning', {host_budget:888}],
       ...(worker_state === 'no_live_subscription' ? {claim_to_report:{source:'final_claim_to_report',n:2,p50_ms:null}} : {}),
       ...(worker_state === 'break' ? {until:'2099-01-01T00:00:00Z', until_source:'owner_reported', duration_ms:240000} : {}),
-      ...(worker_state === 'no_live_subscription' ? {} : {start:'queued', ahead:{count:3, oldest_age_ms:240000},
+      ...(worker_state === 'no_live_subscription' ? {} : {start:'now', at:'2026-01-01T00:00:00Z', ahead:{count:3, oldest_age_ms:240000},
         latency:{window_days:7, claimed:{n:40,p50_ms:80000,p90_ms:300000}, started:{n:2,insufficient_history:true},
           censored:{expired_unclaimed:6, claimed_not_started:4}}})};
     f.hook(async ({url, res, rid, body, json}) => {
@@ -1041,7 +1087,8 @@ registerCase(43, async () => fixture(async f => {
     assert.match(message, /landed 3/);
     assert.doesNotMatch(message, /host[_ ](?:budget|spend)|444|555|666|777|888/);
     assert.match(message, /Submission warning: fixture scope warning/);
-    if (worker_state !== 'live') assert.doesNotMatch(message, /Expected wait:/);
+    assert.doesNotMatch(message, /Expected wait:|starts now/,'a free-lane guess or stale reply cannot promise a start');
+    if (worker_state === 'live') assert.match(message,/queued; snapshot as of 2026-01-01T00:00:00Z/);
     if (worker_state === 'no_live_subscription') assert.match(message, /claim-to-report duration: not enough history \(claim to report, n 2\)/);
     else assert.match(message, /claim-to-report duration ~4 min \(claim to report, n 8\)/);
     if (worker_state === 'break') assert.match(message, /worker break estimated end 2099-01-01T00:00:00Z \(owner-reported\).*4 min/);
@@ -1051,6 +1098,126 @@ registerCase(43, async () => fixture(async f => {
   }
 }));
 
+registerCase(46,async()=>fixture(async f=>{
+  const id='review_pinned_visibility',base='a'.repeat(40);
+  const config=join(f.home,'visibility-policy.json');
+  await writeFile(config,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+  const a=await f.adapter({DOT_ACP_BUILD_OWNERS:'tnunamak',DOT_ACP_REPO_CONFIG:config}),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${id}]\nReview tnunamak/dalan@${base}`);
+  let earlyResult;prompt.then(value=>{earlyResult=value;});
+  await waitFor(()=>f.rows.has(id)||earlyResult,'pinned work stored');
+  assert.equal(earlyResult,undefined,JSON.stringify(earlyResult));
+  assert.equal(f.rows.get(id).assignment.inputs[0].head_sha,base);
+  f.finish(id,'PINNED VISIBILITY RESULT');
+  assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  const message=a.rawText('agent_message_chunk');
+  assert.match(message,new RegExp(`Repository input: tnunamak/dalan at pinned commit ${base}`));
+  assert.match(message,/local checkout was not inspected/i);
+}));
+registerCase(47,async()=>fixture(async f=>{
+  const git=(...args)=>{const result=spawnSync('git',['-c','user.name=fixture','-c','user.email=fixture@example.invalid','-C',f.cwd,...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
+  git('init','-q','-b','main');await writeFile(join(f.cwd,'README.md'),'fixture base\n');git('add','.');git('commit','-qm','fixture base');
+  const base=git('rev-parse','HEAD');git('remote','add','origin','https://github.com/tnunamak/dalan.git');
+  git('update-ref','refs/remotes/origin/main',base); // Synthetic origin-tracking evidence, no network call.
+  await writeFile(join(f.cwd,'new note.txt'),'UNSEEN_LOCAL_FIXTURE_TEXT');
+  const id='review_local_visibility',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${id}]\nInspect the local checkout.`);
+  let earlyResult;prompt.then(value=>{earlyResult=value;});
+  await waitFor(()=>f.rows.has(id)||earlyResult,'local work stored');assert.equal(earlyResult,undefined,JSON.stringify(earlyResult));
+  assert.equal(f.rows.get(id).assignment.inputs[0].head_sha,base);
+  assert.doesNotMatch(f.rows.get(id).assignment.brief,/UNSEEN_LOCAL_FIXTURE_TEXT/);
+  f.finish(id,'LOCAL VISIBILITY RESULT');assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  const message=a.rawText('agent_message_chunk');
+  assert.match(message,new RegExp(`pushed commit ${base}`));assert.match(message,/new note\.txt.*untracked/);
+}));
+registerCase(48,async()=>fixture(async f=>{
+  const rid='review_existing_history',brief='Attach to existing work';let reads=0,submits=0;
+  const assignment={schema_version:1,request_id:rid,brief,inputs:[],expected_output:'findings',execution_scope:'read-only'};
+  f.rows.set(rid,{assignment,status:'claimed'});
+  f.hook(async({url,res,json})=>{
+    if(url.pathname==='/submit')submits++;
+    if(url.pathname!=='/get'||url.searchParams.get('admission')!=='1')return false;
+    reads++;
+    json(res,{...f.rows.get(rid),admission:{status:'claimed',track_record:{kind:'read-only',n:4,window_days:7,accepted:2,check_passed:1}}});return true;
+  });
+  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${rid}]\n${brief}`);
+  await waitFor(()=>a.rawText('agent_message_chunk').includes(rid),'attached admission message');
+  f.finish(rid,'ATTACHED RESULT');assert.equal((await bounded(prompt)).result.stopReason,'end_turn');
+  assert.match(a.rawText('agent_message_chunk').split('\n')[0],/claimed.*accepted 2.*check passed 1/);
+  assert.equal(reads,1,'history is fetched once at attachment, not on each poll');assert.equal(submits,0);
+}));
+registerCase(49,async()=>fixture(async f=>{
+  const rid='review_restart_history',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  let historyReads=0;
+  f.hook(async({url,res,rid:found,body,json})=>{
+    if(url.pathname==='/submit') {f.rows.set(found,{assignment:body.assignment,status:'queued'});json(res,{status:'queued',admission:{start:'queued',ahead:{count:3}}});return true;}
+    if(url.pathname==='/get'&&url.searchParams.get('admission')==='1'&&f.rows.has(found)) {
+      historyReads++;json(res,{...f.rows.get(found),admission:{status:f.rows.get(found).status,track_record:{n:4,window_days:7,kind:'read-only',accepted:2,check_passed:1}}});return true;
+    }
+    return false;
+  });
+  a.prompt(sid,`[dot-decision:${rid}]\nRestart history fixture`);
+  await waitFor(async()=>!!(await f.state(sid))?.pending?.admission?.ahead,'queued summary saved');
+  a.kill('SIGKILL');await a.exited;f.finish(rid,'RESTART HISTORY RESULT');
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+  assert.equal(result.result.stopReason,'end_turn');
+  assert.match(b.rawText('agent_message_chunk').split('\n')[0],/finished.*accepted 2/);
+  assert.doesNotMatch(b.rawText('agent_message_chunk'),/queued|3 jobs ahead/);assert.equal(historyReads,1);
+}));
+registerCase(50,async()=>fixture(async f=>{
+  const rid='review_private_history',privateValue='C1_PRIVATE_PERSISTENCE_SENTINEL';
+  const contaminated={start:'queued',worker_state:'live',host_spend:privateValue,track_record:{n:2,accepted:{host_spend:privateValue}}};
+  f.hook(async({url,res,rid:found,body,json})=>{
+    if(url.pathname!=='/submit')return false;
+    f.rows.set(found,{assignment:body.assignment,status:'queued'});json(res,{status:'queued',admission:contaminated});return true;
+  });
+  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  a.prompt(sid,`[dot-decision:${rid}]\nPrivate history fixture`);
+  await waitFor(async()=>!!(await f.state(sid))?.pending?.admission?.start,'admission saved');
+  assert.match(a.rawText('agent_message_chunk'),/worker live/);
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'project before writing private session JSON');
+  a.kill('SIGKILL');await a.exited;
+  const saved=await f.state(sid);saved.pending.admission=contaminated;
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(saved));
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  const pending=b.prompt(sid,'Continue where you left off.');
+  await waitFor(()=>b.rawText('agent_message_chunk').includes(rid),'legacy admission loaded and published');
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'legacy data is sanitized before the next owned write');
+  f.finish(rid,'PRIVATE HISTORY RESULT');assert.equal((await bounded(pending)).result.stopReason,'end_turn');
+  const archive=await f.state(sid);assert.ok(archive.completed.length);archive.completed[0].admission=contaminated;
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(archive));
+  const c=await f.adapter();await c.loadSession(sid,f.cwd);
+  assert.equal((await bounded(c.prompt(sid,'Continue where you left off.'))).result.stopReason,'end_turn');
+  assert.doesNotMatch(JSON.stringify(await f.state(sid)),new RegExp(privateValue),'completed legacy receipts are sanitized on replay too');
+
+}));
+registerCase(51,async()=>fixture(async f=>{
+  const rid='review_confirmed_missing',a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  let submits=0;
+  f.hook(async({url})=>{if(url.pathname==='/submit')submits++;return false;});
+  a.prompt(sid,`[dot-decision:${rid}]\nRetain the confirmed work after a bridge restore.`);
+  await waitFor(async()=>{const saved=await f.state(sid);return saved?.pending?.rid===rid&&!saved.pending.submission_pending&&a.rawText('agent_message_chunk').includes(rid);},'confirmed work saved');
+  a.kill('SIGKILL');await a.exited;
+  const original=f.rows.get(rid);f.rows.delete(rid);
+  const saved=await f.state(sid);saved.pending.validUntil='2000-01-01T00:00:00Z';
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(saved));
+  const b=await f.adapter();await b.loadSession(sid,f.cwd);
+  for(let attempt=0;attempt<2;attempt++) {
+    const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+    assert.match(result.error?.message??'',new RegExp(`assignment ${rid} disappeared`));
+    assert.equal(result.error?.data?.failure_type,'adapter_error');
+    assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
+    assert.equal((await f.state(sid))?.pending?.rid,rid,'confirmed identity survives a missing bridge row');
+    assert.equal(submits,1,'a continuation cannot submit different work');
+  }
+  f.rows.set(rid,original);f.finish(rid,'RESTORED ORIGINAL RESULT');
+  const result=await bounded(b.prompt(sid,'Continue where you left off.'));
+  assert.equal(result.result.stopReason,'end_turn');
+  assert.match(b.rawText('agent_message_chunk'),/RESTORED ORIGINAL RESULT/);
+  assert.equal(submits,1);
+}));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

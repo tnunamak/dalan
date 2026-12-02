@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import {formatAdmission, projectAdmission} from '../src/admission-view.mjs';
+import {redactSinkText} from '../src/redaction.mjs';
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
@@ -14,7 +16,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
+  prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -76,9 +78,13 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: publicWork(s.pending), cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: (s.completed ?? []).map(publicWork) });
 }
-const readSession = id => readJsonPrivate(sessionFile(id));
+const publicWork = work => work ? {...work, admission:projectAdmission(work.admission)} : work;
+const readSession = id => {
+  const saved=readJsonPrivate(sessionFile(id));
+  return saved ? {...saved,pending:publicWork(saved.pending),completed:(saved.completed??[]).map(publicWork)} : saved;
+};
 // Independent of the session lock: never overwrite another process's live session record.
 const cancellationFile = id => `${sessionFile(id)}.cancel`;
 
@@ -109,8 +115,8 @@ const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), 
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal) {
-  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1`, rid, { signal }); }
+async function readRow(rid, signal, admission = false) {
+  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? "&admission=1" : ""}`, rid, { signal }); }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
@@ -133,15 +139,18 @@ async function acquire(s, parsed, ctl) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
-    const row = await readRow(rid);
+    const row = await readRow(rid, ctl.abort.signal, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      if (row.priority !== undefined && row.priority !== parsed.priority ||
+          JSON.stringify(row.required_capabilities ?? []) !== JSON.stringify([...new Set(parsed.requirements)].sort()) ||
+          WORKER && row.target_worker !== WORKER) {
+        throw new Refusal(`token ${parsed.requestRoot} was already used with a different priority, requirements or worker`);
+      }
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
-      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution},
-        repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment),
-        validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
+      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: projectAdmission(row.admission ?? {status:row.status, execution:row.execution}), repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment), validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
@@ -151,7 +160,7 @@ async function acquire(s, parsed, ctl) {
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
-      const {assignment, repositoryContext} = await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
+      const {assignment,repositoryContext} = await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil,repositoryContext}; preparedByAttempt.set(rid,prepared);
@@ -164,25 +173,28 @@ async function acquire(s, parsed, ctl) {
         if(error.http_status===404) throw new Refusal('bridge does not support safe /submit-preview; no assignment was submitted','adapter_error',{failure_type_source:'bridge_compatibility'});
         throw error;
       }
-      if(preview.verdict!=='admissible') throw verdictRefusal(preview);
+      // A confirmed break changes when queued work can start. Keep enforcing other defer and refusal reasons.
+      const breakOnly = preview.verdict === 'defer' && preview.reasons?.length &&
+        preview.reasons.every(reason => reason.code === 'usage_break');
+      if (preview.verdict !== 'admissible' && !breakOnly) throw verdictRefusal(preview);
       preparedByAttempt.set(rid,prepared);
     } catch(e) {
       if(e instanceof Refusal) throw e;
       if(transient(e)&&submitRetries++<SUBMIT_RETRIES) { attempt--; continue; }
       throw e;
     }
-    // Persist only the deterministic work identity, not the request body or capability.
+    // Persist work identity and its caller-facing input boundary, not the request body or capability.
     // A late response may arrive after bounded cancel has released the session lock.
     ctl.abort.signal.throwIfAborted();
     if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
-    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
+    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext:prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
     ctl.pending = intent;
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
-    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
+    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = projectAdmission({...admitted.admission, status:admitted.status ?? admitted.admission?.status ?? 'queued', execution:admitted.execution ?? admitted.admission?.execution, submission_warnings:admitted.submission_warnings ?? admitted.admission?.submission_warnings}); }
     catch (e) {
       if (e.message === 'request_id conflict') {
         if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
@@ -205,8 +217,8 @@ async function acquire(s, parsed, ctl) {
       if (size) throw new Refusal(size);
       throw e;
     }
-    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
-      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
+    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission,
+      validUntil:prepared.validUntil,repositoryContext:prepared.repositoryContext, notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
@@ -252,57 +264,10 @@ function publishPending(s, ctl) {
   s.pending = ctl.pending;
   saveSession(s);
 }
-
 function storedRepositoryContext(assignment) {
-  const input = assignment?.inputs?.[0];
-  if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  return `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
-}
-
-function admissionText(admission, attached) {
-  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings} = admission ?? {};
-  const count = value => Number.isSafeInteger(value) && value >= 0;
-  const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
-  const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
-  const window = days => count(days) ? `, ${days} days` : '';
-  const line = [start === 'now' ? 'starts now' : start === 'queued' ? 'queued' :
-    ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
-  if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
-  if (count(ahead?.count)) {
-    const age = count(ahead.oldest_age_ms) ? ` (oldest ${duration(ahead.oldest_age_ms)})` : '';
-    line.push(`${ahead.count} ${ahead.count === 1 ? 'job' : 'jobs'} ahead${age}`);
-  }
-  for (const [label, sample] of [['claimed', latency?.claimed], ['observed start', latency?.started]]) {
-    if (!count(sample?.n)) continue;
-    const basis = `n ${sample.n}${window(latency.window_days)}`;
-    if (sample.insufficient_history) line.push(`${label}: not enough history (${basis})`);
-    else if (count(sample.p50_ms) && count(sample.p90_ms)) line.push(`${label} p50 ${duration(sample.p50_ms)}, p90 ${duration(sample.p90_ms)} (${basis})`);
-  }
-  const censored = counts(latency?.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
-  if (censored.length) line.push(`censored: ${censored.join(', ')}`);
-  if (worker_state === 'break') {
-    const end = until_source === 'owner_reported' && typeof until === 'string' && Number.isFinite(Date.parse(until)) ? `estimated end ${until} (owner-reported)` : 'end unknown';
-    line.push(`worker break ${end}${count(duration_ms) ? ` (${duration(duration_ms)} elapsed)` : ''}`);
-  } else if (['live', 'paused', 'no_live_subscription'].includes(worker_state)) {
-    line.push(`worker ${worker_state.replaceAll('_', ' ')}`);
-  }
-  if (count(track_record?.n)) {
-    const kind = typeof track_record.kind === 'string' ? ` for ${track_record.kind}` : '';
-    const basis = `n ${track_record.n}${window(track_record.window_days)}`;
-    const outcomes = counts({ ...track_record.outcomes,
-      accepted: track_record.accepted ?? track_record.outcomes?.accepted,
-      check_passed: track_record.check_passed ?? track_record.outcomes?.check_passed,
-    }, ['accepted', 'check_passed', 'landed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']);
-    line.push(`track record${kind} (${basis})${outcomes.length ? `: ${outcomes.join(', ')}` : ''}`);
-  }
-  const timing = admission?.claim_to_report ?? track_record?.claim_to_report;
-  if (count(timing?.n)) {
-    const basis = timing.source === 'final_claim_to_report' ? `claim to report, n ${timing.n}` : `n ${timing.n}`;
-    if (count(timing.p50_ms)) line.push(`claim-to-report duration ~${duration(timing.p50_ms)} (${basis})`);
-    else if (timing.p50_ms === null) line.push(`claim-to-report duration: not enough history (${basis})`);
-  }
-  const warnings = Array.isArray(submission_warnings) ? submission_warnings.filter(value => typeof value === 'string') : [];
-  return [`${line.join('; ')}.`, ...warnings.map(warning => `Submission warning: ${warning}`)].join('\n');
+  const input=assignment?.inputs?.[0];
+  return input ? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. Local visibility details are unavailable for this saved request; use its original brief.`
+    : 'No repository input was submitted. The worker sees only material included in the brief.';
 }
 
 async function runTurn(s, ctl, text, say, client) {
@@ -310,8 +275,9 @@ async function runTurn(s, ctl, text, say, client) {
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid) : await readRowOrThrow(ctl.pending.rid);
+    const row = await readRow(ctl.pending.rid, undefined, true);
     if (!row) {
+      if (!ctl.pending.submission_pending) throw refuse(`assignment ${ctl.pending.rid} disappeared from the bridge`,{failure_type:'adapter_error',failure_type_source:'dot_acp_bridge_response'});
       const { rid, validUntil } = ctl.pending;
       if (Date.parse(validUntil ?? '') <= Date.now()) {
         // The authoritative lookup still found no row after its admission window.
@@ -325,9 +291,9 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
-      ctl.pending.admission = { status: row.status, execution: row.execution };
       delete ctl.pending.submission_pending;
     }
+    ctl.pending.admission = projectAdmission(row.admission ?? {status:row.status,execution:row.execution});
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
   }
@@ -357,12 +323,10 @@ async function runTurn(s, ctl, text, say, client) {
     ctl.pending.later_host_task_ids ??= [];
     if (ctl.hostTaskId && ctl.hostTaskId !== ctl.pending.original_host_task_id && !ctl.pending.later_host_task_ids.includes(ctl.hostTaskId)) ctl.pending.later_host_task_ids.push(ctl.hostTaskId);
     publishPending(s, ctl);
-    const admission = ctl.pending.admission;
-    const line = admissionText(admission, attached);
-    const contextLine = ctl.pending.repositoryContext ? `\n${ctl.pending.repositoryContext}` : '';
-    const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
-      ? `\n${ctl.pending.expectedWaitLine}` : '';
-    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
+    const admission=projectAdmission(ctl.pending.admission);
+    const line=redactSinkText(formatAdmission(admission,{attached}));
+    const contextLine=ctl.pending.repositoryContext ? `\n${redactSinkText(ctl.pending.repositoryContext)}` : '';
+    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
     // A cancel that arrived while acquire was submitting found nothing to cancel; cancel the job it created now.
     if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }
@@ -400,6 +364,7 @@ async function waitLoop(s, ctl, say, client) {
   let reportedWaiterConflict = false;
   let queuedSince = null;
   let breakActive = false;
+  let lastBreakNotice = null;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -442,7 +407,13 @@ async function waitLoop(s, ctl, say, client) {
     if (r.status === 'worker_break') {
       breakActive = true;
       queuedSince = null;
-      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
+      const end = r.until_source === 'owner_reported' && r.until
+        ? `${r.until} (owner-reported estimate)` : 'unknown';
+      const noticeKey = JSON.stringify([r.break_id ?? null, end]);
+      if (lastBreakNotice !== noticeKey) {
+        lastBreakNotice = noticeKey;
+        await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${end}. The child turn remains held.\n\n`);
+      }
       await sleep(HEARTBEAT_MS, signal);
       continue;
     }
@@ -457,6 +428,7 @@ async function waitLoop(s, ctl, say, client) {
           await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break; expected end: unknown. The child turn remains held.\n\n`);
         }
         breakActive = confirmedBreak;
+        if (!confirmedBreak) lastBreakNotice = null;
       }
       if (breakActive || row.status !== 'queued') queuedSince = null;
       else {
@@ -635,7 +607,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       const correction = rid
         ? `Submit corrected work with dalan correct ${rid} or dalan_correct with revises=${rid}.`
         : 'Once the work ID is available, submit corrected work with dalan correct WORK_ID or dalan_correct with revises=WORK_ID.';
-      throw acp.RequestError.invalidRequest(null, `prompt already active. Steering a held ACP child is unprobed. ${correction}`);
+      throw acp.RequestError.invalidRequest(null, `prompt already active. Steering a held ACP child is unprobed. ${correction} A correction queues a linked job. Same-session handoff is unavailable. Use cancel separately to withdraw the earlier job.`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
     const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});

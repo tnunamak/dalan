@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import {formatAdmission, projectAdmissionReply, projectStatus} from '../src/admission-view.mjs';
+import {redactSinkText} from '../src/redaction.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
@@ -576,10 +578,12 @@ async function main() {
         if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
       }
-      for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
-      if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
+      result=projectAdmissionReply(result);
+      for(const w of Array.isArray(result?.submission_warnings)?result.submission_warnings.filter(w=>typeof w==='string'):[]) console.error(`dalan: WARNING: ${w}`);
+      const admissionLine=result.admission?terminalSafe(redactSinkText(`Admission: ${formatAdmission(result.admission)}`)):null;
+      if(dryRun) { if(!json) { console.error(formatVerdict(result)); if(admissionLine) console.error(admissionLine); } process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
-      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}`); earlyId=true; }
+      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)([`Request ID: ${id}`,`Send your worker: ${workerPrompt(id)}`,admissionLine].filter(Boolean).join('\n')); earlyId=true; }
       if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
@@ -591,7 +595,7 @@ async function main() {
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result goes to ${delivery}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
-      if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
+      if(!json&&!waitOutput&&process.stdout.isTTY) { result=[`Request ID: ${id}`,briefGiven?`Send your worker: ${workerPrompt(id)}`:null,admissionLine].filter(Boolean).join('\n'); plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
     case 'get': { refuseUnknownOptions('get',{flags:['--json']}); const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`); const headers=id.startsWith('msg_')?{}:{'x-owner-capability':receipt(id).token}; result=await request('/get?id='+encodeURIComponent(id),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
@@ -607,7 +611,7 @@ async function main() {
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       refuseUnknownOptions('status',{flags:['--json','--explain']});
-      result = await request('/status');
+      result = projectStatus(await request('/status'));
       if (args.includes('--explain')) {
         let metrics = null;
         try { metrics = await request('/metrics'); if (!metrics?.window) metrics = null; } catch { /* an older bridge has no /metrics */ }
@@ -940,6 +944,7 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
+  result=projectAdmissionReply(result);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }

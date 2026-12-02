@@ -179,6 +179,12 @@ function patchPaths(patch) {
   if(!found.length||found.length>200) throw new Error('invalid patch file count');
   return [...new Set(found)];
 }
+// Input artifacts include only pinned blobs within the submitted read scope.
+export function scopedInputContains(assignment) {
+  const scope=scopeOf(assignment);
+  if(!assignment.scope_paths?.length) throw new Error('scoped_input_artifact_requires_scope');
+  return file=>inScope(file,scope);
+}
 export function validateIntegrationPatch(dir,patch,assignment) {
   const files=patchPaths(Buffer.from(patch).toString('utf8'));
   const scope=scopeOf(assignment);

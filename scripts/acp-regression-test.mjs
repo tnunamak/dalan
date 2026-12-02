@@ -229,15 +229,17 @@ try {
   // Forwards to the bridge. `holdRequest` delays the submit before the bridge sees it; `holdReply` delays the answer after the
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
-  let fixtureBreak = false;
+  let breakPolls = 0;
+  let observeRealBreak = false;
+  let loseReply = null;
   let fixtureQueued = false;
   let ownerStatesFailure = null;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
-      if ((fixtureBreak || fixtureQueued) && req.url.startsWith('/wait?')) {
+      if (fixtureQueued && req.url.startsWith('/wait?')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(fixtureBreak ? { status: 'worker_break', until: '2099-01-01T00:00:00Z' } : { status: 'timeout' }));
+        res.end(JSON.stringify({ status: 'timeout' }));
         return;
       }
       if (req.url === '/owner-states' && ownerStatesFailure === 'http') {
@@ -253,7 +255,20 @@ try {
       const first = submit && submits === 1;
       if (first) await sleep(delays.holdRequest);
       const up = http.request({ socketPath: adminSock, path: req.url, method: req.method, headers: req.headers }, async r => {
-        const out = []; r.on('data', c => out.push(c)); r.on('end', async () => { if (first) await sleep(delays.holdReply); res.writeHead(r.statusCode, r.headers); res.end(Buffer.concat(out)); });
+        const out = [];
+        r.on('data', c => out.push(c));
+        r.on('end', async () => {
+          const body = Buffer.concat(out);
+          if (observeRealBreak && req.url.startsWith('/wait?') && JSON.parse(body).status === 'worker_break') breakPolls++;
+          if (loseReply === req.url && r.statusCode === 200) {
+            loseReply = null;
+            res.destroy();
+            return;
+          }
+          if (first) await sleep(delays.holdReply);
+          res.writeHead(r.statusCode, r.headers);
+          res.end(body);
+        });
       });
       up.on('error', () => res.destroy()); up.end(Buffer.concat(chunks));
     });
@@ -284,6 +299,12 @@ try {
     const r2 = await p2;
     assert.equal(r2.result?.stopReason, 'end_turn', JSON.stringify(r2)); assert.equal(rows().filter(r => r.request_id.startsWith('fixture_retry_1')).length, 1, 'exactly one job after a timed-out submit and its retry');
     assert.equal(submits, 1, 'the retry attached to the stored row and did not submit again');
+    const firstMessage = adapter.updates.find(update => update.sessionUpdate === 'agent_message_chunk');
+    assert.ok(firstMessage.content.text.startsWith('Work fixture_retry_1. Admission:'));
+    const retrySession = (await adapter.newSession(work)).sessionId;
+    const mismatch = await adapter.prompt(retrySession, '[dot-decision:fixture_retry_1]\npriority: background\nretry me');
+    assert.match(mismatch.error?.message ?? '', /different priority, requirements or worker/);
+    assert.equal(submits, 1);
     adapter.kill('SIGKILL');
   });
 
@@ -295,34 +316,124 @@ try {
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
   });
 
-  await step('a long worker break keeps the original child turn held', async () => {
+  const key = fs.readFileSync(join(home, '.config/dot-bridge/operator.key'), 'utf8').trim();
+  const setBreak = payload => new Promise((resolve, reject) => {
+      const req = http.request({ socketPath: adminSock, path: '/break', method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-operator-key': key } }, res => {
+          res.resume();
+          res.on('end', () => res.statusCode === 200 ? resolve() : reject(new Error(`break returned ${res.statusCode}`)));
+        });
+      req.on('error', reject);
+      req.end(JSON.stringify(payload));
+  });
+
+  await step('an owner-reported break admits work and holds the original child after the queue limit', async () => {
     delays.holdRequest = delays.holdReply = 0;
-    fixtureBreak = true;
+    const until = new Date(Date.now() + 60_000).toISOString();
+    await setBreak({ reason: 'Isolated operator forecast', until });
+    breakPolls = 0;
+    observeRealBreak = true;
     adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_HEARTBEAT_MS: '50' });
+    const rid = 'fixture_worker_break_1';
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
-      const rid = 'fixture_worker_break_1';
-      let result;
-      const prompt = adapter.prompt(sid, '[dot-decision:fixture_worker_break_1]\nwait for the worker');
-      prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
-      await waitFor(() => (adapter.rawText('agent_message_chunk').match(/child turn remains held/g) || []).length >= 2, 'break stays held past queue bound', 4000);
-      assert.equal(result, undefined, JSON.stringify(result));
-      const breakNotice = adapter.rawText('agent_message_chunk');
-      assert.match(breakNotice, /worker usage break.*2099-01-01T00:00:00Z/);
+      let settled = false;
+      const prompt = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for the worker`);
+      prompt.then(() => { settled = true; });
+      await waitFor(() => breakPolls >= 3, 'three real bridge break polls beyond the queue limit', 10000);
+      assert.equal(settled, false);
+      const messages = adapter.updates.filter(update => update.sessionUpdate === 'agent_message_chunk').map(update => update.content.text);
+      assert.ok(messages[0].startsWith(`Work ${rid}. Admission: queued`), messages[0]);
+      assert.ok(messages[0].includes(`${until} (owner-reported)`), messages[0]);
+      const notices = messages.filter(message => message.includes('The child turn remains held.'));
+      assert.equal(notices.length, 1);
+      assert.ok(notices[0].includes(`${until} (owner-reported estimate)`));
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
-      fixtureBreak = false;
+      await setBreak({ clear: true });
       await finishJob(rid);
-      const final = await prompt;
-      assert.equal(final.result?.stopReason, 'end_turn', JSON.stringify(final));
-      // The held turn receives the result without another prompt or submission.
+      assert.equal((await prompt).result?.stopReason, 'end_turn');
       assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid);
       assert.equal(rows().filter(row => row.request_id.startsWith(rid)).length, 1);
     } finally {
-      fixtureBreak = false;
+      observeRealBreak = false;
+      adapter.kill('SIGKILL');
+      await setBreak({ clear: true });
+    }
+  });
+  await step('a break with unknown reset holds a claimed child until explicit withdrawal', async () => {
+    const rid = 'fixture_claimed_break';
+    const token = ownerToken(readOrCreateSecret(join(home, '.config/dot-bridge/acp-secret')), rid);
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '100', DOT_ACP_HEARTBEAT_MS: '50' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      let settled = false;
+      const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nHold during a break.`);
+      turn.then(() => { settled = true; });
+      await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'queued'), 'claimable ACP work');
+      await rpc('claim', { request_id: rid, claimant: 'fake-worker' });
+      breakPolls = 0;
+      observeRealBreak = true;
+      await setBreak({ reason: 'Operator has no reset estimate' });
+      await waitFor(() => breakPolls >= 3, 'three claimed break polls beyond queue limit', 10000);
+      assert.equal(settled, false);
+      assert.match(adapter.rawText('agent_message_chunk'), /expected end: unknown/);
+      assert.equal(rows().find(row => row.request_id === rid)?.status, 'claimed');
+      await adminRequest(adminSock, '/cancel', { method: 'POST', payload: { id: rid }, token });
+      assert.match((await turn).error?.message ?? '', /was cancelled/);
+    } finally {
+      observeRealBreak = false;
+      adapter.kill('SIGKILL');
+      await setBreak({ clear: true });
+    }
+  });
+
+  await step('lost correction and withdrawal replies reconcile separately while an ACP predecessor is claimed', async () => {
+    const rid = 'fixture_correction_prior', successor = 'fixture_correction_next';
+    const secretFile = join(home, '.config/dot-bridge/acp-secret');
+    const token = ownerToken(readOrCreateSecret(secretFile), rid);
+    const correctedOwner = ownerToken(readOrCreateSecret(secretFile), successor);
+    adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nOriginal task.`);
+      await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'queued'), 'original ACP work queued');
+      const grant = await rpc('claim', { request_id: rid, claimant: 'fake-worker' });
+      assert.ok(grant.claim_id);
+      const submit = () => adminRequest(proxySock, '/submit', { method: 'POST', payload: {
+        assignment: { schema_version: 1, request_id: successor, brief: 'Corrected task.', inputs: [],
+          expected_output: 'Text report', execution_scope: 'read-only' },
+        delivery: 'none', owner_token: correctedOwner, command_key: 'fixture-correction',
+        revises: { prior_id: rid, prior_token: token },
+      } });
+      loseReply = '/submit';
+      await assert.rejects(submit(), { kind: 'transport' });
+      const receipt = await submit();
+      assert.equal(receipt.request_id, successor);
+      assert.equal(receipt.duplicate, true);
+      const before = await adminRequest(adminSock, `/get?id=${rid}&peek=1`, { token });
+      assert.equal(before.status, 'claimed');
+      assert.equal(before.revised_by?.request_id, successor);
+      const cancel = () => adminRequest(proxySock, '/cancel', { method: 'POST', token,
+        payload: { id: rid, reason: 'Fixture supersedes the prior work' } });
+      loseReply = '/cancel';
+      await assert.rejects(cancel(), { kind: 'transport' });
+      const withdrawal = await cancel();
+      assert.equal(withdrawal.authority_revoked, true);
+      assert.equal(withdrawal.compute_stopped, false);
+      assert.match((await turn).error?.message ?? '', /was cancelled/);
+      const after = await adminRequest(adminSock, `/get?id=${rid}&peek=1`, { token });
+      assert.equal(after.lifecycle_events.filter(event => event.type === 'withdraw_work').length, 1);
+      assert.equal(rows().find(row => row.request_id === successor)?.status, 'queued');
+      await adminRequest(adminSock, '/cancel', { method: 'POST', token: correctedOwner, payload: { id: successor } });
+    } finally {
+      loseReply = null;
       adapter.kill('SIGKILL');
     }
   });
+
   await step('cancelling a paused turn with a busy session withdraws its queued work', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureQueued = true;
@@ -406,10 +517,17 @@ try {
       const { tools } = await rpc('list_tools', {});
       const refusal = tools.find(tool => tool.name === 'finish_provider_refusal');
       assert.ok(refusal);
-      const result = '  Provider policy refuses this request.\r\nPlease revise it.  \n';
+      const marker = 'gh' + 'p_' + 'Z'.repeat(28);
+      const result = `  Provider policy refuses this request.\r\n\nRévisez la demande. ${marker}  \n`;
+      const visible = result.replace(marker, '[redacted secret]');
       await rpc('call_tool_write', { tool: refusal.name, schema_hash: refusal.schema_hash, idempotency_key: 'fixture-refusal', arguments: { request_id: rid, claim_id, result } });
       assert.equal((await turn).result?.stopReason, 'end_turn');
-      assert.equal(adapter.text('agent_message_chunk'), `[worker outcome: refused_by_provider]\n${result}`);
+      assert.equal(adapter.text('agent_message_chunk'), `[worker outcome: refused_by_provider]\n${visible}`);
+      assert.ok(!adapter.rawText('agent_message_chunk').includes(marker));
+      const db = new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
+      try {
+        assert.equal(db.prepare('SELECT result FROM reports WHERE request_id=?').get(rid).result, result);
+      } finally { db.close(); }
     } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {

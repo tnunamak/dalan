@@ -17,7 +17,8 @@ import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypt
 import fs from 'node:fs';
 import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
 import {migrateArtifactJournal} from './artifact-journal.mjs';
-import {migrateResultBindings} from './result-binding.mjs';
+import {migrateResultBindings,PROVIDER_REFUSAL} from './result-binding.mjs';
+export {PROVIDER_REFUSAL};
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
@@ -91,7 +92,6 @@ const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}
 // after the worker's finish_handoff.idle_lease_ms (default 2 minutes). The holder's first call on it (any call, `get` included) moves it to the worker's configured lease (or HANDOFF_WORK_LEASE_MS), the lease
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000;
-export const PROVIDER_REFUSAL='refused_by_provider';
 export const QUESTION_PURPOSES=['clarification','human_decision','authentication','tool_permission'];
 function validateQuestion(questionId,text) {
   if(typeof questionId!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(questionId)) throw new Error('invalid question_id');
@@ -1286,10 +1286,9 @@ export class Store {
     observed.sort((a,b)=>a-b);
     return {waits_ms:observed,expired_lower_bounds:expiredLowerBounds,samples:observed.length,window_days:days,worker,kind};
   }
-  // Use persisted worker progress for the start proxy. A reclaim resets the
-  // first workspace call on the single current claim row, so mixing that time
-  // in would make a job's measured first start change as it is reclaimed. Notes the bridge writes itself (the resume note)
-  // start with `[bridge] ` and are not a start. A finished job with no worker note did start, at an unobserved time.
+  // First substantive work comes from a durable workspace-read observation or worker progress.
+  // The current claim's activity resets on reclaim and includes failed calls, so it cannot establish a first start.
+  // Bridge resume notes and terminal reports without a start observation stay outside the distribution.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1299,11 +1298,12 @@ export class Store {
       ), lifecycle AS (
         SELECT a.request_id,
           min(CASE WHEN e.type='claimed' AND e.worker=a.target_worker THEN e.at END) claimed,
-          max(CASE WHEN e.type='cancelled' AND e.actor='system' AND e.reason='expired' THEN 1 ELSE 0 END) system_expiry
+          max(CASE WHEN e.type='cancelled' AND e.actor='system' AND e.reason='expired' THEN 1 ELSE 0 END) system_expiry,
+          min(CASE WHEN e.type='working' AND e.reason='workspace_read' AND e.worker=a.target_worker THEN e.at END) workspace_started
         FROM selected a LEFT JOIN lifecycle_events e INDEXED BY lifecycle_events_request ON e.request_id=a.request_id
         GROUP BY a.request_id
       ) SELECT a.created_at,a.status,a.cancelled_reason,l.claimed,l.system_expiry,
-        c.lease_deadline_at,c.lease_deadline_monotonic_ms,c.lease_boot_id,c.request_id has_claim,
+        c.lease_deadline_at,c.lease_deadline_monotonic_ms,c.lease_boot_id,c.request_id has_claim,l.workspace_started,
         (SELECT p.created_at FROM progress p INDEXED BY progress_request WHERE p.request_id=a.request_id
           AND (p.worker IS NULL OR p.worker=a.target_worker)
           AND p.note NOT LIKE '[bridge] %'
@@ -1322,8 +1322,9 @@ export class Store {
       const created=Date.parse(row.created_at), claimMs=Date.parse(row.claimed)-created;
       if (!Number.isFinite(claimMs) || claimMs<0) continue;
       claimed.push(claimMs);
-      const startMs=Date.parse(row.started)-created;
-      if (Number.isFinite(startMs) && startMs>=claimMs) started.push(startMs);
+      const starts=[row.workspace_started,row.started].map(value=>Date.parse(value)-created)
+        .filter(ms=>Number.isFinite(ms)&&ms>=claimMs);
+      if (starts.length) started.push(Math.min(...starts));
       else if (row.status==='finished') censored.finished_unobserved_start++;
       else if (row.status==='cancelled' || (row.has_claim && this.leaseExpired(row))) censored.claimed_not_started++;
     }
@@ -1356,6 +1357,15 @@ export class Store {
     // 'now' requires a reserved worker lane. Admission is advisory and reserves nothing.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
       latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+  }
+  // Optional owner attachment evidence; ordinary status polling does not run history queries.
+  admissionFor(id) {
+    const row=this.db.prepare(`SELECT a.target_worker,a.priority,a.status,a.execution,${queueKindSql} kind
+      FROM assignments a WHERE a.request_id=?`).get(id);
+    if(!row)return null; // A pull-only work order has not selected a worker lane yet.
+    const answer=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[id]});
+    if(row.status!=='queued') {delete answer.start;delete answer.ahead;}
+    return {...answer,status:row.status,execution:row.execution};
   }
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
@@ -1401,7 +1411,8 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,
+      session_duration:{source:'unobserved',n:0,p50_ms:null}};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {
@@ -2251,11 +2262,16 @@ export class Store {
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
   markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
-  recordToolActivity(id,subject,worker,tool,{workspace=false,error=null,connectionId=null}={}) { return this.inTransaction(()=>{
+  recordToolActivity(id,subject,worker,tool,{workspace=false,error=null,connectionId=null,successfulReadClaim=null}={}) { return this.inTransaction(()=>{
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
     if(!claim)return;
     this.assertMutationConnection(id,claim,connectionId);
     const at=this.stamp();
+    if(successfulReadClaim===claim.claim_id&&!this.leaseExpired(claim)&&
+      this.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(id)?.status==='claimed'&&
+      !this.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND worker=? AND type='working' AND reason='workspace_read'").get(id,worker)) {
+      this.lifecycle(id,'working',`worker:${subject}`,'workspace_read',claim);
+    }
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
   }); }
   static toolActivity(c) { return {acquisition_id:c.acquisition_id??null,tool_calls:c.tool_calls??0,last_tool:c.last_tool??null,last_tool_at:c.last_tool_at??null,last_tool_error:c.last_tool_error??null,first_workspace_tool_at:c.first_workspace_tool_at??null}; }
