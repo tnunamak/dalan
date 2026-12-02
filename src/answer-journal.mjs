@@ -32,7 +32,7 @@
 // answer) | "unknown" (the server cannot be asked: retention or authority loss).
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -45,8 +45,12 @@ export class AnswerJournalError extends Error {
   constructor(code, message, fix = []) { super(message); this.code = code; this.kind = 'local'; this.fix = fix; }
 }
 
-// One file name per question ID, injective, with no path separators and no name made only of periods.
-const fileStem = questionId => questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+// Keep every legacy final basename that fits the filesystem's 255-byte component limit.
+// '@' is outside the legacy encoding alphabet, so overflow paths cannot shadow old receipts.
+const fileStem = questionId => {
+  const legacy = questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+  return Buffer.byteLength(legacy+'.json')<=255 ? legacy : `@${createHash('sha256').update(questionId).digest('hex')}`;
+};
 export function journalPath(receiptsDir, job, questionId) {
   return path.join(receiptsDir, `${job}.answers`, `${fileStem(questionId)}.json`);
 }
@@ -57,7 +61,7 @@ function fsyncDir(dir, io = fs) {
 }
 // Write the bytes to a private temp file in the target directory and fsync it. The caller publishes it.
 function stage(file, entry, io = fs) {
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const tmp = path.join(path.dirname(file), `.answer-${process.pid}-${randomBytes(16).toString('hex')}.tmp`);
   const fd = io.openSync(tmp, 'wx', 0o600);
   try { io.writeSync(fd, JSON.stringify(entry) + '\n'); io.fsyncSync(fd); } finally { io.closeSync(fd); }
   return tmp;

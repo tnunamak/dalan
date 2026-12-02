@@ -92,7 +92,8 @@ function bridgeNotRunning(error) {
   if(selected) return Object.assign(error,{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]});
   return Object.assign(error,{message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]});
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, absoluteTimeout=false) {
+  let deadline;
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const transportFailure=error=>reject(Object.assign(error.syscall==='connect'&&['ENOENT','ECONNREFUSED'].includes(error.code)?bridgeNotRunning(error):error,{kind:'transport'}));
@@ -110,9 +111,13 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
         else resolve(value);
       });
     });
-    if(timeoutMs>0) req.setTimeout(timeoutMs,()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'})));
+    if(timeoutMs>0) {
+      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'}));
+      if(absoluteTimeout) deadline=setTimeout(expire,timeoutMs);
+      else req.setTimeout(timeoutMs,expire);
+    }
     req.on('error',transportFailure); req.end(bytes);
-  });
+  }).finally(()=>clearTimeout(deadline));
 }
 
 function download(id,output,ownerHeaders) {
@@ -631,9 +636,9 @@ async function main() {
       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
       const owner=()=>({'x-owner-capability':receipt(id).token});
       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
-        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
+        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner(),ANSWER_TIMEOUT_MS,true);return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
         post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
-        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
+        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner(),ANSWER_TIMEOUT_MS,true)).questions.find(q=>q.question_id===questionId)});
       break; }
     case 'tell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker');if(rest.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('tell accepts --worker NAME and --json');const text=rest.filter(a=>a!=='--json').join(' ');if(!text) throw new Error('tell requires text');result=await request('/tell','POST',{text,...(worker?{worker}:{})});break; }
     case 'untell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker'&&a!=='--json');if(rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }

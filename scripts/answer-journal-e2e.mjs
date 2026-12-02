@@ -33,6 +33,7 @@ const relay = http.createServer((req, res) => {
     const entry = { method: req.method, route: req.url, body, status: null, reply: null };
     seen.push(entry);
     const action = rule(entry);
+    if (action === 'withhold') return;
     if (action === 'kill-before') { running?.kill('SIGKILL'); req.socket.destroy(); return; }
     const upstream = http.request({ socketPath: adapter.socket, method: req.method, path: req.url, headers: req.headers }, up => {
       const parts = []; up.on('data', c => parts.push(c));
@@ -48,14 +49,15 @@ const relay = http.createServer((req, res) => {
   });
 });
 
-function runCli(args) {
+function runCli(args, { nodeArgs = [], watchdogMs = 0 } = {}) {
   const before = seen.length;
   return new Promise(resolve => {
-    const child = spawn(process.execPath, ['bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [...nodeArgs, 'bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const watchdog = watchdogMs ? setTimeout(() => child.kill('SIGKILL'), watchdogMs) : null;
     running = child;
     let stdout = '', stderr = '';
     child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
-    child.on('close', (code, signal) => { running = null; resolve({ code, signal, stdout, stderr, calls: seen.slice(before) }); });
+    child.on('close', (code, signal) => { clearTimeout(watchdog); running = null; resolve({ code, signal, stdout, stderr, calls: seen.slice(before) }); });
   });
 }
 const parse = text => JSON.parse(text.trim());
@@ -442,6 +444,65 @@ try {
     } finally { fs.rmSync(dir, {recursive: true, force: true}); }
   }
   // END isolated answer publish check
+  // Valid punctuation can triple in the legacy encoding. Keep an existing, representable legacy final path.
+  {
+    const longId = ':'.repeat(64)+'.'.repeat(64);
+    const job = await protocolJob('long_question_id', longId);
+    const first = await runCli([job.id, longId, 'long answer']);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(JSON.parse(answerCalls(first)[0].body).command_key, 'answer:'+longId);
+    assert.equal(answerOf(job.id, longId), 'long answer');
+    assert(Buffer.byteLength(path.basename(journalFile(job.id, longId))) <= 255);
+    const replay = await runCli([job.id, longId, 'long answer']);
+    assert.equal(replay.code, 0, replay.stderr);
+    assert.equal(replay.calls.length, 0);
+
+    const legacyId = ':'.repeat(82), legacyJob = 'legacy-long-path-fixture';
+    const legacyFile = path.join(unitDir, legacyJob+'.answers', '%3A'.repeat(82)+'.json');
+    fs.mkdirSync(path.dirname(legacyFile), { mode: 0o700 });
+    fs.writeFileSync(legacyFile, JSON.stringify({ v: 1, job: legacyJob, question_id: legacyId,
+      key: 'answer:'+legacyId, text: 'legacy answer', expected_revision: 11, state: 'prepared' }), { mode: 0o600 });
+    const saved = await prepare(legacyJob, legacyId, 'legacy answer', {
+      receiptsDir: unitDir, readRevision: async () => assert.fail('must reuse the legacy final file') });
+    assert.equal(saved.file, legacyFile);
+    await send(saved, { post: async envelope => {
+      assert.equal(envelope.command_key, 'answer:'+legacyId); assert.equal(envelope.expected_revision, 11);
+      return { answered: true };
+    } });
+    assert.equal(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).state, 'committed');
+    console.log('PASS long IDs: bounded paths, exact answer key, existing legacy receipt reused');
+  }
+  // Accelerate the answer read's wall timer in this child only; the parent watchdog detects missing timers.
+  {
+    const fastImport = '--import=data:text/javascript,'+encodeURIComponent(
+      'const native=globalThis.setTimeout; globalThis.setTimeout=(fn,ms,...args)=>native(fn,ms===30000?150:ms,...args);');
+    const deadlineOptions = { nodeArgs: [fastImport], watchdogMs: 6000 };
+    const job = await protocolJob('withheld_prerequisite');
+    rule = entry => entry.route.startsWith('/get?') ? 'withhold' : 'pass';
+    const noGet = await runCli([job.id, 'Q', 'not sent'], deadlineOptions);
+    rule = () => 'pass';
+    assert.equal(noGet.signal, null, 'read deadline must beat the test watchdog');
+    assert.notEqual(noGet.code, 0);
+    assert.match(parse(noGet.stderr).error, /admin request timed out/);
+    assert.equal(answerCalls(noGet).length, 0);
+    assert(!fs.existsSync(journalFile(job.id)));
+
+    const stale = await protocolJob('withheld_conflict_readback');
+    await prepare(stale.id, 'Q', 'saved answer', { receiptsDir, readRevision: async () => stale.revision });
+    const before = fs.readFileSync(journalFile(stale.id));
+    await invoke('W1', stale.name, command('renew', 'r', { leaseMs: 100 }, {
+      revision: stale.revision, epoch: 1, claim: stale.claim.claim }));
+    rule = entry => entry.route.startsWith('/questions?') ? 'withhold' : 'pass';
+    const noReadback = await runCli([stale.id, 'Q', 'saved answer'], deadlineOptions);
+    rule = () => 'pass';
+    assert.equal(noReadback.signal, null, 'readback deadline must beat the test watchdog');
+    assert.notEqual(noReadback.code, 0);
+    assert.match(parse(noReadback.stderr).error, /admin request timed out/);
+    assert.equal(answerCalls(noReadback).length, 1);
+    assert(noReadback.calls.some(c => c.route.startsWith('/questions?')));
+    sameBytes(fs.readFileSync(journalFile(stale.id)), before, 'uncertain readback cannot change the saved attempt');
+    console.log('PASS withheld reads: bounded exit and no new POST or journal alteration');
+  }
   console.log('answer-journal-e2e ok');
 } finally {
   relay.closeAllConnections(); await new Promise(resolve => relay.close(resolve));
