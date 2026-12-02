@@ -64,7 +64,7 @@ try {
   assert.equal(hostCheckPairAllowed('example-owner/other', 'host-disk'), false, 'another repo stays denied');
 
   fs.writeFileSync(ownerFile, JSON.stringify({ 'example-owner/sample-repo': { checks: { 'host-disk': ownerSpec } } }), { mode: 0o600 });
-  assert.deepEqual(ownerCheck('example-owner/sample-repo', 'host-disk'), { ...ownerSpec, id: 'host-disk', install_argv: null, timeout_ms: 120000, output_bytes: 262144, prerequisites: null, prerequisites_reason: 'not declared', readiness_argv: null, test_paths: null, test_paths_reason: 'not declared' });
+  assert.deepEqual(ownerCheck('example-owner/sample-repo', 'host-disk'), { ...ownerSpec, id: 'host-disk', install_argv: null, dependencies: null, timeout_ms: 120000, output_bytes: 262144, prerequisites: null, prerequisites_reason: 'not declared', readiness_argv: null, test_paths: null, test_paths_reason: 'not declared' });
   assert.equal(hostCheckAuthorization('example-owner/sample-repo', 'host-disk').refusal, undefined, 'owner spec and owner budget authorize the selected pair');
   assert.match(hostCheckAuthorization('example-owner/sample-repo', 'docs-consistency').refusal, /not_allowlisted/);
   assert.match(hostCheckAuthorization('example-owner/other', 'host-disk').refusal, /not_allowlisted/);

@@ -281,7 +281,9 @@
   "node scripts/cancel-if-queued-test.mjs",
   "node scripts/narrow-supersede-test.mjs",
   "node scripts/acp-e2e.mjs",
+  "node --test scripts/acp-artifact-test.mjs",
   "node scripts/acp-review-test.mjs",
+  "node --test scripts/acp-question-failure-regression-test.mjs",
   "node scripts/admin-restart-retry-test.mjs",
   "node scripts/acp-settings-test.mjs",
   "node scripts/acp-robustness-e2e.mjs",
@@ -455,5 +457,8 @@
   "node scripts/acp-crash-points-e2e.mjs",
   "node --test src/dot-alert-uncertain.test.mjs",
   "node scripts/read-verbs-test.mjs",
+  "node scripts/caller-waiting-flag-test.mjs",
+  "node --test src/h0397-defect.test.mjs",
+  "node scripts/worker-bridge-setup-partial-test.mjs",
   "node --test src/nr-*.test.mjs"
 ]
