@@ -151,7 +151,7 @@ async function main() {
         const duplicate=await h.tool('finish',args);
         assert.equal(duplicate.receipt_id,report.receipt_id);assert.equal(duplicate.late,report.late);assert.equal(duplicate.result_authority,report.result_authority);
         assert.ok((await h.tool('finish',{...args,result:'contradiction'})).error);
-        h.inspect(s=>{assert.equal(s.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(f.id).n,1);assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,0);});
+        h.inspect(s=>{assert.equal(s.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(f.id).n,1);assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,0);assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='withdraw_work'").get(f.id).n,0);});
       }
       assert.ok((await h.tool('progress',{request_id:f.id,claim_id:claim.claim_id,note:'stale authority'})).error);
       assert.ok((await h.tool('claim',{request_id:f.id,claimant:'rival'})).error);

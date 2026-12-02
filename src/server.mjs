@@ -202,6 +202,8 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   },
   worker_question:{
     effectClass:'write',
+    // The Store deduplicates question creation and answer consumption under the original grant.
+    recoverPendingWrite:true,
     validateConfig(_config,{name}) {
       if(!questionDefinitions.some(definition=>definition.name===name)) throw new RegistryError('invalid_tool','unknown worker question tool');
     },

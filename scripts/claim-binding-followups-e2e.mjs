@@ -532,15 +532,23 @@ test('held legacy artifact_chunk refuses revoke and changes nothing (legacy uplo
 test('workspace listing shows authorized future files before creation only on the first page',()=>{
   const dir=fs.mkdtempSync(path.join(root,'creatable-'));
   try {
-    fs.mkdirSync(path.join(dir,'tests'));
-    fs.mkdirSync(path.join(dir,'elsewhere'));
-    fs.writeFileSync(path.join(dir,'tests','existing.mjs'),'fixture');
-    fs.writeFileSync(path.join(dir,'elsewhere','existing.mjs'),'fixture');
     const assignment={scope_paths:['tests','elsewhere'],output_paths:['tests/new.test.mjs','tests/another.test.mjs']};
     const list=(p='',limit=200,cursor='')=>Workspace.prototype.list.call(
       {ensure:()=>({dir,a:{assignment}})},'id','claim','subject',p,limit,'dot',cursor);
     const future=['tests/another.test.mjs','tests/new.test.mjs'];
     assert.deepEqual(list().creatable,future);
+    assert.deepEqual(list('tests'),{files:[],truncated:false,creatable:future});
+    assert.throws(()=>list('elsewhere'),/file not found/);
+    assert.throws(()=>list('tests',1,'tests/old.test.mjs'),/cursor not found/);
+
+    fs.mkdirSync(path.join(dir,'elsewhere'));
+    fs.symlinkSync('elsewhere',path.join(dir,'tests'));
+    assert.throws(()=>list('tests'),/symlink traversal denied/);
+    fs.unlinkSync(path.join(dir,'tests'));
+
+    fs.mkdirSync(path.join(dir,'tests'));
+    fs.writeFileSync(path.join(dir,'tests','existing.mjs'),'fixture');
+    fs.writeFileSync(path.join(dir,'elsewhere','existing.mjs'),'fixture');
     assert.deepEqual(list('tests').creatable,future);
     assert.deepEqual(list('elsewhere').creatable,[]);
     const page=list('',1);

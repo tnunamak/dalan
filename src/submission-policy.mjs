@@ -116,7 +116,7 @@ function loadPolicy() {
   }
   const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
   const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
-  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
+  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome;
   try {
     entry=fs.lstatSync(file,{throwIfNoEntry:false});
     if(differentHomes) {
@@ -128,7 +128,6 @@ function loadPolicy() {
     if(entry) {
       resolved=fs.realpathSync(file);
       canonicalHome=fs.realpathSync(serviceHome);
-      stat=fs.statSync(resolved);
       if(legacyEntry) {
         try { resolvedLegacy=fs.realpathSync(legacy); }
         catch(error) { if(!['ENOENT','ELOOP','ENOTDIR'].includes(error.code)) throw error; }
@@ -141,10 +140,18 @@ function loadPolicy() {
   }
   if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
   const relative=path.relative(canonicalHome,resolved);
-  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()) throw unreadable();
-  if((stat.mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
-  let raw;
-  try { raw=fs.readFileSync(resolved,'utf8'); } catch { throw unreadable(); }
+  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)) throw unreadable();
+  // The service owner controls the policy directory. Validate and read one file snapshot during rotation.
+  const modeError=new Error('submission policy must be mode 0600');
+  let fd, raw;
+  try {
+    fd=fs.openSync(resolved,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()) throw unreadable();
+    if((stat.mode&0o777)!==0o600) throw modeError;
+    raw=fs.readFileSync(fd,'utf8');
+  } catch(error) { throw error===modeError?error:unreadable(); }
+  finally { if(fd!==undefined) fs.closeSync(fd); }
   let p;
   try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
@@ -215,23 +222,31 @@ function pathTokens(text) {
 // spelling so a token inside $CONFIG_DIR/client.toml cannot become a repo path.
 function externalPathMentions(text) {
   const pattern=/(?<![A-Za-z0-9_./:@)\]}<-])((?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})[\/\\]|[A-Za-z]:[\/\\]|\\\\)[^\s`"'<>;,!?]*)/g;
-  // Only variable, drive and UNC spellings are external. Plain absolute and home paths (/etc/hosts, ~/.tmp/x.txt) keep their existing refusal: submission-policy-e2e and submission-lint-test pin it.
+  // Capture variable, drive and UNC spellings before splitting ordinary path tokens.
   return [...text.matchAll(pattern)];
 }
 function mentionedPaths(text,knownPaths=[]) {
-  const known=new Set(knownPaths.flatMap(file=>{const parts=file.split('/');return [file,...parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'))];}));
-  const authoritative=file=>known.has(file)||knownPaths.some(scope=>file.startsWith(`${scope}/`));
+  const roots=new Set(knownPaths),known=new Set(roots);
+  for(const file of roots) for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) known.add(file.slice(0,i));
+  const authoritative=file=>{
+    if(known.has(file)) return true;
+    for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) if(roots.has(file.slice(0,i))) return true;
+    return false;
+  };
   const unwrap=file=>{const name=file.replace(/^_+|_+$/g,'');return file.startsWith('_')&&file.endsWith('_')&&(known.has(name)||hardPath.test(name)||(name.startsWith('@')&&(known.has(name.slice(1))||hardPath.test(name.slice(1)))))?name:file;};
   // Names written with a slash (./old.mjs, Makefile/) stay explicit paths after normalization.
   const explicit=new Set(),external=new Set();
   const hostMentions=externalPathMentions(text);
   const tokens=[...hostMentions,...pathTokens(text).filter(m=>!hostMentions.some(h=>m.index>=h.index&&m.index<h.index+h[0].length))];
   const candidates=tokens.map(m=>{
-    const outside=hostMentions.includes(m),file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
-    if(file!==null) {
-      if(outside) external.add(file);
-      if(m[1].includes('/')) explicit.add(file);
-    }
+    const outside=hostMentions.includes(m);
+    let file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
+    if(file===null) return null;
+    // HOME is a known host location. Keep it out of the warning-only variable path set.
+    const homePrefix=outside&&/^\$(?:HOME|\{HOME\})[/\\]/.exec(file);
+    if(homePrefix) file='$HOME/'+file.slice(homePrefix[0].length).replaceAll('\\','/');
+    else if(outside) external.add(file);
+    if(homePrefix||m[1].includes('/')) explicit.add(file);
     return file;
   });
   function normalize(m) {
@@ -337,21 +352,33 @@ function codeInDiffFences(brief,inspect) {
   closeHunk(!(oldLeft>0||newLeft>0));
   return out.join('\n');
 }
-const allowListMarker='Read allow-list (scope_paths';
-export const allowListHeading=`${allowListMarker}; every path below, and everything under a listed directory, may be read):`;
+export const allowListHeading='Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
+const allowListBlock=(list,more=0)=>{
+  const lines=[allowListHeading,...list];
+  if(more) lines.push(`...and ${more} more paths in scope_paths, all readable`);
+  return lines.join('\n');
+};
 const vagueExclusion=/\[excluded (?:file|path)\]|\b(?:omitted|excluded) by policy\b/i;
 function withAllowList(result,warn) {
   if(vagueExclusion.test(result.brief)) warn('the brief mentions an excluded file without naming it; the worker\'s reviewer then refuses in-scope reads that look like it. Name the path, or drop the sentence: the bridge scope note names dropped sensitive files');
   const scope=result.scope_paths||[];
   // The whole repository ('.', the ACP scope) needs no list.
-  if(!scope.length||scope.includes('.')||result.brief.includes(allowListMarker)||result.brief.includes('\nRead allow-list:\n')) return result;
+  if(!scope.length||scope.includes('.')) return result;
+  const blocks=result.brief.split('\n\n');
+  if(blocks.includes(allowListBlock(scope))||blocks.includes(`Read allow-list:\n${scope.join('\n')}`)) return result;
+  // A previous admission may have emitted the exact prefix that fit its brief.
+  for(const block of blocks) {
+    if(!block.startsWith(`${allowListHeading}\n`)) continue;
+    const count=block.split('\n').length-2;
+    if(count>0&&count<scope.length&&block===allowListBlock(scope.slice(0,count),scope.length-count)) return result;
+  }
   const head=`\n\n${allowListHeading}\n`;
   const room=Math.min(submissionLimits.brief-bytes(result.brief),submissionLimits.instructions-(bytes(result.brief)+bytes(result.expected_output)+bytes(result.execution_scope||'')+bytes(typeof result.scope_text==='string'?result.scope_text:'')+bytes(scope.join('\n'))))-bytes(head)-80;
   const listed=[];let used=0;
   for(const p of scope) { if(used+bytes(p)+1>room) break; listed.push(p);used+=bytes(p)+1; }
   if(!listed.length) { warn('the brief has no room for the scope_paths allow-list; the worker\'s reviewer may refuse in-scope reads'); return result; }
   const more=scope.length-listed.length;
-  const expanded={...result,brief:`${result.brief}${head}${listed.join('\n')}${more?`\n...and ${more} more paths in scope_paths, all readable`:''}`};
+  const expanded={...result,brief:`${result.brief}\n\n${allowListBlock(listed,more)}`};
   const n=bytes(expanded.brief);
   if(n>submissionLimits.brief) throw Object.assign(new Error(`brief: ${n} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${n-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   return expanded;
@@ -359,8 +386,10 @@ function withAllowList(result,warn) {
 // The brief names the files the job may create; the worker's reviewer judges a write by the brief's prose. Idempotent.
 function withOutputPaths(result) {
   const list=result.output_paths||[];
-  if(!list.length||result.brief.includes(outputPathsHeading)) return result;
-  const brief=`${result.brief}\n\n${outputBlock(list)}`;
+  if(!list.length) return result;
+  const block=outputBlock(list);
+  if(result.brief.split('\n\n').includes(block)) return result;
+  const brief=`${result.brief}\n\n${block}`;
   const expanded={...result,brief},n=bytes(brief);
   if(n>submissionLimits.brief) throw Object.assign(new Error(`brief: ${n} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${n-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   return expanded;
@@ -438,9 +467,6 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
   const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
-  if(input&&rendered.execution_scope==='implementation'&&!review&&scope.length===1&&
-      /(?:\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)(?:test_.+\.py|[^/]+_test\.(?:go|py))$)/i.test(scope[0]))
-    throw new Error('implementation code pointer is a test file; add the production source file to scope_paths');
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
@@ -484,9 +510,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
   // a well-formed, actually sensitive name from instruction references.
   // Only a standalone quoted path is a display note. It cannot grant access.
-  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$HOME\/|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(line,quote,file)=>{
-    if(!file.startsWith('/')&&!file.startsWith('~/')&&!file.startsWith('$HOME/')&&!file.startsWith('../')) return line;
-    inspectPath(file);
+  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
+    inspectPath(file.replaceAll('\\','/'));
     return 'note: [external path, not an input]';
   });
   const instructionBrief=scopedBrief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
@@ -544,9 +569,25 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
     const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else fixable.push(file); };
-    const treeFiles=new Set(scan.files),isTreeDir=file=>scan.files.some(f=>f.startsWith(`${file}/`));
+    const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(text,[...scope,...scan.files]);
+    // Index only the suffixes the brief mentions. Keep tree order for ambiguity
+    // diagnostics and recheck matches against the scope as that scope grows.
+    const mentions=new Set(treePass),suffixMatches=new Map();
+    const indexMatch=(suffix,file)=>{
+      if(!mentions.has(suffix))return;
+      if(!suffixMatches.has(suffix))suffixMatches.set(suffix,[]);
+      suffixMatches.get(suffix).push(file);
+    };
+    for(const file of scan.files) {
+      indexMatch(file,file);
+      for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) {
+        treeDirs.add(file.slice(0,i));
+        indexMatch(file.slice(i+1),file);
+      }
+    }
+    const isTreeDir=file=>treeDirs.has(file);
     for(const file of treePass) {
       if(file===input.github_repo||outputSet.has(file)) continue;
       if(treePass.external.has(file)) {
@@ -554,6 +595,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);
         continue;
       }
+      if(file.startsWith('$HOME/')) inspectPath(file);
       const bare=bareToken(file)&&!treePass.explicit.has(file);
       if(bare&&bareWord(file)&&!hardPath.test(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
@@ -561,7 +603,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       if(scope.some(s=>s.startsWith(`${file}/`))) continue;
       // A bare filename (README.md) names a file only when it resolves to exactly one tree path.
       if(bare) {
-        const matches=scan.files.filter(f=>f===file||f.endsWith(`/${file}`));
+        const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { inspectPath(matches[0]);want(matches[0],file);continue; }
         // A file name the tree lacks (gh-tokens.txt, secrets.yaml) may point the worker at a host file: full inspect. An identifier
@@ -571,8 +613,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), or remove the mention`);
         continue;
       }
-      if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
-      if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      if(!hostPath.test(file)) {
+        if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
+        if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
@@ -589,7 +633,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       if(!file.startsWith('/')) {
         const invalid=hasRouterSyntax(file)||file.split('/').includes('..')||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
         if(invalid) { undeclared.push(file);continue; }
-        const matches=scan.files.filter(f=>f.endsWith(`/${file}`));
+        const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { inspectPath(matches[0]);want(matches[0],file);continue; }
         if(matches.length) { ambiguous.push(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`);continue; }
@@ -616,8 +660,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches
     // an existing tree path, directory or PR-diff path after lowercasing or NFC normalization (or both) would overwrite it there.
     const lookalikeKeys=outputPathKeys.slice(1);
-    const existingPaths=new Set([...scan.files,...scan.diffFiles]);
-    for(const f of scan.files) for(let i=f.indexOf('/');i>0;i=f.indexOf('/',i+1)) existingPaths.add(f.slice(0,i));
+    const existingPaths=new Set([...treeFiles,...scan.diffFiles,...treeDirs]);
     const lookalikes=lookalikeKeys.map(key=>{const byKey=new Map();for(const e of existingPaths) { const k=key(e); if(!byKey.has(k)) byKey.set(k,e); } return byKey;});
     // The output itself or any ancestor directory: an exact existing path is handled by the branches below, not here.
     const lookalikeOf=file=>{
@@ -638,7 +681,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       else if(parent) taken.push(`${file} cannot be created: ${parent} is a file at ${input.head_sha||input.base_sha}; choose a path whose parent directories are not files`);
     }
     if(taken.length) throw new Error(`output_paths: ${taken.join('\n')}`);
-    const unknown=scope.filter(s=>s!=='.'&&!scan.files.some(f=>f===s||f.startsWith(`${s}/`))&&!scan.diffFiles.includes(s));
+    const unknown=scope.filter(s=>s!=='.'&&!treeFiles.has(s)&&!treeDirs.has(s)&&!scan.diffFiles.includes(s));
     if(unknown.length) {
       const error=new Error(`unknown scope path: ${unknown.join(', ')}`), rest=scope.filter(s=>!unknown.includes(s));
       // Where a path looks like a typo, the requester gets the tree paths it may have meant.

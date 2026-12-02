@@ -14,13 +14,19 @@ async function fixture(run) {
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
   let now=origin,store,skipped=0,pause=0,mode='ok';
-  const attempts=[],accepted=[],logged=[];
+  const attempts=[],accepted=[],logged=[],closedBodies=[];
+  const response=status=>new Response(new ReadableStream({
+    cancel() {
+      closedBodies.push(status);
+      if(status===503)throw new Error('fixture body close failure');
+    },
+  }),{status});
   globalThis.fetch=async(url,options)=>{
     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
     const notice={title:options.headers.Title,body:options.body,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
-    if(mode==='fail')return {ok:false,status:503};
-    accepted.push(notice);return {ok:true,status:200};
+    if(mode==='fail')return response(503);
+    accepted.push(notice);return response(200);
   };
   const configure=enabled=>writeFile(alertsFile,enabled?'NTFY_URL=http://publisher.invalid/fixture\n':'',{mode:0o600});
   const queued=()=>store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker='dot'").get().n;
@@ -38,7 +44,7 @@ async function fixture(run) {
   const h={
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
-    publisher:value=>{mode=value;},configure,attempts,accepted,logged,
+    publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     tick:()=>checkAlerts(store,notice=>logged.push(notice)),
     reopen:()=>{store.db.close();open();},
@@ -62,6 +68,27 @@ await test('lost attention response reuses the durable episode key across restar
   assert.equal(h.attempts.length,2);
   assert.ok(h.attempts[0].key,'attention must carry an idempotency key');
   assert.equal(h.attempts[0].key,h.attempts[1].key);
+  assert.ok(h.row().attention_sent_at);
+}));
+
+await test('lost recovery response reuses the durable episode key across restart',()=>fixture(async h=>{
+  h.skip(1);await h.tick();h.advance(30*MIN);await h.tick();
+  h.skip(0);h.publisher('lost');
+  await assert.rejects(h.tick(), /publisher reply lost/);
+  assert.equal(h.row().active,1);
+  h.reopen();h.publisher('ok');await h.tick();
+  const [attention,first,retry]=h.attempts;
+  assert.ok(first.key,'recovery must carry an idempotency key');
+  assert.equal(retry.key,first.key);
+  assert.notEqual(first.key,attention.key);
+  assert.equal(h.row().active,0);
+}));
+
+await test('publisher response bodies are canceled on success and refusal',()=>fixture(async h=>{
+  h.skip(1);await h.tick();h.advance(30*MIN);h.publisher('fail');
+  await assert.rejects(h.tick(), /ntfy HTTP 503/);
+  h.publisher('ok');await h.tick();
+  assert.deepEqual(h.closedBodies,[503,200]);
   assert.ok(h.row().attention_sent_at);
 }));
 

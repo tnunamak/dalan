@@ -1055,3 +1055,102 @@ test('children of a trial that was killed are ended by the next trial, only when
   assert.ok(live.has(222) && live.has(333), 'a live owner and a reused PID are left alone');
   assert.deepEqual(fs.readdirSync(registry).sort(), ['222.json']);
 });
+
+test('retained route stays recorded when removal still shows a published address', async () => {
+  const home = path.join(tmp, 'retained-published');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  const ref = { home, operationId: 'fixture-operation', handle: { kind: 'session', id: 'fixture', generation: 1 } };
+  const file = path.join(home, '.route-reference.json');
+  fs.writeFileSync(file, JSON.stringify(ref));
+  const view = { state: 'released', cleanup: { state: 'confirmed' }, published: 'https://fixture.invalid',
+    operationId: ref.operationId, handle: ref.handle };
+  let closeCalls = 0, next = false;
+  await assert.rejects(runTry({
+    argv: ['--public', '--home', home], env: { XDG_CONFIG_HOME: path.join(tmp, 'cfg-retained-published') },
+    input: new PassThrough(), out: { write() {} },
+    hosted: {
+      interactive: true, sweepChildren: async () => [],
+      gozar: { routeStatus: async () => view, closeRoute: async () => { closeCalls++; return view; } },
+      pickPort: async () => { next = true; throw new Error('started before confirming removal'); },
+    },
+  }), error => error.code === 'cleanup_debt');
+  assert.equal(closeCalls, 1);
+  assert.equal(next, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), ref);
+});
+
+test('hosted elapsed time ignores wall-clock changes', async t => {
+  let wallTime = 1800000000000;
+  t.mock.method(Date, 'now', () => wallTime);
+  await runTry({
+    argv: ['--public'], input: new PassThrough(), out: { write() {} },
+    hosted: { interactive: true, async runHosted({ clock }) {
+      const start = clock.now();
+      wallTime += 3600_000;
+      const elapsed = clock.now() - start;
+      assert.ok(elapsed >= 0 && elapsed < 1000);
+    } },
+  });
+});
+
+test('stale home recovery excludes another trial before removing the abandoned lock', t => {
+  const home = path.join(tmp, 'concurrent-legacy-lock');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, '.hosted-lock'), '7654321 stale');
+  let started = false, contender;
+  t.mock.method(process, 'kill', () => {
+    if (!started) {
+      started = true;
+      try { contender = acquireHomeLock(home); } catch (error) {
+        assert.match(error.message, /another trial is using this home/);
+      }
+    }
+    throw Object.assign(new Error('owner is gone'), { code: 'ESRCH' });
+  });
+  const release = acquireHomeLock(home);
+  try { assert.equal(contender, undefined, 'a second trial obtained the same home'); }
+  finally { release(); contender?.(); }
+});
+
+async function failBeforeListening(t, name, { injectSpawn = false } = {}) {
+  const childProcess = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { EventEmitter } = await import('node:events');
+  const home = path.join(tmp, name), config = path.join(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  fs.writeFileSync(path.join(config, 'workers.json'), '{"workers":{"hosted":{}}}');
+  const secret = 'a1'.repeat(32);
+  fs.writeFileSync(path.join(config, 'env'), `BRIDGE_PATH_SECRET=${secret}\n`);
+  const input = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  const fakeSpawn = () => {
+    setImmediate(() => {
+      child.stderr.end(`fixture startup diagnostic ${secret}\n`);
+      child.stdout.end();
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  const mockedSpawn = t.mock.method(childProcess, 'spawn', injectSpawn
+    ? () => { throw new Error('default spawn was called'); }
+    : fakeSpawn);
+  syncBuiltinESMExports();
+  t.after(() => { mockedSpawn.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(runTry({
+    argv: ['--public', '--home', home], env: { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) },
+    input, out: { write(line) { if (/Use this route\?/.test(line)) setImmediate(() => input.write('y\n')); } },
+    hosted: { interactive: true, sweepChildren: async () => [], pickPort: async () => 8789,
+      gozar: createFakeGozar(), ...(injectSpawn && { spawnServer: fakeSpawn }) },
+  }), error => {
+    assert.equal(error.tryKind, 'startup');
+    assert.match(error.message, /the bridge did not start/);
+    if (!injectSpawn) assert.ok(!error.message.includes(secret), 'the startup error exposed private configuration');
+    return true;
+  });
+}
+
+test('hosted startup keeps the configured path secret out of failure diagnostics', t => failBeforeListening(t, 'startup-secret'));
+test('hosted startup handles a fake child whose streams close before it listens', t =>
+  failBeforeListening(t, 'startup-closed-streams', { injectSpawn: true }));

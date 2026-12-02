@@ -5,7 +5,8 @@ import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
 import { parseWhen } from './inbox.mjs';
 import { lifecycleTypes } from './lifecycle.mjs';
 
-const schemaVersion = 1;
+export const READ_API_SCHEMA_VERSION = 1;
+export const READ_API_COMMANDS = ['jobs', 'events'];
 const jobStatuses = ['queued', 'claimed', 'finished', 'cancelled'];
 const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
 const defaultKinds = ['build', 'fix-loop', 'review'];
@@ -44,8 +45,8 @@ function positionFor(cursor, command) {
   try { value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); }
   catch { throw invalid(); }
   if (value?.command !== command || !Number.isSafeInteger(value.schema_version)) throw invalid();
-  if (value.schema_version !== schemaVersion) {
-    throw new Error(`${command} cursor schema version ${value.schema_version}; expected ${schemaVersion}`);
+  if (value.schema_version !== READ_API_SCHEMA_VERSION) {
+    throw new Error(`${command} cursor schema version ${value.schema_version}; expected ${READ_API_SCHEMA_VERSION}`);
   }
   if (command === 'events' ? !Number.isSafeInteger(value.id) || value.id < 1 :
       typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at)) || typeof value.id !== 'string') throw invalid();
@@ -103,14 +104,14 @@ export function readPage(file, command, options) {
     const more = rows.length > options.limit;
     const page = rows.slice(0, options.limit);
     const last = page.at(-1);
-    const next = more ? Buffer.from(JSON.stringify({ schema_version: schemaVersion, command,
+    const next = more ? Buffer.from(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, command,
       ...(command === 'jobs' ? { at: last.created_at, id: last.request_id } : { id: last.id }) })).toString('base64url') : null;
     const items = command === 'jobs' ? page.map(({ legacy_decision, ...row }) => ({ ...row,
       task_kind: canonicalMetaValue('task_kind', row.task_kind), source: canonicalMetaValue('source', row.source),
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),
       decision: row.decision ?? (legacy_decision === 'accepted' ? 'accepted' : legacy_decision === 'consumed' ? 'not_useful' : null),
     })) : page;
-    return { schema_version: schemaVersion, [command]: items, next_cursor: next };
+    return { schema_version: READ_API_SCHEMA_VERSION, [command]: items, next_cursor: next };
   } finally { db.close(); }
 }
 
@@ -120,7 +121,7 @@ export function readMain(command, args, home) {
     const page = readPage(defaultPath(home, '.local/share/dot-bridge/bridge.db'), command, options);
     process.stdout.write(JSON.stringify(page) + '\n');
   } catch (error) {
-    process.stderr.write(JSON.stringify({ schema_version: schemaVersion, error: error.message, kind: 'local' }) + '\n');
+    process.stderr.write(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, error: error.message, kind: 'local' }) + '\n');
     process.exitCode = 1;
   }
 }

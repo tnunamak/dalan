@@ -45,6 +45,19 @@ try {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^stubbed heartbeat sent$/m);
   assert.match(result.stdout, /^heartbeat accepted$/m);
+
+  await writeFile(health, JSON.stringify({healthy: true, observed_at: new Date(T + 30_001).toISOString()}));
+  const stale = spawnSync(process.execPath, ['--import', preload, heartbeat, 'heartbeat'], {
+    cwd: root, encoding: 'utf8', timeout: 15_000, env: {
+      PATH: process.env.PATH ?? '', HOME: home,
+      DOT_DEADMAN_ENV: path.join(root, 'nonexistent.env'), DALAN_HEALTH_FILE: health,
+      DOT_DEADMAN_URL: 'http://127.0.0.1:9', DOT_DEADMAN_TOKEN: 'x'.repeat(32)
+    }
+  });
+  assert.ifError(stale.error);
+  assert.equal(stale.signal, null, stale.stderr);
+  assert.notEqual(stale.status, 0, 'health observed 30,001 ms ago is rejected');
+  assert.doesNotMatch(stale.stdout, /^stubbed heartbeat sent$/m, 'stale health is not sent');
 } finally {
   await rm(root, {recursive: true, force: true});
 }
