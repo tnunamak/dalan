@@ -32,6 +32,7 @@ try {
   result=await tool('W2','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded/);assert.equal(noMutation(id),answered);
   await adapter.control({op:'restart'});
   result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.equal(result.value.answer,'Option A');
+  await adapter.mcp('W1','get',{request_id:id});
   result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'done',result:'Option A'});assert(result.value);
   const finishedBefore=noMutation(id);result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(id),finishedBefore);
   console.log('PASS actual HTTP question/answer/consume, owner capability, note separation, finish guard, foreign subject and restart');
