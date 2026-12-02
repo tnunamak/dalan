@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 import { Store } from '../src/store.mjs';
 
 const assignment=request_id=>({schema_version:1,request_id,brief:'durable submit identity',inputs:[],expected_output:'one result',execution_scope:'read-only'});
@@ -95,6 +98,60 @@ if(process.argv[2]==='--race-child') {
         for(const {child} of children) if(child.exitCode===null) child.kill('SIGKILL');
         await Promise.allSettled(children.map(child=>child.done));
       }
+    }
+    // Exercise the CLI against an owned fake Unix socket; never contact the real bridge.
+    const home=path.join(root,'cli'), data=path.join(home,'.local/share/dalan');
+    fs.mkdirSync(data,{recursive:true});
+    const requests=[];
+    const server=http.createServer(async (req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      requests.push({method:req.method,url:req.url,body:Buffer.concat(chunks).toString('utf8')});
+      if(requests.length===1) { req.socket.destroy(); return; }
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({request_id:'req_unicode_fixture',duplicate:true}));
+    });
+    const socket=adminSocketPath(data);
+    await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(socket,resolve);});
+    async function cli(flags,input) {
+      const child=spawn(process.execPath,[fileURLToPath(new URL('../bin/dot-worker.mjs',import.meta.url)),'submit',...flags,'--json'],{
+        env:{...process.env,HOME:home,DALAN_HOME:home,DALAN_WORKERS_FILE:path.join(home,'no-worker-policy.json')},
+        stdio:['pipe','pipe','pipe'],timeout:5000,
+      });
+      let out='',err='';
+      child.stdout.setEncoding('utf8').on('data',b=>out+=b);
+      child.stderr.setEncoding('utf8').on('data',b=>err+=b);
+      child.stdin.on('error',()=>{});
+      const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>resolve({code,out,err}));});
+      child.stdin.end(input);
+      return done;
+    }
+    try {
+      const job={...assignment('req_unicode_fixture'),brief:'سلام 🌱'};
+      const raw=Buffer.from(JSON.stringify(job));
+      const offset=raw.indexOf(Buffer.from(job.brief));
+      const malformed=Buffer.concat([raw.subarray(0,offset),Buffer.from([0xc3,0x28]),raw.subarray(offset)]);
+      const inputFile=path.join(home,'fixture.json');
+      fs.writeFileSync(inputFile,malformed);
+      for(const [flags,input] of [[['--file',inputFile],undefined],[['--stdin'],malformed]]) {
+        const rejected=await cli(flags,input);
+        assert.notEqual(rejected.code,0);
+        assert.equal(requests.length,0,'invalid UTF-8 never makes an admin request');
+        assert.match(rejected.err,/UTF-8/);
+        assert(!fs.existsSync(path.join(data,'receipts',job.request_id+'.json')));
+      }
+      const cut=await cli(['--stdin'],raw);
+      assert.notEqual(cut.code,0,'the first response was lost');
+      assert.equal(requests.length,1);
+      const retried=await cli(['--stdin'],raw);
+      assert.equal(retried.code,0,retried.err);
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests[1],requests[0],'retry preserves complete admission identity');
+      assert.equal(requests[1].method,'POST');
+      assert.equal(requests[1].url,'/submit');
+      assert.equal(JSON.parse(requests[1].body).assignment.brief,job.brief);
+    } finally {
+      await new Promise(resolve=>server.close(resolve));
     }
     assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);
     console.log('submit-command-key-test ok: exact durable receipt, intent and owner binding, legacy compatibility, atomic rollback, 12 concurrent SQLite writers');
