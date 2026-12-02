@@ -154,9 +154,12 @@ try {
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(init.protocolVersion, '2025-06-18');
   assert.ok(init.capabilities.tools);
+  assert.equal(init.capabilities.tasks, undefined, 'the server must not claim the optional MCP Tasks extension');
   assert.equal(init.serverInfo.name, 'dalan-mcp');
   const unknown = (await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(unknown.protocolVersion, '2025-11-25');
+  const unsupportedTasks = await rpc('tasks/get', { taskId: 'fixture-task' });
+  assert.equal(unsupportedTasks.error?.code, -32601, 'MCP Tasks are explicitly unsupported until negotiated');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
   // tools/list: exact names, schemas and annotations.
@@ -300,7 +303,10 @@ try {
     const payload = JSON.parse(row.payload);
     assert.match(payload.brief, /^Read README\.md and report its title\./);
     assert.deepEqual(payload.inputs, [{ github_repo: 'example/fixture', base_sha: fixtureSha, head_sha: fixtureSha }]);
-    assert.ok(JSON.stringify(textOf(pinned)).includes(pinnedId));
+    const reply = textOf(pinned);
+    assert.ok(JSON.stringify(reply).includes(pinnedId));
+    assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
+    assert.equal(reply.next, 'Check dalan_status or dalan_result later, or read the inbox.', 'MCP polling is stated honestly instead of claiming a wake');
   } finally { pinnedDb.close(); }
   for (const name of ['dalan_forecast', 'dalan_submit']) {
     const previewId = `req_${randomUUID()}`;

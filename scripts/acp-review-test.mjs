@@ -1052,6 +1052,42 @@ registerCase(43, async () => fixture(async f => {
   }
 }));
 
+// D1: ACP carries each normalized work field and gives the durable ID in its first child message.
+registerCase(46, async () => fixture(async f => {
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
+  };
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(f.cwd, 'README.md'), '# Fixture');
+  git('add', '.'); git('commit', '-qm', 'pushed base');
+  const base = git('rev-parse', 'HEAD');
+  git('remote', 'add', 'origin', 'https://github.com/example/selected.git');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  let submitted;
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submitted = body;
+    f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+    json(res, { status: 'queued', admission: { start: 'queued', worker_state: 'no_live_subscription' } });
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_d1_fields';
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\npriority: background\nrequires: shell, identified_questions\nRead README.md and report its title.`);
+  await waitFor(() => submitted, 'all-field ACP submit');
+  assert.deepEqual(submitted.assignment.inputs, [{ github_repo: 'example/selected', base_sha: base, head_sha: base }]);
+  assert.match(submitted.assignment.brief, /^Read README\.md and report its title\./);
+  assert.equal(submitted.background, true);
+  assert.deepEqual(submitted.required_capabilities, ['shell', 'identified_questions']);
+  assert.equal(submitted.delivery, 'none');
+  await waitFor(() => a.rawText('agent_message_chunk').startsWith(`Work ${rid}. Admission:`), 'first work ID message');
+  f.finish(rid, 'README title: Fixture');
+  const result = await bounded(prompt);
+  assert.equal(result.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), 'README title: Fixture');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
