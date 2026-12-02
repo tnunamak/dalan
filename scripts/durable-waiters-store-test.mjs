@@ -9,6 +9,7 @@ import {EventEmitter,once} from 'node:events';
 import {runInNewContext} from 'node:vm';
 import http from 'node:http';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
 const dir=mkdtempSync(join(tmpdir(),'waiter-native-')),file=join(dir,'store.sqlite');
 let now=Date.UTC(2026,0,1),store;
@@ -58,6 +59,11 @@ try {
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
   store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
+  const deferred=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+  assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
+  assert.equal(store.get(job).report,null);
+  assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');
+  store.markNotesSeen(job,subject,'dot');
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
     store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
@@ -119,7 +125,8 @@ try {
   try {
     await until(()=>port,'fixture bridge did not start');
     const homes=['dalan','dot-bridge'];
-    const socketPath=homes.map(x=>join(home,'.local','share',x,'admin.sock')).find(existsSync);
+    const socketPath=homes.map(x=>adminSocketPath(join(home,'.local','share',x))).find(existsSync);
+    assert.ok(socketPath,'fixture admin socket is available');
     const envFile=homes.map(x=>join(home,'.config',x,'env')).find(existsSync);
     const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(envFile,'utf8'))[1];
     const owner='synthetic-waiter-test-owner',job='req_multi_owner_wait';
