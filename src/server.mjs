@@ -38,7 +38,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { loadCapacity, mirrorPath } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -724,7 +724,16 @@ function notifyAttachedWaiter(requestId) {
     settled=true;
     store.settleWaiterDelivery(attention.id,waiter.consume);
   });
-  const respond=()=>{ if(!settled) { store.recordFetched(requestId);json(waiter.res,200,waitSummary(requestId,attention)); } };
+  const respond=()=>{
+    if(settled)return;
+    let summary;
+    try { summary=waitSummary(requestId,attention); } catch {
+      release();
+      return json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
+    }
+    store.recordFetched(requestId);
+    return json(waiter.res,200,summary);
+  };
   const responseDelay=Number(readEnv('DALAN_WAIT_RESPONSE_DELAY_MS')||0);
   if(Number.isInteger(responseDelay)&&responseDelay>0&&responseDelay<=10000) setTimeout(respond,responseDelay);
   else respond();
@@ -776,8 +785,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     if(['finished','cancelled'].includes(row?.status)) {
       detach();
       try {
-        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-        return json(res,200,waitSummary(requestId));
+        return terminalWaitReply(res,requestId,consume);
       } catch { /* the finished row may no longer be readable */ }
       return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
     }
@@ -796,7 +804,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
 
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
-  if(['finished','cancelled'].includes(immediate.status)) { store.recordFetched(requestId);if(consume) store.recordConsumed(requestId,'wait'); return json(res,200,waitSummary(requestId)); }
+  if(['finished','cancelled'].includes(immediate.status)) return terminalWaitReply(res,requestId,consume);
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const queueBlocker=queuedRepositoryBlocker(immediate);
   if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker});
@@ -806,8 +814,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   if(req.aborted||res.destroyed)return;
   const current=store.get(requestId);
   if(['finished','cancelled'].includes(current.status)) {
-    store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-    return json(res,200,waitSummary(requestId));
+    return terminalWaitReply(res,requestId,consume);
   }
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const waiter={res,timer:null,consume,cursor:immediate.delivery_mode==='none'||destination.quietReason(immediate)?0:store.deliveryCursor(requestId)};
@@ -825,8 +832,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
     try {
       const row=store.get(requestId);
       if(['finished','cancelled'].includes(row.status)) {
-        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-        return json(res,200,waitSummary(requestId));
+        return terminalWaitReply(res,requestId,consume);
       }
       blocker=queuedRepositoryBlocker(row);
       const workerBreak=!blocker&&activeBreakWait(row);
@@ -2150,3 +2156,9 @@ if(directEntry) await main().catch(error=>{
   console.error(`dalan: ${error.message}`); for(const line of error.fix) console.error(`dalan: fix: ${line}`);
   process.exitCode=1;
 });
+function terminalWaitReply(res,requestId,consume) {
+  const summary=waitSummary(requestId);
+  store.recordFetched(requestId);
+  if(consume)store.recordConsumed(requestId,'wait');
+  return json(res,200,summary);
+}

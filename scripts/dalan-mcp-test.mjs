@@ -665,6 +665,20 @@ try {
   }
   assert.equal(textOf(await call('dalan_result', { request_id: revisedId })).status, 'queued');
 
+  // An ACP owner signer is authentication material, not a saved CLI submission.
+  assert.ok(fs.existsSync(defaultPath(home, '.config/dot-bridge/acp-secret')));
+  for (const priority_class of ['normal', 'background']) {
+    for (const name of ['dalan_forecast', 'dalan_submit']) {
+      const previewId = `req_${randomUUID()}`;
+      const preview = await call(name, { assignment: { ...assignment, request_id: previewId },
+        execution: 'none', priority_class, ...(name === 'dalan_submit' ? { dry_run: true } : {}) });
+      assert.notEqual(preview.isError, true, JSON.stringify(preview));
+      const db = new DatabaseSync(defaultPath(home, '.local/share/dot-bridge/bridge.db'), {readOnly:true});
+      try { assert.equal(db.prepare('SELECT count(*) AS n FROM assignments WHERE request_id=?').get(previewId).n, 0); }
+      finally { db.close(); }
+    }
+  }
+
   // The actual registry handler commits a protocol refusal without transforming its text into result JSON.
   const refusalId = `req_${randomUUID()}`;
   const refusalSubmit = await call('dalan_submit', { assignment: { ...assignment, request_id: refusalId,

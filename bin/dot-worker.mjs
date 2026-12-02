@@ -155,13 +155,16 @@ const artifactIdPattern=/^art_[-\w]{8,128}$/;
 function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
 function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
 function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return path.join(receipts,createHash('sha256').update(id).digest('hex')+'.json'); }
+function storedReceipt(id) {
+  const value=JSON.parse(fs.readFileSync(receiptPath(id),'utf8'));
+  if(value.request_id!==id) throw new Error('receipt mismatch');
+  return value;
+}
 function receipt(id) {
-  let text;
-  try { text=fs.readFileSync(receiptPath(id),'utf8'); }
+  try { return storedReceipt(id); }
   catch(e) { if(e.code!=='ENOENT') throw e; const acp=acpReceipt(id); if(acp) return acp;
     // Every job this home submitted has a receipt, so a missing one means the ID is mistyped or the job came from another home.
     throw Object.assign(new Error(`no job "${id}" in this bridge home: ${home} has no receipt for it`),{code:'ENOENT',local_code:'unknown_request',fix:[`check the ID and DALAN_HOME, or list your jobs with: ${cli} inbox --all`]}); }
-  const value=JSON.parse(text); if(value.request_id!==id) throw new Error('receipt mismatch'); return value;
 }
 // A row the ACP adapter (T3 worker provider) submitted has no CLI receipt: its owner token is HMAC(acp-secret, request id).
 // Deriving it lets the T3 parent get, download, accept and reject that row. The bridge still checks the token.
@@ -524,7 +527,7 @@ async function main() {
       const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
       let saved;
       if(dryRun) {
-        try { saved=receipt(id); }
+        try { saved=storedReceipt(id); }
         catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
       } else saved=write();
       if (callerWaiting && saved.token !== token && saved.caller_waiting !== true)
