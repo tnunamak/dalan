@@ -9,6 +9,13 @@ import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
 export const marker = id => `[dot-bridge event ${id}]`;
 // A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
+const cleanupFailureNote = 'T3 process cleanup could not be confirmed.';
+function withCleanupError(primary, cleanupError) {
+  if(!cleanupError)return primary;
+  primary.cleanupError=cleanupError;
+  if(!primary.message.includes(cleanupFailureNote)) primary.message+=' '+cleanupFailureNote;
+  return primary;
+}
 export const preAcceptAuthRejection = error => !error?.cleanupError && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
 export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
 export const t3Origin = 'http://127.0.0.1:3773';
@@ -64,10 +71,7 @@ export function callT3(args,input='',options={}) {
           await settleProcessGroup(processGroupId);
         } catch(error) { cleanupError=error; }
       }
-      const rejectPrimary=primary=>{
-        if(cleanupError) primary.cleanupError=cleanupError;
-        reject(primary);
-      };
+      const rejectPrimary=primary=>reject(withCleanupError(primary,cleanupError));
       if(timedOut)return rejectPrimary(new Error(`t3code timeout after ${timeoutMs}ms`));
       if(limitError)return rejectPrimary(limitError);
       if(spawnError)return rejectPrimary(spawnError);
@@ -81,7 +85,7 @@ export function callT3(args,input='',options={}) {
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
         return rejectPrimary(err);
       }
-      if(cleanupError)return reject(cleanupError);
+      if(cleanupError)return rejectPrimary(new Error(cleanupFailureNote,{cause:cleanupError}));
       try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
       catch(e){reject(e);}
     });
@@ -182,7 +186,10 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 // transcript read: its truncation happens after fetching the whole history.
 export async function inspectMetadata(threadId, invoke=callT3) {
   try { return await invoke(['threads','inspect','--thread',threadId]); }
-  catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
+  catch(error) {
+    const primary=new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
+    throw withCleanupError(primary,error?.cleanupError);
+  }
 }
 export async function inspectThread(threadId, environmentId) {
   const data=await inspectMetadata(threadId);
