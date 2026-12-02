@@ -3155,6 +3155,7 @@ export class Store {
     const named=new Set();
     for(const sentence of text.split(/(?<=[.!?;])\s+|\n+/)) {
       if(!claimDenial.test(sentence)||!/\bclaim(?:s|ed|ing)?\b/i.test(sentence)) continue;
+      if(/\b(?:not|never)\s+(?:(?:been|be)\s+)?(?:denied|rejected|refused)\b/i.test(sentence)) continue;
       for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(sentence)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(sentence)),text.slice(0,500),worker); named.add(rid); }
     }
     return [...named];
