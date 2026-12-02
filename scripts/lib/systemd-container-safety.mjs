@@ -110,6 +110,15 @@ function validateInspection(containerId, inspection) {
     }
   }
 
+  // Do not accept an override of the daemon's user-namespace policy. An
+  // empty mode means no per-container override, not proof of daemon remapping.
+  if (requireProperty(host, 'UsernsMode', 'HostConfig') !== '') {
+    reject('HostConfig.UsernsMode must use the daemon default');
+  }
+  if (requireProperty(host, 'Runtime', 'HostConfig') !== 'runc') {
+    reject('HostConfig.Runtime must be runc');
+  }
+
   validatePrivateTmpfs(host, inspection);
   const declaredVolumes = requireProperty(config, 'Volumes', 'Config');
   emptyOptionalRecord(declaredVolumes, 'Config.Volumes');

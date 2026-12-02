@@ -454,6 +454,6 @@
   "node --test src/kx_bh_*.test.mjs",
   "node scripts/acp-crash-points-e2e.mjs",
   "node --test src/dot-alert-uncertain.test.mjs",
-  "node --test src/nr-bd8a36c3.test.mjs",
-  "node scripts/read-verbs-test.mjs"
+  "node scripts/read-verbs-test.mjs",
+  "node --test src/nr-*.test.mjs"
 ]
