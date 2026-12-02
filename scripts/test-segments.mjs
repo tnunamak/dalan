@@ -30,14 +30,14 @@ let interrupted = null;
 let activeRun = null;
 
 async function initializeSuite() {
-  // Prepared caches require private ancestors; sockets need a separate short root.
-  suiteRoot = await mkdtemp(path.resolve(os.tmpdir(), 's-'));
+  // Keep fixture socket paths short. Prepared caches also need a home with private ancestors.
+  suiteRoot = await mkdtemp(path.resolve(os.tmpdir()) + path.sep);
   const homeScratch = path.join(os.homedir(), '.tmp');
   await mkdir(homeScratch, {recursive:true,mode:0o700});
-  suiteHome = await mkdtemp(path.join(homeScratch, 's-'));
+  suiteHome = await mkdtemp(homeScratch + path.sep);
   const suiteDirs = {
-    HOME: suiteHome, TMPDIR: path.join(suiteRoot, 't'),
-    DOT_BRIDGE_TEST_TMP: path.join(suiteRoot, 't'),
+    HOME: suiteHome, TMPDIR: suiteRoot,
+    DOT_BRIDGE_TEST_TMP: suiteRoot,
     DALAN_SETUP_LOCK_DIR: path.join(suiteRoot, 'l'),
     npm_config_cache: path.join(suiteRoot, 'npm'),
   };
@@ -198,7 +198,7 @@ function failureSummary(results) {
     `TEST SEGMENTS: ${results.length} total, ${results.length - failures.length - skipped.length} passed, ${failures.length} failed, ${skipped.length} skipped${skippedCount ? `, ${skippedCount} checks skipped` : ''}`,
     ...failures.map(result => `FAIL #${result.index}/${results.length} exit=${result.exitCode}: ${result.command}${result.error ? ` (${result.error.message})` : ''}`),
     ...skipped.map(result => `SKIP #${result.index}/${results.length}: ${result.command}`),
-    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${results.length}: ${check.name} — ${check.reason}`)
+    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${results.length} count=${check.count ?? 1}: ${check.name} — ${check.reason}`)
   ].join('\n');
 }
 
