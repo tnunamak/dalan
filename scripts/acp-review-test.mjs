@@ -1088,6 +1088,34 @@ registerCase(46, async () => fixture(async f => {
   assert.equal(a.text('agent_message_chunk'), 'README title: Fixture');
 }));
 
+// D3: the child turn returns the result through ACP completion, with a stable host task ID and no bridge chat send.
+registerCase(47, async () => fixture(async f => {
+  const rid = 'review_d3_completion';
+  let submitted, chatSends = 0;
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname === '/submit') {
+      submitted = body;
+      f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+      json(res, { status: 'queued' }); return true;
+    }
+    if (url.pathname === '/message') { chatSends++; json(res, { accepted: true }); return true; }
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.send('session/prompt', { sessionId: sid, _meta: { delegatedTaskId: 'host-task-d3' },
+    prompt: [{ type: 'text', text: `[dot-decision:${rid}]\nComplete this task` }] });
+  await waitFor(() => submitted, 'child submission');
+  assert.equal(submitted.delivery, 'none');
+  f.finish(rid, 'D3 RESULT');
+  const completion = await bounded(prompt);
+  assert.equal(completion.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), 'D3 RESULT');
+  const state = await f.state(sid);
+  assert.equal(state.completed[0].original_host_task_id, 'host-task-d3');
+  assert.equal(state.completed[0].work_id, rid);
+  assert.equal(chatSends, 0);
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
