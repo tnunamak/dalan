@@ -282,6 +282,7 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
 export function normalizeCheck(check, id = 'default', derived = {}) {
   if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
   if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
+  if (check.dependencies !== undefined && check.dependencies !== 'prepared-npm') throw new Error(`invalid dependencies ${id}`);
   const timeout_ms = check.timeout_ms ?? 120000;
   const output_bytes = check.output_bytes ?? 262144;
   if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 900000) throw new Error(`invalid timeout ${id}`);
@@ -295,6 +296,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
     id, argv: check.argv, install_argv: check.install_argv || null, timeout_ms, output_bytes,
+    dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
