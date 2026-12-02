@@ -34,7 +34,7 @@ An ambiguous publish leaves a pending key that cannot be sent again automaticall
 
 `t3code threads list` can return a large response when it includes every thread and all fields. The tool returns a compact result for routine reads; its name, input schema and description do not change.
 
-- `threads`: the newest threads by `updatedAt` (descending; ties by `id`), at most 50 (`THREAD_LIST_LIMIT`) and at most 16000 bytes of serialized entries (`THREAD_LIST_BUDGET`; thread IDs can be 328 characters long). The first thread is always shown.
+- `threads`: the newest threads by `updatedAt` (descending; ties by `id`), at most 50 (`THREAD_LIST_LIMIT`) and at most 16000 bytes of serialized entries (`THREAD_LIST_BUDGET`; thread IDs can be 328 characters long). If the first entry cannot fit, the list is empty and `truncated` is true.
 - Each entry has `id`, `title` (at most 120 characters, clipped with `…`), `projectId`, `status`, `runStatus`, `updatedAt`, `latestUserMessageAt` and `pendingRuntimeRequest` (boolean). `activityRunStatus` is present only when it is set. `branch` and `worktreePath` are present only when they are at most 80 characters.
 - `total` (all granted threads that matched the filter), `shown`, `truncated` (`total > shown`).
 - `projects`: `{id,title,count}` for the projects of all matched threads, most threads first, at most 20; `projects_total` is present when there are more.

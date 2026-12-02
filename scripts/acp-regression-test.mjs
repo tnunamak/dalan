@@ -230,13 +230,14 @@ try {
   // bridge has stored the job (the client times out although the work happened).
   const delays = { holdRequest: 0, holdReply: 0 }; let submits = 0;
   let fixtureBreak = false;
+  let fixtureQueued = false;
   let ownerStatesFailure = null;
   proxy = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
     req.on('end', async () => {
-      if (fixtureBreak && req.url.startsWith('/wait?')) {
+      if ((fixtureBreak || fixtureQueued) && req.url.startsWith('/wait?')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ status: 'worker_break', until: '2099-01-01T00:00:00Z' }));
+        res.end(JSON.stringify(fixtureBreak ? { status: 'worker_break', until: '2099-01-01T00:00:00Z' } : { status: 'timeout' }));
         return;
       }
       if (req.url === '/owner-states' && ownerStatesFailure === 'http') {
@@ -294,10 +295,10 @@ try {
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
   });
 
-  await step('a long worker break yields a resumable turn without cancelling work', async () => {
+  await step('a long worker break keeps the original child turn held', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureBreak = true;
-    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_HEARTBEAT_MS: '50' });
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
@@ -305,18 +306,17 @@ try {
       let result;
       const prompt = adapter.prompt(sid, '[dot-decision:fixture_worker_break_1]\nwait for the worker');
       prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
-      await waitFor(() => result, 'resumable break turn', 4000);
-      assert.equal(result.result?.stopReason, 'end_turn', JSON.stringify(result));
-      const breakNotice = adapter.text('agent_message_chunk');
-      assert.match(breakNotice, /worker is on a break until 2099-01-01T00:00:00Z/);
+      await waitFor(() => (adapter.rawText('agent_message_chunk').match(/child turn remains held/g) || []).length >= 2, 'break stays held past queue bound', 4000);
+      assert.equal(result, undefined, JSON.stringify(result));
+      const breakNotice = adapter.rawText('agent_message_chunk');
+      assert.match(breakNotice, /worker usage break.*2099-01-01T00:00:00Z/);
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       fixtureBreak = false;
-      const resumed = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
       await finishJob(rid);
-      const final = await resumed;
+      const final = await prompt;
       assert.equal(final.result?.stopReason, 'end_turn', JSON.stringify(final));
-      // The text accumulates across turns: the break notice stays, and the continuation adds exactly the result.
-      assert.equal(adapter.text('agent_message_chunk'), breakNotice + 'RESULT ' + rid);
+      // The held turn receives the result without another prompt or submission.
+      assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid);
       assert.equal(rows().filter(row => row.request_id.startsWith(rid)).length, 1);
     } finally {
       fixtureBreak = false;
@@ -325,7 +325,7 @@ try {
   });
   await step('cancelling a paused turn with a busy session withdraws its queued work', async () => {
     delays.holdRequest = delays.holdReply = 0;
-    fixtureBreak = true;
+    fixtureQueued = true;
     adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
     try {
       await adapter.init();
@@ -346,13 +346,13 @@ try {
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'cancelled');
       assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
     } finally {
-      fixtureBreak = false;
+      fixtureQueued = false;
       adapter.kill('SIGKILL');
     }
   });
   await step('a cancellation blocked by the session lock survives a fresh adapter', async () => {
     delays.holdRequest = delays.holdReply = 0;
-    fixtureBreak = true;
+    fixtureQueued = true;
     const env = { DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_CANCEL_BUDGET_MS: '500' };
     adapter = startAgent(env);
     const rid = 'fixture_restart_withdrawal';
@@ -389,9 +389,28 @@ try {
       assert.doesNotMatch(adapter.text('agent_message_chunk'), /RESULT/);
     } finally {
       rival?.release();
-      fixtureBreak = false;
+      fixtureQueued = false;
       adapter.kill('SIGKILL');
     }
+  });
+  await step('a typed registry refusal reaches the ACP child verbatim', async () => {
+    adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
+    const rid = 'fixture_provider_refusal';
+    try {
+      await adapter.init();
+      const sid = (await adapter.newSession(work)).sessionId;
+      const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nreport the provider response`);
+      turn.catch(() => {});
+      await waitFor(() => rows().some(row => row.request_id === rid && row.status === 'queued'), 'refusal job queued');
+      const { claim_id } = await rpc('claim', { request_id: rid, claimant: 'fake-worker' });
+      const { tools } = await rpc('list_tools', {});
+      const refusal = tools.find(tool => tool.name === 'finish_provider_refusal');
+      assert.ok(refusal);
+      const result = '  Provider policy refuses this request.\r\nPlease revise it.  \n';
+      await rpc('call_tool_write', { tool: refusal.name, schema_hash: refusal.schema_hash, idempotency_key: 'fixture-refusal', arguments: { request_id: rid, claim_id, result } });
+      assert.equal((await turn).result?.stopReason, 'end_turn');
+      assert.equal(adapter.text('agent_message_chunk'), `[worker outcome: refused_by_provider]\n${result}`);
+    } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
     await step(`a heartbeat distinguishes ${mode} failure`, async () => {

@@ -13,22 +13,21 @@ setTimeout(() => { console.error('FAIL worker-break-wait-test exceeded 10 s (a w
 const OUTAGE_MS = 150;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// `steps` entries: a status string, {status, after: ms to wait first}, or 'hang' (pending until its signal aborts).
-// `breakActive` is what the bridge's owner-states reply reports in refill.break_active: true, false, or 'absent' (an older
-// bridge without the field) or null (no reply).
-function scenario(steps, breakActive = false, confirmMs = 20, {breakWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
-  let index = 0;
+// `steps` entries: a status string, {status, after: ms to advance the clock}, or 'hang' (pending until abort).
+// `breakActive` is the owner-confirmed refill.worker_break state, or absent on an older bridge.
+function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
+  let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, BREAK_WAIT_MS: breakWaitMs, RECOVERY_CHECK_MS: 500,
+    Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, QUEUE_WAIT_MS: queueWaitMs,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
       await say('agent_thought_chunk', 'heartbeat');
       await sleep(confirmMs);
       if (signal.aborted) return null;
-      return breakActive === null ? null : { refill: breakActive === 'absent' ? {} : { break_active: breakActive } };
+      return breakActive === null ? null : { refill: breakActive === 'absent' ? {} : { worker_break: breakActive } };
     },
     call: async (_path, _rid, { signal }) => {
       const step = steps[index++];
@@ -37,7 +36,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {breakWaitMs=60_00
         await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
       }
       const { status, after = 0 } = typeof step === 'string' ? { status: step } : step;
-      if (after) await sleep(after);
+      now += after;
       return { status };
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
@@ -69,23 +68,46 @@ for (const active of [true, false, 'absent', null]) {
   s.ctl.cancelled=true;s.ctl.abort.abort();
   assert.equal((await s.completion).cancelled,true);
 }
+// The counterexample: notice, wait past the queue bound, then another notice while the job is open.
+for (const status of ['queued', 'claimed']) {
+  const s = scenario(['worker_break', {status:'worker_break',after:35}, 'finished'], true, 5,
+    {queueWaitMs:20,row:()=>({status,target_worker:'dot'})});
+  assert.equal((await s.completion).text, 'synthetic result', `${status} work stays held through the break`);
+}
+// A break notice is an event. Later polls may time out while the owner still reports a break.
+for (const active of [true, 'absent', null]) {
+  const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}, 'finished'], active, 5,
+    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+  assert.equal((await s.completion).text, 'synthetic result', 'a quiet poll does not clear a known break');
+}
+{
+  const s = scenario(['timeout', {status:'timeout',after:35}, 'finished'], true, 5,
+    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+  assert.equal((await s.completion).text, 'synthetic result');
+  assert.ok(s.seen.some(([,text])=>text.includes('worker usage break; expected end: unknown')));
+}
+{
+  const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}], false, 5,
+    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+  assert.equal((await s.completion).resumable, true, 'after a confirmed reset the ordinary queue bound applies');
+}
 // Crossing the bound while the job is still queued returns an honest resumable result.
 {
-  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:()=>({status:'queued',progress:[]})});
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{queueWaitMs:20,row:()=>({status:'queued',progress:[]})});
   const result=await s.completion;
   assert.equal(result.resumable,true);
   assert.match(result.text,/Request fixture stays queued/);
 }
 // Cancel inside the awaited progress relay on the iteration that would otherwise yield.
 {
-  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{breakWaitMs:20,row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{queueWaitMs:20,row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
   const result=await s.completion;
   assert.equal(result.cancelled,true);
   assert.equal(result.text,undefined);
   assert(s.seen.some(([,text])=>/last update/.test(text)));
 }
 clearInterval(keepAlive);
-console.log('worker-break-wait-test: PASS (8 held-break and cancel scenarios)');
+console.log('worker-break-wait-test: PASS (15 held-break and cancel scenarios)');
 
 
 // Run the production cancellation functions in isolation using saved session state.
