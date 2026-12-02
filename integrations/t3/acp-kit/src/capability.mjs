@@ -3,6 +3,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeTempPrivate } from './session-store.mjs';
 
 // Read the secret, create it on first use. A file that is not exactly 0600 or is too short is an error, never replaced.
 export function readOrCreateSecret(file) {
@@ -16,8 +17,7 @@ export function readOrCreateSecret(file) {
   };
   try { return read(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   // link() fails with EEXIST when another creator won: the file appears complete or not at all, and the first one is kept.
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+  const tmp = writeTempPrivate(file, randomBytes(32).toString('hex') + '\n');
   try { fs.linkSync(tmp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; } finally { fs.rmSync(tmp, { force: true }); }
   return read();
 }

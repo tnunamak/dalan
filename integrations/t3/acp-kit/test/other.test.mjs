@@ -122,3 +122,52 @@ test('envelope: an agent-sent delegate_task keeps a [dot-build] first line after
   // A user's own text that merely mentions the phrase mid-brief is kept.
   assert.match(parseIdentity('fix it\n[T3 Code: the agent in T3 thread "t" sent this message, not the user.]', { prefix: 'dot-decision' }).brief, /T3 Code: the agent/);
 });
+
+test('private writes: a pre-created predictable temp file or symlink is never reused', () => {
+  // Inert fixtures only: the planted file holds a sentinel, never real data.
+  const plant = (file, kind) => {
+    const predictable = `${file}.${process.pid}.tmp`, victim = path.join(path.dirname(file), 'victim');
+    if (kind === 'symlink') { fs.writeFileSync(victim, 'victim-original'); fs.symlinkSync(victim, predictable); }
+    else { fs.writeFileSync(predictable, 'planted-original'); fs.chmodSync(predictable, 0o644); }
+    return { predictable, victim };
+  };
+  const checkPlant = ({ predictable, victim }, kind) => {
+    if (kind === 'symlink') {
+      assert.equal(fs.readFileSync(victim, 'utf8'), 'victim-original', 'symlink target untouched');
+      assert.ok(fs.lstatSync(predictable).isSymbolicLink(), 'planted symlink left in place');
+    } else {
+      assert.equal(fs.readFileSync(predictable, 'utf8'), 'planted-original', 'planted file not truncated or renamed');
+      assert.equal(fs.statSync(predictable).mode & 0o777, 0o644);
+    }
+  };
+  for (const kind of ['file', 'symlink']) {
+    const dir = tmp(), file = path.join(dir, 'state.json'), planted = plant(file, kind);
+    writeJsonPrivate(file, { a: 1 });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, `session write is 0600 despite planted ${kind}`);
+    assert.deepEqual(readJsonPrivate(file), { a: 1 });
+    checkPlant(planted, kind);
+    fs.rmSync(dir, { recursive: true });
+  }
+  for (const kind of ['file', 'symlink']) {
+    const dir = tmp(), file = path.join(dir, 'secret'), planted = plant(file, kind);
+    const secret = readOrCreateSecret(file);
+    assert.match(secret, /^[0-9a-f]{64}$/);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, `secret write is 0600 despite planted ${kind}`);
+    assert.equal(readOrCreateSecret(file), secret);
+    checkPlant(planted, kind);
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test('private writes: a failed publish leaves no temp file behind', t => {
+  const dir = tmp(), destDir = path.join(dir, 'state.json');
+  fs.mkdirSync(destDir);
+  assert.throws(() => writeJsonPrivate(destDir, { a: 1 }));
+  assert.deepEqual(fs.readdirSync(dir), ['state.json'], 'session temp cleaned up after rename failure');
+  fs.rmSync(dir, { recursive: true });
+  const dir2 = tmp(), file = path.join(dir2, 'sub/secret');
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('link refused'), { code: 'EPERM' }); });
+  assert.throws(() => readOrCreateSecret(file), /link refused/);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [], 'secret temp cleaned up after link failure');
+  fs.rmSync(dir2, { recursive: true });
+});
