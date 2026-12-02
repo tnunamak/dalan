@@ -386,7 +386,7 @@ systemctl --user is-active UNIT.service
 journalctl --user -u UNIT.service -n 20
 ```
 
-On Linux, when the service has a Gozar target socket (`UNIT-target.socket`), restart only `UNIT.service` and leave the `.socket` unit running. The socket stays bound, so a call that arrives while the bridge restarts waits (up to 170 seconds) instead of failing with HTTP 502: the target proxy unit follows the bridge with `PartOf=`, does not start it, and waits for the bridge port before it forwards. Do not stop `UNIT-target.socket` for a restart. A unit file written by an older release needs `dalan service install` again to get this behaviour.
+On Linux, when the service has a Gozar target socket (`UNIT-target.socket`), restart only `UNIT.service` and leave the `.socket` unit running. The socket stays bound, so a call that arrives while the bridge restarts waits (up to 170 seconds) instead of failing with HTTP 502: the target proxy unit is bound to the bridge with `BindsTo=`, so it also stops when the bridge crashes or otherwise becomes inactive or failed, and it waits for the bridge port before it forwards when the socket activates it again. Do not stop `UNIT-target.socket` for a restart. A proxy unit written by an older release (with `PartOf=`) needs a drop-in to get this behaviour: create `~/.config/systemd/user/UNIT-target.service.d/binds-to.conf` containing `[Unit]` and `BindsTo=UNIT.service`, then run `systemctl --user daemon-reload`.
 
 macOS (launchd). `LABEL` is the label that install printed. For a service from an earlier release's setup script it is `org.dalan.dot-bridge-NAME`, or the label of the older release when it generated the service (find the file with `ls ~/Library/LaunchAgents | grep dot-bridge`):
 

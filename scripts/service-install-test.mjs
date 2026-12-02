@@ -213,6 +213,12 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const callsBeforeGozar = calls.findIndex(call => call[0] === 'gozar-ensureRoute');
   assert(callsBeforeGozar > 0, 'Gozar route is registered after systemd starts the service');
   assert(calls.some(call => call.join(' ').includes('enable --now') && call.join(' ').includes('target.socket')));
+  // proxy unit stops when the bridge crashes: BindsTo follows any inactive or failed
+  // transition of the bridge, and the wait loop probe does not log each refused try.
+  const proxyUnit = fs.readFileSync(path.join(unitDir, result.unit.replace('.service', '-target.service')), 'utf8');
+  assert.match(proxyUnit, new RegExp(`^BindsTo=${result.unit}$`, 'm'));
+  assert.doesNotMatch(proxyUnit, /^PartOf=/m);
+  assert.match(proxyUnit, /^ExecStartPre=.*exec 3<>\/dev\/tcp\/127\.0\.0\.1\/8787 2>\/dev\/null;/m);
   assert.deepEqual(calls[callsBeforeGozar], ['gozar-ensureRoute', 'https://bridge.example.test', '192.0.2.10:8787']);
   assert(calls.findIndex(call => call.join(' ').includes('enable --now')) < callsBeforeGozar, 'the route is registered only after the service is enabled');
 
