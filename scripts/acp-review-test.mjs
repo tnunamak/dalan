@@ -877,6 +877,122 @@ cases.set(39, async () => fixture(async f => {
   assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
   assert.equal(submits, 3, 'one initial submit and two retries');
 }));
+cases.set(40, async () => fixture(async f => {
+  const id = 'review_held_steer';
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${id}]\noriginal brief`);
+  await waitFor(() => a.rawText('agent_message_chunk').includes(`Work ${id}`), 'held prompt admitted');
+  const steer = await bounded(a.prompt(sid, 'correct the original brief'));
+  assert.match(steer.error?.message, /steering a held ACP child is unprobed/i);
+  assert.match(steer.error.message, new RegExp(`dalan correct ${id}`));
+  assert.match(steer.error.message, new RegExp(`dalan_correct.*${id}`));
+  assert.equal(f.rows.size, 1);
+  f.finish(id, 'original work');
+  assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
+}));
+
+cases.set(41, async () => fixture(async f => {
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const refusal = '  Provider refused this request.\r\n\tPolicy detail — unchanged.  \n\n';
+  for (const outcome of ['refused_by_provider', 'blocked']) {
+    const id = `review_outcome_${outcome}`;
+    const p = a.prompt(sid, `[dot-decision:${id}]\nrun the request`);
+    await waitFor(() => f.rows.has(id), 'submit work');
+    Object.assign(f.rows.get(id), {request_id:id, status:'finished', report:{outcome, result:refusal, summary:'summary'}});
+    assert.equal((await bounded(p)).result.stopReason, 'end_turn');
+    const message = a.updates.at(-1).content.text;
+    if (outcome === 'refused_by_provider') assert.equal(message, `[worker outcome: refused_by_provider]\n${refusal}`);
+    else assert.match(message, /^\[worker outcome: blocked\]/);
+  }
+}));
+
+cases.set(42, async () => fixture(async f => {
+  const git = (...args) => {
+    const r = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], {encoding:'utf8'});
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(f.cwd, 'tracked.txt'), 'original\n');
+  git('add', '.'); git('commit', '-qm', 'pushed');
+  const sha = git('rev-parse', 'HEAD');
+  git('remote', 'add', 'origin', 'https://github.com/example/selected.git');
+  git('update-ref', 'refs/remotes/origin/main', sha);
+  const a = await f.adapter();
+  async function review(id, expectedSha = sha) {
+    const sid = (await a.newSession(f.cwd)).sessionId;
+    const prompt = a.prompt(sid, `[dot-decision:${id}]\nreview the checkout`);
+    await waitFor(() => f.rows.has(id), 'repository review submitted');
+    const assignment = f.rows.get(id).assignment;
+    assert.equal(assignment.inputs[0]?.head_sha ?? null, expectedSha);
+    f.finish(id, 'reviewed');
+    assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
+    const admission = a.updates.find(update => update.content.text.startsWith(`Work ${id}.`)).content.text;
+    return {assignment, admission};
+  }
+  const clean = await review('review_clean_checkout');
+  assert.match(clean.admission, new RegExp(`pushed commit ${sha}`));
+  assert.match(clean.admission, /no local diff was included/i);
+  await writeFile(join(f.cwd, 'tracked.txt'), 'local edit\n');
+  await writeFile(join(f.cwd, 'untracked.txt'), 'local untracked text\n');
+  await writeFile(join(f.cwd, 'omitted.bin'), Buffer.from([0, 42, 0]));
+  const dirty = await review('review_dirty_checkout');
+  assert.match(dirty.assignment.brief, /\+local edit/);
+  assert.match(dirty.assignment.brief, /\+local untracked text/);
+  assert.match(dirty.assignment.brief, /omitted: omitted\.bin \(binary\)/);
+  assert.match(dirty.admission, new RegExp(`pushed commit ${sha}`));
+  assert.match(dirty.admission, /packed text diff/i);
+  assert.match(dirty.admission, /binary.*sensitive.*symlink.*unseen/i);
+  await writeFile(join(f.cwd, 'oversize.txt'), 'é'.repeat(10_000));
+  const textOnly = await review('review_text_only_checkout', null);
+  assert.match(textOnly.admission, /No repository input was submitted/);
+  assert.match(textOnly.admission, new RegExp(`candidate pushed commit was ${sha}`));
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const build = await bounded(a.prompt(sid, '[dot-decision:review_dirty_build]\n[dot-build] tracked.txt\nedit the checkout'));
+  assert.match(build.error?.message, /needs a clean checkout/);
+  assert.equal(f.rows.has('review_dirty_build'), false);
+}));
+
+cases.set(43, async () => fixture(async f => {
+  const record = {kind:'review', window_days:7, n:17, accepted:9, check_passed:11,
+    outcomes:{landed:3, unable_to_run:2, checks_failed:1, host_budget:555}, host_spend:444,
+    claim_to_report:{source:'final_claim_to_report',n:8,p50_ms:240000}};
+  for (const worker_state of ['live', 'break', 'no_live_subscription']) {
+    const id = `review_admission_${worker_state}`;
+    const admission = {status:'queued', worker_state, track_record:record, host_budget:666, host_spend:777,
+      submission_warnings:['fixture scope warning', {host_budget:888}],
+      ...(worker_state === 'no_live_subscription' ? {claim_to_report:{source:'final_claim_to_report',n:2,p50_ms:null}} : {}),
+      ...(worker_state === 'break' ? {until:'2099-01-01T00:00:00Z', until_source:'owner_reported', duration_ms:240000} : {}),
+      ...(worker_state === 'no_live_subscription' ? {} : {start:'queued', ahead:{count:3, oldest_age_ms:240000},
+        latency:{window_days:7, claimed:{n:40,p50_ms:80000,p90_ms:300000}, started:{n:2,insufficient_history:true},
+          censored:{expired_unclaimed:6, claimed_not_started:4}}})};
+    f.hook(async ({url, res, rid, body, json}) => {
+      if (url.pathname !== '/submit') return false;
+      f.rows.set(rid, {assignment:body.assignment, status:'queued'});
+      json(res, {status:'queued', admission});
+      return true;
+    });
+    const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const prompt = a.prompt(sid, `[dot-decision:${id}]\nforecast the admission`);
+    await waitFor(() => a.rawText('agent_message_chunk').includes(`Work ${id}`), 'admitted work');
+    const message = a.rawText('agent_message_chunk');
+    assert.match(message, new RegExp(`worker ${worker_state.replaceAll('_', ' ')}`));
+    assert.match(message, /track record.*review.*n 17.*7 days/i);
+    assert.match(message, /accepted 9/);
+    assert.match(message, /check passed 11/);
+    assert.match(message, /landed 3/);
+    assert.doesNotMatch(message, /host[_ ](?:budget|spend)|444|555|666|777|888/);
+    assert.match(message, /Submission warning: fixture scope warning/);
+    if (worker_state !== 'live') assert.doesNotMatch(message, /Expected wait:/);
+    if (worker_state === 'no_live_subscription') assert.match(message, /claim-to-report duration: not enough history \(claim to report, n 2\)/);
+    else assert.match(message, /claim-to-report duration ~4 min \(claim to report, n 8\)/);
+    if (worker_state === 'break') assert.match(message, /worker break estimated end 2099-01-01T00:00:00Z \(owner-reported\).*4 min/);
+    if (worker_state === 'live') assert.match(message, /expired unclaimed 6.*claimed not started 4/);
+    f.finish(id, 'forecasted');
+    assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
+  }
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

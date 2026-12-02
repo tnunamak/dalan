@@ -513,6 +513,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     }
   }
   const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
+  const withholdImplementation=rendered.execution_scope==='implementation'&&(repositoryImplementation||excludeSensitive);
   const dropped=[];let narrowedScope=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
@@ -645,12 +646,11 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       if(rest.length) error.suggested_scope_paths=rest;
       throw error;
     }
-    // Repository-wide implementation scopes withhold unnamed sensitive files physically.
-    // Read-only directory scopes are physically narrowed for soft names. Directory-scoped
-    // implementations retain refusal because their source tree is not stripped of exclusions.
+    // Implementation scopes keep their directory grants and physically withhold unnamed
+    // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
-      if(repositoryImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
+      if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
       }
       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
@@ -660,8 +660,6 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       catch(error) {
         if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
         if(!excludeSensitive) throw error;
-        // Narrowing turns a directory into a file list; for implementation work that would forbid new files, so it is refused.
-        if(rendered.execution_scope==='implementation') throw new Error(`${error.message} (--exclude-sensitive applies to read-only work, not implementation scope)`);
         dropped.push({path:file,reason:sensitiveReason(file)});
       }
     }
@@ -671,8 +669,15 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     for(const file of scan.symlinks||[]) if(within(file,scope)&&!scope.includes(file)&&excludeSensitive&&rendered.execution_scope!=='implementation') dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
     // A scope whose narrowing needs more than maxNarrowedEntries entries is refused (fail closed): keeping the broad scope
     // would rest on an exact-path exclusion that a case or Unicode alias on a case-insensitive filesystem can miss.
-    if(dropped.length) narrowedScope=repositoryImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+    if(dropped.length) narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
     for(const file of scan.symlinks||[]) if(within(file,narrowedScope??scope)&&!dropped.some(d=>d.path===file)) throw new Error(`symlink in repository scope: ${file}`);
+    const inspectPatchPath=file=>{
+      inspectPath(file);
+      const key=file.normalize('NFC').toLowerCase();
+      if(dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
+      if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+    };
+    for(const file of scan.diffFiles) inspectPatchPath(file);
     if(input.input_patch) {
       if(/^new (?:file )?mode 120000$/m.test(input.input_patch)) throw new Error('symlink in input patch scope');
       const parsed=spawnSync('git',['apply','--numstat','-z','-'],{input:input.input_patch,encoding:'utf8',timeout:10000,maxBuffer:1048576,env:gitEnv()});
@@ -681,7 +686,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       for(const entry of parsed.stdout.split('\0').filter(Boolean)) {
         const file=entry.includes('\t')?entry.split('\t').slice(2).join('\t'):entry;
         if(!file) continue;
-        inspectPath(file);if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+        inspectPatchPath(file);
       }
     }
     const patch=[scan.diff,input.input_patch||''].join('\n');
@@ -689,7 +694,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
     codeInDiffFences(patch,inspectCode);
     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {
-      inspectPath(file);if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+      inspectPatchPath(file);
     }
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
@@ -698,7 +703,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   const normalized=!same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
-  const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are outside scope_paths; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
+  const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);

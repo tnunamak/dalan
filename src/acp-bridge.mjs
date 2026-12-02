@@ -295,12 +295,15 @@ export function sizeRefusal(message, requestBytes) {
   return `${head}: ${split}; the limit is ${fmt(limit)}; cut at least ${fmt(cut)} bytes from your request${extra > 0 ? ' (pushing your local work drops the added context)' : ''}`;
 }
 export async function prepareAssignment(request, options, env = process.env) {
+  return (await prepareAssignmentWithContext(request, options, env)).assignment;
+}
+export async function prepareAssignmentWithContext(request, options, env = process.env) {
   try {
-    const assignment = await prepareUnexplained(request, options, env);
+    const prepared = await prepareUnexplained(request, options, env);
     // The bridge repeats this check; making it here too refuses before the round trip, with the same numbers.
-    const total = Buffer.byteLength(assignment.brief);
+    const total = Buffer.byteLength(prepared.assignment.brief);
     if (total > submissionLimits.brief) throw new Error(`brief: ${total} UTF-8 bytes exceeds ${submissionLimits.brief}`);
-    return assignment;
+    return prepared;
   } catch (error) {
     const text = sizeRefusal(error.message, Buffer.byteLength(request.brief));
     if (text) throw new Refusal(text);
@@ -361,10 +364,20 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
-  if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
-  if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
-  return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
+  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
+  if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
+  else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
+  else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
+  const input = assignment.inputs[0];
+  if (!input) {
+    const base = context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : '';
+    return { assignment, repositoryContext: `No repository input was submitted.${base} The worker sees only the local material included in the brief.` };
+  }
+  const revision = named?.inputs && !build ? 'pinned' : 'pushed';
+  const visibility = context.packBase
+    ? 'The brief includes a packed text diff. Local binary, sensitive, symlink, and ignored changes are unseen.'
+    : 'No local diff was included. Untracked and other checkout-only work is unseen.';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${input.head_sha}. ${visibility}` };
 }
 
 // ---------------------------------------------------------------- build tasks

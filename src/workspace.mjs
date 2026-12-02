@@ -129,7 +129,7 @@ function scopeOf(assignment) {
   const scope=Array.isArray(raw)&&raw.length?raw.map(p=>String(p).replace(/^\.\//,'').replace(/\/$/,'')):[];
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
-  const sensitive=assignment.execution_scope==='implementation'&&!paths&&excluded.size?sensitivePolicyPaths():null;
+  const sensitive=assignment.execution_scope==='implementation'&&excluded.size?sensitivePolicyPaths():null;
   if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
   return paths||excluded.size||outputs.size?{paths,excluded,outputs,sensitive}:null;
 }
@@ -144,7 +144,7 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope)=>!scope||(!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`));
 function outputDirectoryHint(file,outputs) {
@@ -435,7 +435,7 @@ export function sensitiveMasks(dir,repo,copyDir) {
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 function withholdExcludedPaths(dir,assignment) {
-  if(assignment.execution_scope!=='implementation'||!assignment.scope_paths?.includes('.')||!assignment.scope_excluded?.length) return;
+  if(assignment.execution_scope!=='implementation'||!assignment.scope_excluded?.length) return;
   const excluded=assignment.scope_excluded.map(entry=>relative(entry.path));
   for(const file of excluded) {
     const parent=path.posix.dirname(file);

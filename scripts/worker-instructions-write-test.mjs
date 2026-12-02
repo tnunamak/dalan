@@ -16,7 +16,9 @@ const temps = home => fs.readdirSync(home).filter(name =>
   name.startsWith('.' + WORKER_INSTRUCTIONS_FILE + '.') && name.endsWith('.tmp'));
 function checkGuidance(file) {
   assert.equal(fs.lstatSync(file).isFile(), true);
-  assert.equal(fs.readFileSync(file, 'utf8'), WORKER_INSTRUCTIONS);
+  const guidance=fs.readFileSync(file, 'utf8');
+  assert.equal(guidance, WORKER_INSTRUCTIONS);
+  assert.match(guidance, /list_tools.*call_tool_write.*ask_question.*consume_answer/);
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 }
 

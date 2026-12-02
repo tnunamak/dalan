@@ -521,7 +521,7 @@ async function main() {
       let saved;
       if(dryRun) {
         try { saved=receipt(id); }
-        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
+        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
       } else saved=write();
       if(!routing&&saved.routing) {routing=saved.routing;destinationRevisions=saved.destination_revisions??{};}
       let fresh=!dryRun&&saved.token===token;

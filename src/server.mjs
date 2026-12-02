@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -50,6 +50,7 @@ import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
+import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream, beginMcpEventStream } from './mcp-sse.mjs';
 
@@ -176,9 +177,50 @@ const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
-// The owner-side tool registry. It has no MCP surface here: changing it never changes tools/list.
+// Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
-const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{t3_post:t3PostHandler},
+const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
+  t3_post:t3PostHandler,
+  worker_refusal:{
+    effectClass:'write',
+    validateConfig(_config,{name}) {
+      if(name!==refusalRegistration.name) throw new RegistryError('invalid_tool','unknown worker refusal tool');
+    },
+    async run({args,context}) {
+      try { return await tool('finish',{...args,outcome:PROVIDER_REFUSAL},context,undefined,undefined,null,refusalFinish); }
+      catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+    authorizeReplay({args,context}) {
+      const {worker,subject,builtin,connection_id}=context, connection=builtin?(connection_id??''):null;
+      try {
+        if(store.isProtocolJob(args.request_id)) throw new Error('provider refusal is unavailable for protocol jobs');
+        const claim=store.assertFinishClaim(args.request_id,args.claim_id,subject,worker);
+        store.assertMutationConnection(args.request_id,claim,connection);
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+      return [subject,connection];
+    },
+  },
+  worker_question:{
+    effectClass:'write',
+    validateConfig(_config,{name}) {
+      if(!questionDefinitions.some(definition=>definition.name===name)) throw new RegistryError('invalid_tool','unknown worker question tool');
+    },
+    async run({tool:name,args,context}) {
+      try { return await tool(name,args,context,undefined,undefined,null,questionDefinitions.find(definition=>definition.name===name)); }
+      catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+    authorizeReplay({args,context}) {
+      const {worker,subject,builtin,connection_id}=context;
+      try {
+        const claim=store.assertClaim(args.request_id,args.claim_id,subject,worker);
+        store.assertMutationConnection(args.request_id,claim,builtin?(connection_id??''):null);
+        if(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(args.request_id)?.status!=='claimed')
+          throw new Error('assignment is terminal');
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+      return [subject,builtin?(connection_id??''):null];
+    },
+  },
+},
   audit:entry=>log({kind:'tool_registry',...entry})});
 for(const warning of pathWarnings) {
   const entry={kind:'root_passed_over',...warning};
@@ -251,7 +293,9 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
   const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
-  const enriched={...response,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+  const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&toolNames.has('list_tools')
+    ? {guidance:[response.guidance,WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
+  const enriched={...response,...questionGuidance,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||response.assignment?.execution_scope!=='implementation') return enriched;
   if(workerSurface&&workspaceAllowed===null) {
     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
@@ -359,14 +403,17 @@ const message={type:'string',maxLength:262144};
 const bool={type:'boolean'};
 const maxT3WaitMs=catalogProfile==='legacy-v46'?120000:90000;
 const optionsArray={type:'array',items:string,maxItems:16};
+const questionDefinitions = [
+  { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
+  { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
+];
 const tools = [
   { name:'list_pending',description:'List up to 50 queued assignment IDs and titles.',inputSchema:schema({}) },
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
-  { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
-  { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
+  ...questionDefinitions,
   { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
@@ -470,6 +517,25 @@ if(fs.existsSync(catalogGuardFile)) {
   const actual=Object.fromEntries([...workers.workers.keys()].map(worker=>[worker,catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,worker,'t3')):tools]));
   if(guard.version!==packageVersion||JSON.stringify(normalize(ordered(guard.catalogs??{})))!==JSON.stringify(normalize(ordered(actual))))throw new Error('service catalog guard mismatch');
 }
+const refusalRegistration={
+  name:'finish_provider_refusal',
+  description:'Finish a held assignment when the provider explicitly refuses it. Put the provider’s exact refusal text in result.',
+  class:'write',
+  handler:{kind:'worker_refusal'},
+  inputSchema:schema({request_id:string,claim_id:string,result:{type:'string',minLength:1,maxLength:8000}},['request_id','claim_id','result']),
+};
+const refusalFinish={inputSchema:schema({
+  ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
+},['request_id','claim_id','result','outcome'])};
+if(toolNames.has('list_tools')) {
+  const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
+  for(const name of toolRegistry.initializeWorkerTools(specs,workers.workers.keys()))
+    log({kind:'worker_tool_registration_conflict',tool:name});
+}
+function assignmentRegistryRefusal(error) {
+  if(isCrash(error)) return error;
+  return new RegistryError('assignment_refused',publicErrorText(error,'worker assignment'));
+}
 // A refusal that must stay tells the worker the next call and what to change; workers often do not retry a bare "invalid X".
 const argumentFixes={
   finish:{
@@ -505,8 +571,7 @@ function repairArguments(name,args) {
   marks.summary_derived=true;
   return {args:{...args,summary:Store.clipBytes(first,SUMMARY_MAX)},marks};
 }
-function validate(name,args) {
-  const definition=tools.find(x=>x.name===name); if(!definition) throw new Error('unknown tool');
+function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!definition) throw new Error('unknown tool');
   const refuse=(kind,field)=>{
     const fix=argumentFixes[name]?.[field];
     // repairArguments already derives a missing summary, so a summary that is still missing means the result cannot supply one.
@@ -546,14 +611,25 @@ function artifactIdsFor(requestId, report) {
   for(const check of evidence?.checks??[]) if(check?.output_artifact_id) ids.add(check.output_artifact_id);
   return [...ids];
 }
+function breakWaitReply(breakId,requestIds,note) {
+  return {status:'worker_break',break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
+    request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
+}
+function activeBreakWait(row) {
+  if(row?.target_worker!=='dot'||!['queued','claimed'].includes(row.status)) return null;
+  const active=store.holdingBreak();
+  return active?breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'):null;
+}
 function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
-  if(body?.break_id) return {status:'worker_break',report_summary:null,blocker_text:null,notice:maskText(note),request_ids:body.request_ids,artifact_ids:[]};
+  if(body?.break_id) return breakWaitReply(body.break_id,body.request_ids,note);
   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
   const failure=store.failureFields(requestId);
-  return {status,report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const refusal=status==='finished'&&row.report?.outcome===PROVIDER_REFUSAL
+    ? {outcome:PROVIDER_REFUSAL,report_result:maskText(row.report.result)}:{};
+  return {status,...refusal,report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -623,15 +699,15 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   };
   const poll=()=>{
     if(closed)return;
-    let terminal=false;
-    try { terminal=['finished','cancelled'].includes(store.get(requestId).status); } catch { /* retry until our own deadline */ }
-    if(terminal) {
+    let row=null;
+    try { row=store.get(requestId); } catch { /* retry until our own deadline */ }
+    if(['finished','cancelled'].includes(row?.status)) {
       detach();store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
       return json(res,200,waitSummary(requestId));
     }
     const left=deadline-performance.now();
     if(left<=0) {
-      detach();return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
+      detach();return json(res,200,activeBreakWait(row)??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
     }
     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
   };
@@ -674,6 +750,8 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
         return json(res,200,waitSummary(requestId));
       }
       blocker=queuedRepositoryBlocker(row);
+      const workerBreak=!blocker&&activeBreakWait(row);
+      if(workerBreak) return json(res,200,workerBreak);
     } catch { /* the request may have expired while waiting */ }
     json(res,200,blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
   },timeoutMs);
@@ -965,8 +1043,8 @@ function quiesceStatus() {
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
-async function tool(name,a,principal,notifyMeta,signal,batchMode=null) {
-  if(!toolNames.has(name)) throw new Error('unknown tool');
+async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
+  if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(quiescing&&toolAnnotations[name]?.readOnlyHint!==true) throw new Error(restartQuiesceText);
   admittedInFlight++;
   let error=null;
@@ -975,23 +1053,23 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null) {
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
       assertRepoAllowed(principal.worker,store.get(a.request_id).assignment);
     }
-    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode);
+    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
     if(typeof result?.error==='string') error=redactNote(result.error);
     return result;
   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
   finally {
     try {
       const rid=a?.request_id;
-      if(typeof rid==='string'&&rid!==absentId&&toolNames.has(name)&&!t3Tools.has(name)&&!notifyTools.has(name)) {
+      if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
         try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { admittedInFlight--; }
   }
 }
-async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
+async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
-  store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
+  if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
   if(t3Tools.has(name)||notifyTools.has(name)) {
     // Denials carry only verified identity, tool and a fixed reason. Never prepare
     // an argument-bearing audit until capability, scope and schema all pass.
@@ -1074,7 +1152,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
   }
   const repaired=repairArguments(name,a);
   a=repaired.args;
-  validate(name,a);
+  validate(name,a,registryDefinition??undefined);
   if(oauth) needScope(principal,scopeFor(name));
   if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error('capability_not_enabled');
   if(a.request_id===absentId&&disabled.has(name)) throw new Error('assignment not found');
@@ -1101,7 +1179,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
     case 'list_tools': return toolRegistry.listTools(worker);
     case 'call_tool_read': case 'call_tool_write': {
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
-      try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key})).result; }
+      try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result; }
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
@@ -1737,8 +1815,14 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/break'&&req.method==='POST') {
       adminOperator(req);
       if(body.clear===true) { const cleared=store.clearBreak(); sweepExpired(); return json(res,200,cleared); }
-      if(body.since!==undefined&&body.since!==null&&(typeof body.since!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(body.since)||!Number.isFinite(Date.parse(body.since)))) throw new Error('since must be an RFC 3339 time with offset');
-      const result=store.setBreak(str(body.reason,'reason',512),body.since?new Date(body.since).toISOString():null);
+      const time=field=>{
+        const value=body[field];
+        if(value==null) return value;
+        if(typeof value!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)||!Number.isFinite(Date.parse(value)))
+          throw new Error(`${field} must be an RFC 3339 time with offset`);
+        return new Date(value).toISOString();
+      };
+      const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'));
       log({kind:'worker_break_set',source:'owner',since:result.since});
       return json(res,200,result);
     }

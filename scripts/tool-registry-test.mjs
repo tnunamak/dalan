@@ -326,11 +326,14 @@ test('registering or removing a tool leaves the served tools/list byte for byte 
     fs.writeFileSync(specFile, JSON.stringify({ name: 'cli_tool', description: 'x', class: 'write', inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question', 'blocker'] }, text: { type: 'string', maxLength: 2000 } }, required: ['kind', 'text'] }, handler: { kind: 't3_post', thread_id: 'thread-x' } }));
     const before = await listBytes();
     assert(before.length > 100);
+    const baseline = cli('list', '--json'); assert.equal(baseline.status, 0, baseline.stderr);
+    const baselineNames = JSON.parse(baseline.stdout).tools.map(t => t.name);
+    assert.deepEqual(baselineNames.sort(), ['ask_question', 'consume_answer', 'finish_provider_refusal']);
     let r = cli('add', '--file', specFile, '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
     r = cli('grant', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
     r = cli('list', '--json'); assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(JSON.parse(r.stdout).tools.map(t => t.name), ['cli_tool']);
-    assert.deepEqual(JSON.parse(r.stdout).tools[0].workers, ['dot']);
+    assert.deepEqual(JSON.parse(r.stdout).tools.map(t => t.name).sort(), [...baselineNames, 'cli_tool'].sort());
+    assert.deepEqual(JSON.parse(r.stdout).tools.find(t => t.name === 'cli_tool').workers, ['dot']);
     const during = await listBytes();
     r = cli('revoke', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
     r = cli('remove', 'cli_tool', '--json'); assert.equal(r.status, 0, r.stderr);
