@@ -538,7 +538,9 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     }
   }
   const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
-  const withholdImplementation=rendered.execution_scope==='implementation'&&(repositoryImplementation||excludeSensitive);
+  // Every implementation directory keeps its write grant while withholding sensitive files.
+  // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
+  const withholdImplementation=rendered.execution_scope==='implementation';
   const dropped=[];let narrowedScope=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
@@ -707,13 +709,13 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       }
     }
     for(const file of scan.files.filter(f=>scope.includes(f))) inspectPath(file);
-    // Whole-repository implementations physically withhold unnamed links.
+    // Implementation directories withhold unnamed links while keeping write access to safe files.
     // Read-only exclusion still narrows scope. An explicitly named link refuses.
     const explicit=new Set(scope.map(outputPathKeys[3]));
     for(const file of scan.symlinks||[]) {
       if(!within(file,scope)) continue;
       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
-      if(repositoryImplementation||(excludeSensitive&&rendered.execution_scope!=='implementation')) {
+      if(withholdImplementation||(excludeSensitive&&rendered.execution_scope!=='implementation')) {
         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
       }
     }
