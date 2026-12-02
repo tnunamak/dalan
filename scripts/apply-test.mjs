@@ -220,6 +220,8 @@ fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('he
 let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
+let dropCommittedConfirm = false, dropRelease = false;
+const decideRequests = [];
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, assignment: { inputs: [{ base_sha: 'f'.repeat(40), github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
@@ -230,6 +232,7 @@ const server = http.createServer((req, res) => {
     const log = () => decided.push({ ...body, token: req.headers['x-owner-capability'] });
     // Like the real bridge: every reserve mints a token and does the stale check (an open reservation is taken over unless a
     // correction exists, even when the tree already holds the patch); confirm and release need it.
+    decideRequests.push(body.phase);
     if (body.phase === 'reserve') {
       if (corrected) return refuse();
       if (reservation === 'applied') return json(200, { request_id: RID, state: 'applied' });
@@ -243,9 +246,12 @@ const server = http.createServer((req, res) => {
       if (dropConfirm) return req.socket.destroy();
       if (reservation !== 'applying') return json(400, { error: 'no open apply reservation for ' + RID });
       if (body.attempt !== currentAttempt) return json(400, { error: 'superseded apply attempt for ' + RID + ': not the current attempt; reserve again' });
-      log(); reservation = 'applied'; return json(200, { request_id: RID, decision: 'applied' });
+      log(); reservation = 'applied';
+      if (dropCommittedConfirm) return req.socket.destroy();
+      return json(200, { request_id: RID, decision: 'applied' });
     }
     if (body.phase === 'release') {
+      if (dropRelease) return req.socket.destroy();
       if (!body.force && body.attempt !== currentAttempt) return json(400, { error: 'superseded apply attempt for ' + RID + ': not the current attempt' });
       log(); releaseReasons.push(body.reason); reservation = 'released'; return json(200, { request_id: RID, state: 'released' });
     }
@@ -447,11 +453,53 @@ try {
     r = await run('apply', RID, '--dir', sub); assert.equal(r.code, 0, r.stderr); assert.deepEqual(phases(at), ['reserve', 'release', 'reserve', 'confirm']);
     served = stash; evidenceSha = sha(PATCH);
   }
+  // A write failure with an unacknowledged release should point to get, not claim the reservation state.
+  const lostReleaseCheckout = clone('unconfirmed-release');
+  const traceGit = path.join(base, 'trace-write-mode-git');
+  const cliWriteTrace = path.join(base, 'cli-write-mode.trace');
+  fs.writeFileSync(traceGit, [
+    '#!/bin/sh',
+    'apply=no; read_only=no',
+    'for arg do case "$arg" in apply) apply=yes;; --check|--numstat) read_only=yes;; esac; done',
+    'if [ "$apply" = yes ] && [ "$read_only" = no ]; then',
+    '  echo invoked >> "$CLI_WRITE_TRACE"',
+    '  if [ "$CLI_FAIL_WRITE" = yes ]; then printf "%s\\n" "fixture write refused" >&2; exit 9; fi',
+    'fi',
+    'exec git "$@"',
+  ].join('\n')+'\n', { mode: 0o700 });
+  const cliGitEnv = { DALAN_GIT: traceGit, CLI_WRITE_TRACE: cliWriteTrace };
+  const beforeReleaseFailure = worktreeSnapshot(lostReleaseCheckout);
+  reservation = null; at = decided.length; const beforeReleaseCalls = decideRequests.length;
+  dropRelease = true;
+  r = await runWithEnv({ ...cliGitEnv, CLI_FAIL_WRITE: 'yes' }, 'apply', RID, '--dir', lostReleaseCheckout);
+  dropRelease = false;
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /Release was not confirmed/);
+  assert.ok(r.stderr.includes('dalan get '+RID)); assert.doesNotMatch(r.stderr, /still shows an apply in progress/);
+  assert.equal(reservation, 'applying'); assert.deepEqual(phases(at), ['reserve']);
+  assert.deepEqual(decideRequests.slice(beforeReleaseCalls), ['reserve', 'release']);
+  assert.deepEqual(worktreeSnapshot(lostReleaseCheckout), beforeReleaseFailure);
+  fs.rmSync(cliWriteTrace, { force: true });
+
+  // The bridge commits but its reply is lost. Looking up the decision causes no second write or reservation.
+  const confirmed = clone('confirm-then-lost-reply');
+  reservation = null; at = decided.length; const beforeConfirmCalls = decideRequests.length;
+  dropCommittedConfirm = true;
+  r = await runWithEnv(cliGitEnv, 'apply', RID, '--dir', confirmed);
+  dropCommittedConfirm = false;
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /confirmation was not received/);
+  assert.ok(r.stderr.includes('dalan get '+RID)); assert.doesNotMatch(r.stderr, /still shows an apply in progress/);
+  assert.deepEqual(phases(at), ['reserve', 'confirm']);
+  const afterConfirm = worktreeSnapshot(confirmed);
+  const actual = await run('get', RID, '--json');
+  assert.equal(actual.code, 0, actual.stderr); assert.equal(JSON.parse(actual.stdout).apply.state, 'applied');
+  assert.deepEqual(worktreeSnapshot(confirmed), afterConfirm);
+  assert.deepEqual(decideRequests.slice(beforeConfirmCalls), ['reserve', 'confirm']);
+  assert.equal(fs.readFileSync(cliWriteTrace, 'utf8').trim(), 'invoked');
   // A crash after the write and before the confirm: the response is lost, the tree has the patch, the reservation is uncertain.
   // A re-run sees the patch in the tree, does not write again, and confirms.
   const crashed = clone('crash-after-write'); reservation = null; at = decided.length; dropConfirm = true;
   r = await run('apply', RID, '--dir', crashed); dropConfirm = false;
-  assert.notEqual(r.code, 0); assert.match(r.stderr, /patch is in .*did not confirm/); assert.match(r.stderr, /dalan apply/);
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /patch is in .*confirmation was not received/); assert.ok(r.stderr.includes('dalan get '+RID));
   assert.equal(fs.readFileSync(path.join(crashed, 'a.txt'), 'utf8'), 'uno\ntwo\n'); assert.equal(reservation, 'applying'); assert.deepEqual(phases(at), ['reserve']);
   r = await run('apply', RID, '--dir', crashed); assert.equal(r.code, 0, r.stderr); assert.match(r.stdout, /already in|already present/);
   assert.deepEqual(phases(at), ['reserve', 'reserve', 'confirm'], 'the re-run reserves again (a new token and a stale check), confirms and writes nothing'); assert.equal(reservation, 'applied');
@@ -491,7 +539,10 @@ try {
   // Half-written tree: an open reservation, and the checkout matches neither the patch nor the base. The reservation stays
   // uncertain; the message names the request and the files, and gives the recovery steps. --release gives it up on purpose.
   const dirty = clone('dirty'); write(dirty, 'a.txt', 'changed\ntwo\n'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
-  r = await run('apply', RID, '--dir', dirty); assert.notEqual(r.code, 0);
+  const beforePartialCalls = decideRequests.length; corrected = true;
+  r = await run('apply', RID, '--dir', dirty); corrected = false; assert.notEqual(r.code, 0);
+  assert.doesNotMatch(r.stderr, /stale_revision/);
+  assert.deepEqual(decideRequests.slice(beforePartialCalls), [], 'partial-tree diagnosis precedes reserve/stale check');
   assert.match(r.stderr, /may be partly changed/); assert.ok(r.stderr.includes(RID)); assert.match(r.stderr, /a\.txt/); assert.match(r.stderr, /new\.txt/);
   assert.match(r.stderr, /git -C .*diff -- a\.txt new\.txt/); assert.match(r.stderr, /git -C .*checkout -- a\.txt new\.txt/); assert.match(r.stderr, /dalan apply .*--release/); assert.match(r.stderr, /git apply --check failed/);
   assert.deepEqual(phases(at), []); assert.equal(reservation, 'applying');

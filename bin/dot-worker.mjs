@@ -727,7 +727,7 @@ async function main() {
       const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'dot-apply-')), file=path.join(tmp,'patch.diff');
       const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
       const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.http_status===400&&/^stale_revision/.test(e.message)) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
-      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
+      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but confirmation was not received (${e.message}). Run dalan get ${id} to check. If it shows applied, do not reapply. If it still shows applying and the tree holds the patch, rerun dalan apply ${id} to confirm without writing.`); } };
       try {
         await download(art.artifact_id,file);
         const patch=fs.readFileSync(file), patchArgs={dir,patch,sha256:art.sha256,baseSha:ev.base_sha??got.assignment?.inputs?.[0]?.base_sha};
@@ -772,7 +772,7 @@ async function main() {
             try { files=applyPatch(patchArgs); written=true; }
             catch(e) {
               let released=true; try { await phase('release',{attempt:reserved.attempt,reason:`apply_failed: ${e.message}`.slice(0,500)}); } catch { released=false; }
-              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run dalan apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
+              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. Release was not confirmed. Run dalan get ${id} to check. If it is still applying, retry or explicitly release it when ready.`}`),{local_code:'apply_failed'});
             }
             const decided=await confirm(reserved.attempt);
             result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};
