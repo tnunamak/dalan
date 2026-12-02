@@ -3,6 +3,7 @@
 // fake's HTTPS origin so the public address is not the bridge's bind address, and a scripted hosted client signs in through it. The bridge,
 // its OAuth server, its MCP tools and the CLI are the real ones. Real Gozar integration is not exercised here.
 import assert from 'node:assert/strict';
+import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -24,6 +25,26 @@ import { registerChild, sweepChildren } from '../src/child-registry.mjs';
 import { writeRouteSetting } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
+
+// BEGIN isolated owner check error
+test('invalid owner check is an error while an absent check is not', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-check-error-'));
+  const previous = process.env.DALAN_CHECKS_FILE;
+  try {
+    process.env.DALAN_CHECKS_FILE = path.join(dir, 'checks.json');
+    fs.writeFileSync(process.env.DALAN_CHECKS_FILE, JSON.stringify({
+      'example/checks': {checks: {bad: {argv: 'not-an-argv-array'}}}
+    }), {mode:0o600});
+    assert.throws(() => ownerCheck('example/checks','bad'), {code:'owner_check_invalid'});
+    assert.equal(ownerCheck('example/checks','absent'), null);
+  } finally {
+    if (previous === undefined) delete process.env.DALAN_CHECKS_FILE;
+    else process.env.DALAN_CHECKS_FILE = previous;
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+// END isolated owner check error
+
 
 const { chooseMode } = tryHostedInternals;
 const repo = path.resolve(import.meta.dirname, '..');
