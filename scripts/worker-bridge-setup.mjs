@@ -671,8 +671,9 @@ function repointUnit(o, { platform, env, log }) {
     if (!text.includes(MARKER)) fail(`${file} was not created by worker-bridge-setup; refusing to change it`);
     let old, next = text;
     if (linux) {
-      const directories=[...text.matchAll(/^WorkingDirectory=(.*)$/gm)];
-      const starts=[...text.matchAll(/^ExecStart=(.*)$/gm)];
+      if (/\\[ \t]*\r?\n/.test(text)) fail(`${file} uses continued directives; refusing unsupported service syntax`);
+      const directories=[...text.matchAll(/^[ \t]*WorkingDirectory[ \t]*=[ \t]*(.*)$/gm)];
+      const starts=[...text.matchAll(/^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$/gm)];
       if(directories.length!==1||!directories[0][1].trim()) fail(`${file} needs one WorkingDirectory; refusing ambiguous service settings`);
       if(starts.length!==1||!starts[0][1].trim()) fail(`${file} needs one ExecStart; refusing ambiguous service settings`);
       const rawOld=directories[0][1].trim();
@@ -691,7 +692,7 @@ function repointUnit(o, { platform, env, log }) {
         const newScript=path.join(o.repo,'src/server.mjs'),quote=script.quote||(/[ \t]/.test(newScript)?'"':'');
         execNext=exec.slice(0,script.start)+quote+newScript+quote+exec.slice(script.end);
       }
-      next=text.replace(/^WorkingDirectory=.*$/m,()=>`WorkingDirectory=${o.repo}`).replace(/^ExecStart=.*$/m,()=>`ExecStart=${execNext}`);
+      next=text.replace(/^[ \t]*WorkingDirectory[ \t]*=.*$/m,()=>`WorkingDirectory=${o.repo}`).replace(/^[ \t]*ExecStart[ \t]*=.*$/m,()=>`ExecStart=${execNext}`);
     } else {
       const match = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
       if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
