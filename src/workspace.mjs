@@ -614,15 +614,21 @@ export class Workspace {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
-    if(p) safePath(dir,p,true);
-    const listed=guardedFiles(dir,p,limit,scope,cursor);
-    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    const missing=p&&!fs.lstatSync(safePath(dir,p),{throwIfNoEntry:false});
     const outputs=outputsOf(a.assignment);
-    if(!cursor&&outputs.size) reply.creatable=[...outputs].filter(output=>{
+    const creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
       if(!inScope(output,scope)||(p&&!output.startsWith(p+'/'))) return false;
       try { fs.lstatSync(safePath(dir,output)); return false; }
       catch(error) { return error.code==='ENOENT'; }
-    }).sort();
+    }).sort():undefined;
+    if(missing) {
+      if(!creatable?.length) throw new Error('file not found');
+      if(cursor) throw new Error('cursor not found: list again from the start');
+      return {files:[],truncated:false,creatable};
+    }
+    const listed=guardedFiles(dir,p,limit,scope,cursor);
+    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    if(creatable) reply.creatable=creatable;
     return reply;
   }
   read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
