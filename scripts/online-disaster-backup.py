@@ -219,6 +219,74 @@ def copy_file(source, target, budget, allow_closed_database=False):
     target.chmod(0o600)
 
 
+def capture_image_references(home, image, entries, budget, output):
+    """The captured index owns the blob set; live inventory is not authoritative."""
+    database = image / '.local/share/dalan/bridge.db'
+    with read_database(database) as db:
+        references = [('artifacts', row[0], *row[1:]) for row in
+                      db.execute('SELECT rowid,path,size,sha256 FROM artifacts').fetchall()]
+        references += [('artifact_journal_heads', row[0], *row[1:]) for row in
+                       db.execute('SELECT rowid,reference,size,sha256 FROM artifact_journal_heads').fetchall()]
+    indexed = {entry['path']: entry for entry in entries if 'sha256' in entry}
+    offenders = []
+    for table, rowid, reference, size, digest in references:
+        identity = {'table': table, 'rowid': rowid,
+                    'reference_sha256': hashlib.sha256(str(reference).encode()).hexdigest(),
+                    'expected': {'bytes': size, 'sha256': digest}}
+        reason = None
+        observed = None
+        try:
+            source = Path(reference)
+            relative = source.relative_to(home)
+            if not source.is_absolute() or not relative.parts or any(p in {'.', '..'} for p in relative.parts):
+                raise ValueError('outside_home')
+            current = home
+            for component in relative.parts:
+                current = current / component
+                if current.is_symlink():
+                    raise ValueError('symlink_reference')
+                if component in {'.t3', 't3db'} or excluded_tree(current):
+                    raise ValueError('excluded_reference')
+            rel = str(relative)
+            existing = indexed.get(rel)
+            # A valid captured immutable blob needs no second read. Otherwise select
+            # directly from this image's reference, including post-inventory files.
+            if not existing or existing['bytes'] != size or digest and existing['sha256'] != digest:
+                target = image / relative
+                if target.exists():
+                    if not target.is_file() or target.is_symlink():
+                        raise ValueError('unsafe_backup_target')
+                    target.unlink()
+                copy_file(source, target, budget)
+                existing = {'path': rel, 'bytes': target.stat().st_size, 'sha256': sha256(target),
+                            'selected_by': 'captured_database_reference'}
+                indexed[rel] = existing
+            observed = {'bytes': existing['bytes'], 'sha256': existing['sha256']}
+            if observed['bytes'] != size:
+                reason = 'size_mismatch'
+            elif digest and observed['sha256'] != digest:
+                reason = 'digest_mismatch'
+        except FileNotFoundError:
+            reason = 'missing_source'
+        except ValueError as error:
+            reason = str(error) if str(error) in {'outside_home', 'symlink_reference', 'excluded_reference', 'unsafe_backup_target'} else 'outside_home'
+        except OSError as error:
+            reason = 'source_io_error'
+            observed = {'errno': error.errno}
+        if reason:
+            offenders.append({**identity, 'reason': reason, 'observed': observed})
+    evidence = {'stage': 'backup', 'count': len(offenders), 'references': len(references),
+                'offenders': offenders}
+    # Always retain every failure before OwnedCopies removes its private images.
+    write_json(output / 'artifact-offenders.json', evidence)
+    if offenders:
+        raise RuntimeError(f'{len(offenders)} artifact reference offender(s); see artifact-offenders.json')
+    # Replace pre-inventory entries if recopied and include newly published blobs.
+    entries[:] = [e for e in entries if 'sha256' not in e] + list(indexed.values())
+    return {'verified': len(references), 'offenders': 0,
+            'evidence_sha256': sha256(output / 'artifact-offenders.json')}
+
+
 def qualify(home, old, output, node):
     files, exclusions = inventory(home)
     # A hard reservation, not an estimated rate or assumed free budget.
@@ -264,15 +332,7 @@ def qualify(home, old, output, node):
             with read_database(owned.restore / relative) as db:
                 if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
                     raise RuntimeError('restore integrity check failed')
-        indexed = {e['path']: e for e in entries if 'sha256' in e}
-        with read_database(owned.backup / '.local/share/dalan/bridge.db') as db:
-            references = db.execute('SELECT path,size,sha256 FROM artifacts').fetchall()
-            references += db.execute('SELECT reference,size,sha256 FROM artifact_journal_heads').fetchall()
-            for path, size, digest in references:
-                relative = str(Path(path).relative_to(home))
-                item = indexed.get(relative)
-                if not item or item['bytes'] != size or digest and item['sha256'] != digest:
-                    raise RuntimeError('missing or changed referenced artifact; qualification refused')
+        artifact_references = capture_image_references(home, owned.backup, entries, budget, output)
         checkpoint_path = owned.backup / '.config/dalan/workers-audit-checkpoint.sqlite'
         if checkpoint_path.exists():
             with read_database(checkpoint_path) as checkpoint:
@@ -301,6 +361,7 @@ def qualify(home, old, output, node):
         owned.receipt.update(manifest_sha256=sha256(manifest), manifest_bytes=manifest.stat().st_size,
                              restore_check='passed', queue_reader='inert OLD exported reader; no server boot',
                              databases=databases, source_home=str(home), old_code=str(old),
+                             artifact_references=artifact_references,
                              mirrors='refs only; object packs and worktrees excluded; no fetch')
 
 

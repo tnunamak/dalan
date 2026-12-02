@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import importlib.util
+from contextlib import closing
+import hashlib
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -107,6 +110,63 @@ class BackupPolicyTests(unittest.TestCase):
             self.assertFalse(target.exists())
         self.assertEqual(budget.calls, 2)
         self.assertEqual(source.read_bytes(), b'unchanged')
+
+    def reference_fixture(self):
+        home = self.root / 'home'
+        data = home / '.local/share/dalan'
+        data.mkdir(parents=True)
+        database = data / 'bridge.db'
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('CREATE TABLE artifacts(path TEXT,size INTEGER,sha256 TEXT)')
+            db.execute('CREATE TABLE artifact_journal_heads(reference TEXT,size INTEGER,sha256 TEXT)')
+        old = self.root / 'old'
+        old.mkdir()
+        return home, database, old
+
+    def test_publish_between_inventory_and_database_image_is_captured_from_image_refs(self):
+        home, database, old = self.reference_fixture()
+        real_inventory = backup.inventory
+        published = home / '.tmp/dalan/blobs/published-after-inventory'
+        contents = b'sealed artifact published before database snapshot'
+
+        def inventory_then_publish(*args, **kwargs):
+            result = real_inventory(*args, **kwargs)
+            published.parent.mkdir(parents=True)
+            published.write_bytes(contents)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute('INSERT INTO artifacts VALUES(?,?,?)',
+                           (str(published), len(contents), hashlib.sha256(contents).hexdigest()))
+            return result
+
+        output = self.root / 'race-qualification'
+        with patch.object(backup, 'inventory', inventory_then_publish):
+            backup.qualify(home, old, output, '/usr/bin/true')
+        receipt = json.loads((output / 'receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'qualified')
+        self.assertEqual(receipt['artifact_references']['verified'], 1)
+        self.assertTrue(receipt['owned_copies_absent'])
+
+    def test_all_missing_size_and_digest_offenders_are_persisted_before_cleanup(self):
+        home, database, old = self.reference_fixture()
+        paths = [home / '.tmp/dalan/blobs' / name for name in ['missing', 'wrong-size', 'wrong-digest']]
+        paths[0].parent.mkdir(parents=True)
+        paths[1].write_bytes(b'x')
+        paths[2].write_bytes(b'not-sealed')
+        with closing(sqlite3.connect(database)) as db, db:
+            for artifact in paths:
+                db.execute('INSERT INTO artifacts VALUES(?,?,?)',
+                           (str(artifact), 10, hashlib.sha256(b'0123456789').hexdigest()))
+        output = self.root / 'invalid-qualification'
+        with self.assertRaisesRegex(RuntimeError, '3 artifact reference offender'):
+            backup.qualify(home, old, output, '/usr/bin/true')
+        evidence = json.loads((output / 'artifact-offenders.json').read_text())
+        self.assertEqual(evidence['stage'], 'backup')
+        self.assertEqual(evidence['count'], 3)
+        self.assertEqual({e['reason'] for e in evidence['offenders']}, {'missing_source', 'size_mismatch', 'digest_mismatch'})
+        self.assertEqual({e['reference_sha256'] for e in evidence['offenders']},
+                         {hashlib.sha256(str(p).encode()).hexdigest() for p in paths})
+        self.assertFalse(any(str(p) in json.dumps(evidence) for p in paths))
+        self.assertTrue(json.loads((output / 'receipt.json').read_text())['owned_copies_absent'])
 
 
 if __name__ == '__main__':
