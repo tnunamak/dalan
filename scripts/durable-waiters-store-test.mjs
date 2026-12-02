@@ -162,7 +162,7 @@ try {
 // Exercise the actual server wait handlers with controlled storage and a deferred destination.
 {
   const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const begin=src.indexOf('const terminalWaiters=new Map();');
+  const begin=src.indexOf('function terminalWaitReply(');
   const end=src.indexOf('// Put the next acquisition',begin);
   assert.ok(begin>=0&&end>begin);
   const breakBegin=src.indexOf('function activeBreakWait(row) {');
@@ -226,7 +226,7 @@ try {
 // A failed summary must not consume a result or strand the notification claim.
 {
   const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const from=src.indexOf('const terminalWaiters=new Map();');
+  const from=src.indexOf('function terminalWaitReply(');
   const to=src.indexOf('// Put the next acquisition',from);
   const notifyFrom=src.indexOf('function notifyAttachedWaiter(');
   const notifyTo=src.indexOf('// Cancel queued assignments',notifyFrom);

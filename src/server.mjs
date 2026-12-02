@@ -764,6 +764,12 @@ function sweepStaleLeases() {
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
+function terminalWaitReply(res,requestId,consume) {
+  const summary=waitSummary(requestId);
+  store.recordFetched(requestId);
+  if(consume)store.recordConsumed(requestId,'wait');
+  return json(res,200,summary);
+}
 const terminalWaiters=new Map();
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   const count=terminalWaiters.get(requestId)??0;
@@ -2156,9 +2162,3 @@ if(directEntry) await main().catch(error=>{
   console.error(`dalan: ${error.message}`); for(const line of error.fix) console.error(`dalan: fix: ${line}`);
   process.exitCode=1;
 });
-function terminalWaitReply(res,requestId,consume) {
-  const summary=waitSummary(requestId);
-  store.recordFetched(requestId);
-  if(consume)store.recordConsumed(requestId,'wait');
-  return json(res,200,summary);
-}
