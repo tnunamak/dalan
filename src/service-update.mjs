@@ -207,12 +207,20 @@ async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT
   let error;
   while (performance.now() < deadline) {
     const remaining = deadline - performance.now();
-    try { return await probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, 1000)) }); }
-    catch (e) {
+    let expiry;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, 1000)) })),
+        new Promise((_, reject) => { expiry = setTimeout(() => reject(new Error('readiness exceeded its deadline')), Math.max(1, remaining)); }),
+      ]);
+      if (performance.now() >= deadline) throw new Error('readiness exceeded its deadline');
+      return result;
+    } catch (e) {
+      clearTimeout(expiry);
       error = e;
       const delay = Math.min(150, Math.max(0, deadline - performance.now()));
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    }
+    } finally { clearTimeout(expiry); }
   }
   throw new Error(`service health check timed out after ${healthTimeoutMs}ms${error ? `: ${error.message}` : ''}`);
 }
