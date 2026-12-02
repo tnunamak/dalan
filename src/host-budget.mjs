@@ -108,16 +108,14 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
-  const names=new Set();
-  let argBytes=0;
-  const invalidPhase = phase => {
-    if (!phase || !['install','check'].includes(phase.name) || names.has(phase.name) ||
-        !Array.isArray(phase.argv) || !phase.argv.length || phase.argv.length > 1024) return true;
-    names.add(phase.name);
-    return phase.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') ||
-      (argBytes += Buffer.byteLength(arg)) > 65536);
-  };
-  if (!Array.isArray(phases) || !phases.length || phases.length > 2 || phases.some(invalidPhase)) throw new Error('invalid host phases');
+  const validOrder = Array.isArray(phases) && (
+    (phases.length === 1 && phases[0]?.name === 'check') ||
+    (phases.length === 2 && phases[0]?.name === 'install' && phases[1]?.name === 'check'));
+  const validArgv = phase => Array.isArray(phase.argv) && typeof phase.argv[0] === 'string' &&
+    phase.argv[0].trim().length > 0 && phase.argv.every(arg => typeof arg === 'string' && !arg.includes('\0'));
+  // Bound the serialized plan instead of inventing a separate argument-count limit.
+  if (!validOrder || !phases.every(validArgv) || Buffer.byteLength(JSON.stringify(phases)) > 65536)
+    throw new Error('invalid host phases');
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   const dependencies=resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
