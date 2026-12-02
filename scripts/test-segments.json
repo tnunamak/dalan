@@ -459,5 +459,6 @@
   "node scripts/read-verbs-test.mjs",
   "node scripts/caller-waiting-flag-test.mjs",
   "node --test src/h0397-defect.test.mjs",
-  "node scripts/worker-bridge-setup-partial-test.mjs"
+  "node scripts/worker-bridge-setup-partial-test.mjs",
+  "node --test src/nr-*.test.mjs"
 ]

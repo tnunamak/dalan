@@ -38,6 +38,15 @@ export class BridgeError extends Error {
 }
 export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
+const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function validAdminVerdict(value) {
+  return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
+    Array.isArray(value.reasons) && value.reasons.every(reason =>
+      isReplyRecord(reason) && typeof reason.message === 'string' &&
+      (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
+        reason.candidates.every(candidate => typeof candidate === 'string'))));
+}
+
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
@@ -61,6 +70,10 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
         clearTimeout(timer);
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
+        if (!isReplyRecord(value) || (admission && Object.hasOwn(value, 'verdict') && !validAdminVerdict(value))) {
+          return fail(new Error('invalid admin response'));
+        }
         if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
         else resolve(value);
       });

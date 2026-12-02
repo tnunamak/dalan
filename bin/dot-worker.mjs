@@ -26,7 +26,7 @@ import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
 import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
-import { summarizeRejections } from '../src/rejections.mjs';
+import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
@@ -826,7 +826,7 @@ async function main() {
       const { DatabaseSync }=await import('node:sqlite'), db=new DatabaseSync(defaultPath(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
       const accepted=db.prepare('SELECT count(*) n FROM assignments WHERE created_at>=?').get(new Date(sinceMs).toISOString()).n; db.close();
       result={since:new Date(sinceMs).toISOString(),accepted,refused:summary.refused,refused_fraction:summary.refused+accepted?Math.round(summary.refused/(summary.refused+accepted)*1000)/1000:null,classes:summary.classes,by_kind:summary.by_kind};
-      if(!args.includes('--json')) { result=[`submits since ${result.since}: ${accepted} accepted, ${summary.refused} refused (${result.refused_fraction===null?'n/a':Math.round(result.refused_fraction*100)+'%'})`,...summary.classes.map(c=>`${String(c.count).padStart(6)}  ${c.reason} (${c.distinct_requests} requests) e.g. ${c.example.slice(0,120)}`)].join('\n'); plainOutput=true; }
+      if(!args.includes('--json')) { result=formatRejections(summary,{since:result.since,accepted}); plainOutput=true; }
       break;
     }
     // Built-in authorization server. init writes local files only (no running bridge needed); connect talks to the owner socket.

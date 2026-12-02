@@ -658,6 +658,12 @@ function repointUnit(o, { platform, env, log }) {
     if (old !== o.repo) {
       next = linux
         ? next.replace(/^WorkingDirectory=.*$/m, () => `WorkingDirectory=${o.repo}`)
+          .replace(/^ExecStart=(\S+[ \t]+)(?:"([^"]*)"|'([^']*)'|(\S+))(?=[ \t]|$)/m,
+            (whole, command, double, single, plain) => {
+              if ((double ?? single ?? plain) !== path.join(old, 'src/server.mjs')) return whole;
+              const quote = double !== undefined ? '"' : single !== undefined ? "'" : '';
+              return `ExecStart=${command}${quote}${path.join(o.repo, 'src/server.mjs')}${quote}`;
+            })
         : next.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
           .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
     }
@@ -727,14 +733,18 @@ function verifyRetryTarget(o, { platform, env }) {
 
 // `--start` returns as soon as the service manager accepts the unit, but the bridge needs a moment more before its admin
 // socket answers. Commands run in that gap fail with `connect ENOENT .../admin.sock`, so --start waits for a real connection.
-const connectsOnce = socketPath => spawnSync(process.execPath, ['-e',
-  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000)", socketPath], { stdio: 'ignore' }).status === 0;
+const connectsOnce = (socketPath, remainingMs) => spawnSync(process.execPath, ['-e',
+  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1))", socketPath],
+  { stdio: 'ignore', timeout: Math.max(1, Math.min(2000, Math.floor(remainingMs))) }).status === 0;
 export function waitForAdminSocket({ socketPath, timeoutMs = 30000, intervalMs = 250, probe = connectsOnce, now = Date.now, sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }) {
   const deadline = now() + timeoutMs;
   for (;;) {
-    if (probe(socketPath)) return true;
-    if (now() >= deadline) return false;
-    sleep(intervalMs);
+    const remaining = deadline - now();
+    if (remaining <= 0) return false;
+    if (probe(socketPath, remaining)) return now() < deadline;
+    const afterProbe = deadline - now();
+    if (afterProbe <= 0) return false;
+    sleep(Math.min(intervalMs, afterProbe));
   }
 }
 function waitForStartedBridge(o, env, platform, waitForSocket) {
