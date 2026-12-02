@@ -192,7 +192,17 @@ export class AsStore {
   close() { this.db.close(); }
   tx(fn) {
     this.db.exec('BEGIN IMMEDIATE');
-    try { const out = fn(); this.db.exec('COMMIT'); return out; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    try { const out = fn(); this.db.exec('COMMIT'); return out; }
+    catch (error) {
+      try { this.db.exec('ROLLBACK'); }
+      catch (rollbackError) {
+        // Rollback must not replace the original error or lose its classification.
+        try { Object.defineProperty(error, 'rollbackError', { value: rollbackError }); } catch {
+          // Preserve thrown primitives and frozen errors too.
+        }
+      }
+      throw error;
+    }
   }
 
   refreshReceipt(token) {
