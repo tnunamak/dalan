@@ -514,6 +514,36 @@ test('a live lock reports a stable busy code and owner pid', async t => {
   } finally { lock.release(); }
 });
 
+test('a lock held by a live process reports session_busy with reason holder_live', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acpkit-busy-reason-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  const lock = await acquireLock(file);
+  try {
+    await assert.rejects(acquireLock(file), error => {
+      assert.ok(error instanceof LockBusyError);
+      assert.equal(error.code, 'session_busy');
+      assert.equal(error.reason, 'holder_live');
+      return true;
+    });
+  } finally { lock.release(); }
+});
+
+test('a stale lock whose takeover wait runs out reports session_busy with reason takeover_timeout', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acpkit-takeover-timeout-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  plant(file, { pid: await deadPid(), start_time: 'x' });
+  // A live taker holds the takeover guard for this stale generation, so the wait runs out.
+  plant(`${file}.takeover.${'ab'.repeat(8)}.0`, { pid: process.pid });
+  await assert.rejects(acquireLock(file, { attempts: 1, guardWaitMs: 50 }), error => {
+    assert.ok(error instanceof LockBusyError);
+    assert.equal(error.code, 'session_busy');
+    assert.equal(error.reason, 'takeover_timeout');
+    return true;
+  });
+});
+
 test('a fresh truncated lock is protected, then recoverable after the grace window', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-lock-truncated-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -724,4 +754,31 @@ test('a saved session with broad access reports the mode and does not return its
   fs.chmodSync(file, 0o644);
   assert.throws(() => readJsonPrivate(file), {code: 'state_permissions', message: /must be mode 0600 \(found 644\)/});
   assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+});
+
+test('partial and failed lock writes leave no acquired or orphan marker', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-lock-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.lock');
+  const realWrite = fs.writeSync;
+  const fault = Object.assign(new Error('fixture write failed'), { code: 'EIO' });
+  for (const mode of ['short', 'throw']) {
+    const mock = t.mock.method(fs, 'writeSync', (fd, data, ...args) => {
+      if (typeof data !== 'string' || !data.includes('"start_time"')) return realWrite(fd, data, ...args);
+      if (mode === 'throw') throw fault;
+      return realWrite(fd, data.slice(0, -1), ...args);
+    });
+    try {
+      await assert.rejects(acquireLock(file), error => {
+        assert.match(error.message, mode === 'short' ? /short lock record write/ : /could not publish lock record/);
+        if (mode === 'throw') assert.equal(error.cause, fault);
+        return true;
+      });
+    } finally { mock.mock.restore(); }
+    assert.deepEqual(fs.readdirSync(dir), []);
+  }
+  const locked = await acquireLock(file);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, locked.token);
+  locked.release();
+  assert.deepEqual(fs.readdirSync(dir), []);
 });

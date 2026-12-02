@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Skip expiry at store level with an injected clock: a queued worker assignment skipped_by_worker for >= 6 h (default) with
 // passed_over >= 3 is cancelled with cancelled_reason 'skipped_by_worker' and a lifecycle event; everything else is untouched.
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -49,6 +51,107 @@ try {
   const server=await readFile(new URL('../src/server.mjs',import.meta.url),'utf8');
   assert(/status==='cancelled'&&row\.cancelled_reason\?\{cancelled_reason/.test(server),'waitSummary lacks cancelled_reason');
   log('get shows cancelled_reason skipped_by_worker; wait summary carries cancelled_reason for cancelled rows (exit 4)');
+
+  // A paused or quiescing listing is not an opportunity for the worker to claim.
+  const p=new Store(join(home,'p.db'),{now:()=>now,capacity:6});
+  const rid='sk_paused';
+  p.submit(payload(rid),{mode:'none'},'','owner');
+  const listing=claimsAccepted=>p.recordListed(p.listPending('dot'),1,'dot',claimsAccepted);
+  const state=()=>p.db.prepare('SELECT status,eligible_since,skipped_at FROM assignments WHERE request_id=?').get(rid);
+  p.setPause('maintenance');
+  listing();
+  now+=11*MIN;
+  listing();
+  assert(state().status==='queued'&&state().eligible_since===null&&state().skipped_at===null,'paused listing marked an unclaimable job eligible or skipped');
+  p.setPause(null);
+  listing();
+  now+=11*MIN;
+  listing(false);
+  assert(state().eligible_since===null&&state().skipped_at===null,'quiescing listing did not clear eligibility');
+  listing();
+  now+=9*MIN;
+  listing();
+  assert(state().skipped_at===null,'wait did not restart after claims resumed');
+  now+=MIN;
+  listing();
+  assert(state().skipped_at===iso(now),'normal skip interval did not resume');
+  log('paused and quiescing listings do not age the skip clock; the normal interval resumes');
+
+  // A recent listing while paused must not create a pass-over.
+  const unseen=new Store(':memory:',{now:()=>now,capacity:6});
+  try {
+    for(const id of ['sk_not_seen','sk_later']) unseen.submit(payload(id),{mode:'none'},'','owner');
+    const count=()=>unseen.db.prepare("SELECT last_seen_listed_at,passed_over FROM assignments WHERE request_id='sk_not_seen'").get();
+    const listing=unseen.listPending('dot');
+    unseen.setPause('maintenance');
+    unseen.recordListed(listing,1,'dot');
+    assert(count().last_seen_listed_at===null,'paused listing cannot count as a fresh sighting');
+    unseen.setPause(null);
+    unseen.recordPassedOver('sk_later');
+    assert(count().passed_over===0,'a later claim cannot pass over work only seen during a pause');
+    unseen.recordListed(listing,1,'dot',false);
+    assert(count().last_seen_listed_at===null,'quiescing listing cannot count either');
+    unseen.recordListed(listing,1,'dot');
+    unseen.recordPassedOver('sk_later');
+    assert(count().passed_over===1,'a genuinely available listing still counts');
+  } finally {unseen.db.close();}
+
+  // A pause with no listing in it must not leave the pre-pause clock running.
+  const q=new Store(join(home,'q.db'),{now:()=>now,capacity:6});
+  q.submit(payload('sk_quiet'),{mode:'none'},'','owner');
+  const qlist=()=>q.recordListed(q.listPending('dot'),1,'dot');
+  const qstate=()=>q.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get('sk_quiet');
+  qlist();
+  q.setPause('maintenance');
+  now+=11*MIN;
+  q.setPause(null);
+  qlist();
+  assert(qstate().skipped_at===null&&qstate().eligible_since===iso(now),'a pause with no listing let the old clock skip the job on resume');
+  now+=9*MIN;
+  qlist();
+  assert(qstate().skipped_at===null,'wait did not restart after an unlisted pause');
+  now+=MIN;
+  qlist();
+  assert(qstate().skipped_at===iso(now),'normal skip interval did not resume after an unlisted pause');
+  log('a pause with no listing in it restarts the skip clock on resume');
+
+  // Ordinary restart preserves eligibility. Restart ending a quiesce does not count the quiesced interval.
+  for(const quiesced of [false,true])
+  {
+    const {spawn}=await import('node:child_process');
+    const {DatabaseSync}=await import('node:sqlite');
+    const fixtureEnv=(await import('../src/test-support/fixture-env.mjs')).fixtureEnv;
+    const repo=join(new URL('..',import.meta.url).pathname);
+    const h=await mkdtemp(join(tmpdir(),'dalan-skip-restart-'));
+    const env={...fixtureEnv(h),HOME:h,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+    let srv,out,port,dead,call=0;
+    const start=()=>{out='';port=undefined;dead=false;srv=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});srv.once('exit',()=>{dead=true;});srv.stdout.on('data',b=>{out+=b;const m=/^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(out);if(m)port=Number(m[1]);});srv.stderr.on('data',()=>{});};
+    const until=async what=>{const end=Date.now()+15000;while(!port&&!dead&&Date.now()<end)await new Promise(r=>setTimeout(r,20));assert(port,what);};
+    const stop=async()=>{if(srv&&!dead){try{process.kill(-srv.pid,'SIGTERM');}catch{}while(!dead)await new Promise(r=>setTimeout(r,20));}};
+    const admin=(route,method,body)=>new Promise((resolve,reject)=>{const q=http.request({socketPath:join(h,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-operator-key':readFileSync(join(h,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});q.on('error',reject);q.end(JSON.stringify(body??{}));});
+    try {
+      start();await until('server did not start');
+      const secret=readFileSync(join(h,'.config/dalan/env'),'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
+      const list=async()=>{const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'list_pending',arguments:{}}})});assert(r.status===200,'list_pending '+r.status);};
+      {const sr=await admin('/submit','POST',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:payload('sk_boot_restart')});assert(!sr.error,'submit failed '+JSON.stringify(sr));}
+      await list();
+      if(quiesced) assert((await admin('/quiesce','POST',{on:true})).on===true,'quiesce did not close');
+      await stop();
+      // the process was down for 11 minutes: age the stamp the way real downtime would
+      const old=new Date(Date.now()-11*MIN).toISOString();
+      const d=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const had=d.prepare("UPDATE assignments SET eligible_since=? WHERE request_id='sk_boot_restart' AND eligible_since IS NOT NULL").run(old).changes;
+      d.close();
+      assert(had===(quiesced?0:1),quiesced?'entering quiesce did not clear eligibility':'first listing did not stamp eligibility');
+      start();await until('server did not restart');
+      await list();
+      const e=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const row=e.prepare("SELECT skipped_at FROM assignments WHERE request_id='sk_boot_restart'").get();
+      e.close();
+      assert((row.skipped_at===null)===quiesced,quiesced?'quiesced time counted toward skipping':'ordinary restart discarded accrued eligibility');
+      log(quiesced?'quiesce excludes time even when ended by restart':'ordinary restart preserves skip eligibility');
+    } finally { await stop(); await rm(h,{recursive:true,force:true}); }
+  }
 
   // Work performed on a different execution lane is not a refusal of the build.
   let busyNow = now;

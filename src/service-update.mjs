@@ -59,8 +59,9 @@ function catalogsEqual(a, b, workers) {
 const hasCatalogs = catalogs => !!catalogs && Object.keys(catalogs).length > 0;
 function releaseVersion(r, current) {
   if (!r || r.name !== PACKAGE || typeof r.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.version) || typeof r.dist?.integrity !== 'string' || !r.dist.integrity.startsWith('sha512-')) fail('registry returned invalid stable release metadata');
+  if (typeof current !== 'string' || !/^\d+\.\d+\.\d+$/.test(current)) fail('installed service version is not a stable semantic version');
   const parts = s => s.split('.').map(Number), a = parts(r.version), b = parts(current);
-  if (!/^\d+\.\d+\.\d+$/.test(current) || a.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
+  if (a.some(n => !Number.isSafeInteger(n)) || b.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
   return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] > b[2]);
 }
 function atomic(file, text) {
@@ -204,14 +205,26 @@ function prune(home, active, previous) {
 async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT_MS) {
   const deadline = performance.now() + healthTimeoutMs;
   let error;
-  while (performance.now() < deadline) {
-    const remaining = deadline - performance.now();
-    try { return await probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, 1000)) }); }
-    catch (e) {
-      error = e;
-      const delay = Math.min(150, Math.max(0, deadline - performance.now()));
-      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    }
+  for (let remaining = deadline - performance.now(); remaining > 0; remaining = deadline - performance.now()) {
+    const controller = new AbortController();
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('health probe did not respond'));
+        controller.abort();
+      }, Math.ceil(remaining));
+    });
+    try {
+      const live = await Promise.race([
+        probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, 1000)), signal: controller.signal }),
+        expired,
+      ]);
+      if (performance.now() < deadline) return live;
+    } catch (e) { error = e; }
+    finally { clearTimeout(timer); }
+    if (controller.signal.aborted) break;
+    const delay = Math.min(150, Math.max(0, deadline - performance.now()));
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
   }
   throw new Error(`service health check timed out after ${healthTimeoutMs}ms${error ? `: ${error.message}` : ''}`);
 }
@@ -290,15 +303,41 @@ function actualWorkers(home) {
   return workers;
 }
 // update-result.json is an optional record. If it cannot be written the outcome stands; the failure is reported as a warning.
-function recordResult(file, result) {
-  try { atomic(file, JSON.stringify({ ...result, timestamp: new Date().toISOString() })); }
+// Each write carries the started-at stamp of the operation that produced it, and a write whose stamp is older than
+// the stamp already in the file is refused: it is a stale result from an operation that started before a newer one
+// finished. Callers must hold the update lock while calling this, so the stamp read and the write cannot interleave
+// with another writer.
+function readResultStamp(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return typeof value?.started_at_ms === 'number' && Number.isFinite(value.started_at_ms) ? value.started_at_ms : null;
+  } catch { return null; }
+}
+function recordResult(file, result, startedAtMs) {
+  try {
+    if (typeof startedAtMs === 'number') {
+      const existing = readResultStamp(file);
+      if (existing !== null && existing >= startedAtMs) return false;
+    }
+    atomic(file, JSON.stringify({ ...result, started_at_ms: startedAtMs, timestamp: new Date().toISOString() }));
+    return true;
+  }
   catch {
     const warning = 'could not write the optional update-result.json record';
     console.error(`dalan: ${warning}`);
     (result.warnings ??= []).push(warning);
+    return false;
   }
 }
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain']);
+function failedUpdate(error, phase) {
+  const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}` };
+}
+
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
+  // The stamp this operation started at orders its status write against a newer operation's.
+  const startedAtMs = Date.now();
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
@@ -308,27 +347,42 @@ export async function updateService({ home, check = false, yes = false, retry = 
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
     const checkFile = path.join(home, 'update-result.json');
-    let checked;
+    let checked, phase = 'read_install';
     try {
       const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
       if (!active) fail('current service repository is missing');
       const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
+      phase = 'check_release';
       const r = await latest(receipt); const forward = releaseVersion(r, current);
       checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
       return checked;
     } catch (error) {
-      checked = { outcome: error.updateOutcome ?? 'failed', error: error.message };
+      checked = failedUpdate(error, phase);
       throw error;
     } finally {
-      if (checked) recordResult(checkFile, checked);
+      if (checked) {
+        // The check holds no lock while it waits on the registry, so an update may finish first. Take the
+        // update lock for this write, so the stamp read and the write cannot interleave with the update's write.
+        // When an update is already running, its own result supersedes this check, so the write is skipped.
+        let releaseCheckLock = null;
+        try { releaseCheckLock = acquireUpdateLock(home); } catch (error) {
+          if (!/already running/.test(error.message) && !/active in another/.test(error.message) && error.code !== 'session_busy') {
+            console.error('dalan: could not write the optional update-result.json record');
+            (checked.warnings ??= []).push('could not write the optional update-result.json record');
+          }
+        }
+        try { if (releaseCheckLock) recordResult(checkFile, checked, startedAtMs); }
+        finally { releaseCheckLock?.(); }
+      }
     }
   }
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');
-  let result, attempted;
+  let result, attempted, phase = 'recover';
   try {
     await recover(home, control, probe, healthTimeoutMs);
+    phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
     let current = path.join(home, 'current');
@@ -336,6 +390,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (!oldRepo || !fs.existsSync(oldRepo)) fail('current service repository is missing');
     const oldVersion = JSON.parse(fs.readFileSync(path.join(oldRepo, 'package.json'), 'utf8')).version;
     const workers = actualWorkers(home);
+    phase = 'check_release';
     const r = await latest(receipt), forward = releaseVersion(r, oldVersion);
     if (!forward) { result = { outcome: 'up_to_date', current_version: oldVersion, latest_version: r.version }; return result; }
     const failed = readFailed(home, { repo: oldRepo, version: oldVersion, receipt });
@@ -345,11 +400,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
       return result;
     }
     attempted = r;
+    phase = 'install';
     const installed = await install(home, r);
     const candidate = path.resolve(installed), versions = path.resolve(home, 'versions');
     if (candidate !== path.join(versions, r.version, 'node_modules', '@tnunamak', 'dalan') || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
+    phase = 'verify_candidate';
     const base = await probe(home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
@@ -367,6 +424,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const liveAgain = await probe(home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
+    phase = 'switch';
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
@@ -383,8 +441,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       select(home, candidate);
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
+      phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
+      phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
@@ -396,9 +456,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
         catch { error.preserveCandidate = true; throw error; }
         if (journal.phase === 'committed' && sameHome(journal.home, home)) {
           tx.phase = 'committed';
-          const cleanupWarnings = [`committed journal is visible but its durability check failed: ${error.message}; recovery data was preserved`];
+          const cleanupWarnings = ['committed journal is visible but its durability check failed and recovery data was preserved'];
           clearFailedReleaseMarker(home, cleanupWarnings);
-          result = { outcome: 'updated', previous_version: oldVersion, version: r.version, cleanup_warning: cleanupWarnings.join('; ') };
+          result = { outcome: 'commit_uncertain', phase, previous_version: oldVersion, version: r.version, cleanup_warning: cleanupWarnings.join('; ') };
           return result;
         }
         if (journal.phase !== 'switched') { error.preserveCandidate = true; throw error; }
@@ -408,9 +468,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
-      try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch (error) { cleanupWarnings.push(`transaction marker cleanup failed: ${error.message}`); }
-      try { fs.rmSync(txDir, { recursive: true, force: true }); } catch (error) { cleanupWarnings.push(`backup cleanup failed: ${error.message}`); }
-      try { pruneVersions(home, r.version, oldVersion); } catch (error) { cleanupWarnings.push(`version pruning failed: ${error.message}`); }
+      try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
+      try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
+      try { pruneVersions(home, r.version, oldVersion); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
       if (error.preserveCandidate) {
@@ -434,13 +494,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     return result;
   } catch (error) {
-    result = { outcome: error.updateOutcome ?? 'failed', error: error.message };
-    if (attempted && ['rolled_back', 'rollback_failed', 'commit_uncertain'].includes(result.outcome)) {
+    result = failedUpdate(error, phase);
+    if (attempted && UPDATE_FAILURES.has(result.outcome)) {
       try { atomic(failedFile(home), JSON.stringify({ version: attempted.version, integrity: attempted.dist.integrity, outcome: result.outcome, timestamp: new Date().toISOString() })); } catch { /* best effort */ }
     }
     throw error;
   } finally {
-    try { if (result) recordResult(resultFile, result); }
+    try { if (result) recordResult(resultFile, result, startedAtMs); }
     finally { releaseLock(); }
   }
 }
@@ -455,7 +515,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'message', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {

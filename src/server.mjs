@@ -698,7 +698,7 @@ function batchCapacityReply(name,reply,principal) {
   const next_action=quiescing?restartQuiesceText:store.paused()?'Claims are paused; call list_pending again later.':
     next>0?`claim with next=${next} now`:
     free_lanes===0?'Continue held work and finish one before claiming more.':
-    ready_queued>0&&hintFree===0?'Worker lanes are free, but recent acquisitions used the suggested claim allowance; call list_pending again later.':
+    ready_queued>0&&hintFree===0?'Lanes are free but the claim hint is full; claim again when the hint allows more.':
     'No ready queued work; call list_pending again later.';
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
   return {next_action,free_lanes,ready_queued,...rest};
@@ -1111,7 +1111,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
     case 'list_pending': {
       const {free_lanes,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,free_lanes,worker);
+      store.recordListed(assignments,free_lanes,worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
       log({kind:'list_pending_result',subject,free_lanes,total:assignments.length,request_ids:assignments.slice(0,20).map(x=>x.request_id)});
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
@@ -1234,6 +1234,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
           }
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
@@ -1243,7 +1244,27 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null) {
         return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal}); }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
-    case 'apply_patch': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.apply(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.patch,worker);
+    case 'apply_patch': {
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      await workspace.makeRoom(requestId);
+      workspaceFence();
+      let patchResult;
+      try {
+        patchResult=await workspace.apply(requestId,claimId,subject,a.patch,worker);
+      } catch(error) {
+        // If authority changed during the attempt, do not attach evidence to the successor.
+        try {store.recordPatchAttempt(requestId,claimId,'rejected',error?.message,subject,worker,connectionId);}
+        catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+        throw error;
+      }
+      const rejected=patchResult?.error||patchResult?.ok===false;
+      // The patch is already applied (or refused). If authority changed while it ran, the record is refused; never turn that into an error for a patch that did apply.
+      try {
+        store.recordPatchAttempt(requestId,claimId,rejected?'rejected':'applied',
+          rejected?String(patchResult.error||'patch refused'):null,subject,worker,connectionId);
+      } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+      return patchResult;
+    }
     case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
     case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
@@ -1692,6 +1713,8 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
+        // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
+        if(body.on!==quiescing) store.restartSkipClock();
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());
@@ -1907,6 +1930,8 @@ function startBackground() {
     home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !updateWindowOpen(),
   }));
   store.recoverSends();
+  // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
+  // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.
   if(loopbackProbeMs>0) {
     loopbackProbe=createLoopbackProbe({url:()=>{const {address,port}=publicServer.address();return `http://${['0.0.0.0','::'].includes(address)?'127.0.0.1':address.includes(':')?`[${address}]`:address}:${port}/`;},log,intervalMs:loopbackProbeMs});

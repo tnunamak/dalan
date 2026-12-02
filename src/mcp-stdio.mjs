@@ -5,19 +5,19 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import readline from 'node:readline';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
+export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
 const WAIT_DEFAULT = 120, WAIT_MAX = 300;
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
 
 const submitProperties = {
-  assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
+  assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
     required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' } } },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Execution capability for the job.' }
@@ -107,13 +107,18 @@ function validate(tool, args) {
 // Run `dalan <args> --json`. stdout and stderr are collected, never forwarded: stdout of this process is the protocol.
 function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let child;
+    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
+    catch { resolve({ code: null, termination: 'exec_failed' }); return; }
     let stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
-    const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ code: null, stdout, stderr: `${stderr}dalan did not answer within ${Math.round(timeoutMs / 1000)}s` }); }, timeoutMs);
+    const timer = setTimeout(() => {
+      finish({ code: null, termination: 'deadline', timeoutMs });
+      child.kill('SIGKILL');
+    }, timeoutMs);
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', error => finish({ code: null, stdout, stderr: error.message }));
+    child.on('error', () => finish({ code: null, termination: 'exec_failed' }));
     child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
@@ -123,8 +128,16 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
+const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
 export function cliError(run, label) {
-  const body = lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
+  if (run.termination === 'deadline') {
+    return { isError: true, value: { code: 'cli_deadline', retryable: RETRYABLE_CLI_READS.has(label),
+      error: `dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s` } };
+  }
+  if (run.termination === 'exec_failed') {
+    return { isError: true, value: { code: 'cli_exec_failed', retryable: false, error: `could not start dalan ${label}` } };
+  }
+  const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) return { isError: true, value: body };
   const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
   return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
@@ -155,7 +168,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.execution) flags.push('--execution', args.execution);
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(args.assignment) });
-  const value = parseJson(run.stdout);
+  const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return asResult({ value: forecast ? forecastAnswer(value) : value, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
@@ -180,7 +193,7 @@ const handlers = {
     const seconds = Math.min(args.timeout_seconds ?? WAIT_DEFAULT, WAIT_MAX);
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
-    const value = parseJson(run.stdout);
+    const value = run.code === null ? undefined : parseJson(run.stdout);
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
   },
   async dalan_result(args) {
@@ -249,10 +262,45 @@ export async function handleFrame(message) {
   }
 }
 
-export async function main({ input = process.stdin, output = process.stdout } = {}) {
+// One reusable bounded byte buffer; don't decode a frame that exceeded the
+// limit. The extra byte admits CRLF without charging the CR to the JSON body.
+async function* inputFrames(input, limit) {
+  const frame = Buffer.allocUnsafe(limit + 1);
+  let used = 0, discard = false;
+  const read = () => {
+    const size = used && frame[used - 1] === 13 ? used - 1 : used;
+    return discard || size > limit ? null : frame.subarray(0, size).toString('utf8');
+  };
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    for (let offset = 0; offset < bytes.length;) {
+      const newline = bytes.indexOf(10, offset);
+      const end = newline === -1 ? bytes.length : newline;
+      if (!discard) {
+        if (end - offset > frame.length - used) discard = true;
+        else {
+          bytes.copy(frame, used, offset, end);
+          used += end - offset;
+        }
+      }
+      if (newline === -1) break;
+      yield read();
+      used = 0;
+      discard = false;
+      offset = newline + 1;
+    }
+  }
+  if (used || discard) yield read();
+}
+
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
+    throw new RangeError('invalid stdio frame limit');
+  }
   const inflight = new Set();
   const write = frame => output.write(`${JSON.stringify(frame)}\n`);
-  for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
+  for await (const line of inputFrames(input, maxFrameBytes)) {
+    if (line === null) { write(rpcError(null, -32600, 'request frame exceeds byte limit')); continue; }
     if (!line.trim()) continue;
     let message;
     try { message = JSON.parse(line); }

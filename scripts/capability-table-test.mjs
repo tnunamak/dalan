@@ -40,5 +40,9 @@ await import('./require-host-sandbox.mjs');
 const measured = spawnSync(process.execPath, ['scripts/sandbox-probe-e2e.mjs', '--json'], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 240000 });
 let report;
 try { report = JSON.parse(measured.stdout); } catch { throw new Error(`probe suite printed no JSON (exit ${measured.status}): ${measured.stderr.slice(-800)}`); }
+for (const [capability, id] of [['native_darwin_execution', '13.1'], ['immutable_input_snapshot', '13.2']]) {
+  assert.deepEqual(report.capability_probes[capability], [id], `${capability} must map to its unsupported probe`);
+  assert.equal(report.probes.find(probe => probe.id === id)?.status, 'UNSUPPORTED', `${capability} must include an unsupported probe result`);
+}
 gate({ status: measured.status, report, backend });
 console.log(`capability-table-test: PASS (${report.summary.pass} PASS, ${report.summary.fail} FAIL, ${report.summary.unsupported} UNSUPPORTED)`);

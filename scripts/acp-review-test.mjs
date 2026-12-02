@@ -2,11 +2,12 @@
 // Deterministic review reproductions: isolated adapters and a controllable admin socket, never the live service.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
 import { Store } from '../src/store.mjs';
@@ -84,6 +85,17 @@ async function fixture(test) {
   }
 }
 const cases = new Map();
+// BEGIN wait batch fixture
+cases.set(37, async () => {
+  const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
+    by_worker:{fixture:{queued_normal:queued,free_lanes}}});
+  assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
+  assert.equal(bridge.expectedWait(status(8,4),'fixture').minutes_estimate,2);
+  assert.match(bridge.withExpectedWait('accepted',status(3,4),'fixture'),/Expected wait: 0 minutes/);
+  assert.match(bridge.withExpectedWait('accepted',status(8,0),'fixture'),/Expected wait: unknown/);
+});
+// END wait batch fixture
+
 cases.set(1, async () => fixture(async f => {
   const held = deferred(), entered = deferred(); let first = true;
   f.hook(async ({ url, rid }) => {
@@ -268,7 +280,7 @@ cases.set(8, async () => fixture(async f => {
   }
   let waits = 0;
   f.hook(async ({ url }) => { if (url.pathname === '/wait') { waits++; return true; } return false; });
-  const a = await f.adapter({ DOT_ACP_OUTAGE_MS: '100', DOT_ACP_HTTP_TIMEOUT_MS: '50', DOT_ACP_HTTP_GRACE_MS: '50' });
+  const a = await f.adapter({ DOT_ACP_OUTAGE_MS: '100', DOT_ACP_RESTART_RETRY_MS: '0', DOT_ACP_HTTP_TIMEOUT_MS: '50', DOT_ACP_HTTP_GRACE_MS: '50' });
   const sid = (await a.newSession(f.cwd)).sessionId;
   const start = Date.now(), p = a.prompt(sid, '[dot-decision:review_stalled_wait]\nbridge accepts but never responds');
   const result = await bounded(p, 4000);
@@ -318,7 +330,9 @@ cases.set(10, async () => {
   assert.equal(bridge.bridgeRefusal(registered, 10, 'constructor', 'normal'), 'worker_unavailable: no worker constructor is registered; registered: worker-a, worker-b');
   assert.equal(bridge.bridgeRefusal(registered, 10, 'worker-a', 'normal'), null);
   assert.equal(bridge.bridgeRefusal({ counts: [] }, 10, 'missing', 'normal'), null);
-  assert.equal(bridge.bridgeRefusal({ counts, by_worker: { dot: { queued_normal: 12 }, muse: { queued_normal: 0 } }, default_worker: 'muse' }, 10, null, 'normal'), null);
+  const twoWorkers = { counts, by_worker: { dot: { queued_normal: 12 }, muse: { queued_normal: 0 } }, default_worker: 'muse' };
+  assert.equal(bridge.bridgeRefusal(twoWorkers, 10, 'muse', 'normal'), null);
+  assert.throws(() => bridge.bridgeRefusal(twoWorkers, 10, null, 'normal'), { failure_type: 'worker_unavailable' }, 'with several workers a filing must name one, even when a default exists');
   assert.match(bridge.bridgeRefusal({ counts, by_worker: { muse: { queued_normal: 10 } } }, 10, null, 'normal'), /queue is full \(10 queued/);
   assert.equal(bridge.bridgeRefusal({ counts }, 10, null, 'background'), null);
   assert.equal(bridge.bridgeRefusal(scoped({ queued_live: 12, queued_normal: 0 }), 10, 'dot'), null);
@@ -355,6 +369,7 @@ cases.set(11, async () => fixture(async f => {
   await waitFor(() => answered,'answer written');
   await waitFor(async () => JSON.parse(await readFile(join(f.home,'state','answers','review_question.answers','format.json'),'utf8')).state === 'committed','receipt committed');
   assert.equal(answer.text,'JSON'); assert.equal(settled,false);
+  assert.equal(a.requests.length,1,'one elicitation for the accepted question');
   f.finish('review_question','ANSWER RESULT');
   assert.equal((await bounded(p)).result.stopReason,'end_turn');
 }));
@@ -549,7 +564,7 @@ cases.set(22, async () => fixture(async f => {
 // Muse 1127 defect 5: a declined question is reported to the parent; the job keeps waiting and the turn stays held.
 cases.set(23, async () => fixture(async f => {
   const rid = 'review_q_nope';
-  questionFixture(f, rid, () => [{ question_id: 'nope', text: 'Which?', purpose: 'clarification' }]);
+  const answers = questionFixture(f, rid, () => [{ question_id: 'nope', text: 'Which?', purpose: 'clarification' }]);
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   let settled = false;
   const p = a.prompt(sid, `[dot-decision:${rid}]\nAsk declined`).then(r => { settled = true; return r; });
@@ -558,6 +573,9 @@ cases.set(23, async () => fixture(async f => {
   await waitFor(() => /declined/.test(a.rawText('agent_message_chunk')), 'decline reported');
   assert.match(a.rawText('agent_message_chunk'), /question nope.*still open|still open.*question nope/s);
   assert.equal(settled, false);
+  await sleep(150);
+  assert.equal(answers.length, 0);
+  assert.equal(a.requests.length, 1, 'declining never re-asks in the same turn');
   f.finish(rid, 'DECLINED RESULT');
   assert.equal((await bounded(p)).result.stopReason, 'end_turn');
 }));
@@ -730,6 +748,134 @@ cases.set(34, async () => fixture(async f => {
     assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
     assert.equal(store.listPending()[0].request_id, 'migrated_waiting');
   } finally { store.db.close(); }
+}));
+// A client without this optional request may answer with JSON-RPC method-not-found.
+const unsupportedQuestion = (rid, code, label) => async () => fixture(async f => {
+  const qid = 'manual', qtext = 'Which format?';
+  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
+    env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
+      DOT_ACP_SECRET_FILE: join(f.home,'secret'), DOT_ACP_STATE_DIR: join(f.home,'state'),
+      DOT_ACP_HEARTBEAT_MS: '50' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const exited = new Promise(resolve => child.once('close', resolve));
+  const messages = [], questions = [];
+  const send = frame => child.stdin.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\n');
+  let rest = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    rest += chunk;
+    while (rest.includes('\n')) {
+      const at = rest.indexOf('\n'), line = rest.slice(0,at); rest = rest.slice(at+1);
+      const msg = JSON.parse(line);
+      messages.push(msg);
+      if (msg.method === 'elicitation/create') {
+        questions.push(msg);
+        send({id:msg.id,error:{code,message:label}});
+      }
+    }
+  });
+  const result = id => messages.find(m => m.id === id && !m.method);
+  try {
+    send({id:10,method:'initialize',params:{protocolVersion:1,clientCapabilities:{}}});
+    await waitFor(() => result(10), 'fixture initialize');
+    send({id:11,method:'session/new',params:{cwd:f.cwd,mcpServers:[]}});
+    await waitFor(() => result(11)?.result?.sessionId, 'fixture session');
+    send({id:12,method:'session/prompt',params:{sessionId:result(11).result.sessionId,
+      prompt:[{type:'text',text:`[dot-decision:${rid}]\nAsk unsupported`}]}});
+    const hint = () => messages.filter(m => m.method === 'session/update' &&
+      JSON.stringify(m).includes(`dot-worker answer ${rid} ${qid} TEXT`));
+    await waitFor(() => hint().length || result(12), 'fallback instruction or premature stop');
+    assert.equal(result(12), undefined, 'unsupported elicitation must not end the turn');
+    assert.equal(hint().length, 1);
+    const wording = JSON.stringify(hint()[0]);
+    if (code === -32601) assert.match(wording, /this client cannot ask question/);
+    else assert.match(wording, /asking failed \(Internal error\)/);
+    assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
+    await sleep(150);
+    assert.equal(questions.length, 1);
+    assert.equal(answers.length, 0);
+    f.finish(rid, 'FALLBACK RESULT');
+    await waitFor(() => result(12), 'terminal prompt result');
+    assert.equal(result(12).result?.stopReason, 'end_turn');
+  } finally {
+    child.kill('SIGKILL');
+    await bounded(exited);
+  }
+});
+cases.set(35, unsupportedQuestion('review_q_unsupported', -32601, 'Method not found'));
+// Any other failure to ask must also hold the turn and show the instruction, not end the child turn in error.
+cases.set(37, unsupportedQuestion('review_q_ask_failed', -32603, 'Internal error'));
+cases.set(36, async () => fixture(async f => {
+  const rid = 'review_q_human';
+  const answers = questionFixture(f, rid, () => [
+    { question_id:'owner-only', text:'Confirm the scope', purpose:'approval' },
+  ]);
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  let settled = false;
+  const p = a.prompt(sid, `[dot-decision:${rid}]\nAsk the human`).then(r => { settled = true; return r; });
+  await waitFor(() => /requires the human owner/.test(a.rawText('agent_message_chunk')), 'human-only notice');
+  await sleep(150);
+  assert.equal(a.rawText('agent_message_chunk').match(/requires the human owner/g).length, 1);
+  assert.equal(a.requests.length, 0);
+  assert.equal(answers.length, 0);
+  assert.equal(settled, false);
+  f.finish(rid, 'HUMAN RESULT');
+  assert.equal((await bounded(p)).result.stopReason, 'end_turn');
+}));
+cases.set(38, async () => fixture(async f => {
+  const rid = 'review_cancel_question_failure';
+  const entered = deferred(), cancelled = deferred(), finishCancel = deferred();
+  let failures = 0;
+  f.hook(async ({url, res, json}) => {
+    if (url.pathname === '/wait' && f.rows.has(rid)) {
+      json(res, {status:'question'}); return true;
+    }
+    if (url.pathname === '/questions') {
+      if (++failures === 1) {
+        entered.resolve();
+        await cancelled.promise;
+        json(res, {error:'temporary question failure'}, 503);
+      } else json(res, {questions:[]});
+      return true;
+    }
+    if (url.pathname === '/cancel') {
+      cancelled.resolve();
+      await finishCancel.promise;
+      return false;
+    }
+    return false;
+  });
+  const a = await f.adapter({DOT_ACP_CANCEL_BUDGET_MS:'1000'});
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const pending = a.prompt(sid, `[dot-decision:${rid}]\nCancel during a question read`);
+  try {
+    await bounded(entered.promise);
+    a.cancel(sid);
+    await bounded(cancelled.promise);
+    // Keep cancellation cleanup pending while the earlier question read rejects.
+    const outcome = await bounded(pending);
+    assert.equal(outcome.result?.stopReason, 'cancelled');
+    assert.equal(failures, 1);
+    assert.doesNotMatch(a.rawText('agent_message_chunk'), /could not be handled/);
+  } finally {
+    cancelled.resolve();
+    finishCancel.resolve();
+  }
+}));
+cases.set(39, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const result = await bounded(a.prompt(sid, 'Conflicting request test fixture'), 2500);
+  assert.equal(result.error?.code, -32000);
+  assert.match(result.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
 }));
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

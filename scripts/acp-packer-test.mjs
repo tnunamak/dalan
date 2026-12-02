@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { runInNewContext } from 'node:vm';
-import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
+// The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
+assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
+
 // Exercise only artifact completion with inert emitters and a deterministic clock.
 {
   const source = fs.readFileSync(new URL('../src/acp-bridge.mjs', import.meta.url), 'utf8');
@@ -86,6 +89,33 @@ try {
   assert.deepEqual(clean.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+
+  const namedOptions = { ...options, allowedRepos: namedAllowed };
+  write('a.txt', 'dirty named-context fixture\n');
+  const explicit = await prepareAssignment({ ...request, brief: `Review acme/other@${namedSha}` }, namedOptions);
+  assert.deepEqual(explicit.inputs, [{ github_repo: 'acme/other', base_sha: namedSha, head_sha: namedSha }]);
+  assert.doesNotMatch(explicit.brief, /packed context|checkout is at pushed base/);
+  for (const [brief, code] of [['Review acme/packer@abcd123', 'short_sha'],
+      [`Review acme/private@${namedSha}`, 'repo_not_allowed']]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, namedOptions),
+      error => error.code === code && error.message.includes('File it as a backlog row instead, or name owner/repo@FULL_SHA'));
+  }
+  // Production passes no allowedRepos: a named repository is allowed when its owner is configured and no exclusion covers it.
+  const cfg = join(root, 'producer.json');
+  fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: ['acme/secrets'] }, deny_path_terms: ['secret'] }));
+  const env = { DALAN_ACP_BUILD_OWNERS: 'acme,Example-Org', DALAN_ACP_REPO_CONFIG: cfg };
+  const viaOwners = await prepareAssignment({ ...request, brief: `Review Example-Org/data-connectors@${namedSha}` }, options, env);
+  assert.deepEqual(viaOwners.inputs, [{ github_repo: 'Example-Org/data-connectors', base_sha: namedSha, head_sha: namedSha }]);
+  for (const brief of [`Review other-owner/repo@${namedSha}`, `Review acme/secrets@${namedSha}`]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, options, env), error => error.code === 'repo_not_allowed');
+  }
+  await assert.rejects(prepareAssignment({ ...request, brief: `Review acme/packer@${namedSha}` }, options, { DALAN_ACP_REPO_CONFIG: cfg }),
+    error => error.code === 'repo_not_allowed', 'no configured owners allows nothing');
+  pass('a named repository is allowed by the configured owners and exclusions when no list is given');
+  const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
+  assert.deepEqual(none.inputs, []);
+  assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
+  git('restore', 'a.txt');
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
@@ -167,38 +197,21 @@ try {
   pass('a large changed-file list also respects the brief cap');
   git('clean', '-fdq');git('reset', '--hard', 'HEAD');
 
-  // The whole-repo scope stays compact; its omissions are physical, not a long allow-list.
-  const omitted = ['.env.base'];
+  // Scope narrowing can use much more instruction space than the single directory scope submitted by the adapter.
   write('.env.base', 'BASE_ENV_DO_NOT_INLINE\n');
   for (let i = 0; i < 180; i++) {
     const dir = `wide/${String(i).padStart(3, '0')}-${'d'.repeat(90)}`;
-    omitted.push(`${dir}/.env`);
     write(`${dir}/file.txt`, 'base text\n');write(`${dir}/.env`, 'BASE_ENV_DO_NOT_INLINE\n');
   }
   git('add', '.');git('commit', '-qm', 'wide pushed tree');git('push', '-q', 'origin', 'main');
   write('a.txt', 'wide local edit\n');
-  const short = await pack(), whole = admitted(short);
-  assert.equal(whole.execution_scope, 'read-only');
-  assert.deepEqual(whole.scope_paths, ['.']);
-  assert.deepEqual(new Set(whole.scope_excluded.map(entry => entry.path)), new Set(omitted));
-  assert.match(whole.brief, /Bridge scope note:/);
-  assert.equal(withoutNote(whole.brief), request.brief);
-
-  const { withholdExcludedPaths } = await import('../src/workspace.mjs');
-  const readOnlyCheckout = join(root, 'wide-read-only');
-  git('worktree', 'add', '--detach', readOnlyCheckout, whole.inputs[0].base_sha);
-  try {
-    withholdExcludedPaths(readOnlyCheckout, whole);
-    for (const file of omitted) assert.throws(() => fs.lstatSync(join(readOnlyCheckout, file)), { code: 'ENOENT' }, file);
-    for (const file of omitted.slice(1)) {
-      assert.equal(fs.readFileSync(join(readOnlyCheckout, file.replace(/\.env$/, 'file.txt')), 'utf8'), 'base text\n');
-    }
-    const status = spawnSync('git', ['-C', readOnlyCheckout, 'status', '--porcelain'], { encoding: 'utf8' });
-    assert.equal(status.status, 0, status.stderr);assert.equal(status.stdout, '');
-  } finally {
-    git('worktree', 'remove', '--force', readOnlyCheckout);
-  }
-  pass('whole-repo read-only scope withholds every omitted file and preserves the neighbouring files');
+  const short = await pack(), narrowed = admitted(short);
+  assert.ok(narrowed.scope_paths.length > 170);assert.match(narrowed.brief, /Bridge scope note:/);
+  assert.equal(withoutNote(narrowed.brief), request.brief);
+  assert.throws(() => admitted({ ...short, brief: short.brief + 'x'.repeat(6000) }), /task instructions: .*UTF-8 bytes exceeds/);
+  const instructionCap = await pack({ brief: 'x'.repeat(6000) });
+  assert.deepEqual(instructionCap.inputs, []);validateSubmission(instructionCap);
+  pass('scope narrowing and its appended note count toward the 24 KiB cap; stored packing still strips to requester text');
   git('reset', '--hard', 'HEAD');
 
   git('rm', 'a.txt');write('a.txt', 'recreated as untracked\n');

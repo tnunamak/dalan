@@ -4,6 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- **A repository job that asks for a file in your home directory is refused at submission.** `$HOME/` and `${HOME}/` follow the same rule as `~/`. A warning alone used to let these jobs queue even though the worker could not read the file.
 - **The PR-head reviewer is retired, and Dalan no longer reads T3's private database.** `dalan-pr-reviewer` now prints that the reviewer was retired and exits 2; the command stays for one release so an upgrade leaves no dangling command. Its systemd units, example config and docs are removed. Fleet tooling owns PR-head reviews. Disable any `dot-pr-reviewer.timer` you installed.
 - **Each job records its delivery as adapter, address and adapter version (schema 73).** New columns `delivery_adapter`, `delivery_address` and `delivery_adapter_version` hold the delivery tuple next to the existing `delivery` string. Each registered destination declares a version (built-ins are `1`). The upgrade fills the tuple for existing `none` and `t3:` rows and leaves other rows unknown. A Dalan release from before this change refuses to open the upgraded database.
 - **A worker can be told how often to report progress.** Set `worker_heartbeat_ms` for a worker in `limits.json` (for example `{"muse": 120000}`). Its claim, progress and own `get` replies then carry `progress_due_at`, the claim guidance asks for a short progress note at least that often, and `status` shows `heartbeat_ms` for the worker. Nothing is refused or taken over; without the setting replies are unchanged.
@@ -150,6 +151,9 @@ Upgrade note: `@tnunamak/gozar` 0.2.1 is now a dependency (`^0.2.1`). A service 
 - The worker tool list changes once in this release. After upgrading, refresh the Dalan connection once in each worker client.
 
 ## 0.5.2
+
+- Fix: an invalid assignment `execution_scope` error now names `execution_scope` and lists the allowed values, `read-only` and `implementation`. It previously named the separate execution setting.
+- Fix: a brief that mentions a path outside the repository through a shell variable (`$CONFIG_DIR/client.toml`), a Windows drive path or a UNC path is no longer refused as an undeclared or unknown repository path. The submission warns and grants no scope. Paths starting with `~/` or an absolute host path keep their refusal. Sensitive external paths are still refused.
 
 - Fix: a queued job that a worker had skipped is no longer marked skipped again as soon as it expires and is requeued. A job is marked skipped, and lists behind newer jobs, after it has been claimable for 10 minutes without a claim. The expiry requeue cleared the skip mark but kept the time the job first became claimable, so the next listing marked it skipped again at once and it stayed behind every newer job. The requeue now also restarts that time and the job's listing count.
 

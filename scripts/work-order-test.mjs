@@ -10,7 +10,7 @@ const {validateSubmission,renderAssignment,submissionLimits}=await import('../sr
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {dropEmptyPost54FixtureState}=await import('../src/test-support/pre-worker-fixture.mjs');
 const {observeTransition}=await import('../src/failure-type.mjs');
-const {bridgeRefusal}=await import('../src/acp-bridge.mjs');
+const {bridgeRefusal,unnamedWorkerRefusal,expectedWait,withExpectedWait}=await import('../src/acp-bridge.mjs');
 const log=m=>console.log(`PASS ${m}`);
 const files=['safe.txt','src/a.ts','src/dup.txt','docs/dup.txt'];
 const scan=()=>({files,diff:'',diffFiles:[],symlinks:[]});
@@ -22,8 +22,25 @@ try {
   const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};
   assert.equal(bridgeRefusal(queues,5,fullWorker,'normal'),`worker ${fullWorker} queue is full (5 queued, in-flight cap 5)`);
   assert.equal(bridgeRefusal(queues,5,availableWorker,'normal'),null);
-  assert.equal(bridgeRefusal(queues,5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
+  assert.throws(()=>bridgeRefusal(queues,5,undefined,'normal'),{failure_type:'worker_unavailable'});
   assert.equal(bridgeRefusal({by_worker:{[fullWorker]:{queued_normal:5}}},5,undefined,'normal'),bridgeRefusal(queues,5,fullWorker,'normal'));
+  const workers={by_worker:{first:{queued_normal:0},second:{queued_normal:0}}};
+  assert.match(unnamedWorkerRefusal(workers),/first, second\. Re-file with --worker NAME\.$/);
+  assert.match(unnamedWorkerRefusal({by_worker:{...workers.by_worker,second:{paused:true}}}),/workers: first\. Re-file with --worker NAME\.$/);
+  assert.equal(unnamedWorkerRefusal({by_worker:{first:{}}}),null);
+  assert.equal(unnamedWorkerRefusal(workers,'first'),null);
+  assert.throws(()=>bridgeRefusal(workers,5),{failure_type:'worker_unavailable'});
+  assert.equal(bridgeRefusal(workers,5,'first'),null);
+  const chosen='configured-worker';
+  const waitQueues={by_worker:{[chosen]:{queued_normal:4,free_lanes:2,state:'ready'}},median_job_minutes:3};
+  assert.deepEqual(expectedWait(waitQueues,chosen),{queued:4,free_lanes:2,state:'ready',minutes_estimate:6});
+  assert.equal(expectedWait({...waitQueues,dispatch:{by_worker:{[chosen]:{queued_ahead:0}}}},chosen).minutes_estimate,0);
+  assert.equal(expectedWait({...waitQueues,median_job_minutes:undefined},chosen).minutes_estimate,null);
+  assert.match(withExpectedWait('Filed',{...waitQueues,median_job_minutes:undefined},chosen),/Expected wait: unknown/);
+  assert.match(withExpectedWait('Filed',{...waitQueues,dispatch:{by_worker:{[chosen]:{state:'paused'}}}},chosen),/Expected wait: paused/);
+  const ready = { by_worker: { [chosen]: { queued_normal: 0, free_lanes: 1, state: 'ready' } } };
+  assert.equal(withExpectedWait('Filed', ready, null), 'Filed\nExpected wait: 0 minutes.');
+  assert.equal(withExpectedWait('Filed', { ...waitQueues, default_worker: chosen, median_job_minutes: undefined }, null), 'Filed\nExpected wait: unknown.');
   let order=await compile(assignment()); assert.equal(order.verdict,'admissible'); assert.deepEqual(order.reasons,[]); assert.equal(VERDICT_EXIT.defer,4);
   {
     const initial=Date.parse('2026-11-29T10:00:00Z');

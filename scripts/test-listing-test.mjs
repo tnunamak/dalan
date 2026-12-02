@@ -7,6 +7,7 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dirname, '..');
 const NOT_IN_SUITE = {
   // 'scripts/example-test.mjs': 'reason it does not run in the suite',
+  'scripts/request-log-material-test.mjs': 'machine-speed scan thresholds run only on demand: npm run test:perf (the suite runs request-log-ratio-test.mjs)',
 };
 const isTest = file => /(-test|\.test|-e2e)\.mjs$/.test(file);
 const walk = dir => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap(entry =>

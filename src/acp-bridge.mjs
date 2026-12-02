@@ -40,7 +40,7 @@ export const transient = e => e.kind === 'transport' || e.http_status >= 500;
 
 export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
-  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 5000);
+  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
   const url = new URL(route, 'http://localhost');
   const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
@@ -69,6 +69,28 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
     timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
     req.end(bytes);
   });
+}
+
+// A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
+// Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
+// listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
+// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
+// sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
+export async function adminRequestThroughRestart(socket, route, options = {}) {
+  const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
+  const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
+  const until = Date.now() + budgetMs;
+  const read = (options.method ?? 'GET') === 'GET';
+  for (;;) {
+    try { return await adminRequest(socket, route, options); }
+    catch (e) {
+      const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
+      const quiescing = /bridge_quiescing/.test(e.message ?? '');
+      const retry = unsent || quiescing || (read && e.kind === 'transport');
+      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+  }
 }
 
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
@@ -139,8 +161,46 @@ export function verdictRefusal(order) {
   return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
 }
 
+export function unnamedWorkerRefusal(status, worker) {
+  const workers = Object.entries(status.by_worker ?? {});
+  if (worker || workers.length <= 1) return null;
+  const available = workers.filter(([, state]) =>
+    !state?.paused && !(state?.worker_break?.active && state.worker_break.source === 'owner')
+  ).map(([name]) => name).sort();
+  return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
+}
+
+export function expectedWait(status, worker) {
+  const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
+  const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
+  const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
+  const free_lanes = count(dispatch?.free_lanes, live?.free_lanes);
+  const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
+  const median = status?.median_job_minutes;
+  let minutes_estimate = null;
+  if (state !== 'paused' && free_lanes > 0 && queued !== null) {
+    if (queued === 0) minutes_estimate = 0;
+    else if (Number.isFinite(median) && median > 0) {
+      const estimate = Math.floor(queued / free_lanes) * median;
+      if (Number.isFinite(estimate)) minutes_estimate = estimate;
+    }
+  }
+  return {queued, free_lanes, state, minutes_estimate};
+}
+
+export function withExpectedWait(acknowledgement, status, worker) {
+  const workers = Object.keys(status?.by_worker ?? {});
+  const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
+  const wait = expectedWait(status, target);
+  const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
+    wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
+  return `${acknowledgement}\nExpected wait: ${label}.`;
+}
+
 // The router's checks repeated as a backstop: the worker must be able to take work now.
 export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
+  const unnamed = unnamedWorkerRefusal(status, worker);
+  if (unnamed) throw new Refusal(unnamed, 'worker_unavailable');
   if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
@@ -191,9 +251,11 @@ export function namedRepoInputs(text, allowedRepos = []) {
   if (!match) return null;
   const [, pullRepo, pullNumber, shaRepo, revision] = match;
   const repo = pullRepo ?? shaRepo;
-  const allowed = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name]));
-  if (!allowed.has(repo.toLowerCase())) return { refused: 'repo_not_allowed', repo };
-  const githubRepo = allowed.get(repo.toLowerCase());
+  // allowedRepos is a list of names or a function that returns the canonical name of an allowed repository, or null.
+  let githubRepo;
+  if (typeof allowedRepos === 'function') githubRepo = allowedRepos(repo);
+  else githubRepo = new Map(Array.from(allowedRepos, name => [String(name).toLowerCase(), name])).get(repo.toLowerCase());
+  if (!githubRepo) return { refused: 'repo_not_allowed', repo };
   if (pullRepo) {
     const pr = Number(pullNumber);
     return Number.isSafeInteger(pr) ? { needs_head: true, repo: githubRepo, pr } : null;
@@ -264,8 +326,34 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const hostPath = request.brief.match(/(?<![\w:/.-])(?:~\/|\/(?:home|Users|tmp|root|var|etc|mnt|opt)\/)[^\s'"`)<>]+/);
     if (hostPath) throw new Refusal(`text-only worker: the brief names a local path (${hostPath[0].slice(0, 80)}) that the worker cannot read; paste the needed content into the brief instead`);
   }
-  const context = env.DOT_ACP_TEXT_ONLY === '1' ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+  const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
+  // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
+  const named = namedRepoInputs(request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
+  const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
+  const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
+  if (named?.refused) {
+    const reason = named.refused === 'short_sha' ? 'The named revision is abbreviated' : 'The named repository is outside the configured allowlist';
+    throw refuseNamed(named.refused, reason);
+  }
+  if (named?.needs_head) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+  if (named?.inputs && textOnly) throw refuseNamed('unresolved_repo', 'This worker has no repository access');
+  let context;
+  if (named?.inputs && !build) {
+    context = named;
+  } else {
+    context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+    if (named?.inputs && build) {
+      const actual = context.inputs[0], requested = named.inputs[0];
+      // A build's path checks below inspect the local HEAD. Do not classify paths against a different tree.
+      if (!actual || context.packBase || context.note || actual.github_repo.toLowerCase() !== requested.github_repo.toLowerCase() ||
+          actual.head_sha !== requested.head_sha)
+        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
+      context = named;
+    }
+  }
+  if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
   if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);

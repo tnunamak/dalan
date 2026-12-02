@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {after, test} from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -127,6 +128,17 @@ try {
     const f = fixture(); const r = await updateService({ home: f.home, check: true }, f.seams);
     assert.equal(r.outcome, 'update_available'); assert.deepEqual(f.events, []);
   }
+  for (const version of [undefined, null, 42, '', '9007199254740992.0.0']) {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.repo, 'package.json'), JSON.stringify({ version }));
+    await assert.rejects(updateService({ home: f.home, check: true }, f.seams), error => {
+      assert(!(error instanceof TypeError), `version ${String(version)} must not produce a TypeError`);
+      assert.equal(error.message, 'installed service version is not a stable semantic version');
+      return true;
+    });
+    assert.equal(serviceStatus({ home: f.home }).last_result?.phase, 'check_release');
+    assert.deepEqual(f.events, []);
+  }
   {
     const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });
     const r = await updateService({ home: f.home }, f.seams);
@@ -151,7 +163,7 @@ try {
   {
     const f = fixture({ pruneVersions: () => { throw new Error('prune denied'); } });
     const r = await updateService({ home: f.home }, f.seams);
-    assert.equal(r.outcome, 'updated'); assert.match(r.cleanup_warning, /pruning failed: prune denied/);
+    assert.equal(r.outcome, 'updated'); assert.equal(r.cleanup_warning, 'version pruning failed');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan')));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.config', 'dot-bridge', 'service-install.json'), 'utf8')).version, '0.7.0');
   }
@@ -343,7 +355,7 @@ try {
       } };
       result = await updateService({ home: f.home }, seams);
     } finally { fs.renameSync = rename; }
-    assert.equal(result.outcome, 'updated'); assert.match(result.cleanup_warning, /durability check failed/);
+    assert.equal(result.outcome, 'commit_uncertain'); assert.match(result.cleanup_warning, /durability check failed/);
     assert.equal(fs.readFileSync(marker, 'utf8'), 'candidate mutation');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan')));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-transaction.json'), 'utf8')).phase, 'committed');
@@ -369,7 +381,7 @@ try {
     } finally { fs.renameSync = rename; }
     const uncertain = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
     assert.equal(uncertain.outcome, 'commit_uncertain');
-    assert.match(uncertain.error, /commit state is uncertain; candidate and recovery data were preserved/);
+    assert.equal(uncertain.phase, 'commit');
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-failed.json'), 'utf8')).outcome, 'commit_uncertain');
     assert.equal(f.events.filter(action => action === 'stop').length, 1, 'no rollback stop was attempted');
     assert.equal(fs.readFileSync(marker, 'utf8'), 'candidate mutation');
@@ -422,7 +434,7 @@ try {
     let result;
     try { result = await updateService({ home: f.home, retry: true }, f.seams); }
     finally { fs.rmSync = rm; fs.renameSync = rename; }
-    assert.equal(result.outcome, 'updated');
+    assert.equal(result.outcome, warnDurability ? 'commit_uncertain' : 'updated');
     const status = serviceStatus({ home: f.home });
     assert.equal(status.version, release.version);
     assert.equal(status.failed_release, null, 'the active exact release is not failed');
@@ -525,3 +537,61 @@ async function candidateClockAdjustment(phase) {
 }
 await candidateClockAdjustment('startup');
 await candidateClockAdjustment('guard');
+
+after(() => fs.rmSync(tmp, {recursive:true,force:true}));
+
+test('durable update errors and cleanup warnings omit helper diagnostics', async () => {
+  const marker='fixture-private-helper-diagnostic';
+  const check=fixture({latestRelease:async()=>{throw new Error(marker);}});
+  await assert.rejects(updateService({home:check.home,check:true},check.seams), new RegExp(marker));
+  const failure=JSON.parse(fs.readFileSync(path.join(check.home,'update-result.json'),'utf8'));
+  assert.equal(failure.outcome,'failed');
+  assert(!JSON.stringify(failure).includes(marker));
+  assert.equal(failure.phase,'check_release');
+
+  const update=fixture({installRelease:async()=>{throw new Error(marker);}});
+  await assert.rejects(updateService({home:update.home},update.seams),new RegExp(marker));
+  assert.equal(serviceStatus({home:update.home}).last_result.phase,'install');
+  assert(!fs.readFileSync(path.join(update.home,'update-result.json'),'utf8').includes(marker));
+
+  const cleanup=fixture({pruneVersions:()=>{throw new Error(marker);}});
+  const result=await updateService({home:cleanup.home},cleanup.seams);
+  assert.equal(result.cleanup_warning,'version pruning failed');
+  assert(!fs.readFileSync(path.join(cleanup.home,'update-result.json'),'utf8').includes(marker));
+});
+
+test('a noncooperative candidate health probe cannot postpone rollback', async t => {
+  const f=fixture();
+  const healthy=f.seams.probeService;
+  let probeReturned=false, guard;
+  t.after(()=>clearTimeout(guard));
+  f.seams.probeService=async (home,receipt,options)=>{
+    if(!receipt.repo.includes('/0.7.0/')) return healthy(home,receipt,options);
+    const result=await healthy(home,receipt,options);
+    return new Promise(resolve=>{
+      // Lets trunk finish and fail the assertion even though it ignores the health deadline.
+      guard=setTimeout(()=>{probeReturned=true;resolve(result);},300);
+    });
+  };
+  await assert.rejects(updateService({home:f.home}, {...f.seams,healthTimeoutMs:30}), /service health check timed out/);
+  assert.equal(probeReturned,false);
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
+  assert.equal(serviceStatus({home:f.home}).last_result.outcome,'rolled_back');
+});
+
+test('a visible but non-durable commit has its own outcome', async t => {
+  const f=fixture();
+  const marker=path.join(f.home,'update-transaction.json');
+  const rename=fs.renameSync.bind(fs);
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    rename(from,to);
+    if(to===marker&&JSON.parse(fs.readFileSync(to,'utf8')).phase==='committed') {
+      throw new Error('fixture directory sync failed');
+    }
+  });
+  const result=await updateService({home:f.home},f.seams);
+  assert.equal(result.outcome,'commit_uncertain');
+  assert.equal(serviceStatus({home:f.home}).last_result.outcome,'commit_uncertain');
+  assert.equal(serviceStatus({home:f.home}).version,release.version);
+  assert(fs.existsSync(path.join(f.home,'update-backup','snapshot')));
+});

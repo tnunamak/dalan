@@ -48,6 +48,8 @@ try {
     assert.throws(()=>loadRedeliveryLimits(limitsFile),/invalid worker_heartbeat_ms/,JSON.stringify(invalid));
   }
   const valid={dot:60000,configured_worker:604800000};
+  fs.writeFileSync(limitsFile,JSON.stringify({}),{mode:0o600});
+  assert.equal(Object.hasOwn(loadRedeliveryLimits(limitsFile),'workerHeartbeatMs'),false,'missing heartbeat configuration remains absent');
   fs.writeFileSync(limitsFile,JSON.stringify({worker_heartbeat_ms:valid}),{mode:0o600});
   assert.deepEqual(loadRedeliveryLimits(limitsFile).workerHeartbeatMs,valid);
   const configured=new Store(path.join(dir,'heartbeat.db'),{now:()=>now,limits:{leaseMs:480000,workerHeartbeatMs:{dot:120000}}});
@@ -72,9 +74,13 @@ try {
     const acquisition=HANDOFF_ACQUISITION_PREFIX+first.claim_id;
     const handed=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(handed.progress_due_at,new Date(now+90000).toISOString());
-    const saved=configured.get(next),deadline=saved.claim.lease_expires_at;
+    const saved=configured.get(next),idleDeadline=saved.claim.lease_expires_at;
     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
+    assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
+    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
+    const deadline=configured.get(next).claim.lease_expires_at;
+    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
     assert.equal(configured.get(next).claim.lease_expires_at,deadline);
     const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(retry.claim_id,handed.claim_id);

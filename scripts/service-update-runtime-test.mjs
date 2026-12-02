@@ -7,8 +7,52 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { latestRelease, installRelease, controlService, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+
+const unresponsiveChild = new EventEmitter();
+Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
+unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
+let stopRaceTimer;
+const stopStarted = Date.now();
+const stopOutcome = await Promise.race([
+  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
+  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
+]);
+clearTimeout(stopRaceTimer);
+assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+assert.ok(Date.now() - stopStarted < 100);
+
+const termResponsiveChild = new EventEmitter();
+Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
+termResponsiveChild.kill = signal => {
+  termResponsiveChild.signals.push(signal);
+  termResponsiveChild.signalCode = 'SIGTERM';
+  termResponsiveChild.emit('close', null, 'SIGTERM');
+  return true;
+};
+assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
+assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
+assert.equal(termResponsiveChild.listenerCount('close'), 0);
+
+// BEGIN isolated registry redirect check
+{
+  const origin = 'https://registry.npmjs.org';
+  const bytes = Buffer.from('synthetic approved response');
+  const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+  const seen = [];
+  const result = await fetchTarball(origin + '/fixture', integrity, {fetchImpl: async (url, options) => {
+    seen.push([url, options.redirect]);
+    return seen.length === 1
+      ? new Response(null, {status: 302, headers: {location: '/fixture-archive'}})
+      : new Response(bytes);
+  }});
+  assert.deepEqual(result, bytes);
+  assert.deepEqual(seen, [[origin + '/fixture', 'manual'], [origin + '/fixture-archive', 'manual']]);
+}
+// END isolated registry redirect check
 
 const testScratch = path.join(os.homedir(), '.tmp'); fs.mkdirSync(testScratch, { recursive: true, mode: 0o700 });
 const tmp = fs.mkdtempSync(path.join(testScratch, 'du-'));

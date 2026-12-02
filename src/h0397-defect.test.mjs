@@ -10,6 +10,8 @@ test('ordinary finish defers and returns an unseen owner note before evidence or
     assertFinishClaim: () => watermark,
     assertMutationConnection() {},
     assertQuestionsResolved() {},
+    finishPatchOutcome: (_id, _claimId, outcome, summary) => ({outcome,summary}),
+    isProtocolJob: () => false,
     db: { prepare(sql) {
       if (sql.startsWith('SELECT * FROM reports')) return {get:() => null};
       if (sql.startsWith('SELECT status,cancelled_reason')) return {get:() => ({status:'claimed'})};

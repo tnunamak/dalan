@@ -28,7 +28,7 @@ const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
   ...gitEnv({}),
 });
-const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
+const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_RESTART_RETRY_MS: '0', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 let service; const adapters = [], servers = [];

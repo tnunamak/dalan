@@ -9,10 +9,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
-import { handleFrame } from '../src/mcp-stdio.mjs';
+import { handleFrame, main, TOOLS } from '../src/mcp-stdio.mjs';
+const answerQuestion = TOOLS.find(tool => tool.name === 'dalan_answer').inputSchema.properties.question_id;
+assert.equal(new RegExp(answerQuestion.pattern).test('-q1'), false, 'question IDs must not start with a dash');
+assert.match(TOOLS.find(tool => tool.name === 'dalan_submit').inputSchema.properties.assignment.description, /cannot start with a dash/);
 
 // BEGIN invalid identifier fixture
 for (const id of [true, false, {}]) {
@@ -27,6 +31,27 @@ for (const id of [1,'a',null]) {
 assert.equal(await handleFrame({jsonrpc:'2.0',method:'ping'}),null);
 console.log('PASS stdio validates request identifier types before dispatch');
 // END invalid identifier fixture
+
+// Small in-memory frames exercise byte counting without a live peer.
+{
+  const make = id => Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'ping', id }));
+  const boundary = make('é');
+  const limit = boundary.length;
+  const responses = [];
+  const input = Readable.from([
+    Buffer.from(' '), make('é'), Buffer.from('\n'),
+    Buffer.from('   '), make('é'), Buffer.from('\n'),
+    boundary.subarray(0, limit - 2), boundary.subarray(limit - 2), Buffer.from('\r'),
+    Buffer.from('\n'), make(9),
+  ]);
+  await main({ input, maxFrameBytes: limit, output: { write: text => responses.push(JSON.parse(text)) } });
+  assert.equal(responses.length, 4);
+  for (const error of responses.slice(0, 2)) {
+    assert.equal(error.id, null);
+    assert.equal(error.error?.code, -32600);
+  }
+  assert.deepEqual(responses.slice(2).map(frame => frame.id).sort(), [9, 'é'].sort());
+}
 
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'acme';
@@ -342,10 +367,19 @@ try {
       assert.match(reply.content[0].text,/not a valid request id/,name);
     }
   }
-  for(const length of [8,128]) {
-    const id='r-'+'a'.repeat(length-2);
-    const reply=await call('dalan_result',{request_id:id});
-    assert.doesNotMatch(reply.content[0].text,/not a valid request id/,'shape-valid ID reaches lookup');
+  for(const prefix of ['r','1','_']) {
+    for(const length of [8,128]) {
+      const id=prefix+'-'+'a'.repeat(length-2);
+      for(const [name,args] of [
+        ['dalan_result',{request_id:id}],
+        ['dalan_wait',{request_id:id,timeout_seconds:1}],
+        ['dalan_questions',{id}],
+      ]) {
+        const reply=await call(name,args);
+        assert.equal(reply.isError,true,name+' must perform the lookup');
+        assert.match(reply.content[0].text,/assignment not found|no job/i,name+' must reach not-found handling');
+      }
+    }
   }
   for (const bad of ['-option', 'contains\u0000nul']) {
     for (const [name, args] of [

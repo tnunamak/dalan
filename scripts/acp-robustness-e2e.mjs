@@ -34,7 +34,7 @@ import { startAdapter } from './acp-client.mjs';
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
     sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
-    bridgeRefusal: () => null, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
+    bridgeRefusal: () => null, withExpectedWait: ack => ack, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
     tokenFor: () => 'fixture', saveSession: session => { saved = JSON.parse(JSON.stringify(session.pending)); },
     call: async (route) => {
       if (route === '/status') return {};
@@ -182,7 +182,7 @@ const thoughts = (a, id) => frames(a, id, 'agent_thought_chunk').map(n => n.upda
 async function adapter(cap) {
   const a = startAdapter({ ...env, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: secretFile,
     DOT_ACP_STATE_DIR: stateDir, DOT_ACP_INFLIGHT_CAP: cap === undefined ? '' : String(cap),
-    DOT_ACP_HEARTBEAT_MS: '250' }, noGit);
+    DOT_ACP_HEARTBEAT_MS: '250', DOT_ACP_RESTART_RETRY_MS: '0' }, noGit);
   adapters.push(a);
   // Keep session IDs for cross-talk assertions; the shared raw client's updates array drops them.
   a.notifications = [];
@@ -237,13 +237,13 @@ async function concurrency(processCount, cap) {
     const extra = await newSession(pool[0]);
     const reply = await within(pool[0].prompt(extra, `[dot-decision:${prefix}overflow]\nAfter the burst`), 'queue refusal');
     assert.equal(reply.error?.code, -32000);
-    assert.match(reply.error.message, /worker refused: worker queue is full.*in-flight cap 10/);
+    assert.match(reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
     assert.equal(rows(prefix).length, admitted.length);
     assert.ok(!existsSync(stateFile(extra)));
   }
   for (const c of refused) {
     assert.equal(c.turn.reply.error?.code, -32000);
-    assert.match(c.turn.reply.error.message, /worker refused: worker queue is full.*in-flight cap 10/);
+    assert.match(c.turn.reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
     assert.deepEqual(messages(c.a, c.id), []);
     assert.ok(!existsSync(stateFile(c.id)));
   }

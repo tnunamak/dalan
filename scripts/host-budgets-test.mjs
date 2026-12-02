@@ -11,7 +11,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
-import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
+import { HOST_BUDGET_CEILINGS, parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'host-budget-'));
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -220,6 +220,23 @@ test('supervisor killed mid-check stops detached descendants and collects its un
   assert.equal(good.exit.code, 0, JSON.stringify(good));
 });
 
+test("host process allowance accepts 192 without changing other budget ceilings", () => {
+  const max = { ...HOST_BUDGET_CEILINGS, processes: 192 };
+  assert.equal(HOST_BUDGET_CEILINGS.processes, 192);
+  assert.equal(parseHostBudget({ ...budgets, processes: 129 }).processes, 129);
+  assert.deepEqual(parseHostBudget(max), max);
+  assert.equal(parseHostBudget({ ...budgets, processes: 16 }).processes, 16);
+  assert.throws(() => parseHostBudget({ ...budgets, processes: 15 }), /invalid host_budget\.processes/);
+  assert.throws(() => parseHostBudget({ ...budgets, processes: 193 }), /invalid host_budget\.processes/);
+  const otherCeilings = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3,
+    disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 };
+  for (const [name, limit] of Object.entries(otherCeilings)) {
+    assert.equal(HOST_BUDGET_CEILINGS[name], limit);
+    const excess = name === "memory_bytes" || name === "disk_write_bytes" ? 4096 : 1;
+    assert.throws(() => parseHostBudget({ ...budgets, [name]: limit + excess }), /invalid host_budget/);
+  }
+});
+
 test('default off and all six finite integer budgets are mandatory', async () => {
   assert.deepEqual(parseHostBudget(budgets), budgets);
   for (const key of Object.keys(budgets)) {
@@ -319,7 +336,91 @@ test('a non-production run with no suffix uses a unit of its own, never the live
   assert.deepEqual(await unitsNamedBy({DALAN_HOST_CHECK_UNIT_SUFFIX:'suite-a'}), Array(2).fill('--unit=dot-bridge-host-check-suite-a.service'), 'a suite suffix still wins');
 });
 
-test('one suite reservation refuses a second concurrent host check', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
+
+const busyUnitDiagnostic = 'Failed to start transient service unit: Unit test.service was already loaded or has a fragment file';
+async function withFakeHostAdmission(attempts, waitMs, run) {
+  const spawnBefore = childProcess.spawn;
+  const waitBefore = process.env.HOST_CHECK_BUSY_WAIT_MS, modeBefore = process.env.NODE_ENV;
+  process.env.HOST_CHECK_BUSY_WAIT_MS = String(waitMs);
+  process.env.NODE_ENV = 'test';
+  const units = [];
+  childProcess.spawn = (file, args) => {
+    assert.equal(file, '/usr/bin/systemd-run');
+    units.push(args.find(arg => arg.startsWith('--unit=')));
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    const signal = attempts(units.length);
+    queueMicrotask(() => {
+      if (signal.diagnostic) child.stderr.write(signal.diagnostic);
+      for (const frame of signal.frames ?? []) child.stdout.write(JSON.stringify(frame) + '\n');
+      child.emit('close', signal.code ?? 1, null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  try { await run((options = {}) => runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}],...options}), units); }
+  finally {
+    childProcess.spawn = spawnBefore; syncBuiltinESMExports();
+    if (waitBefore === undefined) delete process.env.HOST_CHECK_BUSY_WAIT_MS; else process.env.HOST_CHECK_BUSY_WAIT_MS = waitBefore;
+    if (modeBefore === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = modeBefore;
+  }
+}
+
+test('host busy waits through two refusals then runs in the same unit', {skip: !linux}, async () => {
+  const success = {code:0,frames:[
+    {event:'pid',pid:1234}, {event:'started',phase:'check'},
+    {event:'result',result:{exit:{code:0},phases:[{name:'check',exit:{code:0},output:''}]}},
+    {event:'stopped',stop:{verified:true,remaining_pids:[]}},
+  ]};
+  await withFakeHostAdmission(n => n < 3 ? {diagnostic:busyUnitDiagnostic} : success, 9_000, async (run, units) => {
+    const result = await run();
+    assert.equal(result.exit.code,0);
+    assert.equal(result.busy_retries,2);
+    assert.deepEqual(result.phases.map(p => p.name),['check']);
+    assert.equal(result.stop.verified,true);
+    assert.equal(units.length,3);
+    assert.equal(new Set(units).size,1);
+  });
+});
+
+test('host busy exhaustion retains the admission error and records elapsed wait', {skip: !linux}, async () => {
+  await withFakeHostAdmission(() => ({diagnostic:busyUnitDiagnostic}), 40, async (run, units) => {
+    const result = await run();
+    assert.equal(result.exit.code,125);
+    assert.match(result.error,/^host budget admission failed: .*already loaded or has a fragment file \(waited \d+ ms\)$/);
+    assert.equal(units.length,1);
+  });
+});
+
+test('host busy cancellation does not wait for the next offer or start another attempt', {skip: !linux}, async () => {
+  await withFakeHostAdmission(() => ({diagnostic:busyUnitDiagnostic}), 6_000, async (run, units) => {
+    let cancelled = false;
+    const timer = setTimeout(() => { cancelled = true; },80);
+    const began = performance.now();
+    try {
+      const result = await run({cancelled:() => cancelled});
+      assert.equal(result.cancelled,true);
+      assert.equal(result.notStarted,false,'do not upgrade stop certainty from text');
+      assert.deepEqual(result.phases,[]);
+      assert.equal(units.length,1);
+      assert.ok(performance.now()-began < 1_000,'cancel before the first retry interval');
+    } finally { clearTimeout(timer); }
+  });
+});
+
+test('host busy policy never retries a different refusal or an attempt that announced a pid', {skip: !linux}, async () => {
+  for (const signal of [{diagnostic:'permission denied'},{diagnostic:busyUnitDiagnostic,frames:[{event:'pid',pid:1234}]}]){
+    await withFakeHostAdmission(() => signal, 6_000, async (run, units) => {
+      const result = await run();
+      assert.equal(units.length,1);
+      assert.equal(result.exit.code,125);
+      assert.equal(result.stop.verified,false);
+      assert.equal(result.error.startsWith(signal.frames ? 'host budget stop unverified:' : 'host budget admission failed:'),true);
+    });
+  }
+});
+
+test('one suite reservation makes a second concurrent host check wait', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   const suffix = process.env.DALAN_HOST_CHECK_UNIT_SUFFIX;
   process.env.DALAN_HOST_CHECK_UNIT_SUFFIX = suffix || `reservation-${process.pid}-${randomUUID()}`;
   const expectedUnit = `dot-bridge-host-check-${process.env.DALAN_HOST_CHECK_UNIT_SUFFIX}.service`;
@@ -330,12 +431,20 @@ test('one suite reservation refuses a second concurrent host check', { skip: !li
   try {
     const start = await Promise.race([started, first.then(result => { throw new Error(JSON.stringify(result)); })]);
     assert.equal(start.unit, expectedUnit);
-    const second = await runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}]});
-    assert.equal(second.unit, expectedUnit);
-    assert.match(second.error, /host budget admission failed/);
-    assert.deepEqual(second.phases, [], 'the second check never launches a phase');
-    const show = spawnSync('systemctl', ['--user','show',start.unit,'-p','ActiveState','--value'], {encoding:'utf8'});
-    assert.equal(show.stdout.trim(), 'active', 'the reservation holder remains running');
+    const second = runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}]});
+    const pending = Symbol('pending');
+    try {
+      assert.equal(await Promise.race([second,new Promise(resolve => setTimeout(resolve,350,pending))]),pending);
+      const show = spawnSync('systemctl', ['--user','show',start.unit,'-p','ActiveState','--value'], {encoding:'utf8'});
+      assert.equal(show.stdout.trim(), 'active', 'the reservation holder remains running');
+    } finally {
+      cancel = true;
+      await first;
+      const result = await second;
+      assert.equal(result.unit,expectedUnit);
+      assert.equal(result.exit.code,0);
+      assert.equal(result.stop.verified,true);
+    }
   } finally {
     cancel = true;
     await first;
