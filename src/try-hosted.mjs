@@ -19,6 +19,7 @@ import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, 
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
@@ -40,26 +41,40 @@ export function removeTrialSecrets(home, configDir, { keepConfig = false, skipHa
 }
 const REPORT = 'bridge first report';
 
-// One trial at a time per home. A lock file names its owner; a loser exits before it creates, truncates or removes anything.
+// Keep a kernel-released lock while checking or replacing the PID marker used by older trials.
 export function acquireHomeLock(home) {
   const file = path.join(home, '.hosted-lock');
   const token = `${process.pid} ${randomBytes(8).toString('hex')}`;
-  const busy = () => Object.assign(new Error(`another trial is using this home; stop it first or choose a new --home (if none is running, delete ${file})`), { tryKind: 'already_running' });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600); fs.writeSync(fd, token); fs.closeSync(fd);
-      return () => { try { if (fs.readFileSync(file, 'utf8') === token) fs.rmSync(file, { force: true }); } catch { /* gone */ } };
-    } catch (error) {
+  const message = `another trial is using this home; stop it first or choose a new --home (if none is running, delete ${file})`;
+  const busy = () => Object.assign(new Error(message), { tryKind: 'already_running' });
+  let releaseLock;
+  try { releaseLock = acquirePrivateLock(path.join(home, '.hosted-lock.sqlite'), message); }
+  catch (error) { if (error.message === message) throw busy(); throw error; }
+  try {
+    let fd;
+    try { fd = fs.openSync(file, 'wx', 0o600); }
+    catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const raw = fs.readFileSync(file, 'utf8').trim();
       const match = /^([1-9]\d*)(?:\s+\S+)?$/.exec(raw);
       const pid = match ? Number(match[1]) : NaN;
       if (!Number.isSafeInteger(pid)) throw busy();
-      try { process.kill(pid, 0); throw busy(); } catch (probe) { if (probe.tryKind || probe.code !== 'ESRCH') throw busy(); }
-      fs.rmSync(file, { force: true }); // its owner is gone
+      try { process.kill(pid, 0); throw busy(); } catch (probe) { if (probe.code !== 'ESRCH') throw busy(); }
+      fs.rmSync(file);
+      fd = fs.openSync(file, 'wx', 0o600);
     }
+    try { fs.writeSync(fd, token); }
+    catch (error) { fs.rmSync(file, { force: true }); throw error; }
+    finally { fs.closeSync(fd); }
+    return () => {
+      try { if (fs.readFileSync(file, 'utf8') === token) fs.rmSync(file); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      finally { releaseLock(); }
+    };
+  } catch (error) {
+    releaseLock();
+    throw error;
   }
-  throw busy();
 }
 
 // Said once, before any public address exists. Setup chooses a route; it does not install a service.
@@ -100,7 +115,7 @@ export async function chooseMode({ input, out, signal }) {
 // A stable route keeps its home (and so its sign-in); a temporary route gets a new home each time.
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`} --home ${shellQuote(stable ? home : freshHome)}`;
 
-export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: Date.now, sleep }, deps = {}, helpers }) {
+export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
   const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
@@ -181,7 +196,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);
     exited = false;
-    server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = (deps.spawnServer ?? spawn)(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
     const forgetServer = registerChild({ registry, child: server });
     server.once('close', forgetServer);
     const child = server;
@@ -198,12 +213,13 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (!exited) { server.kill('SIGKILL'); await stopped; }
   };
   const waitForListening = async () => {
-    for (let waited = 0; !/MCP listening/.test(fs.readFileSync(logFile, 'utf8')); waited += 100) {
-      if (exited || waited > 20_000) return false;
+    const deadline = performance.now() + 20_000;
+    while (!exited && performance.now() < deadline) {
       signal?.throwIfAborted();
-      await sleep(100);
+      if (/MCP listening/.test(fs.readFileSync(logFile, 'utf8'))) return true;
+      await Promise.race([stopped, sleep(100)]);
     }
-    return true;
+    return false;
   };
 
   let gozar, route = null, routeStopped = null, cleaned = true;
@@ -239,7 +255,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       const observed = await observeRetainedRoute(gozar, routeRef);
       if (observed.state === 'recorded') {
         const { view } = observed;
-        const result = view.state === 'released' && view.cleanup.state === 'confirmed' ? { removed: true }
+        const result = view.state === 'released' && view.published === null && view.cleanup.state === 'confirmed' ? { removed: true }
           : await closeExactRoute(gozar, { ...routeRef, handle: view.handle });
         if (!result.removed) throw new RouteError('cleanup_debt', result.detail);
         fs.unlinkSync(referenceFile);
@@ -314,14 +330,19 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
     say('Starting isolated trial…');
     if (freshHome) await dalan(['init', '--worker', HOSTED_WORKER, '--public-url', origin]);
+    const readSecret = () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
+    try { registerSecret(readSecret()); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
     startServer();
     if (!await waitForListening()) {
-      const error = new Error(`the bridge did not start; last log lines:\n${fs.readFileSync(logFile, 'utf8').trim().split('\n').slice(-5).join('\n')}`);
+      const log = fs.readFileSync(logFile, 'utf8');
+      const portInUse = /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(log);
+      const error = new Error(portInUse ? 'the bridge did not start: listen EADDRINUSE' : 'the bridge did not start; see the private server log');
       error.tryKind = 'startup';
       throw error;
     }
     errorContext.started = true;
-    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
+    const secret = readSecret();
     registerSecret(secret);
     const mcpUrl = `${origin}/${secret}/mcp`;
     const shownResource = `${origin}/<secret>/mcp`;
@@ -546,7 +567,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     }
     if (routeRef && !routeStopped?.removed) errorContext.freshTrialCommand = retry(true).trim();
     await cleanup('bridge shutdown', stopServer);
-    // The connector URL and the bridge's secrets are no use after the trial and stay on disk for nobody.
+    // Stable routes retain the bridge configuration, including its path secret, for the next run.
+    // A failed handoff can also leave a private resource file when its removal was already attempted.
     await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress, skipHandoff: ignoredHandoffCleanup }));
     await cleanup('trial home release', releaseHome);
     if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
