@@ -72,6 +72,21 @@ test('first publication leaves only the complete guidance and no sibling temp', 
   assert.deepEqual(fs.readdirSync(home), [WORKER_INSTRUCTIONS_FILE]);
 });
 
+test('an exclusive-create collision leaves the other writer temp untouched', t => {
+  const { home, file } = fixture(t);
+  fs.writeFileSync(file, 'old guidance');
+  let collision;
+  const failure = Object.assign(new Error('name already exists'), { code: 'EEXIST' });
+  const injected = { ...fs, openSync(name) {
+    collision = name;
+    fs.writeFileSync(name, 'owned by another writer', { flag: 'wx', mode: 0o600 });
+    throw failure;
+  } };
+  assert.throws(() => writeWorkerInstructions(home, { fs: injected }), error => error === failure);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'old guidance');
+  assert.equal(fs.readFileSync(collision, 'utf8'), 'owned by another writer');
+});
+
 for (const operation of ['fsyncSync', 'renameSync']) test(operation + ' failure preserves the old copy', t => {
   const { home, file } = fixture(t);
   fs.writeFileSync(file, 'old guidance');
