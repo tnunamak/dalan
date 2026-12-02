@@ -97,6 +97,16 @@ try {
   assert.notEqual(loseJob(legacy).status, 0);
   const legacyAttempts = fs.readFileSync(captures, 'utf8').trim().split('\n').map(JSON.parse).slice(-2);
   assert(legacyAttempts.every(attempt => !Object.hasOwn(attempt, 'caller_waiting')), 'omitted legacy intent was upgraded');
+  const captureCount = fs.readFileSync(captures, 'utf8').trim().split('\n').length;
+  const legacyChange = loseJob(legacy, '--caller-waiting');
+  assert.equal(legacyChange.status, 1, legacyChange.stdout + legacyChange.stderr);
+  assert.match(legacyChange.stdout + legacyChange.stderr, /--caller-waiting cannot be added to a saved request/);
+  assert.equal(fs.readFileSync(captures, 'utf8').trim().split('\n').length, captureCount,
+    'unknown saved intent was changed before reconciliation');
+  assert.notEqual(loseJob(legacy).status, 0);
+  const finalLegacyAttempt = JSON.parse(fs.readFileSync(captures, 'utf8').trim().split('\n').at(-1));
+  assert(!Object.hasOwn(finalLegacyAttempt, 'caller_waiting'));
+
 
   const older = job(), waiting = job();
   const normal = submit(older);
@@ -115,8 +125,8 @@ try {
     assert.ok(queued.indexOf(waiting.request_id) < queued.indexOf(older.request_id));
 
     const preview = submit(older, '--dry-run', '--caller-waiting');
-    assert.match(preview.stderr + preview.stdout, /caller_waiting changed/);
-    assert.equal(preview.status, 2);
+    assert.match(preview.stderr + preview.stdout, /--caller-waiting cannot be added to a saved request/);
+    assert.equal(preview.status, 1);
     const conflicting = job();
     const refusal = submit(conflicting, '--caller-waiting', '--background');
     assert.notEqual(refusal.status, 0);
