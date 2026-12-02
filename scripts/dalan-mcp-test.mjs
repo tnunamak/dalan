@@ -364,10 +364,19 @@ try {
       assert.match(reply.content[0].text,/not a valid request id/,name);
     }
   }
-  for(const length of [8,128]) {
-    const id='r-'+'a'.repeat(length-2);
-    const reply=await call('dalan_result',{request_id:id});
-    assert.doesNotMatch(reply.content[0].text,/not a valid request id/,'shape-valid ID reaches lookup');
+  for(const prefix of ['r','1','_']) {
+    for(const length of [8,128]) {
+      const id=prefix+'-'+'a'.repeat(length-2);
+      for(const [name,args] of [
+        ['dalan_result',{request_id:id}],
+        ['dalan_wait',{request_id:id,timeout_seconds:1}],
+        ['dalan_questions',{id}],
+      ]) {
+        const reply=await call(name,args);
+        assert.equal(reply.isError,true,name+' must perform the lookup');
+        assert.match(reply.content[0].text,/assignment not found|no job/i,name+' must reach not-found handling');
+      }
+    }
   }
   for (const bad of ['-option', 'contains\u0000nul']) {
     for (const [name, args] of [
