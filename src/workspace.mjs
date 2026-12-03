@@ -549,7 +549,8 @@ export function pinnedScopedSource(mirror,assignment) {
     entries.push({file,oid:meta[1],length});
   }
   const files=[],blobs=new Map();
-  if(!entries.length) return {manifest:{schema_version:1,pin,files},blobs};
+  const manifest={schema_version:1,pin,scope_complete:false,files};
+  if(!entries.length) return {manifest,blobs};
   const batch=readGit(['cat-file','--batch'],total+entries.length*96,entries.map(entry=>entry.oid).join('\n')+'\n');
   if(batch.error||batch.status!==0) throw new Error('pinned source blob unavailable');
   let cursor=0;
@@ -568,7 +569,10 @@ export function pinnedScopedSource(mirror,assignment) {
     blobs.set(file,bytes);
   }
   if(cursor!==batch.stdout.length) throw new Error('invalid pinned source batch');
-  return {manifest:{schema_version:1,pin,files},blobs};
+  // Claim completeness only for an exact file list. Directory scopes always
+  // describe the approved subset without disclosing whether paths were withheld.
+  manifest.scope_complete=Boolean(scope?.paths?.length&&!scope.excluded.size&&scope.paths.every(file=>blobs.has(file)));
+  return {manifest,blobs};
 }
 
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.

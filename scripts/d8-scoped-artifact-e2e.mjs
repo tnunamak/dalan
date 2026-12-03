@@ -193,6 +193,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const bundle = JSON.parse(bytes);
     assert.equal(bundle.pin, base);
     assert.equal(bundle.schema_version, 1);
+    assert.equal(bundle.scope_complete, false, 'a directory scope must never imply an exhaustive inventory');
     assert.deepEqual(bundle.files.map(file => file.path).sort(), [...expected.keys()].sort());
     for (const file of bundle.files) {
       assert.deepEqual(Buffer.from(file.data_base64, 'base64'), expected.get(file.path));
@@ -207,6 +208,37 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
     denied(await fetchArtifact(binding), /assignment_refused/);
 
+    const exactId = 'req_scope_bundle_exact';
+    const exact = await submit(exactId, { scope_paths: ['src/safe.txt'] });
+    assert.equal(exact.status, 200, JSON.stringify(exact.body));
+    const exactClaim = ok(await call('claim', { request_id: exactId, claimant: 'fixture-worker' }));
+    const exactArtifact = ok(await fetchArtifact({ request_id: exactId, claim_id: exactClaim.claim_id }));
+    const exactBytes = Buffer.from(exactArtifact.data_base64, 'base64');
+    const exactManifest = JSON.parse(exactBytes);
+    assert.equal(exactArtifact.next_offset, null);
+    assert.equal(digest(exactBytes), exactArtifact.sha256);
+    assert.equal(exactManifest.scope_complete, true, 'the requested exact file was returned');
+    assert.deepEqual(exactManifest.files.map(file => file.path), ['src/safe.txt']);
+    assert.equal((await admin('/cancel', { id: exactId })).status, 200);
+
+    const filteredId = 'req_scope_bundle_exact_filtered';
+    const filtered = await submit(filteredId, {
+      scope_paths: ['src/safe.txt', secretFile],
+      inputs: [{ github_repo: repoName, base_sha: unsafeBase }],
+    });
+    assert.equal(filtered.status, 200, JSON.stringify(filtered.body));
+    const filteredClaim = ok(await call('claim', { request_id: filteredId, claimant: 'fixture-worker' }));
+    const filteredArtifact = ok(await fetchArtifact({ request_id: filteredId, claim_id: filteredClaim.claim_id }));
+    const filteredBytes = Buffer.from(filteredArtifact.data_base64, 'base64');
+    const filteredManifest = JSON.parse(filteredBytes);
+    assert.equal(filteredArtifact.next_offset, null);
+    assert.equal(digest(filteredBytes), filteredArtifact.sha256);
+    assert.equal(filteredManifest.scope_complete, false, 'one returned file does not complete a two-file request');
+    assert.deepEqual(filteredManifest.files.map(file => file.path), ['src/safe.txt']);
+    assert(!filteredBytes.includes(secretFile));
+    assert(!filteredBytes.includes(fixtureSecret));
+    assert.equal((await admin('/cancel', { id: filteredId })).status, 200);
+
     const unsafeId = 'req_scope_bundle_unsafe';
     const unsafe = await submit(unsafeId, { scope_paths:['src'], inputs:[{ github_repo:repoName, base_sha:unsafeBase }] });
     assert.equal(unsafe.status, 200, JSON.stringify(unsafe.body));
@@ -217,7 +249,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(scannedTail.next_offset,null);
     const scannedBytes=Buffer.concat([scanned,scannedTail].map(part=>Buffer.from(part.data_base64,'base64')));
     assert.equal(digest(scannedBytes),scanned.sha256);
-    assert.deepEqual(JSON.parse(scannedBytes).files.map(file=>file.path).sort(),[...expected.keys()].sort());
+    const scannedManifest = JSON.parse(scannedBytes);
+    assert.deepEqual(scannedManifest.files.map(file=>file.path).sort(),[...expected.keys()].sort());
+    assert.equal(scannedManifest.scope_complete, false);
+    assert.deepEqual(Object.keys(scannedManifest).sort(), ['files', 'pin', 'schema_version', 'scope_complete']);
+    assert(!scannedBytes.includes(secretFile));
     assert(!scannedBytes.includes(fixtureSecret));
 
     const pagedId='req_paged_repository_read';
