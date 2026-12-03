@@ -83,8 +83,8 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     if (changed) {
       const file = path.join(candidate, 'src/server.mjs');
       const original = fs.readFileSync(file, 'utf8');
-      // Change an actual exposed descriptor while preserving its name and schema.
-      const at = original.indexOf('// During an update, refuse a changed catalog');
+      // Change an exposed descriptor before the server builds its discovery catalog.
+      const at = original.indexOf('const advertisedTools=');
       assert(at > 0);
       fs.writeFileSync(file, original.slice(0, at) + "tools[0]={...tools[0],description:tools[0].description+' Changed release description.'};\n" + original.slice(at));
     }
