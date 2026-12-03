@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
 import { Store } from '../src/store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
 import { competingWrites } from './store-competing-writers.mjs';
 import * as bridge from '../src/acp-bridge.mjs';
 const { promptText, parsePrompt, adminRequest, repoInputs, NO_REPO_NOTE } = bridge;
@@ -175,7 +176,7 @@ registerCase(4, async () => {
         if (url.pathname !== '/cancel') return false;
         json(res, { error: 'temporary outage' }, 503); return true;
       });
-      a.cancel(sid); assert.equal((await bounded(original)).result?.stopReason, 'cancelled');
+      a.cancel(sid,{dalanControl:{intent:'interrupt_wait'}}); assert.equal((await bounded(original)).result?.stopReason,'cancelled');
       f.hook(async () => false); b = a;
     } else {
       a.kill('SIGKILL'); await a.exited;
@@ -217,7 +218,7 @@ registerCase(5, async () => fixture(async f => {
   assert.equal(b.text('agent_message_chunk'), 'NEW RESULT');
   // A killed owner must leave a lock that the next adapter takes over and leave the saved assignment recoverable.
   const pc = b.prompt(sid, '[dot-decision:review_process_crash]\nsurvive owner crash');
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_process_crash', 'crash job saved');
+  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_process_crash' && f.rows.has('review_process_crash'), 'admitted crash job saved');
   b.kill('SIGKILL'); await b.exited; await pc;
   const c = await f.adapter(); await c.loadSession(sid, f.cwd);
   const pd = c.prompt(sid, 'Continue where you left off.');
@@ -389,9 +390,9 @@ registerCase(12, async () => fixture(async f => {
   await waitFor(() => f.rows.has('review_claimed'),'submitted');
   assert.equal(submitted.background,true,'the interrupted request was explicitly background work');
   f.rows.get('review_claimed').status='claimed';
-  a.cancel(sid);
+  a.cancel(sid, { dalanControl: { intent: 'interrupt_wait' } });
   assert.equal((await bounded(p)).result.stopReason,'cancelled');
-  assert.equal(cancelCalls,0,'an ACP interrupt does not withdraw background work');
+  assert.equal(cancelCalls,0,'an explicit wait-only interrupt does not withdraw background work');
   assert.equal(f.rows.get('review_claimed').status,'claimed');
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_claimed; compute_stopped: unknown/);
 }));
@@ -516,8 +517,8 @@ registerCase(18, async () => fixture(async f => {
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   const p=a.prompt(sid,'[dot-decision:review_cancel_outage]\nTask');
   await waitFor(async()=> (await f.state(sid))?.pending?.rid,'work saved');
-  a.cancel(sid);
-  assert.equal((await bounded(p)).result.stopReason,'cancelled');
+  a.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:'job:review_cancel_outage'}});
+  assert.match((await bounded(p)).error?.message ?? '', /withdrawal not yet confirmed/);
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_cancel_outage; compute_stopped: unknown/);
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
@@ -717,7 +718,7 @@ registerCase(28, async () => {
   }
 });
 registerCase(29, async () => fixture(async f => {
-  // With no work ID at interruption time, a failed submit reply cannot be converted into an implicit withdrawal.
+  // A wait-only interruption does not withdraw a submission whose reply is still unresolved.
   const finishSubmit = deferred(); let submits = 0;
   f.hook(async ({ url, body, rid, res, json }) => {
     if (url.pathname === '/submit' && rid === 'review_submit_5xx') {
@@ -730,7 +731,7 @@ registerCase(29, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, '[dot-decision:review_submit_5xx]\nsubmit then fail');
   await waitFor(() => submits === 1, 'submit reached the bridge');
-  a.cancel(sid); await sleep(300); finishSubmit.resolve();
+  a.cancel(sid, { dalanControl: { intent: 'interrupt_wait' } }); await sleep(300); finishSubmit.resolve();
   assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
   await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'queued', 'late submission remains running after local interruption');
   assert.equal(submits, 1, 'no retry after the interrupt');
@@ -949,7 +950,7 @@ registerCase(38, async () => fixture(async f => {
     await bounded(cancelled.promise);
     // Keep cancellation cleanup pending while the earlier question read rejects.
     const outcome = await bounded(pending);
-    assert.equal(outcome.result?.stopReason, 'cancelled');
+    assert.match(outcome.error?.message ?? '', /withdrawal not yet confirmed/);
     assert.equal(failures, 1);
     assert.doesNotMatch(a.rawText('agent_message_chunk'), /could not be handled/);
   } finally {
@@ -1245,6 +1246,72 @@ registerCase(49, async () => fixture(async f => {
     { text: 'JSON', expected_revision: 7, state: 'committed' });
 }));
 
+async function storedAdapterFixture(worker, test) {
+  await fixture(async f => {
+    const workers = parseWorkers({ workers: { [worker]: {
+      connections: [{ issuer: 'https://fixture.invalid', subject: 'worker-owner', client_id: 'fixture' }],
+    } } });
+    const store = new Store(join(f.home, 'claimed-control.db'), { workers });
+    f.hook(async ({ url, body, rid, req, res, json }) => {
+      if (url.pathname === '/submit') {
+        const args = [body.assignment, { mode: 'none' }, null, body.owner_token];
+        args[10] = worker; args[21] = body.revises ?? null;
+        json(res, store.submit(...args)); return true;
+      }
+      if (url.pathname === '/get') {
+        if (!store.hasAssignment(rid)) json(res, { error: 'assignment not found' }, 400);
+        else { store.owner(rid, req.headers['x-owner-capability']); json(res, store.get(rid)); }
+        return true;
+      }
+      if (url.pathname === '/wait') { json(res, { status: 'timeout' }); return true; }
+      if (url.pathname === '/cancel') {
+        store.owner(rid, req.headers['x-owner-capability']);
+        json(res, store.cancel(rid, null, null, req.headers['x-owner-capability'])); return true;
+      }
+      if (url.pathname === '/note') {
+        store.owner(rid, req.headers['x-owner-capability']); json(res, store.note(rid, body.text)); return true;
+      }
+      if (url.pathname === '/questions') { json(res, store.questions(rid)); return true; }
+      return false;
+    });
+    try { await test({ ...f, store }); } finally { store.db.close(); }
+  });
+}
+
+registerCase(95, async () => {
+  for (const worker of ['dot', 'muse']) await storedAdapterFixture(worker, async f => {
+    const rid = `review_claimed_cancel_${worker}`;
+    const adapter = await f.adapter({ DOT_ACP_WORKER: worker });
+    const session = (await adapter.newSession(f.cwd)).sessionId;
+    const pending = adapter.prompt(session, `[dot-decision:${rid}]\nA synthetic claimed task.`);
+    await waitFor(() => f.store.hasAssignment(rid), 'task admitted before claim');
+    const claim = f.store.claim(rid, 'fixture-worker', 'worker-owner', 2, null, worker);
+    adapter.cancel(session);
+    assert.equal((await bounded(pending)).result.stopReason, 'cancelled');
+    await waitFor(()=>f.store.get(rid).status==='cancelled','claim authority withdrawn after grace');
+    assert.equal(f.store.get(rid).status, 'cancelled', `${worker} claim authority is withdrawn`);
+    assert.throws(() => f.store.finish(rid, claim.claim_id, 'completed', 'late', 'LATE ORIGINAL RESULT', 'worker-owner', null, worker),
+      /cancelled/, 'a late worker result cannot become an accepted report');
+    assert.equal(f.store.get(rid).report, null);
+    assert.doesNotMatch(adapter.rawText('agent_message_chunk'), /LATE ORIGINAL RESULT/);
+    assert.doesNotMatch(adapter.rawText('agent_message_chunk'), /compute_stopped: true/);
+  });
+});
+
+registerCase(92, async () => fixture(async f => {
+  const rid = 'review_default_cancel_withdraws';
+  const adapter = await f.adapter();
+  const session = (await adapter.newSession(f.cwd)).sessionId;
+  const pending = adapter.prompt(session, `[dot-decision:${rid}]\nA synthetic queued task.`);
+  await waitFor(() => f.rows.has(rid), 'queued task before native cancel');
+  adapter.cancel(session);
+  assert.equal((await bounded(pending)).result.stopReason, 'cancelled');
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','queued withdrawal after grace');
+  assert.equal(f.rows.get(rid).status, 'cancelled', 'native cancel without a follow-up withdraws queued work');
+  assert.doesNotMatch(adapter.rawText('agent_message_chunk'), /compute_stopped: true/,
+    'withdrawing queued authority must not invent a physical-stop observation');
+}));
+
 registerCase(90, async () => fixture(async f => {
   const brief = 'Return the same synthetic worker-isolation marker.';
   const primaryAdapter = await f.adapter({ DOT_ACP_WORKER: 'dot' });
@@ -1310,6 +1377,27 @@ registerCase(96, async () => fixture(async f => {
   assert.equal(f.rows.size,3,'implicit and explicit default worker share identity');
 }));
 
+registerCase(97, async () => fixture(async f => {
+  const rid='review_cancel_revision_race'; let attempts=0;
+  f.hook(async ({url,body,res,json}) => {
+    if(url.pathname!=='/cancel') return false;
+    const row=f.rows.get(rid); attempts++;
+    if(attempts===1) { row.status='claimed'; row.protocol_revision=2;
+      json(res,{error:'revision_conflict'},409); return true; }
+    assert.equal(body.expected_revision,2);
+    row.status='cancelled'; json(res,{status:'cancelled',compute_stopped:false}); return true;
+  });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel despite a concurrent claim.`);
+  await waitFor(()=>f.rows.has(rid),'original work');
+  f.rows.get(rid).protocol_revision=1;
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result.stopReason,'cancelled');
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','concurrent claim withdrawal');
+  assert.equal(f.rows.get(rid).status,'cancelled','retry withdraws the newly claimed work');
+  assert.equal(attempts,2);
+}));
+
 registerCase(98, async () => fixture(async f => {
   const brief='Implicit worker must not attach another worker result.';
   f.rows.set(parsePrompt(brief).requestRoot,{target_worker:'muse',assignment:{brief},status:'finished',report:{outcome:'completed',result:'OTHER RESULT'}});
@@ -1324,6 +1412,75 @@ registerCase(98, async () => fixture(async f => {
   const esid=(await explicit.newSession(f.cwd)).sessionId;
   await bounded(explicit.prompt(esid,brief));
   assert.equal(f.rows.size,2,'changing configuration does not submit again');
+}));
+
+registerCase(100, async () => fixture(async f => {
+  const rid='review_cancel_finished_conflict';
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname!=='/cancel')return false;
+    f.finish(rid,'LATE-RESULT-MUST-NOT-RETURN');
+    json(res,{error:'revision_conflict'},409); return true;
+  });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nSuppress the result after withdrawal starts.`);
+  await waitFor(()=>f.rows.has(rid),'original work'); f.rows.get(rid).protocol_revision=1;
+  adapter.cancel(sid); await bounded(running);
+  const resumed=await bounded(adapter.prompt(sid,bridge.CONTINUE_PROMPT));
+  assert.equal(resumed.result.stopReason,'cancelled');
+  assert.doesNotMatch(adapter.rawText('agent_message_chunk'),/LATE-RESULT-MUST-NOT-RETURN/);
+}));
+
+registerCase(101, async () => fixture(async f => {
+  const rid='review_cancel_background_retry'; let attempts=0;
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname!=='/cancel')return false;
+    const row=f.rows.get(rid); attempts++;
+    if(attempts<=3) { row.protocol_revision++;json(res,{error:'revision_conflict'},409);return true; }
+    row.status='cancelled';json(res,{status:'cancelled'});return true;
+  });
+  const adapter=await f.adapter();const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nKeep withdrawal pending until the bridge confirms it.`);
+  await waitFor(()=>f.rows.has(rid),'original work');f.rows.get(rid).protocol_revision=1;
+  adapter.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:`job:${rid}`}});
+  const interrupted=await bounded(running);
+  assert.match(interrupted.error?.message??'',/withdrawal not yet confirmed/);
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','background withdrawal');
+  assert(attempts>=4);
+}));
+
+registerCase(102, async () => fixture(async f => {
+  const rid='review_native_steer_keeps_original';let cancels=0;
+  f.hook(async({url})=>{if(url.pathname==='/cancel')cancels++;return false;});
+  const adapter=await f.adapter();const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const first=adapter.prompt(sid,`[dot-decision:${rid}]\nOriginal objective must remain attached.`);
+  await waitFor(()=>f.rows.has(rid),'original task');
+  adapter.cancel(sid);await bounded(first);
+  const started=performance.now();
+  const steered=adapter.prompt(sid,'A follow-up correction.');void steered.catch(()=>{});
+  await waitFor(async()=> (await f.state(sid))?.pending?.notes?.includes('A follow-up correction.'),'steer reattachment');
+  assert(performance.now()-started<2000,'actual prompt reattachment is inside the grace window');
+  assert.equal(f.rows.size,1);assert.equal(cancels,0);assert.equal(f.rows.get(rid).status,'queued');
+  f.finish(rid,'ORIGINAL WORK RESULT');await bounded(steered);
+  assert.equal(cancels,0);
+}));
+
+registerCase(103, async () => fixture(async f => {
+  const rid='review_late_steer_no_new_job';
+  const adapter=await f.adapter();const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const first=adapter.prompt(sid,`[dot-decision:${rid}]\nOriginal full task.`);
+  await waitFor(()=>f.rows.has(rid),'original task');adapter.cancel(sid);await bounded(first);
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','grace-window withdrawal');
+  await waitFor(async()=> (await f.state(sid))?.cancelledByGrace===true,'durable grace withdrawal');
+  const late=await bounded(adapter.prompt(sid,'Use only CORRECTED-BLUE.'));
+  assert.equal(late.result.stopReason,'end_turn');
+  const text=adapter.rawText('agent_message_chunk');
+  assert.match(text,/Your earlier work review_late_steer_no_new_job was cancelled at .*no follow-up within 2 s/);
+  assert.match(text,/This message was not submitted. Resend the full task/);
+  assert.equal(f.rows.size,1,'late steer never becomes an unrelated task');
+  const fresh=adapter.prompt(sid,'[dot-decision:review_full_resubmitted]\nA complete independent task.');
+  await waitFor(()=>f.rows.has('review_full_resubmitted'),'explicit full-task retry');
+  assert.doesNotMatch(f.rows.get('review_full_resubmitted').assignment.brief,/Original full task|CORRECTED-BLUE/);
+  f.finish('review_full_resubmitted','FRESH RESULT');await bounded(fresh);
 }));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
