@@ -1,4 +1,4 @@
-import { materialize } from './patch-apply.mjs';
+import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
 // request-id rules, submit eligibility and the payload builder. Nothing here speaks ACP.
@@ -615,14 +615,14 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
-export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent}) {
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs}) {
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true});
+      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
-  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+  } catch(error) { publication={published:false,reason:publicationFailureText(error)}; }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
 

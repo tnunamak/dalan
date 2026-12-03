@@ -258,7 +258,7 @@ async function resultText(row, s) {
   const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
   return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
-    getCurrent:()=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id)});
+    getCurrent:({signal})=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id,{signal})});
 }
 
 // ---------------------------------------------------------------- patch observations

@@ -28,6 +28,11 @@ try {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    if(fs.existsSync(${JSON.stringify(path.join(root,'private-failure'))}) && args.includes('--numstat')) {
+      console.error('synthetic local detail at /private/fixture/path');process.exit(43);
+    }
+    if(fs.existsSync(${JSON.stringify(path.join(root,'serial-latency'))}))
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
     if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') &&
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
       setTimeout(()=>process.exit(88),30000);
@@ -136,16 +141,52 @@ try {
   }
   fs.unlinkSync(path.join(root,'pr-mutation'));
 
+  fs.writeFileSync(path.join(root,'private-failure'),'fixture');
+  const failed=makeRow('pubgrant_private_failure_1');
+  const failedReply=await materializeBuildResult(failed,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>failed});
+  assert.match(failedReply,/Not published:.*could not verify publication/i);
+  assert.doesNotMatch(failedReply,/synthetic local detail|\/private\/fixture\/path/);
+  assert.match(failedReply,/git apply[\s\S]*dalan apply/);
+  fs.unlinkSync(path.join(root,'private-failure'));
+
+  fs.writeFileSync(path.join(root,'serial-latency'),'fixture');
+  const slow=makeRow('pubgrant_serial_deadline_1'),beforeSlow=[pushes(),drafts()];
+  const serialStarted=Date.now();
+  const slowReply=await materializeBuildResult(slow,'Changed a.txt',patch,null,
+    {cwd:work,getCurrent:async()=>slow,timeoutMs:1900});
+  assert.match(slowReply,/Not published:.*deadline/i);
+  assert.match(slowReply,/git apply[\s\S]*dalan apply/);
+  assert.deepEqual([pushes(),drafts()],beforeSlow,'the cumulative budget must expire before any publication');
+  assert(Date.now()-serialStarted<3800,'slow sequential lookup cannot renew the watchdog');
+  fs.unlinkSync(path.join(root,'serial-latency'));
+
   fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
   const stalled=makeRow('pubgrant_stalled_1');
   const started=Date.now();
-  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled});
-  assert.match(timedText,/Not published:.*verify published head could not run \(timed out\)/);
+  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
+  assert.match(timedText,/Not published:.*deadline reached.*may already exist/);
   assert.match(timedText,/git apply[\s\S]*dalan apply/);
   assert.doesNotMatch(timedText,/Verified head SHA:/);
-  assert(Date.now()-started<15000,'stalled verification returns a usable patch reply within the bound');
+  assert(Date.now()-started<8500,'stalled verification returns a usable patch reply within the bound');
   fs.unlinkSync(path.join(root,'stall-verification'));
 
+  const stalledAuthority=makeRow('pubgrant_stalled_authority_1');
+  const beforeAuthority=[pushes(),drafts()];
+  let authorityReads=0, authorityAborted=false;
+  const authorityReply=await materializeBuildResult(stalledAuthority,'Changed a.txt',patch,null,
+    {cwd:work,timeoutMs:6500,getCurrent:({signal})=>{
+      if(++authorityReads===1) return stalledAuthority;
+      return new Promise(resolve=>signal.addEventListener('abort',()=>{
+        authorityAborted=true;
+        resolve(stalledAuthority);
+      },{once:true}));
+    }});
+  assert.equal(authorityReads,2);
+  assert.equal(authorityAborted,true);
+  assert.deepEqual([pushes(),drafts()],[beforeAuthority[0]+1,beforeAuthority[1]]);
+  assert.match(authorityReply,/Not published:.*deadline reached.*may already exist/);
+  assert.match(authorityReply,/git apply[\s\S]*dalan apply/);
+  assert.doesNotMatch(authorityReply,/Verified head SHA:/);
 
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {
