@@ -182,13 +182,18 @@ if(args.includes('inspect')) console.log(JSON.stringify({ok:true,data:{runtime:{
 else if(args.includes('send')) { process.stdin.on('data',()=>{}); process.stdin.on('end',()=>console.log(JSON.stringify({ok:true,data:{}}))); }
 else console.log(JSON.stringify({ok:true,data:{}}));
 `, { mode: 0o755 });
-  let ready = false, output='';
-  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  process.once('exit', () => service.kill('SIGTERM'));
-  service.stdout.on('data', b => { output+=String(b);port=portFromListeningBanner(output);if(port)ready=true; }); service.stderr.on('data', b => process.stderr.write(b));
-  await waitFor(() => ready, 'bridge');
+  async function startFixtureBridge() {
+    let output='';
+    port=null;
+    service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+    service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);});
+    service.stderr.on('data',b=>process.stderr.write(b));
+    await waitFor(()=>port!==null && port!==undefined,'bridge');
+  }
+  process.once('exit', () => service?.kill('SIGTERM'));
+  await startFixtureBridge();
   const bridgeSecret = (await readFile(join(home, '.config', 'dot-bridge', 'env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
-  const rpc = async (name, args) => { const r = await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) }); const b = await r.json(); return JSON.parse(b.result.content[0].text); };
+  const rpc = async (name, args) => { const r = await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) }); const b = await r.json(); if(b.error) throw new Error(b.error.message); return JSON.parse(b.result.content[0].text); };
   const db = () => new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
   const rows = like => { const d = db(); try { return d.prepare('SELECT request_id,status,payload FROM assignments WHERE request_id LIKE ? ORDER BY request_id').all(like); } finally { d.close(); } };
   const lifecycle = rid => { const d = db(); try { return d.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type='consumed'").all(rid); } finally { d.close(); } };
@@ -528,6 +533,88 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  // T3 can retire the adapter as soon as its cancelled prompt settles.
+  for (const exitMode of ['eof', 'kill']) {
+    const workId = `dec_cancel_terminates_${exitMode}`;
+    const child = adapter(); await child.init();
+    const session = (await child.newSession(noGit)).sessionId;
+    const pending = child.prompt(session, `[dot-decision:${workId}]\nWithdraw my queued task after the adapter exits.`);
+    await waitFor(() => child.rawText('agent_message_chunk').includes(workId), 'work admitted before cancelling');
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason, 'cancelled');
+    assert.match(child.rawText('agent_message_chunk'), /worker_state: withdrawal_scheduled/);
+    await assert.rejects(adminRequest(socket,'/cancel-grace',{method:'POST',
+      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),/invalid owner capability/);
+    const denied=await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`,{
+      method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',
+        params:{name:'claim',arguments:{request_id:workId,claimant:'queued-withdrawal-control'}}}),
+    }).then(reply=>reply.json());
+    assert.equal(denied.result?.isError,true);
+    assert.match(denied.result.content[0].text,/assignment withdrawal pending/);
+    const listed = await rpc('list_pending', {});
+    assert.ok(!JSON.stringify(listed).includes(workId), 'armed withdrawal prevents a new dispatch');
+    if (exitMode === 'eof') child.child.stdin.end();
+    else child.kill('SIGKILL');
+    await child.exited;
+    if (exitMode==='kill') {
+      const exited=new Promise(resolve=>service.once('exit',resolve));
+      service.kill('SIGTERM'); await exited;
+      await startFixtureBridge();
+    }
+    await waitFor(() => status(workId) === 'cancelled', `bridge withdraws after adapter ${exitMode}`, 6500);
+  }
+  console.log('PASS the serving bridge withdraws cancelled work after both EOF and abrupt facade exit');
+  {
+    const workId = 'dec_claimed_facade_exit';
+    const child = adapter(); await child.init();
+    const session = (await child.newSession(noGit)).sessionId;
+    const pending = child.prompt(session,`[dot-decision:${workId}]\nWithdraw my claimed task after the adapter exits.`);
+    await waitFor(() => child.rawText('agent_message_chunk').includes(workId), 'work admitted');
+    const holder = await claim(workId); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    assert.doesNotMatch(child.rawText('agent_message_chunk'), /compute_stopped: true/);
+    child.kill('SIGKILL'); await child.exited;
+    await waitFor(()=>status(workId)==='cancelled','claimed work withdrawn');
+    const token=ownerToken(readOrCreateSecret(secretFile),workId);
+    const withdrawn=await adminRequest(socket,'/get?id='+workId,{token});
+    assert.equal(withdrawn.cancellation_requested,true);
+    assert.equal(withdrawn.report,null);
+    const late = await finish(workId,holder,'LATE CLAIM OUTPUT');
+    assert.equal(late.error,'assignment_cancelled');
+    assert.equal((await adminRequest(socket,'/get?id='+workId,{token})).report,null);
+  }
+  {
+    const workId='dec_finish_within_grace';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep the receipt if the worker finishes during withdrawal.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    const holder=await claim(workId); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    await finish(workId,holder,'FINISHED AFTER CANCEL');
+    const continuation=await child.prompt(session,'Continue where you left off.');
+    assert.equal(continuation.result?.stopReason,'cancelled');
+    assert.doesNotMatch(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/);
+    assert.equal(status(workId),'finished','worker finished without the adapter returning a result');
+  }
+  {
+    const workId='dec_keep_on_time_steer';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep this work when I send an immediate follow-up.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    child.cancel(session); assert.equal((await pending).result?.stopReason,'cancelled');
+    const resumed=child.prompt(session,'An immediate follow-up.');
+    await waitFor(()=>child.rawText('agent_message_chunk').includes('re-attached'),'follow-up keeps original ID');
+    const holder=await claim(workId); assert.ok(holder);
+    await finish(workId,holder,'ORIGINAL JOB COMPLETED');
+    assert.equal((await resumed).result?.stopReason,'end_turn');
+    assert.match(child.rawText('agent_message_chunk'), /ORIGINAL JOB COMPLETED/);
+  }
+
   // The facade's owner capability may live outside this CLI home. The installed
   // operator can still read the durable handle without borrowing that secret.
   const facadeId='acp-'+sha256('facade-owner-get').slice(0,24),facadeOwner='v'.repeat(64);
