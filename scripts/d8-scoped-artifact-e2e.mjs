@@ -132,6 +132,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     };
     const select = 'fetch_scoped_input';
     assert(!ok(await call('list_tools')).tools.some(tool => tool.name === select), 'requires an explicit registry grant');
+    denied(await call('call_tool_read', {tool:select,arguments:{request_id:'req_no_raw_grant',claim_id:'claim_no_raw_grant'}}), /tool unavailable/);
     const grant = await admin('/tools/grant', { name: select, worker: 'dot' }, operator);
     assert.equal(grant.status, 200, JSON.stringify(grant.body));
     const definition = ok(await call('list_tools')).tools.find(tool => tool.name === select);

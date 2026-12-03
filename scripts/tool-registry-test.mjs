@@ -50,6 +50,32 @@ test('unknown tool, not granted, disabled', async () => {
   registry.revoke('echo_tool', 'dot');
 });
 
+test('a live read rechecks its grant and claim after collecting the reply', async () => {
+  for(const revokeTool of [true,false]) {
+    let release,entered;
+    const gathering=new Promise(resolve=>{entered=resolve;});
+    const resume=new Promise(resolve=>{release=resolve;});
+    let claimLive=true;
+    const {registry}=fixture({handlers:{echo:{requireCurrentRead:true,
+      authorizeReplay() {
+        if(!claimLive) throw new RegistryError('assignment_refused','claim is no longer live');
+        return ['fixture-claim',1];
+      },
+      async run() { entered(); await resume; return {text:'private fixture data'}; },
+    }}});
+    registry.register(spec());
+    registry.grant('echo_tool','dot');
+    const input={worker:'dot',tool:'echo_tool',class:'read',args:{text:'fixture'}};
+    assert.equal(await code(registry.callTool({...input,idempotency_key:'cached-result'})),'invalid_arguments');
+    const result=code(registry.callTool(input));
+    await gathering;
+    if(revokeTool) registry.revoke('echo_tool','dot');
+    else claimLive=false;
+    release();
+    assert.equal(await result,revokeTool?'tool_unavailable':'assignment_refused');
+  }
+});
+
 test('class must match in both directions', async () => {
   const { registry } = fixture();
   registry.register(spec({ name: 'reader' })); registry.register(spec({ name: 'writer', class: 'write' }));
@@ -327,8 +353,10 @@ test('registering or removing a tool leaves the served tools/list byte for byte 
     const before = await listBytes();
     assert(before.length > 100);
     const baseline = cli('list', '--json'); assert.equal(baseline.status, 0, baseline.stderr);
-    const baselineNames = JSON.parse(baseline.stdout).tools.map(t => t.name);
-    assert.deepEqual(baselineNames.sort(), ['ask_question', 'consume_answer', 'finish_provider_refusal']);
+    const baselineTools = JSON.parse(baseline.stdout).tools;
+    const baselineNames = baselineTools.map(t => t.name);
+    assert.deepEqual(baselineNames.sort(), ['ask_question', 'consume_answer', 'fetch_scoped_input', 'finish_provider_refusal']);
+    assert.deepEqual(baselineTools.find(t => t.name === 'fetch_scoped_input').workers, []);
     let r = cli('add', '--file', specFile, '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
     r = cli('grant', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
     r = cli('list', '--json'); assert.equal(r.status, 0, r.stderr);

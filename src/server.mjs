@@ -186,27 +186,30 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   t3_post:t3PostHandler,
   scoped_input_artifact:{
     effectClass:'read',
+    requireCurrentRead:true,
     validateConfig(_config,{name}) {
       if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
     },
-    run({args,context,idempotencyKey}) {
-      if(idempotencyKey!==undefined) throw new RegistryError('invalid_arguments','omit idempotency_key for scoped input downloads');
-      const {worker,subject,builtin,connection_id}=context;
+    authorizeReplay({args,context}) {
+      const {worker,subject,builtin,connection_id}=context,connection=builtin?(connection_id??''):null;
       const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
-      const offset=args.offset??0;
-      if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
-      const authorize=()=>{
+      try {
         if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
         store.assertProtocolAvailable(requestId);
         const row=store.get(requestId);
         if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
         const claim=store.assertClaim(requestId,claimId,subject,worker);
-        store.assertMutationConnection(requestId,claim,builtin?(connection_id??''):null);
+        store.assertMutationConnection(requestId,claim,connection);
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
-      };
+        return [requestId,claim.claim_id,claim.epoch,subject,connection];
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+    run({args,context:{worker,subject}}) {
+      const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+      const offset=args.offset??0;
+      if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
       try {
-        authorize();
         const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
         if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
         const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
@@ -222,7 +225,6 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         guardArtifactDownload({bytes,sha256:hash,id:'scoped-input',requestId});
         if(args.sha256!==undefined&&args.sha256!==hash) throw new Error('scoped input changed');
         if(offset>=bytes.length) throw new Error('invalid scoped input offset');
-        authorize();
         const end=Math.min(offset+scopedSourceChunk,bytes.length);
         const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');

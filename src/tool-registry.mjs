@@ -249,6 +249,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (keyError) done('invalid_arguments', new RegistryError('invalid_arguments', keyError));
     const config = JSON.parse(row.handler);
     const impl = handlers[config.kind];
+    if (impl?.requireCurrentRead && key !== undefined)
+      done('invalid_arguments', new RegistryError('invalid_arguments', 'omit idempotency_key for live reads'));
     const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context };
     const assertArguments = () => {
       const errors = validateValue(JSON.parse(row.input_schema), args);
@@ -272,6 +274,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       if (authority.error || binding === undefined) return authority;
       const scoped = claimAuthority();
       if (scoped.error || scoped.binding === binding) return scoped;
+      if (impl.requireCurrentRead)
+        return { outcome: 'authorization_failed', error: new RegistryError('authorization_failed', 'the claim changed during the read') };
       return { outcome: 'idempotency_conflict', error: new RegistryError('idempotency_conflict', 'the call no longer belongs to the same claim authority') };
     };
     const mayRetakePending = callClass === 'read' || (impl?.recoverPendingWrite === true && binding !== undefined);
@@ -358,6 +362,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       settle({ ok: false, code: 'handler_failed', message, retryable: error?.notDelivered === true });
       done('handler_failed', new RegistryError('handler_failed', message));
     }
+    // Replies containing current private data may not outlive the grant that permitted the read.
+    if (impl?.requireCurrentRead) deny(latestAuthority());
     const capped = capResult(result);
     settle({ ok: true, result: capped });
     done('ok');
