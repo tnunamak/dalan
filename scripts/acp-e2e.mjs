@@ -575,16 +575,22 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
-  {
-    const id='dec_revise_held_work';
+  for(const crashBeforeAdmission of [false,true]) {
+    const id=crashBeforeAdmission?'dec_revise_before_admission':'dec_revise_held_work';
+    const receivedCorrection=Promise.withResolvers();
     let droppedCorrectionReply=false;
     const proxy=createServer(async(req,res)=>{
       const chunks=[];
       for await(const chunk of req) chunks.push(chunk);
       const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      const correction=req.url==='/submit'&&payload?.revises?.prior_id===id;
+      if(crashBeforeAdmission&&correction) {
+        receivedCorrection.resolve(payload);
+        return;
+      }
       try {
         const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability']});
-        if(req.url==='/submit'&&payload?.revises?.prior_id===id&&!droppedCorrectionReply) {
+        if(correction&&!droppedCorrectionReply) {
           droppedCorrectionReply=true;
           res.destroy();
           return;
@@ -598,7 +604,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     const proxySocket=join(workDirs,'correct.sock');
     await new Promise(resolve=>proxy.listen(proxySocket,resolve));
     try {
-      const child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
+      let child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
       const session=(await child.newSession(noGit)).sessionId;
       const active=child.prompt(session,`[dot-decision:${id}]\nSummarize ORIGINAL-ORANGE.`);
       await waitFor(()=>status(id)==='queued','original correction target queued');
@@ -606,12 +612,31 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       assert.ok(oldClaim);
       child.cancel(session);
       assert.equal((await active).result?.stopReason,'cancelled');
-      const corrected=child.prompt(session,`Correct ${id}\nUse CORRECTED-BLUE in the summary.`);
+      if(crashBeforeAdmission) {
+        child.kill('SIGKILL'); await child.exited;
+        // Give only the replacement admission a short deadline. The prior work must stay live.
+        child=adapter({DOT_ACP_SOCKET:proxySocket,DOT_ACP_VALID_MINUTES:'0.07'});
+        await child.init();
+        assert.ok(!(await child.loadSession(session,noGit)).error);
+      }
+      const correctionPrompt=`Correct ${id}\nUse CORRECTED-BLUE in the summary.`;
+      let corrected=child.prompt(session,correctionPrompt);
       const successor=()=>{
         const read=db();
         try { return read.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').all(id).map(row=>row.request_id); }
         finally { read.close(); }
       };
+      if(crashBeforeAdmission) {
+        const notAdmitted=await receivedCorrection.promise;
+        child.kill('SIGKILL'); await child.exited; await corrected;
+        assert.equal(status(id),'claimed');
+        assert.deepEqual(successor(),[]);
+        await waitFor(()=>Date.now()>=notAdmitted.facade_submit_until,'first correction deadline');
+        await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:notAdmitted}),/valid_until has expired|facade submission deadline expired/);
+        child=adapter(); await child.init();
+        assert.ok(!(await child.loadSession(session,noGit)).error);
+        corrected=child.prompt(session,correctionPrompt);
+      }
       await waitFor(()=>successor().length===1,'one successor linked to the held work');
       const [next]=successor();
       assert.equal(status(id),'cancelled');
@@ -620,11 +645,13 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       assert.ok(nextClaim);
       await finish(next,nextClaim,'CORRECTED-BLUE');
       assert.equal((await corrected).result?.stopReason,'end_turn');
-      assert.equal(droppedCorrectionReply,true,'the first accepted correction reply was lost');
+      assert.equal(droppedCorrectionReply,!crashBeforeAdmission,'only the committed-loss case dropped a reply');
       assert.match(child.rawText('agent_message_chunk'),new RegExp(`corrects ${id}`));
       assert.match(child.rawText('agent_message_chunk'),/CORRECTED-BLUE/);
       assert.deepEqual(successor(),[next]);
-      console.log('PASS explicit held correction reaches one linked successor after a lost reply and completes the same child');
+      console.log(crashBeforeAdmission
+        ?'PASS a pre-admission correction crash restores the linked original and admits one explicit retry'
+        :'PASS explicit held correction reaches one linked successor after a lost reply and completes the same child');
     } finally {
       proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
     }

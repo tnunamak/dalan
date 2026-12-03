@@ -208,7 +208,8 @@ async function acquire(s, parsed, ctl) {
     body.facade_submit_until ??= Math.min(Date.parse(validUntil),Date.now()+600_000);
     const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
-      ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid, correctionPrior:ctl.correction.prior,
+        admitUntil:body.facade_submit_until } : {}),
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
     ctl.pending = intent;
@@ -352,25 +353,36 @@ async function runTurn(s, ctl, text, say, client) {
   const notes = ctl.pending?.notes ?? [];
   const correction=/^Correct ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(incoming.brief);
   const correctionRoot=correction ? `acp-${sha256(JSON.stringify([WORKER,correction[1],correction[2].trim()])).slice(0,24)}` : null;
-  const correctionRetry=correction&&ctl.pending?.revises===correction[1]&&ctl.pending.root===correctionRoot;
+  let correctionRetry=correction&&ctl.pending?.revises===correction[1]&&ctl.pending.root===correctionRoot;
   if(correction&&!correctionRetry&&ctl.pending?.rid!==correction[1]) throw new Refusal('the named work is not held by this child; no correction was sent');
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid, undefined, true);
+    const pending = ctl.pending;
+    // Take the deadline sample before the authoritative read. A read that
+    // started before the deadline can still miss a concurrent first admission.
+    const admissionExpired = (pending.admitUntil ?? Date.parse(pending.validUntil ?? '')) <= Date.now();
+    let row = pending.submission_pending ? await readRow(pending.rid, undefined, true) : await readRowOrThrow(pending.rid, undefined, true);
     if (!row) {
-      const { rid, validUntil } = ctl.pending;
-      if (Date.parse(validUntil ?? '') <= Date.now()) {
-        // The authoritative lookup still found no row after its admission window.
-        // Clear the stale intent, but never reinterpret a continuation as new work.
+      if (!admissionExpired) throw new Refusal(`submission ${pending.rid} is not yet confirmed; retained its identity and did not submit again`);
+      const prior = pending.correctionPrior;
+      if (prior) row = await readRow(prior.rid, undefined, true);
+      if (!row || !['queued','claimed'].includes(row.status) || row.cancellation_requested) {
         ctl.pending = null;
         publishPending(s, ctl);
-        throw new Refusal(`submission ${rid} did not appear before its admission window ended; no new work was submitted`);
+        const priorLocation = prior ? ` Find the earlier work with dalan get ${prior.rid}.` : '';
+        throw new Refusal(`submission ${pending.rid} did not appear before its admission window ended; no new work was submitted.${priorLocation}`);
       }
-      throw new Refusal(`submission ${rid} is not yet confirmed; retained its identity and did not submit again`);
+      ctl.pending = prior;
+      correctionRetry = false;
+      publishPending(s, ctl);
+      if (!correction) await say('agent_message_chunk', `The correction was not admitted. Continuing earlier work ${prior.rid}.\n`);
     }
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
+      if (ctl.pending.revises && row.revises?.request_id !== ctl.pending.revises) throw new Refusal('the stored work does not match the requested correction');
       delete ctl.pending.submission_pending;
+      delete ctl.pending.correctionPrior;
+      delete ctl.pending.admitUntil;
     }
     ctl.pending.admission = attachedAdmission(row);
     ctl.pending.revises ??= row.revises?.request_id;
