@@ -615,7 +615,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
       download:async()=>patch, standingOnly:true, fetchBase:true});
-    publication=result.published ? `Branch: ${result.branch}\nDraft PR: ${result.pr_url}` : `Not published: ${result.reason}`;
+    publication=result;
   } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
@@ -632,13 +632,19 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
   if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
-  if (publication) lines.push(publication);
+  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
+  if (published) lines.push(`Branch: ${publication.branch}\nDraft PR: ${publication.pr_url}\nVerified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`);
+  else if (publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
     if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
+  }
+  if (published) {
+    lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
+    return lines.join('\n');
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
   lines.push(`Or apply it for you: dalan apply ${rid} [--dir <checkout>] (checks the digest and base, then records applied). ${decideHint(rid)}`);

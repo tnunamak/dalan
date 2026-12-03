@@ -2,6 +2,7 @@
 // D10: publication needs the work's own current grant, not only the owner's install file. Offline: a local bare remote
 // stands in for GitHub and a fake gh records every call, so "no effect" means zero push and zero PR calls.
 import assert from 'node:assert/strict';
+import { buildResultText } from '../src/acp-bridge.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +30,14 @@ try {
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='repo') console.log('main'); else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/1'); else process.exit(1);`);
+    if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
+      if(fs.existsSync(${JSON.stringify(path.join(root,'move-head'))})) {
+        const branch=a[a.indexOf('--head')+1];
+        const r=require('node:child_process').spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref','refs/heads/'+branch,${JSON.stringify(base)}]);
+        if(r.status!==0)process.exit(1);
+      }
+      console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
@@ -51,6 +59,17 @@ try {
   const ok = await publish(makeRow('pubgrant_ok_1'));
   assert.equal(ok.published, true); assert.equal(ok.branch, 'dalan/pubgrant_ok_1'); assert.match(ok.pr_url, /\/pull\/1$/);
   assert.equal(pushes(), 1); assert.equal(drafts(), 1);
+  const pushed = git(root, 'ls-remote', bare, 'refs/heads/' + ok.branch).split(/\s+/)[0];
+  assert.equal(ok.verified_head_sha, pushed, 'published receipt identifies the verified remote commit');
+  const publishedText = buildResultText(makeRow('pubgrant_ok_1'), 'Changed a.txt', patch, null, ok);
+  assert.ok(publishedText.includes('Branch: ' + ok.branch));
+  assert.ok(publishedText.includes('Draft PR: ' + ok.pr_url));
+  assert.ok(publishedText.includes('Verified head SHA: ' + pushed));
+  assert.doesNotMatch(publishedText, /git apply|push only|dalan apply/);
+  assert.match(publishedText, /dalan decide pubgrant_ok_1/);
+  assert.match(buildResultText(makeRow('pubgrant_unpublished'), 'Changed a.txt', patch, null,
+    {published:false,reason:'no_work_grant'}), /git apply[\s\S]*dalan apply/);
+
 
   // The install file alone is not authority.
   await nothing(makeRow('pubgrant_none_1', { publication_authority: null }), 'no_work_grant', 'no relationship');
@@ -78,6 +97,9 @@ try {
   await assert.rejects(publish(late, async () => ++reads < 2 ? late : { ...late, publication_authority: { ...grantedAuthority, ended: true } }),
     /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
   assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
+  fs.writeFileSync(path.join(root,'move-head'),'fixture');
+  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /published head changed; draft may exist, publication not verified/);
+  fs.unlinkSync(path.join(root,'move-head'));
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];

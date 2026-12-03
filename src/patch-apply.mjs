@@ -188,7 +188,15 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     } catch(error) {
       throw new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message);
     }
-    return {branch,pr_url};
+    // The existing scoped branch may have an equivalent tree under a different
+    // commit. Report its actual commit, and refuse success if the ref moved.
+    const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
+    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
+    const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
+    if(head!==expectedHead || remoteRef!==ref || extra.length) {
+      throw new Error('materialize published head changed; draft may exist, publication not verified');
+    }
+    return {branch,pr_url,verified_head_sha:head};
   } catch(error) {
     failure=error;
     throw error;
