@@ -1247,22 +1247,22 @@ registerCase(49, async () => fixture(async f => {
 
 registerCase(90, async () => fixture(async f => {
   const brief = 'Return the same synthetic worker-isolation marker.';
-  const dot = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const primaryAdapter = await f.adapter({ DOT_ACP_WORKER: 'dot' });
   const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
-  const dotSession = (await dot.newSession(f.cwd)).sessionId;
+  const dotSession = (await primaryAdapter.newSession(f.cwd)).sessionId;
   const museSession = (await muse.newSession(f.cwd)).sessionId;
-  const dotResult = dot.prompt(dotSession, brief);
+  const dotResult = primaryAdapter.prompt(dotSession, brief);
   const museResult = muse.prompt(museSession, brief);
   void dotResult.catch(() => {}); void museResult.catch(() => {});
   await waitFor(() => f.rows.size === 2, 'distinct work for the same brief on two workers');
   const entries = [...f.rows.entries()];
   assert.deepEqual(entries.map(([, row]) => row.target_worker).sort(), ['dot', 'muse']);
-  for (const [id, row] of entries) f.finish(id, `${row.target_worker} ONLY`);
+  for (const [id, row] of entries) f.finish(id, row.target_worker === 'dot' ? 'PRIMARY ONLY' : 'SECONDARY ONLY');
   assert.equal((await bounded(dotResult)).result.stopReason, 'end_turn');
   assert.equal((await bounded(museResult)).result.stopReason, 'end_turn');
-  assert.match(dot.text('agent_message_chunk'), /dot ONLY/);
-  assert.doesNotMatch(dot.text('agent_message_chunk'), /muse ONLY/);
-  assert.match(muse.text('agent_message_chunk'), /muse ONLY/);
+  assert.match(primaryAdapter.text('agent_message_chunk'), /PRIMARY ONLY/);
+  assert.doesNotMatch(primaryAdapter.text('agent_message_chunk'), /SECONDARY ONLY/);
+  assert.match(muse.text('agent_message_chunk'), /SECONDARY ONLY/);
   const retry = await f.adapter({ DOT_ACP_WORKER: 'dot' });
   const retrySession = (await retry.newSession(f.cwd)).sessionId;
   assert.equal((await bounded(retry.prompt(retrySession, brief))).result.stopReason, 'end_turn');
@@ -1285,13 +1285,14 @@ registerCase(91, async () => fixture(async f => {
 registerCase(96, async () => fixture(async f => {
   const brief = 'Retry anonymous work admitted before the upgrade.';
   const legacy = parsePrompt(brief).requestRoot;
-  f.rows.set(legacy, { target_worker: 'dot', assignment: { brief }, status: 'finished',
-    report: { outcome: 'completed', result: 'LEGACY-DOT-RESULT' } });
-  const dot = await f.adapter({ DOT_ACP_WORKER: 'dot' });
-  const sid = (await dot.newSession(f.cwd)).sessionId;
-  assert.equal((await bounded(dot.prompt(sid, brief))).result.stopReason, 'end_turn');
-  assert.match(dot.text('agent_message_chunk'), /LEGACY-DOT-RESULT/);
-  assert.equal(f.rows.size, 1, 'upgrade retry attaches without resubmission');
+  f.rows.set(legacy+'_r2', { target_worker: 'dot', assignment: { brief }, status: 'finished',
+    report: { outcome: 'completed', result: 'LEGACY-PRIMARY-RESULT' } });
+  f.rows.set(legacy, { target_worker:'muse', assignment:{brief}, status:'cancelled' });
+  const primaryAdapter = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const sid = (await primaryAdapter.newSession(f.cwd)).sessionId;
+  assert.equal((await bounded(primaryAdapter.prompt(sid, brief))).result.stopReason, 'end_turn');
+  assert.match(primaryAdapter.text('agent_message_chunk'), /LEGACY-PRIMARY-RESULT/);
+  assert.equal(f.rows.size, 2, 'upgrade retry attaches without resubmission');
   const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
   const msid = (await muse.newSession(f.cwd)).sessionId;
   const running = muse.prompt(msid, brief);
@@ -1300,8 +1301,29 @@ registerCase(96, async () => fixture(async f => {
   f.rows.get(current).status = 'finished';
   f.rows.get(current).report = {outcome:'completed',result:'MUSE-RESULT'};
   await bounded(running);
-  assert.doesNotMatch(muse.text('agent_message_chunk'), /LEGACY-DOT-RESULT/);
-  assert.equal(f.rows.size,2);
+  assert.doesNotMatch(muse.text('agent_message_chunk'), /LEGACY-PRIMARY-RESULT/);
+  assert.equal(f.rows.size,3);
+  const implicit = await f.adapter({DOT_ACP_WORKER:undefined});
+  const implicitSession = (await implicit.newSession(f.cwd)).sessionId;
+  await bounded(implicit.prompt(implicitSession,brief));
+  assert.match(implicit.text('agent_message_chunk'),/LEGACY-PRIMARY-RESULT/);
+  assert.equal(f.rows.size,3,'implicit and explicit default worker share identity');
+}));
+
+registerCase(98, async () => fixture(async f => {
+  const brief='Implicit worker must not attach another worker result.';
+  f.rows.set(parsePrompt(brief).requestRoot,{target_worker:'muse',assignment:{brief},status:'finished',report:{outcome:'completed',result:'OTHER RESULT'}});
+  const implicit=await f.adapter({DOT_ACP_WORKER:undefined});
+  const sid=(await implicit.newSession(f.cwd)).sessionId;
+  const running=implicit.prompt(sid,brief); void running.catch(()=>{});
+  const id=parsePrompt(brief,{worker:'dot'}).requestRoot;
+  await waitFor(()=>f.rows.has(id),'default worker submission');
+  f.finish(id,'PRIMARY RESULT'); await bounded(running);
+  assert.doesNotMatch(implicit.text('agent_message_chunk'),/OTHER RESULT/);
+  const explicit=await f.adapter({DOT_ACP_WORKER:'dot'});
+  const esid=(await explicit.newSession(f.cwd)).sessionId;
+  await bounded(explicit.prompt(esid,brief));
+  assert.equal(f.rows.size,2,'changing configuration does not submit again');
 }));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
