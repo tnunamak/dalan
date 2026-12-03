@@ -624,7 +624,16 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
-  const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
+  const art = ev.patch_artifact;
+  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
+  const lines = [];
+  if (published) {
+    lines.push('Published and verified by Dalan.',
+      `Branch: ${publication.branch}`, `Draft PR: ${publication.pr_url}`,
+      `Verified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`,
+      '', 'Worker report (before publication verification):');
+  }
+  lines.push(text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`);
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
   const skippedReason=ev.checks_skipped?.at(-1)?.reason;
   // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
@@ -634,9 +643,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
   if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
-  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
-  if (published) lines.push(`Branch: ${publication.branch}\nDraft PR: ${publication.pr_url}\nVerified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`);
-  else if (publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  if (!published && publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
