@@ -153,22 +153,35 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
+      if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
+        ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
         repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     const status = await call('/status', null);
-    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
+    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP+(ctl.correction?.row.status==='queued'?1:0), WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
-      const {assignment, repositoryContext} = await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
+      const correction=ctl.correction;
+      const {assignment, repositoryContext} = correction
+        ? {assignment:{...correction.row.assignment,request_id:rid,brief:parsed.brief,valid_until:validUntil,acp_brief_hash:briefHash},repositoryContext:correction.prior.repositoryContext}
+        : await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
+      if(correction) {
+        if(assignment.inputs.length) assignment.read_paths=assignment.scope_paths;
+        body.revises={prior_id:correction.prior.rid,prior_token:tokenFor(correction.prior.rid),withdraw_prior:true,require_active_prior:true};
+        body.command_key=`acp-correct:${rid}`;
+        if(correction.row.execution) body.execution=correction.row.execution;
+        if(correction.row.review) body.review=true;
+      }
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil,repositoryContext}; preparedByAttempt.set(rid,prepared);
     }
@@ -195,6 +208,7 @@ async function acquire(s, parsed, ctl) {
     body.facade_submit_until ??= Math.min(Date.parse(validUntil),Date.now()+600_000);
     const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
     ctl.pending = intent;
@@ -224,6 +238,7 @@ async function acquire(s, parsed, ctl) {
       throw e;
     }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
@@ -335,6 +350,10 @@ async function runTurn(s, ctl, text, say, client) {
   const incoming = { ...parsePrompt(text, { worker: WORKER }), legacyRequestRoot: parsePrompt(text).requestRoot };
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
+  const correction=/^Correct ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(incoming.brief);
+  const correctionRoot=correction ? `acp-${sha256(JSON.stringify([WORKER,correction[1],correction[2].trim()])).slice(0,24)}` : null;
+  const correctionRetry=correction&&ctl.pending?.revises===correction[1]&&ctl.pending.root===correctionRoot;
+  if(correction&&!correctionRetry&&ctl.pending?.rid!==correction[1]) throw new Refusal('the named work is not held by this child; no correction was sent');
   if (ctl.pending) {
     const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid, undefined, true);
     if (!row) {
@@ -354,20 +373,35 @@ async function runTurn(s, ctl, text, say, client) {
       delete ctl.pending.submission_pending;
     }
     ctl.pending.admission = attachedAdmission(row);
+    ctl.pending.revises ??= row.revises?.request_id;
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
+    if(correction&&!correctionRetry) {
+      const delta=correction[2].trim();
+      const prior=ctl.pending;
+      if(!delta)throw new Refusal('write the correction on the next line');
+      ctl.correction={prior,row};
+      parsed.brief=`${parsed.brief}\n\nRequester correction:\n${delta}`;
+      parsed.requestRoot=correctionRoot;
+      // Save the successor only when acquire has a durable submit identity to reconcile.
+      ctl.pending=null;
+    }
   }
   for (let expiries = 0; ; expiries++) {
     const attached = !!ctl.pending;
     if (ctl.pending) {
       // Attached already (a steer, or T3's continuation prompt after a restart): do not submit; report what was not sent.
       const steerText = text.trim();
-      if (steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
+      if (!correctionRetry && steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
       try { ctl.pending = await acquire(s, parsed, ctl); }
-      catch (e) { if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl); throw e; }
-      ctl.pending.notes = notes;
+      catch (e) {
+        if(!ctl.pending&&ctl.correction) { ctl.pending=ctl.correction.prior; publishPending(s,ctl); }
+        if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl);
+        throw e;
+      }
+      ctl.pending.notes = ctl.correction ? [] : notes;
       if (ctl.cancelled) {
         if (ctl.withdrawWork) {
           ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
@@ -390,7 +424,7 @@ async function runTurn(s, ctl, text, say, client) {
     const contextLine = ctl.pending.repositoryContext ? `\n${ctl.pending.repositoryContext}` : '';
     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
       ? `\n${ctl.pending.expectedWaitLine}` : '';
-    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
+    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
     if (ctl.cancelled) {
@@ -400,6 +434,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
+      if(ctl.pending.revises) throw refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       await say('agent_thought_chunk', `${ctl.pending.rid} expired unclaimed; resubmitting\n`);
       ctl.pending = null;
@@ -664,9 +699,9 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     if (s.ctl) {
       const rid = s.ctl.pending?.rid;
       const correction = rid
-        ? `Submit corrected work with dalan correct ${rid} or dalan_correct with revises=${rid}.`
+        ? `Steer with "Correct ${rid}" on the first line and your correction on the next. You can also submit corrected work with dalan correct ${rid}.`
         : 'Once the work ID is available, submit corrected work with dalan correct WORK_ID or dalan_correct with revises=WORK_ID.';
-      throw acp.RequestError.invalidRequest(null, `prompt already active. Steering a held ACP child is unprobed. ${correction}`);
+      throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
     const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});

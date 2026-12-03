@@ -1593,15 +1593,22 @@ export class Store {
     if(targetId===payload.request_id) throw new Error('supersede_cycle');
     // A correction proves the prior owner's capability. Withdrawal is a separate, keyed opt-in.
     if(revises!==null) {
-      if(!revises||typeof revises!=='object'||Array.isArray(revises)||Object.keys(revises).some(k=>!['prior_id','prior_token','withdraw_prior'].includes(k))||
-        typeof revises.prior_id!=='string'||!/^[-\w]{8,128}$/.test(revises.prior_id)||typeof revises.prior_token!=='string') throw new Error('invalid revises: use {prior_id, prior_token, withdraw_prior?}');
+      if(!revises||typeof revises!=='object'||Array.isArray(revises)||Object.keys(revises).some(k=>!['prior_id','prior_token','withdraw_prior','require_active_prior'].includes(k))||
+        typeof revises.prior_id!=='string'||!/^[-\w]{8,128}$/.test(revises.prior_id)||typeof revises.prior_token!=='string') throw new Error('invalid revises: use {prior_id, prior_token, withdraw_prior?, require_active_prior?}');
       if(Object.hasOwn(revises,'withdraw_prior')&&revises.withdraw_prior!==true) throw new Error('withdraw_prior must be true when supplied');
+      if(Object.hasOwn(revises,'require_active_prior')&&(revises.require_active_prior!==true||!revises.withdraw_prior)) throw new Error('require_active_prior requires withdraw_prior and must be true when supplied');
       if(revises.withdraw_prior&&commandKey===null) throw new Error('withdraw_prior requires command_key');
       if(supersedes) throw new Error('revises_and_supersedes: a correction does not cancel its prior job; send one of them');
       if(revises.prior_id===payload.request_id) throw new Error('revises_cycle');
       const prior=this.db.prepare('SELECT revision,status FROM assignments WHERE request_id=?').get(revises.prior_id);
       if(!prior) throw new Error('revises_prior_not_found');
       this.owner(revises.prior_id,revises.prior_token);
+      if(!old&&revises.require_active_prior) {
+        const active=this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND target_worker=? AND status IN ('queued','claimed')
+          AND ${live(this.nowMs())} AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)`)
+          .get(revises.prior_id,targetWorker??'dot');
+        if(!active) throw new Error('revises_prior_not_active: the prior job no longer waits for this worker');
+      }
       if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
         throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
@@ -1655,7 +1662,7 @@ export class Store {
       if(!command||command.key_digest!==hash(commandKey)) throw new Error('EXISTS: assignment already submitted under another command');
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??old.target_worker,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       const receipt=JSON.parse(command.receipt);
-      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
+      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
       return {...receipt,duplicate:true,...(approval?{destination_approval:approval}:{})};
     }
     if(command) throw new Error('EXISTS: command_key required to retry this assignment');
@@ -1776,7 +1783,7 @@ export class Store {
       }
     }
     if(status==='queued') for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
-    const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);

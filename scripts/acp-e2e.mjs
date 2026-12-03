@@ -575,6 +575,60 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  {
+    const id='dec_revise_held_work';
+    let droppedCorrectionReply=false;
+    const proxy=createServer(async(req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      try {
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability']});
+        if(req.url==='/submit'&&payload?.revises?.prior_id===id&&!droppedCorrectionReply) {
+          droppedCorrectionReply=true;
+          res.destroy();
+          return;
+        }
+        res.end(JSON.stringify(reply));
+      } catch(error) {
+        res.statusCode=error.http_status??500;
+        res.end(JSON.stringify({error:error.message}));
+      }
+    });
+    const proxySocket=join(workDirs,'correct.sock');
+    await new Promise(resolve=>proxy.listen(proxySocket,resolve));
+    try {
+      const child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
+      const session=(await child.newSession(noGit)).sessionId;
+      const active=child.prompt(session,`[dot-decision:${id}]\nSummarize ORIGINAL-ORANGE.`);
+      await waitFor(()=>status(id)==='queued','original correction target queued');
+      const oldClaim=await claim(id);
+      assert.ok(oldClaim);
+      child.cancel(session);
+      assert.equal((await active).result?.stopReason,'cancelled');
+      const corrected=child.prompt(session,`Correct ${id}\nUse CORRECTED-BLUE in the summary.`);
+      const successor=()=>{
+        const read=db();
+        try { return read.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').all(id).map(row=>row.request_id); }
+        finally { read.close(); }
+      };
+      await waitFor(()=>successor().length===1,'one successor linked to the held work');
+      const [next]=successor();
+      assert.equal(status(id),'cancelled');
+      assert.match(rows(next)[0].payload,/ORIGINAL-ORANGE.*CORRECTED-BLUE/);
+      const nextClaim=await claim(next);
+      assert.ok(nextClaim);
+      await finish(next,nextClaim,'CORRECTED-BLUE');
+      assert.equal((await corrected).result?.stopReason,'end_turn');
+      assert.equal(droppedCorrectionReply,true,'the first accepted correction reply was lost');
+      assert.match(child.rawText('agent_message_chunk'),new RegExp(`corrects ${id}`));
+      assert.match(child.rawText('agent_message_chunk'),/CORRECTED-BLUE/);
+      assert.deepEqual(successor(),[next]);
+      console.log('PASS explicit held correction reaches one linked successor after a lost reply and completes the same child');
+    } finally {
+      proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
+    }
+  }
   // Hold admission before its write, commit the stop intent, then retire its requester.
   {
     const id='dec_cancel_during_admission';
