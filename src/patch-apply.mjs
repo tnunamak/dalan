@@ -66,7 +66,7 @@ function publicationError(publicationCode, message, cause) {
 }
 
 export function publicationFailureText(error) {
-  if(error?.publicationCode==='deadline') return 'publication deadline reached; a branch or draft may already exist';
+  if(error?.publicationCode==='deadline') return 'publication deadline reached';
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
   return 'could not verify publication';
@@ -210,6 +210,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
   const worktree = path.join(temp,'checkout');
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
+  let branchState, draftAttempted = false;
   try {
     gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
     applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
@@ -219,6 +220,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     if(tip) {
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
+      branchState = 'observed';
       gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch');
       const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
       const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
@@ -226,12 +228,17 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     }
     await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
-    if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+    if (!tip) {
+      branchState = 'push_unconfirmed';
+      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+      branchState = 'push_succeeded';
+    }
     const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
+      draftAttempted = true;
       try {
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
           '--title',title,'--body',summary],'open draft pull request');
@@ -268,6 +275,9 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     }
     budget.remaining();
     return {branch,pr_url,verified_head_sha:head};
+  } catch (error) {
+    if (branchState) error.remote_effect = {branch, branch_state:branchState, draft_attempted:draftAttempted};
+    throw error;
   } finally {
     try { gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
     catch {

@@ -654,7 +654,8 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
       download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
   } catch(error) {
-    publication={published:false,reason:publicationFailureText(error),cleanup_pending:error?.cleanup_pending===true};
+    publication={published:false,reason:publicationFailureText(error),
+      remote_effect:error?.remote_effect,cleanup_pending:error?.cleanup_pending===true};
   }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
@@ -686,7 +687,16 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
   if (proseCheck) lines.push(proseCheckText(proseCheck));
-  if (!published && publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  const remote = published ? null : publication?.remote_effect;
+  if (remote) {
+    lines.push(`Publication unverified: ${publication.reason}`);
+    const branchStatus = remote.branch_state === 'push_succeeded' ? 'Branch push succeeded'
+      : remote.branch_state === 'observed' ? 'Observed remote branch' : 'Branch push unconfirmed';
+    lines.push(`${branchStatus}: ${remote.branch}.`);
+    if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+  } else if (!published && publication) {
+    lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  }
   if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
@@ -697,6 +707,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   }
   if (published) {
     lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (remote) {
+    lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
     return lines.join('\n');
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
