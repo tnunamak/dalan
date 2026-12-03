@@ -118,6 +118,14 @@ test('t3 envelope: current generated suffix is removed only at final block bound
   assert.equal(promptText([b(request), b(pr)]), request + '\n' + pr);
   assert.equal(promptText([b(request), b('quote: ' + info)]), request + '\nquote: ' + info);
   assert.equal(promptText([b(request), b(info), b('unknown tail')]), request + '\n' + info + '\nunknown tail');
+  const configured = info.replace('Example harness.', 'Example harness, as Example Model (model slug: example-v1) with high reasoning effort.');
+  const linked = pr.replace('use the PR link tool.', 'After PR work, a child’s last line is: PR <full URL>, head <SHA>, checks and reviews <state>.');
+  const cited = configured.replace(' in your response', '').replace('Link any other file you produce using its absolute path', 'Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42),');
+  const listed = linked.replace('watch.\n', 'watch. When pull_request_* tools are listed, use them. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n');
+  assert.equal(promptText([b(request), b(configured + '\n\n' + linked)]), request);
+  assert.equal(promptText([b(request), b(cited), b(listed)]), request);
+  const altered = listed.replace('<SHA>', '<user_request>');
+  assert.equal(promptText([b(request), b(cited), b(altered)]), request + '\n' + cited + '\n' + altered);
 });
 
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
