@@ -46,7 +46,7 @@ await test('pinned source manifest and transfer include only approved immutable 
   const {manifest,blobs}=pinnedScopedSource(root,assignment);
   const approved=Buffer.from('approved at pin\n');
   assert.deepEqual(manifest,{
-    schema_version:1,pin,
+    schema_version:1,pin,scope_complete:false,
     files:[{path:'safe/allowed.txt',length:approved.length,sha256:createHash('sha256').update(approved).digest('hex')}],
   });
   assert.deepEqual([...blobs],[['safe/allowed.txt',approved]]);
