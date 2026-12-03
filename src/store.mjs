@@ -69,6 +69,7 @@ function waiterOwnerGone(attemptId) {
 }
 
 const SUPPORTED_SCHEMA_VERSION = 75;
+const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
   if(process.platform!=='linux') return null;
@@ -1141,6 +1142,11 @@ export class Store {
         end_source TEXT, last_probe_at TEXT
       ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open
         ON scoped_worker_breaks(worker) WHERE until IS NULL;`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS admission_reservations(
+        worker TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE,
+        subscription_id TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+        boot_id TEXT, monotonic_deadline_ms REAL
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS facade_withdrawals(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         intent TEXT NOT NULL, due_ms INTEGER NOT NULL
@@ -1378,7 +1384,15 @@ export class Store {
   admissionForQueuedRequest(requestId) {
     const row=this.db.prepare(`SELECT a.target_worker,a.priority,${queueKindSql} AS kind
       FROM assignments a WHERE a.request_id=? AND a.status='queued'`).get(requestId);
-    return row?this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[requestId]}):null;
+    if(!row) return null;
+    const admission=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[requestId]});
+    const reservation=this.admissionReservation(row.target_worker);
+    if(reservation?.request_id!==requestId||admission.worker_state!=='live'||
+        this.capacityHoldUntil(row.target_worker)||
+        this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=?').get(requestId)) return admission;
+    const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
+    if(!sub||this.subscriptionFreeLanes(sub,undefined,undefined,requestId)<=0) return admission;
+    return {...admission,start:'now',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
   admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false}={}) {
@@ -1407,9 +1421,44 @@ export class Store {
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
     const track_record=this.trackRecord(worker,kind);
-    // 'now' requires a reserved worker lane. Admission is advisory and reserves nothing.
+    // A forecast is always advisory. Only an owned, current reservation can upgrade it.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
       latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,session_length:track_record.session_length,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+  }
+  admissionSubscriptionReady(sub) {
+    return this.subscriptionActive(sub)&&sub.auth_failures<3&&!sub.rotation_blocked;
+  }
+  admissionReservation(worker) {
+    const now=this.stamp();
+    const reservation=this.db.prepare(`SELECT r.* FROM admission_reservations r JOIN assignments a USING(request_id)
+      WHERE r.worker=? AND a.target_worker=r.worker AND a.status='queued'
+        AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}`).get(worker,now,now);
+    if(!reservation||reservation.boot_id!==this.leaseBootId) return null;
+    if(reservation.boot_id!==null&&!(reservation.monotonic_deadline_ms>this.monotonicNow())) return null;
+    const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
+    return this.admissionSubscriptionReady(sub)?reservation:null;
+  }
+  reserveAdmissionLane(id,worker) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    if(this.workers.laneScope!=='worker'||this.paused()||this.holdingBreak(worker)||this.capacityHoldUntil(worker)||
+        this.admissionReservation(worker)) return;
+    const hint=this.claimHint(worker);
+    if(hint!==null&&this.recentClaimCount(worker)>=hint) return;
+    const sub=this.activeSubscriptions().find(candidate=>candidate.worker===worker&&this.admissionSubscriptionReady(candidate)&&
+      this.subscriptionFreeLanes(candidate)>0);
+    if(!sub) return;
+    const first=this.listPending(worker).find(item=>item.kind==='assignment'&&!item.blocked&&!item.resume);
+    if(first?.request_id!==id||this.destinationAdmissionInTransaction(id)) return;
+    try { this.assertClaimGap(id,sub.principal,worker); }
+    catch(error) { if(error.message.startsWith('claim_throttled:')) return; throw error; }
+    const now=this.nowMs(), expires=Math.min(now+ADMISSION_RESERVATION_MS,Date.parse(sub.expires_at));
+    if(expires<=now) return;
+    this.db.prepare(`INSERT INTO admission_reservations
+      (worker,request_id,subscription_id,issued_at,expires_at,boot_id,monotonic_deadline_ms) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(worker) DO UPDATE SET
+      request_id=excluded.request_id,subscription_id=excluded.subscription_id,issued_at=excluded.issued_at,
+      expires_at=excluded.expires_at,boot_id=excluded.boot_id,monotonic_deadline_ms=excluded.monotonic_deadline_ms`)
+      .run(worker,id,sub.id,iso(now),iso(expires),this.leaseBootId,this.monotonicDeadlineFor(expires));
   }
   // D14: a hosted worker's own account of one session. A later job in the same session only extends it.
   recordWorkerSession(worker,subject,session) {
@@ -1790,7 +1839,10 @@ export class Store {
         if(this.applyFacadeWithdrawalInTransaction(id)) status='cancelled';
       }
     }
-    if(status==='queued') for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
+    if(status==='queued') {
+      if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
+      for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
+    }
     const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
@@ -1958,6 +2010,7 @@ export class Store {
   subscriptionActive(sub) { return !!sub&&sub.state==='active'&&sub.expires_at>this.stamp()&&this.subscriptionVisible(sub); }
   suppressSubscriptionRows(ids,reason) {
     for(const id of ids) {
+      this.releaseSubscriptionReservation(id);
       this.db.prepare("UPDATE subscriptions SET state='revoked' WHERE id=?").run(id);
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE subscription_id=? AND state IN ('pending','failed')").run(reason,id);
     }
@@ -1991,8 +2044,13 @@ export class Store {
   activeClaims(subject,worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
-  subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
-    return this.freeLanes(sub.principal,sub.worker,laneCapacity,claimCapacity);
+  subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
+    const reserved=this.admissionReservation(sub.worker);
+    const own=reserved?.subscription_id===sub.id&&reserved.request_id===requestId?requestId:null;
+    return this.freeLanes(sub.principal,sub.worker,laneCapacity,claimCapacity,own);
+  }
+  releaseSubscriptionReservation(id) {
+    if(this.db.prepare('DELETE FROM admission_reservations WHERE subscription_id=?').run(id).changes>0) this.laneFreed();
   }
   activeSubscriptions() { return this.db.prepare("SELECT * FROM subscriptions WHERE state='active' AND expires_at>?").all(this.stamp()).filter(sub=>this.subscriptionActive(sub)); }
   // Text of a wake that names the queue head when several items wait: the worker claims oldest first via list_pending.
@@ -2509,6 +2567,12 @@ export class Store {
   // never hold it back through pending or failed rows. The event names the first eligible item in list_pending order (the
   // oldest, normal work first) and says how many lanes are free; it marks nothing else delivered and touches no other row. startAttempt checks it again before it is sent.
   reannounceQueued(limits=this.limits) { return this.transaction(() => {
+    for(const {worker} of this.db.prepare('SELECT worker FROM admission_reservations').all()) {
+      if(!this.admissionReservation(worker)) {
+        this.db.prepare('DELETE FROM admission_reservations WHERE worker=?').run(worker);
+        this.laneFreed();
+      }
+    }
     // A lane freed since the last tick (laneFreed) waives the rewakeMs cadence once; every other gate below still applies.
     const dispatchNow=this.dispatchWake; this.dispatchWake=false;
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
@@ -2525,11 +2589,11 @@ export class Store {
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
       const brk=this.holdingBreak(sub.worker);
       if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
-      if(this.subscriptionFreeLanes(sub,limits.laneCapacity??6)<=0||outstanding.get(sub.id)) continue;
+      if(outstanding.get(sub.id)) continue;
       const last=lastWake.get(sub.id).at;
       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
       const eligible=this.rewakeCandidates(sub.id,limits);
-      if(!eligible.length) continue;
+      if(!eligible.length||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,eligible[0].request_id)<=0) continue;
       this.queueEvent(eligible[0].request_id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
       announced++;
       if(brk) {
@@ -2552,6 +2616,7 @@ export class Store {
     if(!sub||!this.subscriptionVisible(sub)) return [];
     const breaks=this.breakIntervals(sub.worker);
     const denied=new Set(this.deniedQueued(sub.worker).map(d=>d.request_id));
+    const reservedId=this.admissionReservation(sub.worker)?.request_id;
     return this.queuedRows().filter(row=>{
       if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
       const event=latest.get(row.request_id,subscriptionId);
@@ -2559,14 +2624,14 @@ export class Store {
       if(this.queuedAgeMs(row.queued_at,now,breaks)<windowMs) return true;
       const sent=lastSent.get(row.request_id,subscriptionId).at;
       return !sent||now-Date.parse(sent)>=staleMs;
-    });
+    }).sort((a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId));
   }
   // Why a queued re-wake must not be sent now, or null. Its eligibility was decided when it was queued; drain may send it
   // later, after the head was claimed, a delivery for it turned uncertain or the last free lane filled.
   rewakeStale(row) {
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE id=? AND state='active' AND expires_at>?").get(row.subscription_id,this.stamp());
     if(!sub||!this.subscriptionVisible(sub)) return 'subscription inactive';
-    if(this.subscriptionFreeLanes(sub)<=0) return 'no free lane';
+    if(this.subscriptionFreeLanes(sub,undefined,undefined,row.request_id)<=0) return 'no free lane';
     if(this.capacityHoldUntil(sub.worker)) return 'the worker reported a capacity denial; waiting for a slot';
     if(!this.rewakeCandidates(row.subscription_id).some(x=>x.request_id===row.request_id)) return 'head no longer eligible';
     return null;
@@ -2587,6 +2652,7 @@ export class Store {
       }
     }
     return this.transaction(() => {
+    if(old) this.releaseSubscriptionReservation(id);
     if(replacing) {
       // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
       // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
@@ -2604,6 +2670,7 @@ export class Store {
     }
   }); }
   unsubscribe(id) { return this.transaction(() => {
+    this.releaseSubscriptionReservation(id);
     this.db.prepare("UPDATE subscriptions SET state='revoked' WHERE id=?").run(id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription revoked' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
   }); }
@@ -2973,14 +3040,19 @@ export class Store {
   }
   listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
     const blocked=this.destinationBlockRecheck();
+    const reservedId=this.admissionReservation(worker)?.request_id;
+    const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)}))
+      .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
+      .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
+      .filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
-    return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)).slice(0,50);
+    return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)).slice(0,50);
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
@@ -3132,7 +3204,9 @@ export class Store {
     if(old) this.assertNoUncertainDelivery(id);
     const active=this.activeClaims(subject,worker,id);
     this.assertWorkerClaimSlot(worker,id);
-    if(active.length>=capacity) throw new Error('capacity_full');
+    const reserved=this.admissionReservation(worker);
+    const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
+    if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(takeover) { const why=Store.expirySummary(old); this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id); this.lifecycle(id,'abandoned','system',why,old); this.laneFreed(); }
@@ -3148,6 +3222,7 @@ export class Store {
       this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
     }
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
+    this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
     this.markBatchGrant(id,acquisitionId);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
@@ -3162,6 +3237,7 @@ export class Store {
     this.assertLiveConnection(old.request_id,worker,connectionId);
     const id=old.request_id, idleS=Math.floor(this.claimIdleMs(old)/1000);
     this.assertWorkerClaimSlot(worker,id);
+    this.assertReservationLane(subject,worker,id);
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
@@ -3190,6 +3266,7 @@ export class Store {
     this.assertLiveConnection(id,old.worker,connectionId);
     this.assertRegrantReady(old);
     this.assertWorkerClaimSlot(old.worker,id);
+    this.assertReservationLane(subject,old.worker,id);
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
@@ -3232,7 +3309,22 @@ export class Store {
   // count never invites a claim that capacity_full would refuse.
   laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
     const max=this.workerMaxClaims(worker);
-    return {...(max===null?{}:{worker_max_claims:max}),free_lanes:this.freeLanes(subject,worker,laneCapacity,claimCapacity),queued:this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked).length};
+    const ready=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
+    const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
+    const reserved_request_id=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
+    return {...(max===null?{}:{worker_max_claims:max}),free_lanes,queued:ready.length,...(reserved_request_id?{reserved_request_id}:{})};
+  }
+  readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity) {
+    const reserved=this.admissionReservation(worker);
+    if(reserved&&reserved.request_id===ready[0]?.request_id&&
+        this.freeLanes(subject,worker,laneCapacity,claimCapacity,reserved.request_id)>0) return reserved.request_id;
+    return null;
+  }
+  batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
+    const ready=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+    const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
+    const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
+    return {ready,free_lanes,available:free_lanes+Number(!!reservedId),reservedId};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
   laneFreed() { this.dispatchWake=true; }
@@ -3246,14 +3338,17 @@ export class Store {
       .filter(c=>Date.parse(c.last_claim_activity_at??c.claimed_at)>=since).length;
   }
   // `applyHint:false` is for the bridge's own picks (a finish handoff), which must see every eligible row: the hint only shapes what a worker is told.
-  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null}={}) {
+  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null}={}) {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
-    if(hint!==null) free=Math.min(free,Math.max(0,hint-this.recentClaimCount(worker)));
-    if(free<=0) return {};
+    if(!reservedId&&free<=0) return {};
     const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
-    if(!all.length) return {};
+    const reserved=reservedId!==null&&all[0]?.request_id===reservedId;
+    free+=Number(reserved);
+    if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));
+    if(free<=0||!all.length) return {};
     const next=all.slice(0,free).map(x=>Object.fromEntries(['request_id','title',...TRIAGE_KEYS].filter(k=>x[k]!==undefined).map(k=>[k,x[k]])));
-    const lanes=free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
+    const lanes=reserved?`1 reserved lane and ${lanesFree} free`:
+      free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
     return {next_queued:next,next_action:`${all.length} queued and ${lanes}: claim ${next.map(x=>x.request_id).join(', ')} now (oldest first)`};
   }
   // Every inactive-to-live transition must enforce the same worker cap.
@@ -3261,8 +3356,13 @@ export class Store {
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     const max=this.workerMaxClaims(worker);
-    if(max!==null&&this.liveWorkerClaims(worker,id)>=max)
-      throw new Error(JSON.stringify({error:'capacity_full',message:`Worker ${worker} already holds its ${max} live claims`,worker}));
+    const reserved=this.admissionReservation(worker);
+    const held=reserved&&reserved.request_id!==id?1:0;
+    if(max!==null) {
+      const occupied=this.liveWorkerClaims(worker,id);
+      if(occupied+held>=max) throw new Error(JSON.stringify({error:'capacity_full',worker,
+        message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`}));
+    }
     if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
       this.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(id)?.caller_waiting!==1&&this.fillerRoom(worker,id)<=0)
       throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
@@ -3288,7 +3388,10 @@ export class Store {
     // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
     const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)).length;
-    return this.callerCapacity(worker)-this.activeCallerReserve(worker)-occupied;
+    const reserved=this.admissionReservation(worker);
+    // The reserved request is already a waiting caller. Do not set aside its lane twice.
+    const held=Math.max(this.activeCallerReserve(worker),reserved&&reserved.request_id!==exceptId?1:0);
+    return this.callerCapacity(worker)-held-occupied;
   }
   workerMaxClaims(worker,limits=this.limits) {
     const caps=limits.workerMaxClaims??{};
@@ -3298,10 +3401,18 @@ export class Store {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)).length;
   }
-  freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
+  assertReservationLane(subject,worker,id) {
+    const reserved=this.admissionReservation(worker);
+    if(!reserved||reserved.request_id===id) return;
+    const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
+    if(this.activeClaims(subject,worker,id).length+1>=limit) throw new Error('capacity_full');
+  }
+  freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const legacy=Math.min(laneCapacity,claimCapacity)-this.activeClaims(subject,worker).length;
     const max=this.workerMaxClaims(worker);
-    return Math.max(0,max===null?legacy:Math.min(legacy,max-this.liveWorkerClaims(worker)));
+    const reserved=this.admissionReservation(worker);
+    const held=reserved&&reserved.request_id!==requestId?1:0;
+    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.liveWorkerClaims(worker)))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();
@@ -3563,6 +3674,7 @@ export class Store {
         VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,intent,due);
       const record = this.db.prepare('SELECT intent,due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
       if (record.intent!==intent) throw new Error('another withdrawal is already pending');
+      if(this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0) this.laneFreed();
       return {not_before:record.due_ms};
     });
   }
@@ -3637,7 +3749,8 @@ export class Store {
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found'); if(a.status==='finished') throw new Error('already finished');
     if(a.status!=='cancelled') {
       this.assertNoUncertainDelivery(id);
-      if(a.status==='claimed') this.laneFreed();
+      const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
+      if(a.status==='claimed'||released) this.laneFreed();
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(this.stamp(),reason,id);
       this.lifecycle(id,'withdraw_work','owner',reason,undefined,{scope:`job:${id}`,outcome:'done'});
       this.lifecycle(id,'cancelled','owner',reason);
@@ -3656,6 +3769,7 @@ export class Store {
     if(this.isProtocolJob(id)) throw new Error('protocol jobs require keyed /cancel with command_key and expected_revision');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.status!=='queued') return {request_id:id,status:a.status,cancelled:false};
+    if(this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0) this.laneFreed();
     this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=? AND status='queued'").run(this.stamp(),id);
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');

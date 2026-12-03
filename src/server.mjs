@@ -850,16 +850,15 @@ function batchCapacityReply(name,reply,principal,callId) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const ready=store.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+  const {free_lanes,ready,available,reservedId}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const ready_queued=ready.length;
   const hint=store.claimHint(worker);
-  const hintFree=hint===null?Infinity:Math.max(0,hint-store.recentClaimCount(worker));
-  const next=Math.min(free_lanes,ready_queued,8,hintFree);
+  const hintFree=hint===null?Infinity:Math.max(Number(!!reservedId),hint-store.recentClaimCount(worker));
+  const next=Math.min(available,ready_queued,8,hintFree);
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
-    free_lanes===0?['lanes_full','Continue held work and finish one before claiming more.']:
+    available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready_queued>0&&hintFree===0?['hint_full','Lanes are free but the claim hint is full; claim again when the hint allows more.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
@@ -1277,23 +1276,24 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
-      const {free_lanes,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,free_lanes,worker,!quiescing);
+      store.recordListed(assignments,free_lanes+Number(!!reserved_request_id),worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing&&!store.paused();
-      const next=claims_accepted?store.nextQueued(free_lanes,null,worker):{};
+      const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
         const claimant=str(a.claimant,'claimant',128);
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-        const {claims,retry}=await store.claimBatch({next:a.next,available:lanes(),worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
+        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        const {claims,retry}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
           (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms})},principal,undefined,signal,mode));
         return {claims,...(retry?{retry:true}:{}),free_lanes:lanes()};
       }
@@ -1324,8 +1324,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,a.lease_ms,ctx,principal.builtin?(principal.connection_id??''):null,batchMode);
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
-      const {free_lanes,queued}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1711,7 +1711,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
-      return json(res,200,{...result,admission:admission(),execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      const observedAdmission=store.admissionForQueuedRequest(payload.request_id)??admission();
+      return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(url.pathname==='/get') {

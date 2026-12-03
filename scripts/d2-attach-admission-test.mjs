@@ -12,6 +12,7 @@ import { adminRequest, ownerToken, readOrCreateSecret } from '../src/acp-bridge.
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { Store } from '../src/store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
 
 const home=await mkdtemp('/home/tnunamak/.tmp/d2-');
 const data=defaultPath(home,'.local/share/dot-bridge');
@@ -25,12 +26,81 @@ const token=ownerToken(secret,target);
 const secondToken=ownerToken(secret,second);
 const dbPath=join(data,'bridge.db');
 const payload=id=>({schema_version:1,request_id:id,brief,inputs:[],expected_output:'test',execution_scope:'read-only'});
+
+function verifyReservationContention() {
+  let now=Date.parse('2026-11-27T00:00:00Z');
+  const workers=['dot','lark'];
+  const identity=worker=>({issuer:'https://fixture.invalid',subject:`fixture-${worker}`,client_id:`client-${worker}`});
+  const profile=parseWorkers({workers:Object.fromEntries(workers.map(worker=>[worker,{connections:[identity(worker)]}]))});
+  const db=join(home,'admission-reservations.db');
+  const options={now:()=>now,workers:profile,capacity:1};
+  const store=new Store(db,options);
+  const submit=(id,worker)=>store.submit(payload(id),{mode:'none'},'','test-owner',false,null,
+    'normal',null,payload(id),null,worker,null,'none',
+    ...Array(10).fill(null),true);
+  const claim=(id,worker)=>store.claim(id,'fixture',identity(worker).subject,1,null,worker);
+  const answer=id=>store.admissionForQueuedRequest(id);
+  try {
+    submit('reservation_no_live','dot');
+    assert.equal(answer('reservation_no_live').start,'queued');
+    store.cancel('reservation_no_live');
+    for(const worker of workers) {
+      const principal=identity(worker);
+      store.subscribe(`sub-${worker}`,'http://127.0.0.1:1/hook','fixture-signing-value',
+        new Date(now+60_000).toISOString(),principal.subject,worker,principal);
+    }
+    const first='reservation_first',waiting='reservation_waiting',other='reservation_other';
+    submit(first,'dot');
+    submit(waiting,'dot');
+    submit(other,'lark');
+    const admitted=answer(first);
+    assert.equal(admitted.start,'now');
+    assert.ok(Date.parse(admitted.reserved_until)>now);
+    assert.equal(answer(waiting).start,'queued');
+    assert.equal(answer(other).start,'now');
+    assert.equal(store.laneState(identity('dot').subject,'dot').free_lanes,0);
+    assert.deepEqual(store.nextQueued(0,null,'dot',{reservedId:first}).next_queued.map(job=>job.request_id),[first]);
+    assert.equal(store.nextQueued(1,null,'dot',{handoffExclusions:new Set()}).next_queued[0].request_id,waiting);
+    const batch=store.batchClaimRoom(identity('dot').subject,'dot',6,1);
+    assert.equal(batch.available,1);
+    assert.equal(batch.ready[0].request_id,first);
+    assert.throws(()=>claim(waiting,'dot'),/capacity_full/);
+    assert.throws(()=>claim(first,'lark'),/assignment not found/);
+    assert.equal(claim(other,'lark').request_id,other);
+    assert.equal(submit(first,'dot').duplicate,true);
+    assert.equal(answer(first).reserved_until,admitted.reserved_until);
+    const reopened=new Store(db,options);
+    try {
+      assert.equal(reopened.admissionForQueuedRequest(first).reserved_until,admitted.reserved_until);
+      assert.throws(()=>reopened.claim(waiting,'fixture',identity('dot').subject,1,null,'dot'),/capacity_full/);
+    } finally { reopened.db.close(); }
+    now=Date.parse(admitted.reserved_until);
+    assert.equal(answer(first).start,'queued');
+    assert.equal(claim(waiting,'dot').request_id,waiting);
+    assert.throws(()=>claim(first,'dot'),/capacity_full/);
+    store.cancel(waiting);
+    store.cancel(first);
+    store.capacity=3;
+    store.limits={...store.limits,workerCallerReserve:{dot:1}};
+    const withdrawn='reservation_withdrawn', replacement='reservation_replacement';
+    submit(withdrawn,'dot');
+    assert.equal(answer(withdrawn).start,'now');
+    assert.equal(store.fillerRoom('dot'),2,'the caller reserve and its requested lane count once');
+    store.cancelIfQueued(withdrawn);
+    submit(replacement,'dot');
+    assert.equal(answer(replacement).start,'now');
+    store.retireSubscription('sub-dot');
+    assert.equal(answer(replacement).start,'queued','a revoked subscription cannot advertise the hold');
+  } finally { store.db.close(); }
+}
+
 const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'builtin',DALAN_TEST_OAUTH:'1',DALAN_LEGACY_PROFILE:'1',DALAN_ENABLE_WORKSPACE:'0',DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
   DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
 const serverEnv={...env,PATH:process.env.PATH};
 let server,serverExited,adapter;
 try {
+  verifyReservationContention();
   execFileSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'init','--worker','dot','--public-url','http://127.0.0.1:4200'],{env,cwd:process.cwd(),stdio:'pipe'});
   await mkdir(data,{recursive:true});
   const store=new Store(dbPath);

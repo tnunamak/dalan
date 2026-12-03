@@ -8,8 +8,8 @@ import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 
 // Not scoped to one assignment, and written by background timers or by call accounting that runs before any claim
-// check (worker_calls and worker_activity count every authenticated call, refused or not).
-const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','integration_verifications',
+// check. An authenticated call can record activity and end its own worker's break even if the claim is refused.
+const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls']);
 // Not scoped to one assignment, but a claim-bound tool call must never write them.

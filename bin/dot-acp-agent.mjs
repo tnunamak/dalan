@@ -301,12 +301,12 @@ function storedRepositoryContext(assignment) {
 }
 
 function admissionText(admission, attached) {
-  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings} = admission ?? {};
+  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until} = admission ?? {};
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
   const window = days => count(days) ? `, ${days} days` : '';
-  const line = [start === 'now' ? 'starts now' : start === 'queued' ? 'queued' :
+  const line = [start === 'now' && Date.parse(reserved_until)>Date.now() ? 'starts now' : ['queued','now'].includes(start) ? 'queued' :
     ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
   if (count(ahead?.count)) {

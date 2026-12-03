@@ -160,10 +160,11 @@ try {
 
   // Isolated policy: count worker lanes, not principals or the candidate itself.
   {
-    let cap=1, occupied=0;
+    let cap=1, occupied=0, reservation=null;
     const fixture={
       db:{isTransaction:true},
       workerMaxClaims(worker) { assert.equal(worker,'fixture'); return cap; },
+      admissionReservation(worker) { assert.equal(worker,'fixture'); return reservation; },
       liveWorkerClaims(worker,except) {
         assert.equal(worker,'fixture');
         assert.equal(except,'fixture-job');
@@ -171,6 +172,10 @@ try {
       },
     };
     const enforce=()=>Store.prototype.assertWorkerClaimSlot.call(fixture,'fixture','fixture-job');
+    assert.doesNotThrow(enforce);
+    reservation={request_id:'other-fixture-job'};
+    assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');
+    reservation={request_id:'fixture-job'};
     assert.doesNotThrow(enforce);
     occupied=1;
     assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');

@@ -16,14 +16,17 @@ import { Store } from '../src/store.mjs';
   const start=source.indexOf('function batchCapacityReply(');
   const end=source.indexOf('// Result guidance only',start);
   assert.ok(start>=0&&end>start);
-  const capacity=(free,hint,recent,queued=4)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
+  const capacity=(free,hint,recent,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
     batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
-    store:{laneState:()=>({free_lanes:free}),listPending:()=>Array.from({length:queued},()=>({})),
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved,
+      reservedId:reserved?'fixture-reserved':null}),
       claimHint:()=>hint,recentClaimCount:()=>recent,paused:()=>false},
   });
   assert.match(capacity(3,1,1),/Lanes are free.*hint is full.*claim again/);
   assert.equal(capacity(0,1,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(3,3,1),'claim with next=2 now');
+  assert.equal(capacity(0,3,1,4,1),'claim with next=1 now');
+  assert.equal(capacity(0,3,3,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,1,0),/No ready queued work/);
   console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
 }
