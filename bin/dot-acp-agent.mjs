@@ -110,7 +110,11 @@ const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, rou
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
 async function readRow(rid, signal, admission = false) {
-  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal }); }
+  try {
+    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal });
+    if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
+    return row;
+  }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
@@ -312,7 +316,7 @@ function admissionText(admission, attached) {
 }
 
 async function runTurn(s, ctl, text, say, client) {
-  const incoming = parsePrompt(text);
+  const incoming = parsePrompt(text, { worker: WORKER });
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {

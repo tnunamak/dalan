@@ -141,7 +141,7 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // The brief the worker sees is the prompt without the router's token line. The root decision id keys the bridge request.
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
-export function parsePrompt(prompt) {
+export function parsePrompt(prompt, { worker = null } = {}) {
   const { id: root, text, brief } = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
   // Without a token the identity is the text after the T3 preamble, so a resend with or without a role maps to one request.
   const lines = brief.split('\n');
@@ -153,7 +153,9 @@ export function parsePrompt(prompt) {
       if (!['normal', 'background'].includes(priority)) throw new Refusal('priority must be normal or background');
     } else requirements = line.slice(9).trim().split(/[,\s]+/).filter(Boolean);
   }
-  return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(text).slice(0, 24)}` };
+  // Anonymous retries share an identity only within the selected worker.
+  const identity = worker === null ? text : JSON.stringify([worker, text]);
+  return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
 }
 // Attempt 1 is the root itself. After a cancelled or expired row the next attempt is `<root>_r<n>` (the bridge accepts only
 // [-\w] in a request id, so the doc's `#` separator cannot be used).

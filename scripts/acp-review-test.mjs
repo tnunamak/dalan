@@ -48,7 +48,7 @@ async function fixture(test) {
       if (url.pathname === '/get') return row ? json(res, row) : json(res, { error: 'assignment not found' }, 400);
       if (url.pathname === '/status') return json(res, { counts: [], throttle: {} });
       if (url.pathname === '/submit-preview') return json(res, { dry_run: true, stored: false, verdict: 'admissible', reasons: [] });
-      if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, status: 'queued' }); return json(res, { status: 'queued' }); }
+      if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, target_worker: body.worker ?? 'dot', status: 'queued' }); return json(res, { status: 'queued' }); }
       if (url.pathname === '/cancel') {
         if (row?.status === 'queued') row.status = 'cancelled';
         return json(res, { status: row?.status, cancelled: row?.status === 'cancelled' });
@@ -1243,6 +1243,43 @@ registerCase(49, async () => fixture(async f => {
   const journal = JSON.parse(await readFile(join(f.home, 'state', 'answers', `${rid}.answers`, 'format.json'), 'utf8'));
   assert.deepEqual({ text: journal.text, expected_revision: journal.expected_revision, state: journal.state },
     { text: 'JSON', expected_revision: 7, state: 'committed' });
+}));
+
+registerCase(90, async () => fixture(async f => {
+  const brief = 'Return the same synthetic worker-isolation marker.';
+  const dot = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
+  const dotSession = (await dot.newSession(f.cwd)).sessionId;
+  const museSession = (await muse.newSession(f.cwd)).sessionId;
+  const dotResult = dot.prompt(dotSession, brief);
+  const museResult = muse.prompt(museSession, brief);
+  void dotResult.catch(() => {}); void museResult.catch(() => {});
+  await waitFor(() => f.rows.size === 2, 'distinct work for the same brief on two workers');
+  const entries = [...f.rows.entries()];
+  assert.deepEqual(entries.map(([, row]) => row.target_worker).sort(), ['dot', 'muse']);
+  for (const [id, row] of entries) f.finish(id, `${row.target_worker} ONLY`);
+  assert.equal((await bounded(dotResult)).result.stopReason, 'end_turn');
+  assert.equal((await bounded(museResult)).result.stopReason, 'end_turn');
+  assert.match(dot.text('agent_message_chunk'), /dot ONLY/);
+  assert.doesNotMatch(dot.text('agent_message_chunk'), /muse ONLY/);
+  assert.match(muse.text('agent_message_chunk'), /muse ONLY/);
+  const retry = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const retrySession = (await retry.newSession(f.cwd)).sessionId;
+  assert.equal((await bounded(retry.prompt(retrySession, brief))).result.stopReason, 'end_turn');
+  assert.equal(f.rows.size, 2, 'same-worker retry attaches to its existing work');
+}));
+
+registerCase(91, async () => fixture(async f => {
+  const rid = 'review_cross_worker_explicit';
+  const brief = 'One explicitly identified synthetic task.';
+  f.rows.set(rid, { target_worker: 'dot', assignment: { brief }, status: 'finished',
+    report: { outcome: 'completed', result: 'OTHER WORKER RESULT' } });
+  const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
+  const session = (await muse.newSession(f.cwd)).sessionId;
+  const result = await bounded(muse.prompt(session, `[dot-decision:${rid}]\n${brief}`));
+  assert.match(result.error?.message ?? '', /different worker/);
+  assert.doesNotMatch(muse.text('agent_message_chunk'), /OTHER WORKER RESULT/);
+  assert.equal(f.rows.size, 1, 'worker mismatch does not submit or attach');
 }));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
