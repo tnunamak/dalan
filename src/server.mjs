@@ -39,7 +39,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { loadCapacity } from './projects.mjs';
+import { assignmentInput, loadCapacity } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -370,6 +370,15 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
 // Worker-written text in an owner read is masked on the way out. The database keeps the exact text, so a retried finish
 // with the same body stays the same finish.
 const maskText=value=>typeof value==='string'?redactOutput(value):value;
+function repositoryReadScope(assignment) {
+  if(assignment?.execution_scope!=='read-only'||!Array.isArray(assignment.read_paths)||!assignment.scope_paths?.length) return {};
+  // Older stored requests can predate pinned-input validation. Do not claim a verified scope for those rows.
+  let input;
+  try { input=assignmentInput(assignment); } catch { return {}; }
+  const {github_repo,base_sha,head_sha,input_patch}=input;
+  return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),
+    scope_paths:assignment.scope_paths,...(input_patch?{includes_local_patch:true}:{})}};
+}
 function maskedForOwner(response) {
   const out={...response};
   if(out.report) out.report={...out.report,summary:maskText(out.report.summary),result:maskText(out.report.result)};
@@ -1685,7 +1694,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
+        const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
@@ -1712,7 +1722,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
       const observedAdmission=store.admissionForQueuedRequest(payload.request_id)??admission();
-      return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(url.pathname==='/get') {
@@ -1724,6 +1734,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      Object.assign(got,repositoryReadScope(got.assignment));
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
         if(snapshot) got.admission=snapshot;

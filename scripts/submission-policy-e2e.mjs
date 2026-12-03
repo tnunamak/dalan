@@ -147,6 +147,33 @@ try {
   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:sensitiveHead}]}),/hard sensitive/);
   await denied(scoped({scope_paths:undefined}),/unknown repository scope/);
   await denied(scoped({read_list:['auth-config.json']}),/contradictory/);
+  {
+    const a=scoped({read_paths:['safe.txt']});
+    const expected={github_repo:'test/fixture',base_sha:base,scope_paths:['safe.txt']};
+    const preview=await admin('/submit-preview',{delivery:'none',assignment:a,owner_token:'policy-test-owner'});
+    assert.equal(preview.body.stored,false);
+    assert.deepEqual(preview.body.repository_scope,expected);
+    const accepted=await submit(a);
+    assert.equal(accepted.code,200,JSON.stringify(accepted));
+    assert.deepEqual(accepted.body.repository_scope,expected);
+    const recovery=await admin(`/get?id=${a.request_id}&peek=1`,undefined,{'x-owner-capability':'policy-test-owner'});
+    assert.deepEqual(recovery.body.repository_scope,expected);
+    const retry=await submit(a);
+    assert.equal(retry.body.duplicate,true);
+    assert.deepEqual(retry.body.repository_scope,expected);
+    for(const changed of [{...a,scope_paths:['README.md'],read_paths:['README.md']},{...a,inputs:[{github_repo:'test/fixture',base_sha:head}]}]) {
+      const refused=await submit(changed);
+      assert.equal(refused.code,400,JSON.stringify(refused));
+      assert.equal(refused.body.repository_scope,undefined);
+    }
+    const outside=await admin(`/get?id=${a.request_id}`,undefined,{'x-owner-capability':'unrelated-owner'});
+    assert.notEqual(outside.code,200);
+    assert.equal(outside.body.repository_scope,undefined);
+    const throughCli=await cli(['submit','--stdin','--json'],JSON.stringify(scoped({read_paths:['safe.txt']})));
+    assert.equal(throughCli.code,0,throughCli.stderr);
+    assert.deepEqual(JSON.parse(throughCli.stdout).repository_scope,expected);
+    console.log('PASS pinned read scope receipts match preview, submit, CLI, retry and owner recovery');
+  }
   await denied(scoped({brief:'Read auth-config.json'}),/sensitive scope/);
   // A bare filename that predicts a broken job is refused with the fix: one the tree lacks, or one that names several files.
   await denied(scoped({brief:'Read other.txt'}),/unknown bare filename "other\.txt": it is not in the repository tree\. Write the full repository path/);
