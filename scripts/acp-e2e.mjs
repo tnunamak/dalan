@@ -204,6 +204,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const finish = async (rid, claim_id, result) => rpc('finish', { request_id: rid, claim_id, outcome: 'completed', summary: 'done', result });
   const operator = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
   const noGit = join(workDirs, 'plain'); await mkdir(noGit);
+  const runEvidence={runs:[{command:'node --test fixture.mjs',exit_code:0,output_tail:'one passed'}],run_limit:'No network needed'};
 
   // Advance directly to the cutoff, with no maintenance tick in between.
   {
@@ -225,12 +226,20 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       const cutoff=store.armFacadeWithdrawal(slow,'slow-fixture-withdrawal').not_before;
       now=cutoff-1;
       let cleaned=false;
-      const capture=onRollback=>{onRollback(()=>{cleaned=true;}); now=cutoff; return null;};
+      const capture=onRollback=>{
+        store.recordWorkerRuns(slow,holder.claim_id,runEvidence);
+        onRollback(()=>{cleaned=true;});
+        now=cutoff;
+        return null;
+      };
       assert.throws(()=>store.finish(slow,holder.claim_id,'completed','Late','Late captured output',
         'local-principal',null,'dot',null,capture),/assignment_cancelled/);
       assert.equal(cleaned,true,'the report capture is discarded');
-      assert.equal(store.get(slow).report,null);
-      assert.equal(store.get(slow).late_evidence?.full_sha256,sha256('LateLate captured output'));
+      const cancelled=store.get(slow);
+      assert.equal(cancelled.report,null);
+      assert.equal(cancelled.late_evidence?.full_sha256,sha256('LateLate captured output'));
+      assert.deepEqual(cancelled.worker_runs,[]);
+      assert.equal(cancelled.worker_run_limit,null);
     } finally { store.db.close(); }
   }
 
@@ -254,7 +263,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await waitFor(() => a.text('agent_thought_chunk').includes('worker queued'), 'queued heartbeat');
   const c1 = await claim(root1);
   await waitFor(() => a.text('agent_thought_chunk').includes('worker claimed'), 'claimed heartbeat');
-  await finish(root1, c1, 'THE RESULT OF 1');
+  await rpc('finish',{request_id:root1,claim_id:c1,outcome:'completed',summary:'done',result:'THE RESULT OF 1',...runEvidence});
   const r1 = await p1;
   assert.equal(r1.result.stopReason, 'end_turn'); assert.equal(a.text('agent_message_chunk'), 'THE RESULT OF 1');
   assert.match(a.rawText('agent_message_chunk'), /THE RESULT OF 1\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
@@ -262,6 +271,8 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(lifecycle(root1), [], 'the adapter did not consume its delivered assignment');
   const acpOwner = ownerToken(readOrCreateSecret(secretFile), root1);
   const peek = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}&peek=1`, { token: acpOwner });
+  assert.deepEqual(peek.worker_runs.map(({command,exit_code,output_tail})=>({command,exit_code,output_tail})),runEvidence.runs);
+  assert.equal(peek.worker_run_limit,runEvidence.run_limit);
   assert.deepEqual(lifecycle(root1), [], 'peek reads do not record consumption');
   const normal = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}`, { token: acpOwner });
   assert.deepEqual(normal, peek, 'normal and peek reads return the same assignment data');
