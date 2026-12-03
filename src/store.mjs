@@ -1382,10 +1382,19 @@ export class Store {
     const rankSkipped=anchor?.skipped_at!=null?1:0;
     const rankCreated=anchor?.created_at??createdBefore??at;
     const rankRow=anchor?.queue_rowid??'9223372036854775807';
-    const {count,oldest}=this.db.prepare(`SELECT count(*) count,min(created_at) oldest FROM assignments
+    const aheadRows=this.db.prepare(`SELECT request_id,created_at,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments
       WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND request_id IS NOT ? AND ${live(now)}
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)
       AND (${LIST_ORDER}) < (?, ?, ?, CAST(? AS INTEGER))`)
-      .get(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
+      .all(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
+    const blocked=this.destinationBlockRecheck();
+    let count=0, oldest=null;
+    for(const row of aheadRows) {
+      if(row.blocked&&blocked(row.request_id)) continue;
+      count++;
+      if(oldest===null||row.created_at<oldest) oldest=row.created_at;
+    }
     const workerBreak=worker==='dot'?this.holdingBreak():null;
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
@@ -2891,9 +2900,8 @@ export class Store {
       .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
   }
 
-  listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
-    // Recheck historical refusals against one lazily loaded configuration per listing.
-    // Listing is read-only: it neither deletes audit evidence nor grants approval.
+  destinationBlockRecheck() {
+    // Recheck recorded blocks against one lazy profile snapshot without granting approval.
     let loaded=false,failed=false,profile,loadError;
     const fail=error=>{ failed=true; loadError=error??new Error('destination configuration could not be loaded'); };
     const resolve=()=>{
@@ -2908,7 +2916,7 @@ export class Store {
       if(failed)throw loadError;
       return profile;
     };
-    const blocked=id=>{
+    return id=>{
       if(failed)return true; // a failed load is reported once per listing, whatever it threw or returned
       const row=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
       const approval=this.destinationApproval(id);
@@ -2917,6 +2925,9 @@ export class Store {
         return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
       } catch { return true; }
     };
+  }
+  listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
+    const blocked=this.destinationBlockRecheck();
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;

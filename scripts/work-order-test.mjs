@@ -230,6 +230,30 @@ try {
     log('admission answer: live rows ahead, priority, pause and thin history');
   }
 
+  // Only work the same worker could pick up belongs in the admission count.
+  {
+    let at=Date.parse('2026-01-03T00:00:00Z');
+    const store=new Store(':memory:',{now:()=>at,capacity:2});
+    const add=(id,worker='dot')=>{
+      const row=assignment({request_id:id});
+      store.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:'review'},row,null,worker);
+      at+=1000;
+    };
+    try {
+      add('ahead_policy_blocked'); add('ahead_withdrawal_fixture'); add('ahead_other_worker','muse'); add('ahead_eligible_fixture');
+      store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('ahead_policy_blocked','{}');
+      store.destinationProfile=()=>{throw new Error('fixture policy unavailable');};
+      store.armFacadeWithdrawal('ahead_withdrawal_fixture','fixture-withdrawal');
+      const pending=store.listPending('dot',{batch:true});
+      assert.ok(pending.some(row=>row.request_id==='ahead_policy_blocked'&&row.blocked));
+      assert.ok(pending.some(row=>row.request_id==='ahead_eligible_fixture'&&!row.blocked));
+      assert.ok(!pending.some(row=>row.request_id==='ahead_withdrawal_fixture'||row.request_id==='ahead_other_worker'));
+      const admission=store.admissionAnswer('dot','review','normal');
+      assert.equal(admission.start,'queued');
+      assert.deepEqual(admission.ahead,{count:1,oldest_age_ms:1000});
+    } finally { store.db.close(); }
+  }
+
   {
     let nowTrack=Date.parse('2026-01-12T00:00:00Z');
     const profile=parseWorkers({workers:{
