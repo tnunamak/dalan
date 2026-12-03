@@ -25,7 +25,7 @@ import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
-import { Workspace, NOT_IDENTIFIED } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
@@ -177,12 +177,59 @@ const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const guardArtifactDownload = createArtifactDownloadGuard({log});
+const scopedSourceChunk=18*1024;
 const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   t3_post:t3PostHandler,
+  scoped_input_artifact:{
+    effectClass:'read',
+    validateConfig(_config,{name}) {
+      if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
+    },
+    run({args,context,idempotencyKey}) {
+      if(idempotencyKey!==undefined) throw new RegistryError('invalid_arguments','omit idempotency_key for scoped input downloads');
+      const {worker,subject,builtin,connection_id}=context;
+      const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+      const offset=args.offset??0;
+      if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
+      const authorize=()=>{
+        if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
+        store.assertProtocolAvailable(requestId);
+        const row=store.get(requestId);
+        if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
+        const claim=store.assertClaim(requestId,claimId,subject,worker);
+        store.assertMutationConnection(requestId,claim,builtin?(connection_id??''):null);
+        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
+        assertRepoAllowed(worker,row.assignment);
+      };
+      try {
+        authorize();
+        const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
+        if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
+        const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
+        if(!manifest.files.length) throw new Error('no approved scoped input files');
+        const files=manifest.files.map(file=>{
+          const bytes=blobs.get(file.path);
+          guardArtifactDownload({bytes,sha256:file.sha256,id:'scoped-input-file',requestId});
+          return {...file,data_base64:bytes.toString('base64')};
+        });
+        const bytes=Buffer.from(JSON.stringify({...manifest,files}));
+        if(bytes.length>SCOPED_SOURCE_MAX_BYTES) throw new Error('scoped input exceeds the download limit; use a smaller scope');
+        const hash=createHash('sha256').update(bytes).digest('hex');
+        guardArtifactDownload({bytes,sha256:hash,id:'scoped-input',requestId});
+        if(args.sha256!==undefined&&args.sha256!==hash) throw new Error('scoped input changed');
+        if(offset>=bytes.length) throw new Error('invalid scoped input offset');
+        authorize();
+        const end=Math.min(offset+scopedSourceChunk,bytes.length);
+        const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
+        if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
+        return result;
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+  },
   worker_refusal:{
     effectClass:'write',
     validateConfig(_config,{name}) {
@@ -541,9 +588,15 @@ const refusalRegistration={
 const refusalFinish={inputSchema:schema({
   ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
 },['request_id','claim_id','result','outcome'])};
+const scopedInputRegistration={
+  name:'fetch_scoped_input',
+  description:'Read the approved pinned files for this live assignment. Concatenate decoded data_base64 chunks until next_offset is null. For later calls pass that offset and the first sha256. Verify the assembled artifact hash before using the files. Omit idempotency_key.',
+  class:'read',handler:{kind:'scoped_input_artifact'},
+  inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},sha256:hashField},['request_id','claim_id']),
+};
 if(toolNames.has('list_tools')) {
   const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of toolRegistry.initializeWorkerTools(specs,workers.workers.keys()))
+  for(const name of [...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
 function assignmentRegistryRefusal(error) {

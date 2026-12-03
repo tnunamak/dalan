@@ -494,6 +494,7 @@ export function excludedPathsAccountedAtBase(mirror,assignment) {
 }
 // Internal producer only: the caller must supply a persisted, validated assignment
 // and its trusted mirror. Do not accept a request-supplied path/ref or reuse checkout files.
+export const SCOPED_SOURCE_MAX_BYTES=512*1024;
 export function pinnedScopedSource(mirror,assignment) {
   const pin=assignmentInput(assignment).base_sha;
   if(typeof pin!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)||
@@ -503,15 +504,15 @@ export function pinnedScopedSource(mirror,assignment) {
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable');
   const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0'};
-  const readGit=(args,maxBuffer)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer});
+  const readGit=(args,maxBuffer,input)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer,input});
   const anchor=readGit(['cat-file','-t',pin],1024);
   if(anchor.status!==0||anchor.stdout.toString().trim()!=='commit')
     throw new Error('pinned source commit unavailable');
-  const tree=readGit(['ls-tree','-r','-z','--full-tree',pin],16*1024*1024);
+  const tree=readGit(['ls-tree','-rlz','--full-tree',pin],16*1024*1024);
   if(tree.error||tree.status!==0) throw new Error('pinned source tree unavailable');
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  const files=[],blobs=new Map(),start=performance.now();
-  let total=0,attempts=0,offset=0;
+  const entries=[],spellings=new Map();
+  let total=0,offset=0;
   while(offset<tree.stdout.length) {
     const end=tree.stdout.indexOf(0,offset);
     if(end<0) throw new Error('invalid pinned source tree');
@@ -519,27 +520,43 @@ export function pinnedScopedSource(mirror,assignment) {
     offset=end+1;
     const tab=entry.indexOf(9);
     if(tab<0) throw new Error('invalid pinned source tree');
-    const meta=/^100(?:644|755) blob ([a-f0-9]+)$/.exec(entry.subarray(0,tab).toString('ascii'));
+    const meta=/^100(?:644|755) blob ([a-f0-9]+) +(\d+)$/.exec(entry.subarray(0,tab).toString('ascii'));
     if(!meta||meta[1].length!==pin.length) continue;
     let file;
     try { file=relative(decoder.decode(entry.subarray(tab+1))); } catch { continue; }
-    if(canonicalPath(file).split('/').some(part=>part==='.git'||part==='.gitmodules')||!inScope(file,scope)||
+    if(file.split('/').some(part=>/[:]|[. ]$/.test(part))||canonicalPath(file).split('/').some(part=>part==='.git'||part==='.gitmodules')||!inScope(file,scope)||
       withheldRepoPath(file,policy.paths)||secretContent.test(file)) continue;
-    if(++attempts>1000||performance.now()-start>10000) throw new Error('pinned source snapshot exceeds limits');
-    const blob=readGit(['cat-file','blob',meta[1]],1024*1024);
-    if(blob.error?.code==='ENOBUFS') continue;
-    if(blob.error||blob.status!==0) throw new Error('pinned source blob unavailable');
-    if(blob.stdout.includes(0)) continue;
-    let content;
-    try { content=decoder.decode(blob.stdout); } catch { continue; }
-    if(secretContent.test(content)||redactSecrets(content).redacted) continue;
-    total+=blob.stdout.length;
-    if(total>8*1024*1024) throw new Error('pinned source snapshot exceeds limits');
-    files.push({path:file,length:blob.stdout.length,sha256:sha(blob.stdout)});
-    blobs.set(file,blob.stdout);
+    const parts=file.split('/');
+    for(let i=1;i<=parts.length;i++) {
+      const spelling=parts.slice(0,i).join('/'),key=canonicalPath(spelling);
+      if(spellings.has(key)&&spellings.get(key)!==spelling) throw new Error('pinned source paths collide');
+      spellings.set(key,spelling);
+    }
+    const length=Number(meta[2]);
+    total+=length;
+    if(entries.length>=256||total>SCOPED_SOURCE_MAX_BYTES) throw new Error('pinned source snapshot exceeds limits');
+    entries.push({file,oid:meta[1],length});
   }
-  // Keep bytes internal until a claim-authorized consumer is wired. Only this
-  // positive set is eligible for transfer; do not fall back to a live checkout.
+  const files=[],blobs=new Map();
+  if(!entries.length) return {manifest:{schema_version:1,pin,files},blobs};
+  const batch=readGit(['cat-file','--batch'],total+entries.length*96,entries.map(entry=>entry.oid).join('\n')+'\n');
+  if(batch.error||batch.status!==0) throw new Error('pinned source blob unavailable');
+  let cursor=0;
+  for(const {file,oid,length} of entries) {
+    const header=Buffer.from(`${oid} blob ${length}\n`);
+    if(!batch.stdout.subarray(cursor,cursor+header.length).equals(header)) throw new Error('invalid pinned source batch');
+    cursor+=header.length;
+    const bytes=batch.stdout.subarray(cursor,cursor+length);
+    cursor+=length;
+    if(batch.stdout[cursor++]!==10) throw new Error('invalid pinned source batch');
+    if(bytes.includes(0)) continue;
+    let content;
+    try { content=decoder.decode(bytes); } catch { continue; }
+    if(secretContent.test(content)||redactSecrets(content).redacted) continue;
+    files.push({path:file,length,sha256:sha(bytes)});
+    blobs.set(file,bytes);
+  }
+  if(cursor!==batch.stdout.length) throw new Error('invalid pinned source batch');
   return {manifest:{schema_version:1,pin,files},blobs};
 }
 
