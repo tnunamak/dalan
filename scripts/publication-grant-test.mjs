@@ -79,7 +79,12 @@ try {
   assert.equal(pushes(), 1); assert.equal(drafts(), 1);
   const pushed = git(root, 'ls-remote', bare, 'refs/heads/' + ok.branch).split(/\s+/)[0];
   assert.equal(ok.verified_head_sha, pushed, 'published receipt identifies the verified remote commit');
-  const publishedText = buildResultText(makeRow('pubgrant_ok_1'), 'Changed a.txt', patch, null, ok);
+  const originalWorkerReport = 'Changed a.txt. I did not publish anything. Apply this patch yourself.';
+  const publishedText = buildResultText(makeRow('pubgrant_ok_1'), originalWorkerReport, patch, null, ok);
+  assert.match(publishedText, /^Published and verified by Dalan\./);
+  assert.ok(publishedText.indexOf('Verified head SHA:') < publishedText.indexOf(originalWorkerReport));
+  assert.match(publishedText, /Worker report \(before publication verification\):/);
+  assert.ok(publishedText.includes(originalWorkerReport), 'original worker evidence is preserved');
   assert.ok(publishedText.includes('Branch: ' + ok.branch));
   assert.ok(publishedText.includes('Draft PR: ' + ok.pr_url));
   assert.ok(publishedText.includes('Verified head SHA: ' + pushed));
