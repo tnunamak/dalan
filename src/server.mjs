@@ -1323,9 +1323,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        store.applyFacadeWithdrawal(requestId);
-        if(!existing && store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status<>'cancelled'").get(requestId)) {
-          store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
+        if(!existing) {
+          const capture=captureEvidence;
+          captureEvidence=onRollback=>{
+            store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
+            return capture?.(onRollback)??null;
+          };
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
@@ -1612,6 +1615,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
+      if(body.facade_submit_until!==undefined&&!store.hasAssignment(payload.request_id)) {
+        const until=body.facade_submit_until;
+        if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
+        if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+      }
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {

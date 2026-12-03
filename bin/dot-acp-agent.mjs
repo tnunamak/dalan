@@ -191,6 +191,8 @@ async function acquire(s, parsed, ctl) {
     // A late response may arrive after bounded cancel has released the session lock.
     ctl.abort.signal.throwIfAborted();
     if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
+    // All retries use the same deadline, within the bridge's pre-admission withdrawal retention.
+    body.facade_submit_until ??= Math.min(Date.parse(validUntil),Date.now()+600_000);
     const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
