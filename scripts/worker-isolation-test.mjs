@@ -14,6 +14,8 @@ import { generateKeyPairSync, sign, randomUUID, randomBytes, createHash } from '
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Store } from '../src/store.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
@@ -913,6 +915,26 @@ try {
     assert.equal(admittedNext.ok,true,admittedNext.error);
     await finish(next,admittedNext.value.claim_id);
     for(const [id,claimId] of busy) await finish(id,claimId);
+    const quiesce=on=>new Promise((resolve,reject)=>{
+      const socketPath=adminSocketPath(path.dirname(server.dbPath));
+      const operator=fs.readFileSync(defaultPath(server.home,'.config/dot-bridge/operator.key'),'utf8').trim();
+      const req=http.request({socketPath,path:'/quiesce',method:'POST',headers:{'content-type':'application/json','x-operator-key':operator}},res=>{
+        let body='';
+        res.on('data',chunk=>body+=chunk);
+        res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(body)}));
+      });
+      req.on('error',reject);
+      req.end(JSON.stringify({on}));
+    });
+    const beforeRestart=rid('before-restart'),duringRestart=rid('during-restart');
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'now');
+    assert.equal((await quiesce(true)).code,200);
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal((await quiesce(false)).code,200);
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    for(const id of [beforeRestart,duringRestart]) assert.equal(server.cli(['cancel',id]).code,0);
   });
 
   const ids = { a: rid('a'), a2: rid('a2'), b: rid('b'), b2: rid('b2'), p: rid('p'), none: rid('none') };

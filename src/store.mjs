@@ -394,6 +394,7 @@ export class Store {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.destinationProfile=options.destinationProfile??null;
+    this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
     this.onConfigError=options.onConfigError??null;
     this.allowedDotSubjects=options.allowedDotSubjects??null;
@@ -1387,7 +1388,7 @@ export class Store {
     if(!row) return null;
     const admission=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[requestId]});
     const reservation=this.admissionReservation(row.target_worker);
-    if(reservation?.request_id!==requestId||admission.worker_state!=='live'||
+    if(!this.admissionOpen()||reservation?.request_id!==requestId||admission.worker_state!=='live'||
         this.capacityHoldUntil(row.target_worker)||
         this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=?').get(requestId)) return admission;
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
@@ -1440,7 +1441,7 @@ export class Store {
   }
   reserveAdmissionLane(id,worker) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    if(this.workers.laneScope!=='worker'||this.paused()||this.holdingBreak(worker)||this.capacityHoldUntil(worker)||
+    if(!this.admissionOpen()||this.workers.laneScope!=='worker'||this.paused()||this.holdingBreak(worker)||this.capacityHoldUntil(worker)||
         this.admissionReservation(worker)) return;
     const hint=this.claimHint(worker);
     if(hint!==null&&this.recentClaimCount(worker)>=hint) return;
@@ -3916,7 +3917,12 @@ export class Store {
   }
   paused() { return this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get().paused_at !== null; }
   // Claims reopening restarts the skip clock: time claims were refused is not time the worker passed a job over.
-  restartSkipClock() { this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE status='queued'").run(); }
+  restartSkipClock({releaseReservations=false}={}) {
+    return this.inTransaction(()=>{
+      this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE status='queued'").run();
+      if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
+    });
+  }
   setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
   suppressStaleQuestion(row) {
     if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return false;

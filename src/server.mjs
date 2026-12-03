@@ -146,11 +146,12 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   console.error(`dalan: startup: no worker is configured (${workersFile} is missing); run \`dalan init --worker NAME\` to create one, or \`dalan init --legacy\` (or set DALAN_LEGACY_PROFILE=1) to keep the single-worker legacy profile`);
   process.exit(1);
 }
+let quiescing=false;
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -1138,7 +1139,7 @@ async function submitPolicy(body,req,dryRun) {
   return {...result,execution,excluded_workers:excludedWorkers};
 }
 
-let quiescing=false,admittedInFlight=0;
+let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
 function quiesceStatus() {
   return {on:quiescing,admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
@@ -1918,7 +1919,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
         // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
-        if(body.on!==quiescing) store.restartSkipClock();
+        if(body.on!==quiescing) store.restartSkipClock({releaseReservations:body.on});
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());
