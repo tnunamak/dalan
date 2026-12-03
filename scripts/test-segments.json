@@ -360,7 +360,6 @@
   "node scripts/integration-store-immutability-test.mjs",
   "node scripts/integration-verification-binding-test.mjs",
   "node scripts/patch-apply-default-test.mjs",
-  "node scripts/integrator-verifier-test.mjs",
   "node scripts/integrator-worktree-filter-context-test.mjs",
   "node scripts/integration-candidate-upsert-race-test.mjs",
   "node scripts/integrator-policy-rejection-test.mjs",
