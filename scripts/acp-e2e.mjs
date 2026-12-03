@@ -204,7 +204,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const finish = async (rid, claim_id, result) => rpc('finish', { request_id: rid, claim_id, outcome: 'completed', summary: 'done', result });
   const operator = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
   const noGit = join(workDirs, 'plain'); await mkdir(noGit);
-  const runEvidence={runs:[{command:'node --test fixture.mjs',exit_code:0,output_tail:'one passed'}],run_limit:'No network needed'};
+  const runEvidence={runs:[
+    {command:'node --test fixture.mjs',exit_code:0,output_tail:'one passed'},
+    {command:'node --test failing-fixture.mjs',exit_code:3,output_tail:'one failed'},
+  ],run_limit:'No network needed'};
 
   // Advance directly to the cutoff, with no maintenance tick in between.
   {
@@ -265,8 +268,14 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await waitFor(() => a.text('agent_thought_chunk').includes('worker claimed'), 'claimed heartbeat');
   await rpc('finish',{request_id:root1,claim_id:c1,outcome:'completed',summary:'done',result:'THE RESULT OF 1',...runEvidence});
   const r1 = await p1;
-  assert.equal(r1.result.stopReason, 'end_turn'); assert.equal(a.text('agent_message_chunk'), 'THE RESULT OF 1');
-  assert.match(a.rawText('agent_message_chunk'), /THE RESULT OF 1\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
+  assert.equal(r1.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), [
+    'THE RESULT OF 1',
+    '',
+    'worker runs (worker_reported, not checked by the bridge): node --test fixture.mjs exit 0; node --test failing-fixture.mjs exit 3',
+    'worker run limit (worker_reported): No network needed',
+  ].join('\n'));
+  assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
   assert.equal(JSON.parse(readFileSync(stateFile,'utf8')).completed[0].work_id,root1,'terminal identity is retained');
   assert.deepEqual(lifecycle(root1), [], 'the adapter did not consume its delivered assignment');
   const acpOwner = ownerToken(readOrCreateSecret(secretFile), root1);
