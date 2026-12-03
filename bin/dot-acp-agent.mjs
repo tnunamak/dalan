@@ -338,12 +338,14 @@ async function runTurn(s, ctl, text, say, client) {
       const steerText = text.trim();
       if (steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
-      // A submit that failed after a cancel may still have landed: cancel what the recorded intent names.
+      // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
       try { ctl.pending = await acquire(s, parsed, ctl); }
-      catch (e) { if (ctl.cancelled && ctl.pending) await cancelPending(s, ctl); throw e; }
+      catch (e) { if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl); throw e; }
       ctl.pending.notes = notes;
       if (ctl.cancelled) {
-        ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+        if (ctl.withdrawWork) {
+          ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+        }
         return { cancelled: true };
       }
     }
@@ -364,8 +366,11 @@ async function runTurn(s, ctl, text, say, client) {
       ? `\n${ctl.pending.expectedWaitLine}` : '';
     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
-    // A cancel that arrived while acquire was submitting found nothing to cancel; cancel the job it created now.
-    if (ctl.cancelled) { ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl)); return { cancelled: true }; }
+    // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
+    if (ctl.cancelled) {
+      if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+      return { cancelled: true };
+    }
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
@@ -684,12 +689,14 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       ctl.observations = [];
       await reportPresentPatches(s, async (type, message) => { ctl.observations.push([type, message]); });
       if (ctl.cancelled) {
-        await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
+        if (ctl.withdrawWork) {
+          await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
+        }
         return { stopReason: 'cancelled' };
       }
       let outcome;
       // T3 allows 10 s after session/cancel; if acquire or a notification stalls, answer anyway and let runTurn finish
-      // in the background (its own cancelled check then cancels any job it created).
+      // in the background. The background operation preserves work unless a scoped withdrawal was requested.
       const cancelled = new Promise(r => ctl.abort.signal.addEventListener('abort', () => setTimeout(() => r({ cancelled: true }), CANCEL_BUDGET_MS), { once: true }));
       const turn = runTurn(s, ctl, text, say, client);
       turn.catch(() => {});
@@ -706,7 +713,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         else throw refuse(`worker adapter error: ${e.message}`,{failure_type:transient(e)?'transport_error':'adapter_error',failure_type_source:'dot_acp_adapter'});
       }
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
-      if (outcome.cancelled) { await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]); await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}\n`); return { stopReason: 'cancelled' }; }
+      if (outcome.cancelled) { await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]); await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`); return { stopReason: 'cancelled' }; }
       if (outcome.resumable) {
         // A yielded wait is not a terminal receipt. Keep the request attached for a later prompt.
         publishPending(s, ctl);
@@ -729,30 +736,38 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       lock?.release();
     }
   })
-  // Interrupt the requester and revoke work authority through the real cancel operation.
+  // ACP cancel is a local interruption. Work withdrawal needs an explicit host control intent bound to one job ID.
   .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
     const s = sessions.get(params.sessionId);
     const ctl = s?.ctl;
     if (!s) return;
-    if (!ctl) { void cancelYieldedSession(s); return; }
+    const withdrawalRid = explicitWithdrawalRid(params._meta);
+    if (!ctl) { if (withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
     if (ctl.cancelled) return;
     ctl.cancelled = true;
-    ctl.cancelDone = cancelPending(s, ctl);
+    ctl.withdrawWork = !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
+    ctl.cancelDone = ctl.withdrawWork ? cancelPending(s, ctl) : Promise.resolve();
     ctl.abort.abort();
   });
+
+function explicitWithdrawalRid(meta) {
+  const control = meta?.dalanControl;
+  if (control?.intent !== 'withdraw_work' || typeof control.scope !== 'string') return null;
+  const match = /^job:([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(control.scope);
+  return match?.[1] ?? null;
+}
 
 function completedReplay(s, text) {
   const last = s.completed.at(-1);
   return s.completed.findLast(item => text.includes(item.work_id)) ??
     (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
-async function cancelYieldedSession(s) {
+async function cancelYieldedSession(s, rid) {
   const ctl = s.ctl = { cancelled: true, pending: null, generation: s.generation = (s.generation ?? 0) + 1 };
   // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
   let lock;
   try {
-    const rid = readSession(s.id)?.pending?.rid;
-    if (!rid) return;
+    if (!rid || readSession(s.id)?.pending?.rid !== rid) return;
     writeJsonPrivate(cancellationFile(s.id), { rid });
     lock = await lockSession(s.id, CANCEL_BUDGET_MS);
     const saved = readSession(s.id);
@@ -826,6 +841,7 @@ async function cancelPending(s, ctl) {
       return;
     }
     const r = await Promise.race([call('/cancel', pending.rid, { method: 'POST', payload: { id: pending.rid, command_key: `acp-cancel:${pending.rid}`, ...(Number.isSafeInteger(row.protocol_revision) ? {expected_revision:row.protocol_revision} : {}) } }), sleep(CANCEL_BUDGET_MS).then(() => null)]);
+    ctl.computeStopped = r?.compute_stopped === true ? true : r?.compute_stopped === false ? false : null;
     ctl.workerState = !r ? 'still_running' : (r.scope?.not_controlled === 'nothing was running, so there was no worker compute to stop' || !r.scope && row.status === 'queued') ? 'withdrawn' : r.compute_stopped === true ? 'withdrawn' : 'stop_requested';
     if (r?.status === 'cancelled' && ctl.pending === pending) {
       s.cancelledRid = pending.rid;

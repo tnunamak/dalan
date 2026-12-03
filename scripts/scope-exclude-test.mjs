@@ -133,7 +133,9 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
   assert.ok(warnings.some(note=>note.includes(soft)));
   assert.throws(()=>validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft,hard])}),/hard sensitive path exclusion/);
   assert.throws(()=>validateSubmission(task([soft]),{scanInput:scanDocs([safe,soft])}),/sensitive scope path: docs\/signature\.txt; soft sensitive name: signing/);
-  assert.throws(()=>validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])}),/sensitive scope path/);
+  const impl=validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])});
+  assert.deepEqual(impl.scope_paths,['docs']);
+  assert.deepEqual(impl.scope_excluded,[{path:soft,reason:'name matches the credential, auth or signing lint'}]);
 }
 
 // Without the option a hard name still refuses a directory scope.
@@ -206,11 +208,16 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read codex-r
 // a named path in the brief's read list is refused, not dropped
 assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the code.\nRead allow-list: codex-rs/app-server/src/auth_recovery_policy.yaml' }), { scanInput: scan, excludeSensitive: true }), /sensitive scope path/);
 // Implementation keeps the directory grant for new files while withholding sensitive entries.
-{ const impl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true });
+{ const impl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan });
   assert.deepEqual(impl.scope_paths, ['codex-rs']);
   assert.ok(impl.scope_excluded.some(entry => entry.path === 'codex-rs/core/.env'));
-  assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
-  assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }), excludeSensitive: true }), /symlink in repository scope/); }
+  assert.ok(impl.scope_excluded.some(entry => entry.path === 'codex-rs/app-server/src/auth_recovery_policy.yaml'));
+  assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan }), /hard sensitive path exclusion/);
+  assert.throws(() => validateSubmission(task(['codex-rs/app-server/src/auth_recovery_policy.yaml'], { execution_scope: 'implementation' }), { scanInput: scan }), /sensitive scope path/);
+  const withLink=validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) });
+  assert.deepEqual(withLink.scope_paths,['codex-rs']);
+  assert.deepEqual(withLink.scope_excluded,[{path:'codex-rs/link',reason:'symlink (the workspace never follows symlinks)'}]);
+  assert.throws(() => validateSubmission(task(['codex-rs/link'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) }), /symlink in repository scope/); }
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/auth_token.json'];

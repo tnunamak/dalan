@@ -378,19 +378,37 @@ registerCase(11, async () => fixture(async f => {
   assert.equal((await bounded(p)).result.stopReason,'end_turn');
 }));
 registerCase(12, async () => fixture(async f => {
+  let cancelCalls = 0, submitted;
+  f.hook(async ({url, body, res, json}) => {
+    if (url.pathname === '/submit') submitted=body;
+    if (url.pathname !== '/cancel') return false;
+    cancelCalls++; json(res,{status:'cancelled',compute_stopped:false}); return true;
+  });
+  const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
+  const p=a.prompt(sid,'[dot-decision:review_claimed]\npriority: background\nClaimed task');
+  await waitFor(() => f.rows.has('review_claimed'),'submitted');
+  assert.equal(submitted.background,true,'the interrupted request was explicitly background work');
+  f.rows.get('review_claimed').status='claimed';
+  a.cancel(sid);
+  assert.equal((await bounded(p)).result.stopReason,'cancelled');
+  assert.equal(cancelCalls,0,'an ACP interrupt does not withdraw background work');
+  assert.equal(f.rows.get('review_claimed').status,'claimed');
+  assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_claimed; compute_stopped: unknown/);
+}));
+registerCase(46, async () => fixture(async f => {
   let cancelBody;
   f.hook(async ({url, body, res, json}) => {
     if (url.pathname !== '/cancel') return false;
     cancelBody=body; json(res,{status:'cancelled',compute_stopped:false}); return true;
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  const p=a.prompt(sid,'[dot-decision:review_claimed]\nClaimed task');
-  await waitFor(() => f.rows.has('review_claimed'),'submitted');
-  f.rows.get('review_claimed').status='claimed';
-  a.cancel(sid);
+  const p=a.prompt(sid,'[dot-decision:review_explicit_withdrawal]\nClaimed task');
+  await waitFor(() => f.rows.has('review_explicit_withdrawal'),'submitted');
+  f.rows.get('review_explicit_withdrawal').status='claimed';
+  a.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:'job:review_explicit_withdrawal'}});
   assert.equal((await bounded(p)).result.stopReason,'cancelled');
-  assert.equal(cancelBody.id,'review_claimed');
-  assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: stop_requested; work_id: review_claimed/);
+  assert.equal(cancelBody.id,'review_explicit_withdrawal');
+  assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: stop_requested; work_id: review_explicit_withdrawal; compute_stopped: false/);
 }));
 registerCase(13, async () => fixture(async f => {
   let polls=0;
@@ -454,14 +472,28 @@ registerCase(16, async () => fixture(async f => {
     json(res,++polls===1?{status:'progress',note:'Working now'}:polls===2?{status:'ack_message',text:'Read your brief'}:{status:'timeout'});return true;
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
-  let settled=false;const p=a.prompt(sid,'[dot-decision:review_progress]\nTask').then(r=>{settled=true;return r;});
-  await waitFor(()=>a.rawText('agent_message_chunk').includes('Read your brief'),'progress relay');
-  assert.match(a.rawText('agent_message_chunk'),/Working now/);assert.equal(settled,false);
+  // Fake T3 host: session updates extend the child transcript; only end_turn wakes its parent.
+  const host={childTranscript:[],parentWakeCount:0,childRunning:true};
+  let settled=false;
+  const p=a.prompt(sid,'[dot-decision:review_progress]\nTask').then(r=>{
+    settled=true;
+    if(r.result?.stopReason==='end_turn'&&host.childRunning){host.childRunning=false;host.parentWakeCount++;}
+    return r;
+  });
+  await waitFor(()=>a.rawText('agent_message_chunk').includes('Working now'),'progress relay');
+  host.childTranscript.push(...a.updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text));
+  assert.match(host.childTranscript.join(''),/Working now/);assert.equal(host.parentWakeCount,0);assert.equal(host.childRunning,true);
+  await waitFor(()=>a.rawText('agent_message_chunk').includes('Read your brief'),'ack_message relay');
+  host.childTranscript.push(...a.updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text));
+  assert.match(host.childTranscript.join(''),/Read your brief/);assert.equal(host.parentWakeCount,0);assert.equal(host.childRunning,true);
+  assert.equal(settled,false);
   f.rows.get('review_progress').progress=[{note:'Stored progress',created_at:'2026-01-01T00:00:00Z'}];
   await waitFor(()=>a.rawText('agent_message_chunk').includes('Stored progress'),'stored progress relay');
   await sleep(100);
   assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g).length,1);
   f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
+  if(host.childRunning){host.childRunning=false;host.parentWakeCount++;}
+  assert.equal(host.childRunning,false);assert.equal(host.parentWakeCount,1,'completion creates exactly one parent wake');
 }));
 registerCase(17, async () => fixture(async f => {
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
@@ -486,7 +518,7 @@ registerCase(18, async () => fixture(async f => {
   await waitFor(async()=> (await f.state(sid))?.pending?.rid,'work saved');
   a.cancel(sid);
   assert.equal((await bounded(p)).result.stopReason,'cancelled');
-  assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_cancel_outage/);
+  assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_cancel_outage; compute_stopped: unknown/);
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
@@ -684,13 +716,11 @@ registerCase(28, async () => {
   }
 });
 registerCase(29, async () => fixture(async f => {
-  // The bridge stores the job, but the /submit reply fails (5xx) after the requester cancelled. The retry loop
-  // stops at its abort check; the job that did land must still be cancelled, not left queued for a later prompt.
-  const cancelled = deferred(); let submits = 0;
+  // With no work ID at interruption time, a failed submit reply cannot be converted into an implicit withdrawal.
+  const finishSubmit = deferred(); let submits = 0;
   f.hook(async ({ url, body, rid, res, json }) => {
     if (url.pathname === '/submit' && rid === 'review_submit_5xx') {
-      // The job lands only after the cancel's own first attempt found nothing to cancel.
-      submits++; await cancelled.promise;
+      submits++; await finishSubmit.promise;
       f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
       json(res, { error: 'bridge restarting' }, 503); return true;
     }
@@ -699,10 +729,10 @@ registerCase(29, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, '[dot-decision:review_submit_5xx]\nsubmit then fail');
   await waitFor(() => submits === 1, 'submit reached the bridge');
-  a.cancel(sid); await sleep(300); cancelled.resolve();
+  a.cancel(sid); await sleep(300); finishSubmit.resolve();
   assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
-  await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'cancelled', 'landed job cancelled after a failed submit reply', 10000);
-  assert.equal(submits, 1, 'no retry after the cancel');
+  await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'queued', 'late submission remains running after local interruption');
+  assert.equal(submits, 1, 'no retry after the interrupt');
 }));
 // Waiting callers have their own bounded admission class, ahead of backlog.
 const waitingArgs = (id, waiting = true, priority = 'normal') => {
@@ -914,7 +944,7 @@ registerCase(38, async () => fixture(async f => {
   const pending = a.prompt(sid, `[dot-decision:${rid}]\nCancel during a question read`);
   try {
     await bounded(entered.promise);
-    a.cancel(sid);
+    a.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:`job:${rid}`}});
     await bounded(cancelled.promise);
     // Keep cancellation cleanup pending while the earlier question read rejects.
     const outcome = await bounded(pending);

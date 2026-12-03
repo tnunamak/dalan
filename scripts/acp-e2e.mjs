@@ -254,21 +254,21 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(literalAttach.result.stopReason, 'end_turn');assert.equal(rows('dec_literal%').length, 1);
   console.log('PASS requester text resembling context framing stays unchanged and re-attaches by its original brief hash');
 
-  // ---- 2. cancel while queued: answered within 10 s, assignment cancelled
+  // ---- 2. explicitly withdraw queued work: answered within 10 s, assignment cancelled
   const root2 = 'dec_cancelq_1', s2 = (await a.newSession(noGit)).sessionId;
   const p2 = a.prompt(s2, `[dot-decision:${root2}]\ncancel me while queued`);
   await waitFor(() => status(root2) === 'queued', 'queued 2');
-  const t2 = Date.now(); a.cancel(s2);
+  const t2 = Date.now(); a.cancel(s2, {dalanControl:{intent:'withdraw_work',scope:`job:${root2}`}});
   assert.equal((await p2).result.stopReason, 'cancelled'); assert.ok(Date.now() - t2 < 10000);
   assert.equal(status(root2), 'cancelled');
-  console.log('PASS cancel while queued cancels the assignment and ends the turn cancelled');
+  console.log('PASS explicit withdrawal while queued cancels the assignment and ends the turn cancelled');
 
   // ---- 3. cancel while claimed revokes authority and reports compute separately
   const root3 = 'dec_cancelc_1', s3 = (await a.newSession(noGit)).sessionId;
   const p3 = a.prompt(s3, `[dot-decision:${root3}]\nlong job`);
   await waitFor(() => status(root3) === 'queued', 'queued 3');
   await claim(root3);
-  a.cancel(s3);
+  a.cancel(s3, {dalanControl:{intent:'withdraw_work',scope:`job:${root3}`}});
   assert.equal((await p3).result.stopReason, 'cancelled');
   assert.equal(status(root3), 'cancelled', 'claimed authority is revoked');
   assert.match(a.rawText('agent_message_chunk'), /worker_state: stop_requested; work_id: dec_cancelc_1/);
@@ -403,17 +403,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const sg2 = (await ig.newSession(work)).sessionId;
   const reDirty = ig.prompt(sg2, '[dot-decision:dec_dirty_1]\nreview my local edit');
   await sleep(1500); assert.equal(rows('dec_dirty%').length, 1, 're-attach, not a second submit');
-  ig.cancel(sg2); ig.cancel(sg); await reDirty; assert.equal((await pd).result.stopReason, 'cancelled');
+  ig.cancel(sg2, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
+  await reDirty; assert.equal((await pd).result.stopReason, 'cancelled');
   git(work, 'commit', '-qam', 'two'); // committed but not pushed
   const pu = ig.prompt(sg, '[dot-decision:dec_unpushed_1]\nreview my local commit');
   await waitFor(() => status('dec_unpushed_1') === 'queued', 'unpushed submit');
   assert.ok(JSON.parse(rows('dec_unpushed_1')[0].payload).brief.startsWith(NO_REPO_NOTE), 'unpushed HEAD goes text-only with the note');
-  ig.cancel(sg); await pu;
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_unpushed_1'}}); await pu;
   git(work, 'push', '-q'); // clean and pushed; a non-GitHub origin has no repo input, so the brief goes text-only
   const pc = ig.prompt(sg, '[dot-decision:dec_clean_1]\nreview the pushed commit');
   await waitFor(() => status('dec_clean_1') === 'queued', 'clean repo submit');
   assert.deepEqual(JSON.parse(rows('dec_clean_1')[0].payload).inputs, []);
-  ig.cancel(sg); assert.equal((await pc).result.stopReason, 'cancelled');
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_clean_1'}}); assert.equal((await pc).result.stopReason, 'cancelled');
   console.log('PASS dirty and unpushed worktrees go text-only with a no-repository note and still re-attach; a clean pushed one submits');
 
   // GitHub identification in the adapter, with only the bridge clone transport redirected to the local bare fixture.
@@ -504,7 +506,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const raced = await racing;
   assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced)); assert.ok(Date.now() - t0 < 9000, `cancel answered in ${Date.now() - t0} ms`);
   // The cancel landed while acquire was still preparing (slow git), so acquire stops before /submit:
-  // no job may appear for this turn. (A cancel during an in-flight /submit still ends that job cancelled.)
+  // no job may appear for this turn. A local interruption does not withdraw work whose ID was not yet received.
   await sleep(4000);
   assert.equal(status('dec_race_1'), undefined, 'a turn cancelled before its submit leaves no job');
   console.log('PASS a cancel during a slow submit answers in time and no job is submitted after it');
