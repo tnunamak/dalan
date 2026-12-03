@@ -1,0 +1,35 @@
+// What a worker with its own computer reports about the code it ran. Every field is the worker's own statement
+// (worker_reported). The bridge's own check runs are a separate record and keep their own label.
+export const WORKER_RUNS_MAX = 8, RUN_COMMAND_MAX = 512, RUN_TAIL_MAX = 8192, RUN_LIMIT_MAX = 1024;
+const text = (value, label, max, allowEmpty) => {
+  if (typeof value !== 'string' || (!allowEmpty && !value.trim()) || Buffer.byteLength(value) > max) throw new Error(`invalid runs: ${label} must be a${allowEmpty ? '' : ' non-empty'} string of at most ${max} bytes`);
+  return value;
+};
+export function parseWorkerRuns(runs, runLimit, redact = value => value) {
+  if (runs !== undefined && (!Array.isArray(runs) || runs.length > WORKER_RUNS_MAX)) throw new Error(`invalid runs: expected at most ${WORKER_RUNS_MAX} entries`);
+  const parsed = (runs ?? []).map(run => {
+    if (!run || typeof run !== 'object' || Array.isArray(run) || Object.keys(run).some(key => !['command', 'exit_code', 'output_tail'].includes(key))) throw new Error('invalid runs: each run is {command, exit_code, output_tail}');
+    if (!Number.isInteger(run.exit_code)) throw new Error('invalid runs: exit_code must be an integer');
+    return { command: redact(text(run.command, 'command', RUN_COMMAND_MAX, false)), exit_code: run.exit_code, output_tail: redact(text(run.output_tail ?? '', 'output_tail', RUN_TAIL_MAX, true)) };
+  });
+  const limit = runLimit === undefined ? null : redact(text(runLimit, 'run_limit', RUN_LIMIT_MAX, false));
+  return { runs: parsed, run_limit: limit };
+}
+
+// The hosted session a job ran in, as the worker says it ended. A session is a start and an end the worker reports;
+// the time between a claim and a report is a different measurement and is never used in its place.
+export const SESSION_MAX_MS = 24 * 3600 * 1000, SESSION_FUTURE_SLACK_MS = 60 * 1000;
+export function parseWorkerSession(session, nowMs) {
+  if (session === undefined) return null;
+  if (!session || typeof session !== 'object' || Array.isArray(session) || Object.keys(session).some(key => !['started_at', 'ended_at'].includes(key))) throw new Error('invalid session: expected {started_at, ended_at}');
+  const instant = (value, label) => {
+    const ms = typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? Date.parse(value) : NaN;
+    if (!Number.isFinite(ms)) throw new Error(`invalid session: ${label} must be a UTC ISO timestamp`);
+    return ms;
+  };
+  const start = instant(session.started_at, 'started_at'), end = instant(session.ended_at, 'ended_at');
+  if (end < start) throw new Error('invalid session: ended_at is before started_at');
+  if (end > nowMs + SESSION_FUTURE_SLACK_MS) throw new Error('invalid session: ended_at is in the future');
+  if (end - start > SESSION_MAX_MS) throw new Error('invalid session: longer than 24 hours is not a hosted session');
+  return { started_at: new Date(start).toISOString(), ended_at: new Date(end).toISOString(), duration_ms: end - start };
+}

@@ -1128,6 +1128,20 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
+      // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
+      {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS worker_runs(
+          request_id TEXT NOT NULL REFERENCES assignments(request_id), claim_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          command TEXT NOT NULL, exit_code INTEGER NOT NULL, output_tail TEXT NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY(request_id,claim_id,seq));
+          CREATE TABLE IF NOT EXISTS worker_run_limits(request_id TEXT NOT NULL REFERENCES assignments(request_id), claim_id TEXT NOT NULL, limit_text TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id));
+          CREATE TABLE IF NOT EXISTS worker_sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, subject TEXT NOT NULL,
+            started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_ms INTEGER NOT NULL CHECK(duration_ms>=0), recorded_at TEXT NOT NULL,
+            UNIQUE(worker,subject,started_at));`);
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
+      }
       // Which spelling of the fix-loop source this database stores. Schemas created before the rename list the earlier
       // spelling in the CHECK constraint on assignments.source; newer schemas list only the neutral one.
       this.legacyFixNames=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments' AND instr(sql,?)>0").get(`'${legacyFixLoopName}'`);
@@ -1355,7 +1369,20 @@ export class Store {
     const track_record=this.trackRecord(worker,kind);
     // 'now' requires a reserved worker lane. Admission is advisory and reserves nothing.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
-      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,session_length:track_record.session_length,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+  }
+  // D14: a hosted worker's own account of one session. A later job in the same session only extends it.
+  recordWorkerSession(worker,subject,session) {
+    if(!session) return;
+    this.db.prepare(`INSERT INTO worker_sessions(worker,subject,started_at,ended_at,duration_ms,recorded_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(worker,subject,started_at) DO UPDATE SET ended_at=excluded.ended_at,duration_ms=excluded.duration_ms,recorded_at=excluded.recorded_at
+      WHERE excluded.duration_ms>worker_sessions.duration_ms`).run(worker,subject,session.started_at,session.ended_at,session.duration_ms,this.stamp());
+  }
+  sessionLength(worker,days=7) {
+    const since=iso(this.nowMs()-days*86400000), min_samples=QUEUE_WINDOW.minSamples;
+    const lengths=this.db.prepare('SELECT duration_ms FROM worker_sessions WHERE worker=? AND ended_at>=? ORDER BY duration_ms').all(worker,since).map(row=>row.duration_ms);
+    return {source:'worker_reported_sessions',n:lengths.length,min_samples,window_days:days,
+      p50_ms:lengths.length<min_samples?null:lengths[Math.ceil(lengths.length/2)-1]};
   }
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
@@ -1401,7 +1428,7 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,session_length:this.sessionLength(worker,days)};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {
@@ -2501,7 +2528,36 @@ export class Store {
     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+  }
+  // D9: the worker's own run receipts. Stored before the report so a retried finish replaces them; never after a report exists.
+  recordWorkerRuns(id,claimId,{runs,run_limit}) {
+    if(!runs.length&&run_limit===null) return;
+    this.transaction(()=>{
+      if(this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return;
+      const at=this.stamp();
+      this.db.prepare('DELETE FROM worker_runs WHERE request_id=? AND claim_id=?').run(id,claimId);
+      this.db.prepare('DELETE FROM worker_run_limits WHERE request_id=? AND claim_id=?').run(id,claimId);
+      runs.forEach((run,seq)=>this.db.prepare('INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at) VALUES(?,?,?,?,?,?,?)').run(id,claimId,seq,run.command,run.exit_code,run.output_tail,at));
+      if(run_limit!==null) this.db.prepare('INSERT INTO worker_run_limits(request_id,claim_id,limit_text,created_at) VALUES(?,?,?,?)').run(id,claimId,run_limit,at);
+    });
+  }
+  // Every row is the worker's statement. The final report's claim picks which run receipts count.
+  workerRunsFor(id) {
+    const claim=this.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(id)?.claim_id??this.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id;
+    if(!claim) return {worker_runs:[],worker_run_limit:null};
+    return {worker_runs:this.db.prepare('SELECT command,exit_code,output_tail,created_at FROM worker_runs WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim).map(row=>({...row,source:'worker_reported'})),
+      worker_run_limit:this.db.prepare('SELECT limit_text FROM worker_run_limits WHERE request_id=? AND claim_id=?').get(id,claim)?.limit_text??null};
+  }
+  // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
+  publicationAuthority(id) {
+    const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
+    return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
+  }
+  setPublishGrant(relationshipId,grant) {
+    const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
+    if(!changed.changes) throw new Error('relationship_not_found');
+    return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
   }
   recordPrPreflight(id,phase,assignment,evidence,replace=false) {
     assertPreflight(assignment,evidence,this.nowMs());

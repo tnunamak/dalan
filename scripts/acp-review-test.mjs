@@ -1050,7 +1050,8 @@ registerCase(42, async () => fixture(async f => {
 registerCase(43, async () => fixture(async f => {
   const record = {kind:'review', window_days:7, n:17, accepted:9, check_passed:11,
     outcomes:{landed:3, unable_to_run:2, checks_failed:1, host_budget:555}, host_spend:444,
-    claim_to_report:{source:'final_claim_to_report',n:8,p50_ms:240000}};
+    claim_to_report:{source:'final_claim_to_report',n:8,p50_ms:240000},
+    session_length:{source:'worker_reported_sessions',n:6,min_samples:5,window_days:7,p50_ms:540000}};
   for (const worker_state of ['live', 'break', 'no_live_subscription']) {
     const id = `review_admission_${worker_state}`;
     const admission = {status:'queued', worker_state, track_record:record, host_budget:666, host_spend:777,
@@ -1080,6 +1081,7 @@ registerCase(43, async () => fixture(async f => {
     if (worker_state !== 'live') assert.doesNotMatch(message, /Expected wait:/);
     if (worker_state === 'no_live_subscription') assert.match(message, /claim-to-report duration: not enough history \(claim to report, n 2\)/);
     else assert.match(message, /claim-to-report duration ~4 min \(claim to report, n 8\)/);
+    assert.match(message, /typical session ~9 min \(worker reported, n 6, 7 days\)/);
     if (worker_state === 'break') assert.match(message, /worker break estimated end 2099-01-01T00:00:00Z \(owner-reported\).*4 min/);
     if (worker_state === 'live') assert.match(message, /expired unclaimed 6.*claimed not started 4/);
     if (worker_state !== 'no_live_subscription') assert.match(message, /3 jobs ahead \(oldest 4 min\)/);

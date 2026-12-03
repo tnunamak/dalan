@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+// D10: publication needs the work's own current grant, not only the owner's install file. Offline: a local bare remote
+// stands in for GitHub and a fake gh records every call, so "no effect" means zero push and zero PR calls.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { materialize } from '../src/patch-apply.mjs';
+const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-'));
+const saved = { ...process.env };
+const remote = 'https://github.com/example-owner/example-repo.git';
+const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
+try {
+  process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
+  const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
+  git(root, 'init', '--bare', bare); git(root, 'init', '-b', 'main', work);
+  git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
+  fs.writeFileSync(path.join(work, 'a.txt'), 'before\n'); fs.writeFileSync(path.join(work, 'b.txt'), 'before\n');
+  git(work, 'add', '.'); git(work, 'commit', '-m', 'base'); git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
+  const base = git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(work, 'a.txt'), 'after\n');
+  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  git(work, 'remote', 'set-url', 'origin', remote);
+  process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
+  executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
+    if(a[0]==='repo') console.log('main'); else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/1'); else process.exit(1);`);
+  const installFile = path.join(process.env.HOME, 'install-grant.json');
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
+  const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
+    assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
+    report: { outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
+  const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
+  const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
+  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, fetchBase: true, ...extra });
+  const nothing = async (row, reason, label) => {
+    const before = [pushes(), drafts()], result = await publish(row);
+    assert.equal(result.published, false, label); assert.equal(result.reason, reason, label);
+    assert.deepEqual([pushes(), drafts()], before, label + ': no push and no draft PR');
+    assert.ok(result.files.includes('a.txt'), label + ': the patch and its file list are kept');
+    return result;
+  };
+
+  // Current work grant + install file + in-scope patch: branch and draft PR, no prompt.
+  const ok = await publish(makeRow('pubgrant_ok_1'));
+  assert.equal(ok.published, true); assert.equal(ok.branch, 'dalan/pubgrant_ok_1'); assert.match(ok.pr_url, /\/pull\/1$/);
+  assert.equal(pushes(), 1); assert.equal(drafts(), 1);
+
+  // The install file alone is not authority.
+  await nothing(makeRow('pubgrant_none_1', { publication_authority: null }), 'no_work_grant', 'no relationship');
+  await nothing(makeRow('pubgrant_none_2', { publication_authority: { ...grantedAuthority, publish_grant: null } }), 'no_work_grant', 'relationship without a publish grant');
+  await nothing(makeRow('pubgrant_wrong_1', { publication_authority: { ...grantedAuthority, publish_grant: ['org:someone-else', 'repo:example-owner/other-repo'] } }), 'no_work_grant', 'grant for other repos');
+  await nothing(makeRow('pubgrant_ended_1', { publication_authority: { ...grantedAuthority, ended: true } }), 'relationship_ended', 'ended relationship');
+  // A per_pr owner who approves still needs the work grant.
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
+  const refused = await publish(makeRow('pubgrant_perpr_1', { publication_authority: null }), undefined, { approve: true });
+  assert.equal(refused.published, false); assert.equal(refused.reason, 'no_work_grant'); assert.equal(pushes(), 1);
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+
+  // A patch outside the work's scope is kept as a patch and never pushed.
+  const outsideRow = makeRow('pubgrant_scope_1'); outsideRow.assignment.scope_paths = ['b.txt'];
+  const outside = await nothing(outsideRow, 'patch_outside_scope', 'out-of-scope patch');
+  assert.deepEqual(outside.decision.outside_scope, ['a.txt']);
+
+  // Withdrawn after the check but before the push: nothing is pushed.
+  const early = makeRow('pubgrant_early_1'), before = [pushes(), drafts()];
+  await assert.rejects(publish(early, async () => ({ ...early, publication_authority: { ...grantedAuthority, publish_grant: null } })), /authority changed before publication \(no_work_grant\); nothing pushed/);
+  assert.deepEqual([pushes(), drafts()], before);
+
+  // Withdrawn between push and PR: the branch exists, no PR opens, and the report says exactly that.
+  const late = makeRow('pubgrant_late_1'); let reads = 0;
+  await assert.rejects(publish(late, async () => ++reads < 2 ? late : { ...late, publication_authority: { ...grantedAuthority, ended: true } }),
+    /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
+  assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
+  console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
+} finally {
+  for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+  Object.assign(process.env, saved); fs.rmSync(root, { recursive: true, force: true });
+}

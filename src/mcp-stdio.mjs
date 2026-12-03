@@ -167,8 +167,10 @@ const asResult = ({ isError, value, message }) => {
 
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
+const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
 const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
+  ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
 export function projectAdmission(admission) {
   const answer = pick(admission, ['start', 'worker_state', 'until', 'until_source', 'at']);
@@ -181,6 +183,7 @@ export function projectAdmission(admission) {
   }
   if (admission.track_record) answer.track_record = recordProjection(admission.track_record);
   if (admission.claim_to_report) answer.claim_to_report = claimDurationProjection(admission.claim_to_report);
+  if (admission.session_length) answer.session_length = sessionLengthProjection(admission.session_length);
   return answer;
 }
 const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
