@@ -4,6 +4,18 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.8.5 (2026-12-03)
+
+- Look up delegated work with `dalan get` and the ID from its first reply, even without an original local receipt. This read uses the installed bridge owner's existing permission.
+- Admission shows a run-length estimate when worker session reports are absent. It names its source and sample count: observed first claim to final report per worker run. Provider start and end times remain unknown.
+
+## 0.8.4 (2026-12-03)
+
+- Identical requests to different workers stay separate. Retries still find matching work submitted before the upgrade.
+- Cancelling withdraws queued or claimed work after a short grace window. An immediate follow-up keeps the original job attached; a late follow-up is not silently run as a new task.
+- Published build results name the branch, draft PR and verified commit. They no longer ask callers to apply and push an already published patch. Changed publication details or verification timeouts keep the patch fallback.
+- Worker-reported runtime safety blocks use the refusal outcome and preserve their text. Ordinary checkout and tool failures remain blocked.
+
 ## 0.8.3 (2026-12-03)
 
 ## 0.8.2 (2026-12-03)
