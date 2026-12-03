@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Run the package's ordered test segments to completion and report every exit.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { readdirSync, readFileSync } from 'node:fs';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
@@ -14,6 +14,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const segmentFile = path.join(root, 'scripts/test-segments.json');
 const packageFile = path.join(root, 'package.json');
 const shell = process.env.npm_config_script_shell ?? '/bin/sh';
+const profilePath = process.env.DALAN_TEST_PROFILE_JSONL;
+const timingTool = '/usr/bin/time';
+const canProfileCpu = profilePath && process.platform === 'linux' && existsSync(timingTool);
+const digest = value => createHash('sha256').update(value).digest('hex');
 // Node 24 tags SQLite's startup warning as ExperimentalWarning. This suppresses
 // that warning class in test subprocesses that assert clean JSON or diagnostics.
 const sqliteWarningFlag = '--disable-warning=ExperimentalWarning';
@@ -162,8 +166,11 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 
-async function runCommand(command, { cwd = root, env = process.env, quiet = false } = {}) {
-  const child = spawn(shell, ['-c', command], {
+async function runCommand(command, { cwd = root, env = process.env, quiet = false, cpuFile = null } = {}) {
+  const args = cpuFile
+    ? ['-q', '-f', '%U %S', '-o', cpuFile, shell, '-c', command]
+    : ['-c', command];
+  const child = spawn(cpuFile ? timingTool : shell, args, {
     cwd,
     env,
     stdio: quiet ? ['ignore', 'ignore', 'ignore'] : 'inherit',
@@ -217,7 +224,18 @@ async function runSegment(command) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dalan-skips-'));
   const report = path.join(dir, 'skips.jsonl');
   try {
-    const result = await runCommand(command, { env: { ...process.env, DALAN_TEST_SKIP_REPORT: report } });
+    const cpuFile = canProfileCpu ? path.join(dir, 'cpu') : null;
+    const env = { ...process.env, DALAN_TEST_SKIP_REPORT: report };
+    delete env.DALAN_TEST_PROFILE_JSONL;
+    const result = await runCommand(command, { env, cpuFile });
+    if (cpuFile) {
+      const timing = await readFile(cpuFile, 'utf8').catch(() => '');
+      const numbers = timing.trim().match(/^(\d+[.,]\d+) (\d+[.,]\d+)$/);
+      if (numbers) {
+        const [, user, system] = numbers.map(value => Number(value.replace(',', '.')));
+        result.waited_cpu_ms = Math.round((user + system) * 1000);
+      }
+    }
     let text;
     try { text = await readFile(report, 'utf8'); }
     catch (error) {
@@ -279,13 +297,15 @@ async function main() {
     await import('./test-segments-test.mjs');
     return;
   }
-  const segments = JSON.parse(await readFile(segmentFile, 'utf8'));
+  const manifest = await readFile(segmentFile, 'utf8');
+  const segments = JSON.parse(manifest);
   const pkg = JSON.parse(await readFile(packageFile, 'utf8'));
   assert(Array.isArray(segments) && segments.length > 0, 'test segment list must be a non-empty array');
   assert(segments.every(command => typeof command === 'string' && command.trim()), 'test segments must contain non-empty command strings');
   assert.equal(pkg.scripts.test, 'node scripts/test-segments.mjs', 'npm test must use the sequential runner');
 
   const results = [];
+  const profile = profilePath ? { runId: randomUUID(), manifest: digest(manifest) } : null;
   for (const [offset, command] of segments.entries()) {
     const index = offset + 1;
     console.log(`\n=== SEGMENT ${index}/${segments.length}: ${command} ===`);
@@ -298,6 +318,17 @@ async function main() {
     const exitCode = exitStatus(result);
     const seconds = (performance.now() - segmentStart) / 1000;
     results.push({ index, command, exitCode, error: result.error, seconds, skippedChecks: result.skippedChecks });
+    if (profile) {
+      const record = {
+        schema: 'dalan-test-segment-v1', run_id: profile.runId, manifest_sha256: profile.manifest,
+        segment: index, total: segments.length, command_sha256: digest(command),
+        exit_code: exitCode, skipped_checks: countSkipped(result.skippedChecks ?? []),
+        wall_ms: Math.round(seconds * 1000), waited_cpu_ms: result.waited_cpu_ms ?? null,
+        cpu_source: result.waited_cpu_ms === undefined ? 'unavailable' : 'gnu_time_waited_children',
+      };
+      try { await appendFile(profilePath, JSON.stringify(record) + '\n', { mode: 0o600 }); }
+      catch { console.error(`Could not record test profile for segment ${index}`); }
+    }
     console.log(`=== SEGMENT ${index}/${segments.length}: ${exitCode === 77 ? 'SKIP' : exitCode === 0 ? (result.skippedChecks.length ? `PASS, ${countSkipped(result.skippedChecks)} check(s) SKIPPED` : 'PASS') : `FAIL exit=${exitCode}`} === ${seconds.toFixed(3)}s`);
     if (interrupted) break;
   }
