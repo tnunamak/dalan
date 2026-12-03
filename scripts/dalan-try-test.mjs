@@ -893,24 +893,6 @@ test('from the command line, a bridge that dies after the report is accepted end
   } finally { run.child.kill('SIGKILL'); }
 });
 
-test('try emits only a private resource URL file path, never the path credential', { timeout: 300_000 }, async () => {
-  const run = await liveTry('private-url');
-  try {
-    await run.until(/Waiting for your worker/, 250_000);
-    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(defaultPath(run.home, '.config/dot-bridge', 'env'), 'utf8'))?.[1];
-    assert.match(secret, /^[0-9a-f]{64}$/);
-    assert.ok(!run.fullOut.includes(secret), 'stdout carries the path credential');
-    const file = /^  MCP URL file: (.+)$/m.exec(run.fullOut)?.[1];
-    assert.ok(file, 'the instructions name the URL file');
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-    assert.equal(fs.readFileSync(file, 'utf8').trim(), `http://127.0.0.1:${run.port}/${secret}/mcp`);
-    assert.match(run.fullOut, new RegExp(`^  MCP URL \\(secret hidden\\): http://127\\.0\\.0\\.1:${run.port}/<secret>/mcp$`, 'm'));
-    run.input.end();
-    assert.deepEqual(await run.finished, {}, 'the run succeeded');
-    assert.ok(!run.fullOut.includes(secret), 'stdout carries the path credential after exit');
-  } finally { await run.close(); }
-});
-
 // The path secret of a trial home, read from its bridge env file.
 const homeSecret = home => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(defaultPath(home, '.config/dot-bridge', 'env'), 'utf8'))?.[1];
 const assertSecretAbsent = (secret, home, run, label) => {
@@ -922,13 +904,18 @@ const assertSecretAbsent = (secret, home, run, label) => {
 
 test('the CLI never prints or logs the path credential, on success or on failure', { timeout: 300_000 }, async () => {
   const okHome = path.join(tmp, 'cli-secret-ok');
-  const { run: ok } = await startAutoTry(okHome);
+  const { run: ok, port: okPort } = await startAutoTry(okHome);
   try {
     await ok.until(/Waiting for your worker/, 250_000);
+    const secret = homeSecret(okHome);
+    const url = await tryUrl(ok);
+    assert.equal(url, `http://127.0.0.1:${okPort}/${secret}/mcp`);
+    assert.match(ok.stdout, new RegExp(`^  MCP URL \\(secret hidden\\): http://127\\.0\\.0\\.1:${okPort}/<secret>/mcp$`, 'm'));
+    assertSecretAbsent(secret, okHome, ok, 'success before exit');
     ok.child.stdin.end();
     const exit = await ok.exitsWithin(30_000, 'input ended while waiting for a worker');
     assert.equal(exit.code, 0, ok.stderr);
-    assertSecretAbsent(homeSecret(okHome), okHome, ok, 'success');
+    assertSecretAbsent(secret, okHome, ok, 'success after exit');
   } finally { ok.child.kill('SIGKILL'); }
 
   const failHome = path.join(tmp, 'cli-secret-fail');
