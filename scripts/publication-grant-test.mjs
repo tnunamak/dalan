@@ -2,7 +2,7 @@
 // D10: publication needs the work's own current grant, not only the owner's install file. Offline: a local bare remote
 // stands in for GitHub and a fake gh records every call, so "no effect" means zero push and zero PR calls.
 import assert from 'node:assert/strict';
-import { buildResultText } from '../src/acp-bridge.mjs';
+import { buildResultText, materializeBuildResult } from '../src/acp-bridge.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +28,12 @@ try {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') &&
+      spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
+      setTimeout(()=>process.exit(88),30000);
+    } else {
+      const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);
+    }`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
       if(fs.existsSync(${JSON.stringify(path.join(root,'move-head'))})) {
@@ -37,6 +42,12 @@ try {
         if(r.status!==0)process.exit(1);
       }
       console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(a[0]==='api') {
+      const lines=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x));
+      const branch=lines.filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);const name=branch[branch.indexOf('--head')+1];
+      const sha=require('node:child_process').spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
+      const foreign=fs.existsSync(${JSON.stringify(path.join(root,'foreign-pr'))});
+      console.log((foreign?'foreign-owner/example-repo':'example-owner/example-repo')+' '+sha);
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
@@ -98,8 +109,24 @@ try {
     /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
   assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
-  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /published head changed; draft may exist, publication not verified/);
+  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft repository or head does not match the sealed patch/);
   fs.unlinkSync(path.join(root,'move-head'));
+  fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
+  await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft repository or head does not match the sealed patch/);
+  fs.unlinkSync(path.join(root,'foreign-pr'));
+  const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
+  fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
+  fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
+  const stalled=makeRow('pubgrant_stalled_1');
+  const started=Date.now();
+  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled});
+  assert.match(timedText,/Not published:.*verify published head could not run \(timed out\)/);
+  assert.match(timedText,/git apply[\s\S]*dalan apply/);
+  assert.doesNotMatch(timedText,/Verified head SHA:/);
+  assert(Date.now()-started<15000,'stalled verification returns a usable patch reply within the bound');
+  fs.unlinkSync(path.join(root,'stall-verification'));
+
+
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
