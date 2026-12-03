@@ -195,10 +195,21 @@ function select(home, repo) {
   const current = path.join(home, 'current'), tmp = path.join(home, `.current-${randomUUID()}`);
   fs.symlinkSync(path.relative(home, repo), tmp); fs.renameSync(tmp, current);
 }
-function prune(home, active, previous) {
+function prune(home, active, previous, receiptRepo) {
   const root = path.join(home, 'versions'); if (!fs.existsSync(root)) return;
   const dirs = fs.readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory() && !d.isSymbolicLink()).map(d => d.name).sort((a,b) => b.localeCompare(a, undefined, { numeric: true }));
-  const keep = new Set([active, previous]);
+  const protectedPaths = [];
+  for (const target of [path.join(home, 'current'), receiptRepo]) {
+    try { if (target && fs.existsSync(target)) protectedPaths.push(fs.realpathSync(target)); } catch { /* an unavailable target cannot identify a version directory */ }
+  }
+  const keep = new Set([active, previous].filter(name => dirs.includes(name)));
+  for (const name of dirs) {
+    const directory = fs.realpathSync(path.join(root, name));
+    if (protectedPaths.some(target => {
+      const relative = path.relative(directory, target);
+      return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    })) keep.add(name);
+  }
   for (const name of dirs) { if (keep.size >= 3) break; keep.add(name); }
   for (const name of dirs) if (!keep.has(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
 }
@@ -416,7 +427,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
     if (changedCatalog && !yes) {
       result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: 'Worker tool catalogs changed. Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.' };
-      prune(home, oldVersion, r.version);
+      prune(home, oldVersion, r.version, receipt.repo);
       return result;
     }
     // A catalog difference requires explicit consent; exact parity may proceed without it.
@@ -470,7 +481,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
       try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
-      try { pruneVersions(home, r.version, oldVersion); } catch { cleanupWarnings.push('version pruning failed'); }
+      try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
       if (error.preserveCandidate) {
