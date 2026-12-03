@@ -296,7 +296,7 @@ try {
       assert.equal(got.check_passed,2);
       assert.deepEqual(got.claim_to_report,{source:'final_claim_to_report',n:10,min_samples:5,p50_ms:60000});
       assert.deepEqual(record.trackRecord('dot','build').claim_to_report,{source:'final_claim_to_report',n:1,min_samples:5,p50_ms:null});
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'worker_reported_sessions',n:0,min_samples:5,window_days:7,p50_ms:null},outcomes:{
+      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
       }});
@@ -360,6 +360,21 @@ try {
       const ordinary=add('ordinary_block','review',{},'muse');finish(ordinary,'blocked','The checkout is unavailable.',0,'muse');
       assert.equal(record.get(ordinary).report.outcome,'blocked','ordinary inability is not a provider refusal');
       assert.equal(record.trackRecord('muse','review').outcomes.refused_by_provider,beforeRefusals+2);
+      for(const worker of ['dot','muse']) {
+        for(let i=0;i<5;i++) {
+          const acquisition=`session_${worker}_${i}`;
+          for(let part=0;part<2;part++) {
+            const id=add(`session_${worker}_${i}_${part}`,'review',{},worker);
+            const grant=record.claim(id,'fixture','local-principal',20,null,worker,acquisition);
+            nowTrack+=(worker==='dot'?60000:120000);
+            record.finish(id,grant.claim_id,'completed','done','done','local-principal',null,worker);
+          }
+        }
+        const unfinished=add(`session_${worker}_active`,'review',{},worker);
+        record.claim(unfinished,'fixture','local-principal',20,null,worker,`session_${worker}_active`);
+        assert.deepEqual(record.sessionLength(worker),{source:'bridge_observed_acquisition_runs',n:5,min_samples:5,window_days:7,p50_ms:worker==='dot'?120000:240000});
+      }
+      assert.deepEqual(record.sessionLength('no-history'),{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null});
     } finally { record.db.close(); }
     log('worker track record: distinct terminal outcomes; accepted alone is not landed; an earlier claim\'s check does not count');
   }

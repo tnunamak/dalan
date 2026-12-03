@@ -321,7 +321,9 @@ function admissionText(admission, attached) {
   if (session?.source === 'worker_reported_sessions') {
     if (count(session.p50_ms)) line.push(`typical session ~${duration(session.p50_ms)} (worker reported, n ${session.n}${window(session.window_days)})`);
     else line.push(`typical session: not enough history (worker reported, n ${count(session.n) ? session.n : 0})`);
-
+  } else if (session?.source === 'bridge_observed_acquisition_runs') {
+    if (count(session.p50_ms)) line.push(`typical session estimate ~${duration(session.p50_ms)} (bridge-observed claim-to-final-report per run, n ${session.n}${window(session.window_days)})`);
+    else line.push(`typical session estimate: not enough history (bridge-observed run spans, n ${count(session.n) ? session.n : 0})`);
   }
   const warnings = Array.isArray(submission_warnings) ? submission_warnings.filter(value => typeof value === 'string') : [];
   return [`${line.join('; ')}.`, ...warnings.map(warning => `Submission warning: ${warning}`)].join('\n');

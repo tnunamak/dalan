@@ -1385,8 +1385,17 @@ export class Store {
   }
   sessionLength(worker,days=7) {
     const since=iso(this.nowMs()-days*86400000), min_samples=QUEUE_WINDOW.minSamples;
-    const lengths=this.db.prepare('SELECT duration_ms FROM worker_sessions WHERE worker=? AND ended_at>=? ORDER BY duration_ms').all(worker,since).map(row=>row.duration_ms);
-    return {source:'worker_reported_sessions',n:lengths.length,min_samples,window_days:days,
+    const reported=this.db.prepare('SELECT duration_ms FROM worker_sessions WHERE worker=? AND ended_at>=? ORDER BY duration_ms').all(worker,since).map(row=>row.duration_ms);
+    // A worker supplies one acquisition ID per run. These are observed work spans,
+    // not provider start/end receipts: omit runs with an active or missing report.
+    const spans=reported.length ? [] : this.db.prepare(`SELECT MIN(c.claimed_at) started_at,MAX(r.created_at) ended_at
+      FROM claims c LEFT JOIN reports r ON r.request_id=c.request_id AND r.claim_id=c.claim_id
+      WHERE c.worker=? AND c.acquisition_id IS NOT NULL AND c.acquisition_id NOT LIKE 'handoff-%'
+      GROUP BY c.subject,c.acquisition_id
+      HAVING MAX(r.created_at)>=? AND SUM(r.claim_id IS NULL)=0`).all(worker,since)
+      .map(row=>Date.parse(row.ended_at)-Date.parse(row.started_at)).filter(ms=>Number.isFinite(ms)&&ms>=0).sort((a,b)=>a-b);
+    const lengths=reported.length?reported:spans;
+    return {source:reported.length?'worker_reported_sessions':'bridge_observed_acquisition_runs',n:lengths.length,min_samples,window_days:days,
       p50_ms:lengths.length<min_samples?null:lengths[Math.ceil(lengths.length/2)-1]};
   }
   trackRecord(worker,kind,days=7) {
