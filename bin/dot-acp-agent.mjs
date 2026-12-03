@@ -331,9 +331,9 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
-      ctl.pending.admission = attachedAdmission(row);
       delete ctl.pending.submission_pending;
     }
+    ctl.pending.admission = attachedAdmission(row);
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
   }
