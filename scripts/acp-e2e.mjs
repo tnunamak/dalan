@@ -27,7 +27,7 @@ const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
   ...gitEnv({}),
 });
-const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
+const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_WORKER: 'dot', DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));
@@ -177,6 +177,7 @@ try {
   // host default now refuses implementation jobs while the executor is disabled.
   await writeFile(join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
     dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
+    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], repos:['acme/packer'] },
   } }), { mode: 0o600 });
   await writeFile(join(home, 'bin', 't3code'), `#!/usr/bin/env node
 const args=process.argv.slice(2);
@@ -424,7 +425,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.match(full.error.message, /queue is full/);
   // The real admin route must enforce admission even if its caller omitted the adapter's status precheck.
   await assert.rejects(adminRequest(socket, '/submit', { method: 'POST', payload: {
-    delivery: 'none', owner_token: ownerToken(readOrCreateSecret(secretFile), 'dec_atomic_cap'), max_queued: 1,
+    worker:'dot', delivery: 'none', owner_token: ownerToken(readOrCreateSecret(secretFile), 'dec_atomic_cap'), max_queued: 1,
     assignment: buildAssignment({ requestId: 'dec_atomic_cap', brief: 'atomic HTTP admission', inputs: [], validUntil: new Date(Date.now() + 60000).toISOString() }),
   } }), /queue is full/);
   assert.equal(rows('dec_atomic_cap').length, 0, 'rejected admission inserts no row');
@@ -676,6 +677,25 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     ]);
     const original=JSON.parse(rows(id)[0].payload);
     assert.deepEqual(original.scope_excluded.map(entry=>entry.path),['.env.base']);
+    const priorToken=ownerToken(readOrCreateSecret(secretFile),id);
+    const {scope_excluded:excluded,...assignment}=original;
+    const proposal='dec_revise_scope_preview', ownerTokenValue=ownerToken(readOrCreateSecret(secretFile),proposal);
+    for(const [prior_id,prior_token,worker,reason] of [
+      [id,ownerTokenValue,'dot','invalid owner capability'],
+      ['dec_revise_missing',priorToken,'dot','revises_prior_not_found'],
+      [id,priorToken,'lark','revises_prior_not_active'],
+    ]) {
+      const preview=await adminRequest(socket,'/submit-preview',{method:'POST',payload:{
+        worker,owner_token:ownerTokenValue,command_key:`acp-correct:${proposal}`,
+        assignment:{...assignment,request_id:proposal,brief:'Summarize only a.txt.'},
+        revises:{prior_id,prior_token,withdraw_prior:true,require_active_prior:true},
+      }});
+      assert.notEqual(preview.verdict,'admissible');
+      assert.ok(preview.reasons.some(item=>item.message.includes(reason)),JSON.stringify(preview.reasons));
+      assert.ok(!JSON.stringify(preview).includes(excluded[0].path),'denied preview never includes prior exclusions');
+      assert.equal(status(proposal),undefined);
+      assert.equal(status(id),'queued');
+    }
     const holder=await claim(id); assert.ok(holder);
     child.cancel(session);
     assert.equal((await active).result?.stopReason,'cancelled');
@@ -741,7 +761,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     } finally {
       release.resolve(); proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
     }
-    const admit=(id,owner_token)=>adminRequest(socket,'/submit',{method:'POST',payload:{owner_token,
+    const admit=(id,owner_token)=>adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',owner_token,
       assignment:{schema_version:1,request_id:id,brief:'Delayed fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'}}});
     const unrelated='dec_cancel_wrong_capability';
     await adminRequest(socket,'/cancel-grace',{method:'POST',token:'b'.repeat(64),
@@ -750,7 +770,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     const holder=await claim(unrelated); assert.ok(holder);
     await finish(unrelated,holder,'UNRELATED FIXTURE COMPLETED');
     const expired='dec_expired_facade_submission';
-    await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:{owner_token:'a'.repeat(64),
+    await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',owner_token:'a'.repeat(64),
       facade_submit_until:Date.now()-1,assignment:{schema_version:1,request_id:expired,brief:'Past deadline fixture',
         inputs:[],expected_output:'fixture',execution_scope:'read-only'}}}),/facade submission deadline expired/);
     assert.equal(status(expired),undefined);

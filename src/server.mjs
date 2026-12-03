@@ -1574,7 +1574,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
       const supersedes=body.supersedes===undefined?null:body.supersedes;
-      // {prior_id, prior_token}: this job corrects that one. Shape and authority are checked by the Store, in the submit transaction.
+      // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
       const follows=body.follows===undefined?null:body.follows;
       const destinationRevision=body.destination_revision??null;
@@ -1649,6 +1649,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       let order=null;
       if(isNew) {
+        // checkRetry has already verified the prior owner's capability and the active worker.
         const inheritedExclusions=revises?.require_active_prior===true?store.get(revises.prior_id).assignment.scope_excluded:undefined;
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
