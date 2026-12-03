@@ -27,6 +27,8 @@ import { awaitSubmissionScanner,validateSubmission,validateOwnerNote,validateOut
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-submission-policy-'));
 const env={...process.env,HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',PATH:`${path.join(home,'bin')}:${process.env.PATH}`,DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE:path.join(home,'fixture')};
+const signInMigration = 'apps/account/migrations/047_mobile_privy_sign_in.sql';
+const signingConfig = 'apps/account/migrations/signing.sql';
 const assignment=(extra={})=>({schema_version:1,request_id:`req_${randomUUID()}`,brief:'Inspect bounded input',inputs:[],expected_output:'findings',execution_scope:'read-only',...extra});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function git(args) { const r=spawnSync('git',args,{encoding:'utf8',env});assert.equal(r.status,0,r.stderr);return r.stdout.trim(); }
@@ -43,6 +45,10 @@ try {
   git(['init',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE]);
   git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'config','user.name','Fixture']);git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'config','user.email','fixture@example.test']);
   for(const [name,text] of [['safe.txt','safe\n'],['auth-config.json','fixture documentation\n'],['.env.fixture','INERT=1\n'],['host-module.mjs','export const inert=1;\n']]) fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,name),text);
+  const migrationFile = path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE, signInMigration);
+  fs.mkdirSync(path.dirname(migrationFile), {recursive:true});
+  fs.writeFileSync(migrationFile, 'CREATE TABLE example_login (id INTEGER PRIMARY KEY);\n');
+  fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE, signingConfig), '-- withheld example\n');
   fs.mkdirSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'src'));fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'src','a.ts'),'export const value=1;\n');fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'src','designing-apis.md'),'inert documentation\n');fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'src','assigning.ts'),'export const inert=1;\n');fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'concrete.filename'),'inert actual file\n');fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'README.md'),'fixture\n');fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'credentials'),'inert fixture\n');
   fs.mkdirSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'docs'));fs.symlinkSync('../safe.txt',path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'docs','link.txt'));fs.symlinkSync('/etc/passwd',path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'docs','abs.txt'));
   for(const file of ['src/dup.txt','docs/dup.txt','lib/x/util.txt','app/x/util.txt']) {const full=path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,file);fs.mkdirSync(path.dirname(full),{recursive:true});fs.writeFileSync(full,'inert\n');}
@@ -52,6 +58,10 @@ try {
   const head=git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'rev-parse','HEAD']);
   fs.writeFileSync(path.join(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'.env.fixture'),'INERT=2\n');git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'commit','-am','inert sensitive change']);
   const sensitiveHead=git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'rev-parse','HEAD']);
+  const armorHeader='-'.repeat(5)+'BE'+'GIN PRIVATE '+'KEY'+'-'.repeat(5);
+  fs.appendFileSync(migrationFile, `-- ${armorHeader}\n`);
+  git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'commit','-am','synthetic sensitive marker']);
+  const migrationWithMarker=git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'rev-parse','HEAD']);
   const scoped=extra=>assignment({inputs:[{github_repo:'test/fixture',base_sha:base}],scope_paths:['safe.txt'],...extra});
   // Validation, storage, and later exact scope checks must agree on canonical paths.
   {
@@ -96,6 +106,10 @@ try {
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});
   fs.writeFileSync(path.join(home,'.config/dot-bridge/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:["test/fixture"]}}}),{mode:0o600});
   fs.writeFileSync(path.join(home,'.config/dot-bridge/submission-policy.json'),JSON.stringify({version:1,sensitive_paths:['host-module.mjs'],exceptions:[{id:'inert-auth-doc',github_repo:'test/fixture',path:'auth-config.json',reason:'Inert public documentation'},{id:'inert-host-module',github_repo:'test/fixture',path:'host-module.mjs',reason:'Inert fixture public module'},{id:'forbidden-env',github_repo:'test/fixture',path:'.env.fixture',reason:'Must never apply'}]}),{mode:0o600});
+  const policyPath=path.join(home,'.config/dot-bridge/submission-policy.json');
+  const fixturePolicy=JSON.parse(fs.readFileSync(policyPath));
+  fixturePolicy.exceptions.push({id:'inert-sign-in-migration',github_repo:'test/fixture',path:signInMigration,reason:'Reviewed synthetic SQL schema'});
+  fs.writeFileSync(policyPath,JSON.stringify(fixturePolicy));
   // Seed legacy larger text before startup; this checks policy upgrade retry/read.
   const legacy=assignment({brief:'é'.repeat(9000)});
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.db.close();
@@ -113,6 +127,21 @@ try {
   await denied(scoped({scope_paths:['.env.fixture']}),/hard sensitive/,{sensitive_scope_override:'forbidden-env'});
   await denied(scoped({scope_paths:['auth-config.json']}),/sensitive scope/);
   assert.equal((await submit(scoped({scope_paths:['auth-config.json']}),{sensitive_scope_override:'inert-auth-doc'})).code,200);
+  {
+    const approved={review:true,sensitive_scope_override:'inert-sign-in-migration'};
+    const migration=scoped({scope_paths:[signInMigration]});
+    await denied(migration,/soft sensitive name: signing/,{review:true});
+    const accepted=await submit(migration,approved);
+    assert.equal(accepted.code,200,JSON.stringify(accepted.body));
+    const retained=await admin(`/get?id=${migration.request_id}`,undefined,{'x-owner-capability':'policy-test-owner'});
+    assert.equal(retained.code,200);
+    assert.deepEqual(retained.body.assignment.scope_paths,[signInMigration]);
+    assert.equal(retained.body.assignment.inputs[0].base_sha,base);
+    await denied(scoped({scope_paths:[signingConfig]}),/hard sensitive/,approved);
+    await denied(scoped({scope_paths:[signInMigration],inputs:[{
+      github_repo:'test/fixture',base_sha:sensitiveHead,head_sha:migrationWithMarker,
+    }]}),/hard sensitive patch content exclusion/,approved);
+  }
   await denied(scoped({scope_paths:['host-module.mjs']}),/sensitive scope/);
   assert.equal((await submit(scoped({scope_paths:['host-module.mjs']}),{sensitive_scope_override:'inert-host-module'})).code,200);
   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:sensitiveHead}]}),/hard sensitive/);
@@ -140,7 +169,6 @@ try {
   assert.equal((await submit(implHead(),{review:true})).code,200);
   assert.equal((await submit(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:base}]}))).code,200);
   await denied(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/.env.fixture b/.env.fixture\n--- a/.env.fixture\n+++ b/.env.fixture\n@@ -1 +1 @@\n-INERT=1\n+INERT=2\n'}]}),/hard sensitive/);
-  const armorHeader='-'.repeat(5)+'BE'+'GIN PRIVATE '+'KEY'+'-'.repeat(5);
   await denied(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+'+armorHeader+'\n'}]}),/hard sensitive/);
   for(const file of ['.git-credentials','.pgpass','.pypirc','.htpasswd','.docker/config.json','kubeconfig','service-account.json','aws-credentials','secrets.yaml','gpg-secret.asc','release.keystore','keystore.jks','scripts/sign-connector-release.mjs','id_rsa_work','id_rsa.bak','terraform.tfstate','terraform.tfstate.backup','private.ppk']) {
     const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');const policy=JSON.parse(fs.readFileSync(policyFile));policy.exceptions.push({id:`hard-${policy.exceptions.length}`,github_repo:'test/fixture',path:file,reason:'Inert forbidden fixture'});fs.writeFileSync(policyFile,JSON.stringify(policy));
