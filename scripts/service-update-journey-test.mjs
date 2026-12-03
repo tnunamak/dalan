@@ -97,16 +97,21 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await start();
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
+    const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
+    const candidateVersion = `${major}.${minor}.${patch + 1}`;
+    const nextVersion = `${major}.${minor}.${patch + 2}`;
+    const laterVersion = `${major}.${minor}.${patch + 3}`;
     assert.deepEqual(Object.keys((await probeService(home, receipt)).catalogs).sort(), ['fern', 'muse']);
     const assignment = path.join(root, 'queued-job.json'), requestId = 'req_update_journey';
     fs.writeFileSync(assignment, JSON.stringify({ schema_version: 1, request_id: requestId,
       brief: 'Keep this queued job across an update.', inputs: [], expected_output: 'one report', execution_scope: 'read-only' }));
     cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment]);
     assert.equal(cli(['get', requestId]).status, 'queued');
-    const candidate = packageFixture('0.9.0', true);
+    const candidate = packageFixture(candidateVersion, true);
+    const next = packageFixture(nextVersion, true);
     const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
     const seams = {
-      latestRelease: async () => release('0.9.0'), installRelease: async () => candidate,
+      latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
       probeCandidate: async (...args) => {
         let diagnostic = '';
         try { return await probeCandidate(...args, { spawn: (command, argv, options) => {
@@ -119,7 +124,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
         if (action === 'daemon-reload') return;
         if (action === 'stop') return stop();
         assert.equal(action, 'restart');
-        if (failRestart && fs.realpathSync(path.join(home, 'current')).includes('/0.9.1/')) {
+        if (failRestart && fs.realpathSync(path.join(home, 'current')) === next) {
           fs.writeFileSync(path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel'), 'corrupted');
           throw new Error('injected restart failure after state mutation');
         }
@@ -132,35 +137,34 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal((await probeService(home, receipt)).version, originalVersion);
     const applied = await updateService({ home, yes: true }, seams);
     assert.equal(applied.outcome, 'updated');
-    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, '0.9.0');
-    assert.equal(serviceStatus({ home }).version, '0.9.0');
+    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
+    assert.equal(serviceStatus({ home }).version, candidateVersion);
     assert.equal(cli(['get', requestId]).status, 'queued', 'the update retains queued work and its owner receipt');
-    const next = packageFixture('0.9.1', true);
     const sentinel = path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel');
     fs.writeFileSync(sentinel, 'saved'); failRestart = true;
     const obstructedResult = path.join(home, 'update-result.json');
     fs.rmSync(obstructedResult);
     fs.mkdirSync(obstructedResult);
     try {
-      await assert.rejects(updateService({ home }, { ...seams, latestRelease: async () => release('0.9.1'), installRelease: async () => next }), /injected restart failure/);
+      await assert.rejects(updateService({ home }, { ...seams, latestRelease: async () => release(nextVersion), installRelease: async () => next }), /injected restart failure/);
     } finally { fs.rmdirSync(obstructedResult); }
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'saved');
     assert.equal(fs.realpathSync(path.join(home, 'current')), candidate);
-    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, '0.9.0');
-    assert.equal(serviceStatus({ home }).version, '0.9.0');
+    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
+    assert.equal(serviceStatus({ home }).version, candidateVersion);
     assert.equal(cli(['get', requestId]).status, 'queued', 'rollback retains queued work and its owner receipt');
     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
     fs.mkdirSync(obstructedResult);
     try {
-      const checked = await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') });
+      const checked = await updateService({ home, check: true }, { ...seams, latestRelease: async () => release(nextVersion) });
       assert.equal(checked.outcome, 'update_available');
-      assert.equal(checked.latest_version, '0.9.1');
+      assert.equal(checked.latest_version, nextVersion);
       assert.match(checked.warnings?.[0] ?? '', /update-result\.json/);
-      const current = await updateService({ home }, { ...seams, latestRelease: async () => release('0.9.0') });
+      const current = await updateService({ home }, { ...seams, latestRelease: async () => release(candidateVersion) });
       assert.equal(current.outcome, 'up_to_date');
       assert.match(current.warnings?.[0] ?? '', /update-result\.json/);
     } finally { fs.rmdirSync(obstructedResult); }
-    assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') })).warnings, undefined);
+    assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release(nextVersion) })).warnings, undefined);
     // A check that throws records exactly one failure result in place of the stale one, and status shows it.
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'update_available');
     await assert.rejects(updateService({ home, check: true }, { ...seams, latestRelease: async () => { throw new Error('registry unreachable'); } }), /registry unreachable/);
@@ -169,7 +173,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(failedCheck.phase, 'check_release');
     assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
     // A check that started before an update finished must not overwrite the completed update's status.
-    // The check parks inside the registry lookup, the update runs to 0.9.1, and only then is the check
+    // The check parks inside the registry lookup, the update switches to the next version, and only then is the check
     // allowed to finish; its 'update_available' result is newer work than nothing, but older than the
     // completed update, so the status file must still say the update completed.
     failRestart = false;
@@ -183,11 +187,11 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       },
     });
     await checkStarted;
-    const raced = await updateService({ home, yes: true, retry: true }, { ...seams, latestRelease: async () => release('0.9.1'), installRelease: async () => next });
+    const raced = await updateService({ home, yes: true, retry: true }, { ...seams, latestRelease: async () => release(nextVersion), installRelease: async () => next });
     assert.equal(raced.outcome, 'updated');
-    assert.equal(serviceStatus({ home }).version, '0.9.1');
+    assert.equal(serviceStatus({ home }).version, nextVersion);
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
-    resolveCheckLatest(release('0.9.2'));
+    resolveCheckLatest(release(laterVersion));
     const racingChecked = await racingCheck;
     assert.equal(racingChecked.outcome, 'update_available');
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
