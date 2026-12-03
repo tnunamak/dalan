@@ -125,6 +125,11 @@ export function nonterminalOutcome(id,receipt) {
 }
 const stamp = () => new Date().toISOString();
 const hash = value => createHash('sha256').update(value).digest('hex');
+const FACADE_GRACE_MS = 2000;
+const FACADE_PENDING_GRACE_TTL = 24 * 60 * 60 * 1000;
+class FacadeFinishCutoff extends Error {
+  constructor(at) { super('facade withdrawal won'); this.at=at; }
+}
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
 }
@@ -1128,6 +1133,19 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS facade_withdrawals(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        intent TEXT NOT NULL, due_ms INTEGER NOT NULL
+      ); CREATE INDEX IF NOT EXISTS facade_withdrawals_due ON facade_withdrawals(due_ms);
+      CREATE TABLE IF NOT EXISTS facade_withdrawal_keeps(
+        request_id TEXT REFERENCES assignments(request_id) ON DELETE CASCADE,
+        intent TEXT NOT NULL, due_ms INTEGER NOT NULL, PRIMARY KEY(request_id,intent)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS facade_withdrawal_admissions(
+        request_id TEXT NOT NULL, owner_hash TEXT NOT NULL, intent TEXT NOT NULL,
+        due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(request_id,owner_hash)
+      ) WITHOUT ROWID;`);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -1738,8 +1756,18 @@ export class Store {
       }
     }
     if(follows) this.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run(id,follows.prior_id,this.stamp());
-    for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
-    const receipt={request_id:id,status:'queued',duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:1}:{}),...this.destinationFields(id)};
+    const waitingWithdrawal=this.db.prepare(`DELETE FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?
+      RETURNING intent,due_ms,expires_ms,kept`).get(id,ownerHash);
+    let status='queued';
+    if(waitingWithdrawal && waitingWithdrawal.expires_ms>this.nowMs()) {
+      if(waitingWithdrawal.kept) this.db.prepare('INSERT INTO facade_withdrawal_keeps(request_id,intent,due_ms) VALUES(?,?,?)').run(id,waitingWithdrawal.intent,waitingWithdrawal.due_ms);
+      else {
+        this.db.prepare('INSERT INTO facade_withdrawals(request_id,intent,due_ms) VALUES(?,?,?)').run(id,waitingWithdrawal.intent,waitingWithdrawal.due_ms);
+        if(this.applyFacadeWithdrawalInTransaction(id)) status='cancelled';
+      }
+    }
+    if(status==='queued') for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
+    const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);
@@ -1857,6 +1885,8 @@ export class Store {
     if(!this.db.isTransaction)protocolError('transaction_required');
     // HTTP authenticates the subject; native admission checks visibility before any receipt lookup.
     if(!this.mayAct(worker,id)||typeof subject!=='string'||!subject)throw new Error('assignment not found');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     this.assertProtocolAvailable(id);
     if(!ctx||typeof ctx.key!=='string'||!ctx.key||ctx.key.length>512||!protocolNat(ctx.revision))protocolError('command_context_required');
     const command={job:id,subject,worker,operation:'claim',key:ctx.key,expectedRevision:ctx.revision,
@@ -2544,10 +2574,10 @@ export class Store {
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
     return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
-  // D9: the worker's own run receipts. Stored before the report so a retried finish replaces them; never after a report exists.
+  // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
     if(!runs.length&&run_limit===null) return;
-    this.transaction(()=>{
+    this.inTransaction(()=>{
       if(this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return;
       const at=this.stamp();
       this.db.prepare('DELETE FROM worker_runs WHERE request_id=? AND claim_id=?').run(id,claimId);
@@ -2888,7 +2918,7 @@ export class Store {
       } catch { return true; }
     };
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
@@ -3014,6 +3044,8 @@ export class Store {
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(acquisitionId!==null&&(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId))) throw new Error('invalid acquisition_id: use 1-128 letters, digits, underscores or hyphens');
     if(!this.mayAct(worker,id)) throw new Error('assignment not found');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     if (this.paused()) throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
@@ -3354,16 +3386,30 @@ export class Store {
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
-    if(this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled')
-      return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
+    // The same deadline that closes keep also closes result authority, even before the sweep runs.
+    this.applyFacadeWithdrawal(id);
+    const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
     // Older worker runtimes report their safety rejection through ordinary finish.
     // Preserve the worker's text; only the explicit runtime cause changes classification.
-    if (outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
+    if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
       /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) outcome=PROVIDER_REFUSAL;
     const rollback=[];
+    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;
-    try { done=this.transaction(() => this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null,connectionId)); }
-    catch(error) {for(const cleanup of rollback)cleanup();throw error;}
+    try {
+      if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
+      done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
+    } catch(error) {
+      for(const cleanup of rollback)cleanup();
+      if(!(error instanceof FacadeFinishCutoff)) throw error;
+      // Discard the attempted result and its artifacts before recording audit-only output.
+      done=this.transaction(()=>{
+        const claim=this.assertFinishClaim(id,claimId,subject,worker);
+        this.assertMutationConnection(id,claim,connectionId);
+        if(!this.applyFacadeWithdrawalInTransaction(id,error.at)) throw error;
+        return writeReport(null);
+      });
+    }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
@@ -3433,8 +3479,11 @@ export class Store {
     }
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
-    const receipt=`report_${randomUUID()}`;
-    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,this.stamp(),0,evidence?JSON.stringify(evidence):null,worker);
+    const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+    // Authorize and timestamp the report at the insert, after evidence capture.
+    const recordedAt=this.nowMs();
+    if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
+    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
@@ -3445,6 +3494,83 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
     this.laneFreed();
     return {receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
+  }
+  armFacadeWithdrawal(id, intent) {
+    return this.transaction(() => {
+      this.assertProtocolAvailable(id);
+      const assignment = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      if (!assignment) throw new Error('assignment not found');
+      const priorKeep=this.facadeKeepReceipt(id,intent);
+      if(priorKeep) return {not_before:priorKeep.due_ms,kept:true};
+      const due = this.nowMs()+FACADE_GRACE_MS;
+      this.db.prepare(`INSERT INTO facade_withdrawals(request_id,intent,due_ms)
+        VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,intent,due);
+      const record = this.db.prepare('SELECT intent,due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
+      if (record.intent!==intent) throw new Error('another withdrawal is already pending');
+      return {not_before:record.due_ms};
+    });
+  }
+  facadeKeepReceipt(id, intent) {
+    return this.db.prepare('SELECT due_ms FROM facade_withdrawal_keeps WHERE request_id=? AND intent=?').get(id,intent);
+  }
+  facadeWithdrawalBeforeAdmission(id,intent,action,token) {
+    // This can affect only an eventual admission carrying the same owner capability.
+    const ownerHash=hash(token),now=this.nowMs();
+    return this.transaction(()=>{
+      if(action==='arm') {
+        this.db.prepare('DELETE FROM facade_withdrawal_admissions WHERE expires_ms<=?').run(now);
+        const exists=this.db.prepare('SELECT 1 FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?').get(id,ownerHash);
+        if(!exists && this.db.prepare('SELECT count(*) AS n FROM facade_withdrawal_admissions').get().n>=1024)
+          throw new Error('too many cancellations awaiting admission');
+        this.db.prepare(`INSERT INTO facade_withdrawal_admissions(request_id,owner_hash,intent,due_ms,expires_ms)
+          VALUES(?,?,?,?,?) ON CONFLICT(request_id,owner_hash) DO NOTHING`).run(id,ownerHash,intent,now+FACADE_GRACE_MS,now+FACADE_PENDING_GRACE_TTL);
+      }
+      const row=this.db.prepare(`SELECT intent,due_ms,kept FROM facade_withdrawal_admissions
+        WHERE request_id=? AND owner_hash=? AND expires_ms>?`).get(id,ownerHash,now);
+      if(action==='arm') {
+        if(row.intent!==intent) throw new Error('another withdrawal is already pending');
+        return {not_before:row.due_ms,...(row.kept?{kept:true}:{})};
+      }
+      if(!row || row.intent!==intent) return {kept:false};
+      if(row.kept || action!=='keep' || row.due_ms<=now) return {kept:!!row.kept};
+      this.db.prepare('UPDATE facade_withdrawal_admissions SET kept=1 WHERE request_id=? AND owner_hash=?').run(id,ownerHash);
+      return {kept:true};
+    });
+  }
+  keepFacadeWork(id, intent) {
+    return this.transaction(() => {
+      if(this.facadeKeepReceipt(id,intent)) return {kept:true};
+      const removed = this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=? AND intent=? AND due_ms>? RETURNING due_ms')
+        .get(id,intent,this.nowMs());
+      if(!removed) return {kept:false};
+      this.db.prepare('INSERT INTO facade_withdrawal_keeps(request_id,intent,due_ms) VALUES(?,?,?)')
+        .run(id,intent,removed.due_ms);
+      return {kept:true};
+    });
+  }
+  dueFacadeWithdrawals() {
+    return this.db.prepare('SELECT request_id FROM facade_withdrawals WHERE due_ms<=? ORDER BY due_ms,request_id LIMIT 100')
+      .all(this.nowMs()).map(row=>row.request_id);
+  }
+  applyFacadeWithdrawal(id) {
+    if(!this.facadeWithdrawalDue(id,this.nowMs())) return false;
+    return this.transaction(()=>this.applyFacadeWithdrawalInTransaction(id));
+  }
+  facadeWithdrawalDue(id, at) {
+    return !!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND due_ms<=?').get(id,at);
+  }
+  applyFacadeWithdrawalInTransaction(id,at=this.nowMs()) {
+    if(!this.facadeWithdrawalDue(id,at)) return false;
+    const row = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    const withdrew = row && ['queued','claimed'].includes(row.status);
+    if (withdrew) {
+      this.assertProtocolAvailable(id);
+      const reason = 'facade_cancelled';
+      this.cancelInTransaction(id,reason);
+      if (this.isProtocolJob(id)) this.protocolEventInTransaction(id,'cancelled',{reason});
+    }
+    this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=?').run(id);
+    return !!withdrew;
   }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
     const workCancelled=this.pullQueue.cancel(id,reason);if(workCancelled)return workCancelled;

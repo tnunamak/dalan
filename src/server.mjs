@@ -1286,6 +1286,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.assertFinishClaim(requestId,claimId,subject,worker);
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
+        store.applyFacadeWithdrawal(requestId);
         const existing=store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(requestId);
         let captureEvidence=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
@@ -1322,7 +1323,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        if(!existing) { store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession); }
+        if(!existing) {
+          const capture=captureEvidence;
+          captureEvidence=onRollback=>{
+            store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
+            return capture?.(onRollback)??null;
+          };
+        }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -1608,6 +1615,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
+      if(body.facade_submit_until!==undefined&&!store.hasAssignment(payload.request_id)) {
+        const until=body.facade_submit_until;
+        if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
+        if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+      }
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
@@ -1826,6 +1838,28 @@ const adminServer=http.createServer(async(req,res)=>{
       runDrain();
       return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
     }
+    if(url.pathname==='/cancel-grace'&&req.method==='POST') {
+      const requestId=id(body.id);
+      const intent=id(body.intent,'intent');
+      if(body.before_admission===true&&!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)&&['arm','keep','state'].includes(body.action)) {
+        const token=str(req.headers['x-owner-capability'],'owner capability',128);
+        if(token.length<32) throw new Error('invalid owner capability');
+        return json(res,200,store.facadeWithdrawalBeforeAdmission(requestId,intent,body.action,token));
+      }
+      adminOwner(req,requestId);
+      if(body.action==='arm') return json(res,200,store.armFacadeWithdrawal(requestId,intent));
+      if(body.action==='keep') return json(res,200,store.keepFacadeWork(requestId,intent));
+      if(body.action==='state') return json(res,200,{kept:!!store.facadeKeepReceipt(requestId,intent)});
+      if(body.action==='settle') {
+        const kept=!!store.facadeKeepReceipt(requestId,intent);
+        const pending=!!store.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND intent=?').get(requestId,intent);
+        if(pending) store.applyFacadeWithdrawal(requestId);
+        const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status;
+        if(status==='cancelled') notifyAttachedWaiter(requestId);
+        return json(res,200,{kept,pending,status});
+      }
+      throw new Error('invalid cancellation grace action');
+    }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); adminOwner(req,requestId);
       // Read before the cancel: the scope text depends on whether a worker held the job.
@@ -2012,6 +2046,13 @@ async function drain() {
 }
 function maintain() {
   try {
+    for(const requestId of store.dueFacadeWithdrawals()) {
+      try {
+        if(!store.applyFacadeWithdrawal(requestId)) continue;
+        const waiter=waiters.get(requestId);
+        if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); }
+      } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
+    }
     sweepExpired();
     sweepSkipped();
     sweepStaleLeases();
