@@ -172,6 +172,11 @@ try {
     const throughCli=await cli(['submit','--stdin','--json'],JSON.stringify(scoped({read_paths:['safe.txt']})));
     assert.equal(throughCli.code,0,throughCli.stderr);
     assert.deepEqual(JSON.parse(throughCli.stdout).repository_scope,expected);
+    const outsideBrief=scoped({read_paths:['safe.txt'],brief:'Read src/a.ts'});
+    const refusePrune=await cli(['submit','--stdin','--json','--allow-scope-prune'],JSON.stringify(outsideBrief));
+    assert.notEqual(refusePrune.code,0);
+    assert.match(refusePrune.stderr,/undeclared instruction path: src\/a\.ts/);
+    assert.doesNotMatch(refusePrune.stderr,/changed scope_paths|retried once/);
     console.log('PASS pinned read scope receipts match preview, submit, CLI, retry and owner recovery');
   }
   await denied(scoped({brief:'Read auth-config.json'}),/sensitive scope/);

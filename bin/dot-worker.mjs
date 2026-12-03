@@ -619,6 +619,10 @@ async function main() {
           // scope paths dropped) are applied and the submit retried once only with --allow-scope-prune (--fix-scope is its old spelling).
           // The refused first submit stored nothing, so the same request_id and receipt stay valid.
           if(!(error.kind==='http'&&error.http_status===400&&error.suggested_scope_paths)) throw error;
+          if(body.read_paths!==undefined||body.read_list!==undefined) {
+            error.fix=['Correct the explicit read paths and scope_paths together in the assignment.'];
+            throw error;
+          }
           const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
           const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
           if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
