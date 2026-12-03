@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
@@ -41,6 +41,13 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(repo, 'outside.txt'), 'outside\n');
   fs.symlinkSync('../outside.txt', join(repo, 'src/file-link'));
   fs.symlinkSync('..', join(repo, 'src/dir-link'));
+  const pagedFiles=Array.from({length:201},(_,i)=>`large/entry-${String(i).padStart(3,'0')}/allowed.txt`);
+  for(const file of pagedFiles) {
+    fs.mkdirSync(join(repo,file,'..'),{recursive:true});
+    fs.writeFileSync(join(repo,file),'approved page text\n');
+    fs.writeFileSync(join(repo,file,'..','.env'),'withheld page text\n');
+  }
+  fs.symlinkSync('../outside.txt',join(repo,'large','link.txt'));
   fs.chmodSync(join(repo, 'src/safe.txt'), 0o755);
   const writePolicy = (exceptions,sensitive_paths=[]) => fs.writeFileSync(policy, JSON.stringify({ version: 1, exceptions, sensitive_paths }), { mode: 0o600 });
   const exceptions = [{ id: 'approved-signature', github_repo: repoName, path: 'src/signature.txt', reason: 'Synthetic approval' }];
@@ -67,18 +74,28 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
   } } }), { mode: 0o600 });
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
-  const service = spawn(process.execPath, [new URL('../src/server.mjs', import.meta.url).pathname], {
-    env: {
-      PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
-      DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
-      DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
-      DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  fs.writeFileSync(join(config, 'limits.json'),JSON.stringify({max_claimed_outer_assignments:2}),{mode:0o600});
+  const env={
+    PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
+    DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
+    DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
+    DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo,
+  };
+  let service,exited,port;
+  const launch=source=>new Promise((resolve,reject)=>{
+    let logs='';
+    service=spawn(process.execPath,[source],{env,stdio:['ignore','pipe','pipe']});
+    exited=once(service,'exit');
+    const append=chunk=>{
+      logs+=chunk;
+      const bound=portFromListeningBanner(logs);
+      if(bound&&logs.includes('admin socket ')) { port=bound;resolve(); }
+    };
+    service.stdout.on('data',append);
+    service.stderr.on('data',append);
+    service.once('exit',code=>reject(new Error(`bridge exited during startup (${code}): ${logs}`)));
+    service.once('error',reject);
   });
-  let logs = '';
-  let port;
-  const exited = once(service, 'exit');
   const owner = 'offline-owner-capability';
   const admin = (route, body, operator) => new Promise((resolve, reject) => {
     const req = http.request({ socketPath: adminSocketPath(data), path: route, method: 'POST',
@@ -95,17 +112,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     req.end(JSON.stringify(body));
   });
   try {
-    const ready = new Promise((resolve, reject) => {
-      const append = chunk => {
-        logs += chunk;
-        port = portFromListeningBanner(logs);
-        if (port && logs.includes('admin socket ')) resolve();
-      };
-      service.stdout.on('data', append);
-      service.stderr.on('data', append);
-      service.once('exit', code => reject(new Error(`bridge exited during startup (${code}): ${logs}`)));
-    });
-    await ready;
+    await launch(new URL('../src/server.mjs',import.meta.url).pathname);
     const pathSecret = fs.readFileSync(join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     const operator = fs.readFileSync(join(config, 'operator.key'), 'utf8').trim();
     const fetch = fetchForPublicHost(new URL(audience).hostname);
@@ -213,12 +220,96 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(JSON.parse(scannedBytes).files.map(file=>file.path).sort(),[...expected.keys()].sort());
     assert(!scannedBytes.includes(fixtureSecret));
 
+    const pagedId='req_paged_repository_read';
+    const pagedAssignment={
+      schema_version:1, request_id:pagedId, brief:'Review the pinned sources.', expected_output:'Findings',
+      execution_scope:'read-only', scope_paths:['large'], inputs:[{github_repo:repoName,base_sha:base}],
+    };
+    const pagedSubmit={worker:'dot',owner_token:owner,execution:'none',assignment:pagedAssignment,delivery:'none',exclude_sensitive:true};
+    const workerRun=await admin('/submit',{...pagedSubmit,execution:'worker',assignment:{...pagedAssignment,request_id:'req_paged_worker_execution'}});
+    assert.match(JSON.stringify(workerRun.body),/over the 200 limit/);
+    const admitted=await admin('/submit',pagedSubmit);
+    assert.equal(admitted.status,200,JSON.stringify(admitted.body));
+    assert.deepEqual(admitted.body.repository_scope,{github_repo:repoName,base_sha:base,file_count:pagedFiles.length,paged:true});
+    assert(!JSON.stringify(admitted.body).includes('.env'));
+    const repeated=await admin('/submit',pagedSubmit);
+    assert.equal(repeated.body.duplicate,true);
+    assert.deepEqual(repeated.body.repository_scope,admitted.body.repository_scope);
+    const forged=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:'req_paged_forgery',paged_read_scope:true}});
+    assert.match(JSON.stringify(forged.body),/only the bridge/);
+    const withPatch=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:'req_paged_patch',inputs:[{github_repo:repoName,base_sha:base,input_patch:patchText}]}});
+    assert.match(JSON.stringify(withPatch.body),/over the 200 limit/);
+    const pagedClaim=ok(await call('claim',{request_id:pagedId,claimant:'fixture-worker'}));
+    assert.deepEqual(pagedClaim.assignment.scope_paths,pagedFiles);
+    assert(!JSON.stringify(pagedClaim).includes('.env'));
+    const pagedBinding={request_id:pagedId,claim_id:pagedClaim.claim_id};
+    const left=ok(await call('list_files',{...pagedBinding,path:'large',limit:200}));
+    assert.equal(left.truncated,true);
+    const right=ok(await call('list_files',{...pagedBinding,path:'large',cursor:left.next_cursor,limit:200}));
+    assert.deepEqual([...left.files,...right.files],pagedFiles);
+    assert.equal(ok(await call('read_file',{...pagedBinding,path:pagedFiles[0]})).text,'approved page text\n');
+    writePolicy(exceptions,[pagedFiles[0]]);
+    denied(await call('read_file',{...pagedBinding,path:pagedFiles[0]}),/outside scope_paths/);
+    assert(!ok(await call('list_files',{...pagedBinding,path:'large',limit:200})).files.includes(pagedFiles[0]));
+    writePolicy(exceptions);
+    for(const path of ['large/entry-000/.env','large/entry-000/.ENV','large/link.txt','outside.txt']) {
+      denied(await call('read_file',{...pagedBinding,path}),/outside scope_paths/);
+    }
+    denied(await call('workspace_result',pagedBinding),/paged read scope/);
+    denied(await fetchArtifact(pagedBinding),/assignment_refused/);
+    denied(await call('artifact_chunk',{...pagedBinding,artifact_id:'art_paged_upload',offset:0,data_base64:''}),/paged read scope/);
+    denied(await call('run_check',{...pagedBinding,check_id:'default'}),/read-only/);
+    const revisedId='req_paged_repository_revised';
+    const correct={...pagedSubmit,command_key:'fixture-paged-correction',assignment:{...pagedAssignment,request_id:revisedId,
+      brief:'Review the same files again.',scope_paths:pagedFiles},
+      revises:{prior_id:pagedId,prior_token:owner,withdraw_prior:true,require_active_prior:true}};
+    for(const assignment of [
+      {...correct.assignment,scope_paths:[...pagedFiles,'outside.txt']},
+      {...correct.assignment,inputs:[{github_repo:repoName,base_sha:unsafeBase}]},
+    ]) {
+      const expanded=await admin('/submit',{...correct,assignment});
+      assert.match(JSON.stringify(expanded.body),/prior paged read scope/);
+    }
+    const revised=await admin('/submit',correct);
+    assert.equal(revised.status,200,JSON.stringify(revised.body));
+    assert.deepEqual(revised.body.repository_scope,admitted.body.repository_scope);
+    const revisedClaim=ok(await call('claim',{request_id:revisedId,claimant:'fixture-worker'}));
+    const revisedBinding={request_id:revisedId,claim_id:revisedClaim.claim_id};
+    denied(await call('workspace_result',revisedBinding),/paged read scope/);
+    ok(await call('finish',{...revisedBinding,outcome:'completed',summary:'Reviewed sources',result:'Approved content reviewed.'}));
+    const done=ok(await call('get',{request_id:revisedId}));
+    assert.equal(done.status,'finished');
+    assert.deepEqual(done.artifacts,[]);
+
     const revoke = await admin('/tools/revoke', { name: select, worker: 'dot' }, operator);
     assert.equal(revoke.status, 200, JSON.stringify(revoke.body));
     denied(await fetchArtifact({ request_id:unsafeId, claim_id:unsafeClaim.claim_id }), /tool unavailable/);
+
+    if(process.env.DALAN_PAGED_ROLLBACK_SERVER) {
+      const previous=process.env.DALAN_PAGED_ROLLBACK_SERVER;
+      assert.equal(JSON.parse(fs.readFileSync(join(dirname(previous),'..','package.json'),'utf8')).version,'0.8.5');
+      const rollbackId='req_paged_repository_rollback';
+      const queued=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:rollbackId}});
+      assert.equal(queued.status,200,JSON.stringify(queued.body));
+      service.kill('SIGTERM');
+      await exited;
+      await launch(previous);
+      const oldClaim=ok(await call('claim',{request_id:rollbackId,claimant:'fixture-worker'}));
+      assert.deepEqual(oldClaim.assignment.scope_paths,pagedFiles);
+      assert(!JSON.stringify(oldClaim).includes('.env'));
+      const oldBinding={request_id:rollbackId,claim_id:oldClaim.claim_id};
+      assert.equal(ok(await call('read_file',{...oldBinding,path:pagedFiles.at(-1)})).text,'approved page text\n');
+      for(const path of ['large/entry-000/.env','large/entry-000/.ENV','large/link.txt','outside.txt']) {
+        denied(await call('read_file',{...oldBinding,path}),/outside scope_paths/);
+      }
+      const oldWorkspace=ok(await call('workspace_result',oldBinding));
+      assert.equal(oldWorkspace.diff_preview,'');
+      assert(!JSON.stringify(oldWorkspace).includes('withheld page text'));
+      console.log('PASS 0.8.5 rollback: same store, pinned approved reads, excluded paths denied, unchanged diff');
+    }
     console.log('PASS worker MCP artifact: exact pinned bytes, scoped manifest, whole download guard, and live grant checks');
   } finally {
-    if (service.exitCode === null && service.signalCode === null) service.kill('SIGTERM');
+    if (service?.exitCode === null && service.signalCode === null) service.kill('SIGTERM');
     await exited;
     await new Promise(resolve => jwks.close(resolve));
     fs.rmSync(home, { recursive:true, force:true });

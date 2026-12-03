@@ -438,8 +438,9 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
   }
 }
-export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[]}={}) {
+export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={}) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
+  if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
   let rendered=renderAssignment(assignment);
@@ -451,7 +452,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     const total=instructionBytes(r);
     if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
   };
-  checkInstructionSize(rendered);
+  checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
@@ -510,6 +511,23 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     }
   }
   const outputSet=new Set(outputs);
+  const canPage=allowPagedReadScope&&excludeSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
+    !outputs.length&&input&&input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha);
+  if(pagedReadPrior) {
+    const prior=assignmentInput(pagedReadPrior),priorFiles=new Set(pagedReadPrior.scope_paths);
+    if(!canPage||input.github_repo!==prior.github_repo||input.base_sha!==prior.base_sha||scope.some(file=>!priorFiles.has(file))) {
+      throw new Error('a correction must keep the pinned revision and stay within the prior paged read scope');
+    }
+  }
+  const paged=(files)=>{
+    const note='Use list_files to see the approved files. Use read_file to read them at the pinned revision.';
+    const brief=rendered.brief.includes(note)?rendered.brief:`${rendered.brief}\n\n${note}`;
+    cap(brief,submissionLimits.brief,'brief');
+    const result={...rendered,brief,scope_paths:files,paged_read_scope:true,
+      ...(rendered.read_list!==undefined?{read_list:files}:{}),...(rendered.read_paths!==undefined?{read_paths:files}:{})};
+    checkInstructionSize({...result,scope_paths:[]});
+    return result;
+  };
   const namedPaths=submissionNamedCheckPaths(rendered,{review,policyPaths:p.sensitive_paths});
   // Unified-diff /dev/null markers are sentinels, not filesystem requests. An exact exclusion diagnostic grants no
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
@@ -571,7 +589,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // A free-form read-only or review assignment may grow its scope by the files its own brief names and its PR changes: the
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
-    const growable=(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
+    const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
     const added=[],undeclared=[],fixable=[],ambiguous=[],mentionedAs=new Map();
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
@@ -725,9 +743,18 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
       }
     }
-    // A scope whose narrowing needs more than maxNarrowedEntries entries is refused (fail closed): keeping the broad scope
-    // would rest on an exact-path exclusion that a case or Unicode alias on a case-insensitive filesystem can miss.
-    if(dropped.length) narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+    if(dropped.length) {
+      try {
+        narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+      } catch(error) {
+        if(error.code!=='scope_representation_limit'||!canPage||scan.diff||scan.diffFiles.length||!Array.isArray(scan.regularFiles)) throw error;
+        // Persist exact approved files in the ordinary scope field. Older bridge
+        // binaries can enforce those paths without understanding paging.
+        const files=pagedReadFiles(scan.regularFiles,scope,dropped);
+        if(!files?.length) throw error;
+        return paged(files);
+      }
+    }
     for(const file of scan.symlinks||[]) if(within(file,narrowedScope??scope)&&!dropped.some(d=>d.path===file)) throw new Error(`symlink in repository scope: ${file}`);
     const inspectPatchPath=file=>{
       inspectPath(file);
@@ -757,6 +784,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
   // Persist exactly the normalized scope used above, including the no-growth path.
+  if(pagedReadPrior) return paged(scope);
   const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
   const normalized=!same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
@@ -778,6 +806,23 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
 // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
 // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
 const maxNarrowedEntries=200;
+function pagedReadFiles(regularFiles,scope,dropped) {
+  const key=path=>path.normalize('NFC').toLowerCase();
+  const excluded=new Set(dropped.map(entry=>key(entry.path)));
+  const parents=new Set();
+  for(const path of excluded) {
+    for(let i=path.indexOf('/');i>=0;i=path.indexOf('/',i+1)) parents.add(path.slice(0,i));
+  }
+  const matchesExcluded=path=>{
+    if(parents.has(path)||excluded.has(path)) return true;
+    for(let i=path.indexOf('/');i>=0;i=path.indexOf('/',i+1)) if(excluded.has(path.slice(0,i))) return true;
+    return false;
+  };
+  const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
+  if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
+  // Bound the persisted and machine-readable list independently of the brief.
+  return bytes(JSON.stringify(files))<=256*1024?files:null;
+}
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};
   for(const file of files) {
@@ -795,7 +840,7 @@ export function narrowScope(scope,files,bad) {
   for(const entry of scope) visit(entry==='.'?'':entry);
   const narrowed=[...new Set(out)];
   if(!narrowed.length) throw sensitivePathError(`sensitive scope path: ${bad[0]} (every file in the scope is sensitive)`,bad[0]);
-  if(narrowed.length>maxNarrowedEntries) throw new Error(`sensitive scope path: ${bad[0]} (too many files to exclude from ${scope.map(s=>`"${s}"`).join(', ')}: dropping ${bad.length} sensitive file(s) would need ${narrowed.length} scope entries, over the ${maxNarrowedEntries} limit; submit a narrower scope that avoids them)`);
+  if(narrowed.length>maxNarrowedEntries) throw Object.assign(new Error(`sensitive scope path: ${bad[0]} (too many files to exclude from ${scope.map(s=>`"${s}"`).join(', ')}: dropping ${bad.length} sensitive file(s) would need ${narrowed.length} scope entries, over the ${maxNarrowedEntries} limit; submit a narrower scope that avoids them)`),{code:'scope_representation_limit'});
   const unnameable=narrowed.find(entry=>{try{paths([entry],'scope_paths');return false;}catch{return true;}});
   if(unnameable!==undefined) throw new Error(`sensitive scope path: ${bad[0]} (cannot narrow the scope: ${unnameable} has a name that scope_paths cannot hold; exclude it or name the files you want)`);
   return paths(narrowed,'scope_paths');

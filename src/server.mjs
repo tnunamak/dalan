@@ -201,6 +201,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
         const claim=store.assertClaim(requestId,claimId,subject,worker);
         store.assertMutationConnection(requestId,claim,connection);
+        if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
@@ -372,13 +373,15 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
 // with the same body stays the same finish.
 const maskText=value=>typeof value==='string'?redactOutput(value):value;
 function repositoryReadScope(assignment) {
-  if(assignment?.execution_scope!=='read-only'||!Array.isArray(assignment.read_paths)||!assignment.scope_paths?.length) return {};
+  if(assignment?.execution_scope!=='read-only'||(!Array.isArray(assignment.read_paths)&&assignment.paged_read_scope!==true)||!assignment.scope_paths?.length) return {};
   // Older stored requests can predate pinned-input validation. Do not claim a verified scope for those rows.
   let input;
   try { input=assignmentInput(assignment); } catch { return {}; }
   const {github_repo,base_sha,head_sha,input_patch}=input;
-  return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),
-    scope_paths:assignment.scope_paths,...(input_patch?{includes_local_patch:true}:{})}};
+  const scope=assignment.paged_read_scope===true
+    ?{file_count:assignment.scope_paths.length,paged:true}
+    :{scope_paths:assignment.scope_paths};
+  return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
 }
 function maskedForOwner(response) {
   const out={...response};
@@ -1382,6 +1385,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) {
           store.assertQuestionsResolved(requestId,claimId,a.outcome);
           const request=store.get(requestId);
+          const pagedRead=request.assignment.paged_read_scope===true;
+          if(pagedRead&&a.artifact_ids?.length) throw new Error('paged read scope does not support artifacts');
           const needsWorkspace=workspaceEnabled&&(a.artifact_ids?.length||request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length);
           const assignmentNeedsWorkspace=request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length;
           const requiredWorkspaceEvidence=!!(a.artifact_ids?.length||request.assignment.output_paths?.length);
@@ -1403,7 +1408,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(workerWorkspaceEnabled&&request.status==='claimed'&&a.outcome==='completed') { await workspace.checkBeforeFinish(requestId,claimId,subject,worker);workspaceFence(); }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
-          if(request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
+          if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
             captureEvidence=onRollback=>{
               const base=snapshot?snapshot(onRollback):null;
@@ -1630,6 +1635,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const dryRun=url.pathname==='/submit-preview';
       if(body.dry_run!==undefined&&typeof body.dry_run!=='boolean') throw new Error('invalid dry_run');
       if(body.assignment&&Object.hasOwn(body.assignment,'scope_excluded')) throw new Error('assignment declares scope_excluded; only the bridge records what it dropped from a scope');
+      if(body.assignment&&Object.hasOwn(body.assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
       const declaredSource=body.meta?.source??'agent';
       for(const [value,label] of [[body,'submit request'],[body.meta,'meta'],[body.assignment,'assignment']]) assertNoDeclaredConsumer(value,label,declaredSource);
       const meta=normalizeMeta(body.meta);
@@ -1660,7 +1666,8 @@ const adminServer=http.createServer(async(req,res)=>{
       let order=null;
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
-        const inheritedExclusions=revises?.require_active_prior===true?store.get(revises.prior_id).assignment.scope_excluded:undefined;
+        const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
+        const inheritedExclusions=priorAssignment?.scope_excluded;
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -1670,7 +1677,9 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
-          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions}),
+          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+            allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
+            pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{
             if(p.execution_scope!=='implementation') return null;
             const readiness=admitImplementation(p,{execution:jobExecution,worker:storedTarget??target??'dot'});
@@ -1753,6 +1762,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
       if(!row) throw new Error('artifact not found');
       adminOwner(req,row.request_id);
+      if(store.get(row.request_id).assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
       try {
         guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});

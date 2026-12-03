@@ -127,6 +127,15 @@ export const isExcludedPath=(p,excluded)=>{const parts=canonicalPath(p).split('/
 function scopeOf(assignment) {
   const raw=assignment.scope_paths, excluded=new Set((assignment.scope_excluded||[]).map(d=>canonicalPath(d.path)));
   const scope=Array.isArray(raw)&&raw.length?raw.map(p=>String(p).replace(/^\.\//,'').replace(/\/$/,'')):[];
+  if(assignment.paged_read_scope===true) {
+    const files=new Set(scope),dirs=new Set();
+    for(const file of files) {
+      for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) dirs.add(file.slice(0,i));
+    }
+    const sensitive=sensitivePolicyPaths();
+    if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    return {files,dirs,excluded,outputs:new Set(),sensitive};
+  }
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
   const sensitive=assignment.execution_scope==='implementation'&&excluded.size?sensitivePolicyPaths():null;
@@ -144,10 +153,10 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
-  (!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
+  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
 function outputDirectoryHint(file,outputs) {
   const parent=[...outputs].find(p=>file.startsWith(`${p}/`));
   return parent?` output_paths entry ${parent} names one new file, not a directory. List each new file in output_paths (for example ${file}); ask the owner to resubmit with the exact file paths.`:'';
@@ -497,6 +506,7 @@ export function excludedPathsAccountedAtBase(mirror,assignment) {
 // and its trusted mirror. Do not accept a request-supplied path/ref or reuse checkout files.
 export const SCOPED_SOURCE_MAX_BYTES=512*1024;
 export function pinnedScopedSource(mirror,assignment) {
+  if(assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
   const pin=assignmentInput(assignment).base_sha;
   if(typeof pin!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)||
     !Array.isArray(assignment.scope_paths)||!assignment.scope_paths.length)
@@ -1406,6 +1416,7 @@ export class Workspace {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
+    if(a.assignment.paged_read_scope===true) throw new Error('paged read scope only supports listing and reading files');
     const artifacts=this.store.db.prepare("SELECT COALESCE(client_artifact_id,id) id,size,sha256 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='upload' AND sealed=1").all(requestId,claimId);
     if(!a.assignment.inputs?.some(input=>input.github_repo)) return {checks:[],artifacts:artifacts};
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
@@ -1449,6 +1460,7 @@ export class Workspace {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
+    if(a.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
     if(typeof id!=='string'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact_id: must match art_ followed by 8 to 128 letters, digits, _ or -');
     if(!Number.isInteger(offset)||offset<0) throw new Error('invalid offset: must be a whole number, 0 or more, equal to the bytes stored so far');
     if(typeof base64!=='string') throw new Error('invalid data_base64: must be a string (an empty string is allowed)');

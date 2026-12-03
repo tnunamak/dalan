@@ -140,9 +140,10 @@ function assertReadIntent(intent,assignment) {
   }
 }
 
-function withReadScope(context,scope) {
-  if(!Array.isArray(scope)||!scope.length) return context;
-  return `${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${JSON.stringify(scope)}.`;
+function withReadScope(context,scope,count) {
+  const accepted=Number.isSafeInteger(count)&&count>0?`${count} files. Use list_files to page through them`
+    :Array.isArray(scope)&&scope.length?JSON.stringify(scope):null;
+  return accepted===null?context:`${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${accepted}.`;
 }
 
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
@@ -201,6 +202,7 @@ async function acquire(s, parsed, ctl) {
       if(correction) {
         // The bridge derives inherited exclusions after checking the prior owner capability.
         delete assignment.scope_excluded;
+        delete assignment.paged_read_scope;
         if(assignment.inputs.length) assignment.read_paths=assignment.scope_paths;
         body.revises={prior_id:correction.prior.rid,prior_token:tokenFor(correction.prior.rid),withdraw_prior:true,require_active_prior:true};
         body.command_key=`acp-correct:${rid}`;
@@ -243,7 +245,7 @@ async function acquire(s, parsed, ctl) {
     try {
       const admitted=await call('/submit',null,{method:'POST',payload:body,timeoutMs:SUBMIT_DEADLINE_MS});
       prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
-      prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths);
+      prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
     }
     catch (e) {
       if (e.message === 'request_id conflict') {
@@ -323,7 +325,7 @@ function storedRepositoryContext(assignment) {
   const input = assignment?.inputs?.[0];
   if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
   const context=`Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
-  return withReadScope(context,assignment.read_paths);
+  return withReadScope(context,assignment.read_paths,assignment.paged_read_scope===true?assignment.scope_paths.length:undefined);
 }
 
 function admissionText(admission, attached) {
