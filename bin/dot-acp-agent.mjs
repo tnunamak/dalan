@@ -16,6 +16,7 @@ import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
   prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
 } from '../src/acp-bridge.mjs';
+import { storedRepositoryContext } from '../src/acp-context.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
 const HEARTBEAT_MS = num('DOT_ACP_HEARTBEAT_MS', 30_000);
@@ -251,12 +252,6 @@ function publishPending(s, ctl) {
   if (!currentTurn(s, ctl)) return;
   s.pending = ctl.pending;
   saveSession(s);
-}
-
-function storedRepositoryContext(assignment) {
-  const input = assignment?.inputs?.[0];
-  if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  return `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
 }
 
 function admissionText(admission, attached) {

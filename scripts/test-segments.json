@@ -290,6 +290,7 @@
   "node scripts/acp-settings-test.mjs",
   "node scripts/acp-robustness-e2e.mjs",
   "node scripts/acp-packer-test.mjs",
+  "node scripts/d16-omission-fixtures-test.mjs",
   "node scripts/acp-prose-check-test.mjs",
   "node scripts/acp-materialize-test.mjs",
   "node scripts/acp-regression-test.mjs",

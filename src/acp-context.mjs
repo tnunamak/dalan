@@ -27,6 +27,13 @@ export function stripPacked(brief) {
   return hash(original) === header[1] ? original : brief;
 }
 
+// Reattach fallback: describe the repository snapshot and local material in the stored assignment.
+export function storedRepositoryContext(assignment) {
+  const input = assignment?.inputs?.[0];
+  if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief; it will not see your checkout.';
+  return `The worker sees ${input.github_repo} at pushed commit ${input.head_sha ?? input.base_sha}, plus only the local changes packed into the brief. It will not see any other local work.`;
+}
+
 // Async git with a per-call timeout and an overall packing deadline, so a slow or hung git never blocks the
 // event loop (ACP notifications, the cancel window) and never runs unbounded across many files.
 const GIT_CALL_MS = 15000, PACK_DEADLINE_MS = 120000;
