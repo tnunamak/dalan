@@ -487,7 +487,11 @@ export function buildAssignment({ requestId, brief, inputs, validUntil, build = 
     schema_version: 1, request_id: requestId, brief, inputs,
     ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
     ...(inputs.length && created.length ? { output_paths: created } : {}),
-    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
+    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
+      (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
+        'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+
+        'Leave the source unchanged and do not push. Record each command and exit code in finish.runs. '+
+        'If the workspace, shell, or other required access is unavailable, report that limit and which checks did not run.' : ''),
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
 }
