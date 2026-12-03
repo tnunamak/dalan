@@ -1624,7 +1624,8 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
-      adminOwner(req,requestId);
+      if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
+      else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.

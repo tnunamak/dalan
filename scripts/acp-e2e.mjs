@@ -528,6 +528,28 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  // The facade's owner capability may live outside this CLI home. The installed
+  // operator can still read the durable handle without borrowing that secret.
+  const facadeId='acp-'+sha256('facade-owner-get').slice(0,24),facadeOwner='v'.repeat(64);
+  await adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',delivery:'none',owner_token:facadeOwner,
+    assignment:{schema_version:1,request_id:facadeId,brief:'Read the retained facade handle.',inputs:[],expected_output:'fixture',execution_scope:'read-only'}}});
+  const facadeLookup=operator('get',facadeId,'--json');
+  assert.equal(facadeLookup.status,0,facadeLookup.stderr);
+  assert.equal(JSON.parse(facadeLookup.stdout).request_id,facadeId);
+  const operatorFile=join(home,'.config/dot-bridge/operator.key'),operatorBytes=await readFile(operatorFile);
+  try {
+    await writeFile(operatorFile,'wrong-operator-key',{mode:0o600});
+    assert.notEqual(operator('get',facadeId,'--json').status,0,'invalid operator key cannot read the work');
+  } finally {await writeFile(operatorFile,operatorBytes,{mode:0o600});}
+  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),/invalid owner capability/);
+  const localReceipt=join(home,'.local/share/dot-bridge/receipts',sha256(facadeId)+'.json');
+  await mkdir(join(localReceipt,'..'),{recursive:true});
+  await writeFile(localReceipt,JSON.stringify({request_id:facadeId,token:'wrong-owner-capability',body:'{}'}),{mode:0o600});
+  assert.notEqual(operator('get',facadeId,'--json').status,0,'a wrong existing receipt does not fall back to operator authority');
+  await rm(localReceipt);
+  await adminRequest(socket,'/cancel',{method:'POST',token:facadeOwner,payload:{id:facadeId}});
+  console.log('PASS facade handle get uses the local operator read capability; invalid keys and existing wrong receipts stay denied');
+
 } finally {
   for (const x of adapters) x.child.kill('SIGKILL');
   service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));
