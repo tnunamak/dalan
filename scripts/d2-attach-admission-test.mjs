@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
@@ -55,7 +56,10 @@ try {
   for(const stream of [server.stdout,server.stderr]) stream.on('data',b=>{startup+=b;});
   await until(()=>startup.includes('MCP listening'), 'test bridge listening',()=>startup);
   const route=`/get?id=${target}&peek=1`;
-  await assert.rejects(adminRequest(socket,route,{token:ownerToken(secret,'admission_wrong_owner_fixture')}),/invalid owner capability/);
+  const denied=await rawGet(socket,route+'&admission=1',ownerToken(secret,'admission_wrong_owner_fixture'));
+  assert.equal(denied.status,400);
+  assert.match(denied.body.error,/invalid owner capability/);
+  assert.equal(denied.body.admission,undefined,'wrong-owner refusal must not include an admission estimate');
   const plain=await adminRequest(socket,route,{token});
   assert.equal(plain.admission,undefined,'ordinary GET must retain its original shape');
   const observed=await adminRequest(socket,route+'&admission=1',{token});
@@ -126,4 +130,17 @@ async function until(predicate,label,context) {
   const deadline=Date.now()+7000;
   while(Date.now()<deadline) {if(predicate())return;await pause(15);}
   throw new Error(`Timed out: ${label}\n${context()}`);
+}
+
+function rawGet(socket,route,token) {
+  return new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:socket,path:route,headers:{'x-owner-capability':token}},res=>{
+      let body='';
+      res.setEncoding('utf8');
+      res.on('data',chunk=>body+=chunk);
+      res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));
+    });
+    req.on('error',reject);
+    req.end();
+  });
 }
