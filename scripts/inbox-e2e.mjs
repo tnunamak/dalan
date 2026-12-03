@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { startAdapter } from './acp-client.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(homedir(),'.tmp/dalan-bridge-inbox-'));
 let port=null;
@@ -207,6 +208,57 @@ try {
     assert(Object.hasOwn(json(waited),'report_summary'));assert(Array.isArray(json(waited).artifact_ids));
     assert.equal(json(waited).recovery.wake,'wait_returned');assert.equal(json(waited).recovery.producer,bound);
     assert.equal(await readFile(receiptFile,'utf8'),bytes);assert.equal(consumed(),beforeRead+1);
+  }
+
+  // An admitted native task can lose its facade before a result exists.
+  // Recovery reads the existing private requester state and uses the same owner authority.
+  {
+    const nativeId='req_native_inbox_fixture';
+    const nativeHome=join(home,'native-owner'),stateDir=join(nativeHome,'sessions');
+    await mkdir(nativeHome);
+    const nativeEnv={...env,DOT_ACP_SOCKET:join(home,'.local/share/dot-bridge/admin.sock'),
+      DOT_ACP_SECRET_FILE:join(nativeHome,'capability'),DOT_ACP_STATE_DIR:stateDir,DOT_ACP_WORKER:'dot'};
+    const adapter=startAdapter(nativeEnv,nativeHome);
+    try {
+      assert.ok(await adapter.init());
+      const session=(await adapter.newSession(nativeHome)).sessionId;
+      const pending=adapter.prompt(session,`[dot-decision:${nativeId}]
+Native recovery fixture`);
+      pending.catch(()=>{});
+      await waitFor(()=>adapter.rawText('agent_message_chunk').includes(nativeId),'native admission');
+      adapter.kill('SIGKILL'); await adapter.exited;
+      await finish(await claim(nativeId));
+
+      const boundary=(...a)=>run([process.execPath,'bin/dalan.mjs',...a],undefined,nativeEnv);
+      const nativeInbox=(...a)=>boundary('inbox','--json',...a);
+      const before=consumed();
+      const all=await nativeInbox('--all');
+      assert.equal(all.code,0,all.stderr);
+      assert.deepEqual(json(all).items.filter(i=>i.request_id===nativeId).map(i=>i.group),['finished_unread']);
+      const owner=await nativeInbox('--producer',session);
+      assert.equal(owner.code,0,owner.stderr);
+      assert.deepEqual(ids(json(owner),'finished_unread'),[nativeId]);
+      assert(!json(await nativeInbox('--producer',other)).items.some(i=>i.request_id===nativeId));
+      const status=await boundary('status','--json');
+      assert.equal(status.code,0,status.stderr);
+      assert.equal(json(status).native_results_available,1);
+      assert.equal(consumed(),before,'native recovery listing must be passive');
+
+      const impostor=randomUUID();
+      const bogus=join(stateDir,impostor+'.json');
+      await writeFile(bogus,JSON.stringify({id:impostor,pending:{rid:foreign.request_id}}),{mode:0o600});
+      const denied=await nativeInbox('--producer',impostor);
+      assert.equal(denied.code,0,denied.stderr);
+      assert.deepEqual(json(denied).items,[],'the bridge must reject a derived capability for ordinary work');
+
+      const decided=await boundary('decide',nativeId,'useful_no_change');
+      assert.equal(decided.code,0,decided.stderr);
+      assert.equal(consumed(),before+1);
+      assert(!json(await nativeInbox('--all')).items.some(i=>i.request_id===nativeId));
+    } finally {
+      if(adapter.child.exitCode===null&&adapter.child.signalCode===null) adapter.kill('SIGKILL');
+      await adapter.exited;
+    }
   }
 
   // An isolated second Unix socket serves one prompt page and withholds the next.
