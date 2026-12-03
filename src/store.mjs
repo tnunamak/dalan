@@ -2047,7 +2047,7 @@ export class Store {
   }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
-    const own=reserved?.subscription_id===sub.id&&reserved.request_id===requestId?requestId:null;
+    const own=reserved&&reserved.subscription_id===sub.id&&reserved.request_id===requestId?requestId:null;
     return this.freeLanes(sub.principal,sub.worker,laneCapacity,claimCapacity,own);
   }
   releaseSubscriptionReservation(id) {
