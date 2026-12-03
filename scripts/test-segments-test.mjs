@@ -172,6 +172,25 @@ require('node:module').syncBuiltinESMExports();`);
     assert.match(result.output, /FAIL #3\/3 exit=9/);
   });
 
+  await check('successful exit still requires each segment receipt exactly once', async () => {
+    const marks = ['FIXTURE_ALPHA', 'FIXTURE_BETA', 'FIXTURE_GAMMA'];
+    const f = await fixture('segment-receipt-inventory', marks.map(mark => `${node} -e 'console.log("${mark}")'`));
+    const report = await f.ended;
+    assert.equal(report.code, 0, report.output);
+    const receipts = output => [...output.matchAll(/^=== SEGMENT (\d+)\/3: PASS ===(?: .*)?$/gm)].map(match => Number(match[1]));
+    const markers = output => output.split('\n').filter(line => marks.includes(line));
+    const verify = current => {
+      assert.equal(current.code, 0);
+      assert.deepEqual(receipts(current.output), [1, 2, 3], 'missing or duplicate terminal segment receipt');
+      assert.deepEqual(markers(current.output), marks, 'missing or duplicate fixture fingerprint');
+    };
+    const missing = report.output.replace(/^=== SEGMENT 2\/3: PASS ===.*\n/m, '');
+    assert.throws(() => verify({ ...report, output: missing }), /terminal segment receipt/);
+    const duplicate = report.output.replace(/^FIXTURE_BETA$/m, 'FIXTURE_ALPHA');
+    assert.throws(() => verify({ ...report, output: duplicate }), /fixture fingerprint/);
+    verify(report);
+  });
+
   await check('segment lines carry wall-clock seconds and the slowest list is ordered slowest first', async () => {
     const f = await fixture('timing', [`${node} -e 'setTimeout(()=>{},300)'`, `${node} -e 'setTimeout(()=>{},50)'`, `${node} -e 'setTimeout(()=>{},150)'`]);
     const result = await f.ended;
