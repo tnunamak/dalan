@@ -75,7 +75,9 @@ refused('Check main_test.go next to src/app.js',/undeclared instruction path: ga
 // 3. Design tokens are not credentials; credential tokens and key material still are.
 assert.deepEqual(ok('Restyle web/styles/tokens.css and design-tokens.json',['web/styles','design-tokens.json']),[]);
 assert.deepEqual(ok('Adjust the colors in tokens.css',['web/styles']),[],'bare tokens.css in scope');
-refused('Edit config/settings.json',/sensitive scope path: config\/auth-token\.json/,['config']);
+const editSettings=validateSubmission(task('Edit config/settings.json',['config']),{scanInput:scan});
+assert.deepEqual(editSettings.scope_paths,['config']);
+assert.deepEqual(editSettings.scope_excluded,[{path:'config/auth-token.json',reason:'name matches the credential, auth or signing lint'}]);
 refused('Rotate config/auth-token.json',/sensitive scope path: config\/auth-token\.json; soft sensitive name: auth; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths/,['config/auth-token.json']);
 refused('Inspect .env.production',/hard sensitive/);
 refused('Install deploy/server.key',/hard sensitive/,['deploy']);
