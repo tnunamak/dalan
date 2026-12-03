@@ -208,5 +208,65 @@ try {
     assert.equal(json(waited).recovery.wake,'wait_returned');assert.equal(json(waited).recovery.producer,bound);
     assert.equal(await readFile(receiptFile,'utf8'),bytes);assert.equal(consumed(),beforeRead+1);
   }
+
+  // An isolated second Unix socket serves one prompt page and withholds the next.
+  // The passive inbox is allowed to show known unread work, but cannot mark it read.
+  {
+    const slowHome=join(home,'slow');
+    const dir=join(slowHome,'.local/share/dot-bridge'), slowReceipts=join(dir,'receipts');
+    await mkdir(slowReceipts,{recursive:true});
+    const known='req_known_unread', hidden='req_slow_tail', foreignId='req_foreign_scope';
+    const fixtures=Array.from({length:501},(_,i)=>({
+      id:'req_filler_'+i,
+      name:String(i).padStart(4,'0'), producer,
+    }));
+    fixtures.push({id:foreignId,name:'foreign',producer:other});
+    for(const row of fixtures) await writeFile(join(slowReceipts,row.name+'.json'),
+      JSON.stringify({request_id:row.id,token:'fixture-capability-'+row.id,producer:row.producer}));
+    // Use the directory order the real receipt scan will see; it need not be alphabetical.
+    const ownFiles=readdirSync(slowReceipts).filter(name=>name!=='foreign.json');
+    assert.equal(ownFiles.length,501);
+    for(const [name,id] of [[ownFiles[0],known],[ownFiles[500],hidden]]) {
+      await writeFile(join(slowReceipts,name),JSON.stringify({request_id:id,token:'fixture-capability-'+id,producer}));
+    }
+    const seen=[];
+    const delayed=new Set();
+    const faux=http.createServer((req,res)=>{
+      if(req.url!=='/owner-states'){seen.push(req.url);res.writeHead(404).end('{}');return;}
+      let data='';
+      req.on('data',chunk=>data+=chunk);
+      req.on('end',()=>{
+        const {items}=JSON.parse(data);
+        for(const item of items) seen.push(item);
+        if(items.some(item=>item.id===hidden)){
+          const timer=setTimeout(()=>{delayed.delete(timer);res.writeHead(503).end('{"error":"fixture page withheld"}');},3800);
+          delayed.add(timer);
+          return;
+        }
+        const states=items.map(item=>item.id===known?{
+          request_id:known,status:'finished',inbox:{target_worker:'dot',brief:'Readable fixture',finished_at:new Date().toISOString()},
+        }:{request_id:item.id,status:'queued',inbox:{target_worker:'dot',brief:'Queued fixture'}});
+        res.setHeader('Content-Type','application/json');res.end(JSON.stringify({states}));
+      });
+    });
+    await new Promise((resolve,reject)=>{faux.once('error',reject);faux.listen(join(dir,'admin.sock'),resolve);});
+    try {
+      const extra={HOME:slowHome,DALAN_HOME:slowHome};
+      const jsonRun=await run([process.execPath,'bin/dalan.mjs','inbox','--json','--producer',producer,'--since','all'],undefined,extra);
+      assert.notEqual(jsonRun.code,0);
+      assert.ok(jsonRun.stdout,'a slow page must not hide the readable result');
+      const got=JSON.parse(jsonRun.stdout);
+      assert.deepEqual(got.items.map(item=>item.request_id),[known]);
+      assert.equal(got.items[0].group,'finished_unread');
+      assert.deepEqual(got.partial_read,{failed_pages:[2],unresolved_receipts:1});
+      assert.equal(seen.length,501);
+      assert.ok(seen.every(item=>item.id!==foreignId&&item.capability==='fixture-capability-'+item.id));
+      assert.ok(seen.some(item=>item.id===hidden),'the independent second page was attempted');
+    } finally {
+      for(const timer of delayed) clearTimeout(timer);
+      faux.closeAllConnections?.();
+      await new Promise(resolve=>faux.close(resolve));
+    }
+  }
   console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(home,{recursive:true,force:true}); }
