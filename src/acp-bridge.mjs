@@ -155,7 +155,7 @@ export function parsePrompt(prompt, { worker = null } = {}) {
   }
   // Anonymous retries share an identity only within the selected worker.
   const identity = worker === null ? text : JSON.stringify([worker, text]);
-  return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
+  return { brief: lines.join('\n').trim(), priority, requirements, root, legacyRequestRoot: root ?? `acp-${sha256(text).slice(0, 24)}`, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
 }
 // Attempt 1 is the root itself. After a cancelled or expired row the next attempt is `<root>_r<n>` (the bridge accepts only
 // [-\w] in a request id, so the doc's `#` separator cannot be used).

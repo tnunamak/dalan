@@ -1282,6 +1282,28 @@ registerCase(91, async () => fixture(async f => {
   assert.equal(f.rows.size, 1, 'worker mismatch does not submit or attach');
 }));
 
+registerCase(96, async () => fixture(async f => {
+  const brief = 'Retry anonymous work admitted before the upgrade.';
+  const legacy = parsePrompt(brief).requestRoot;
+  f.rows.set(legacy, { target_worker: 'dot', assignment: { brief }, status: 'finished',
+    report: { outcome: 'completed', result: 'LEGACY-DOT-RESULT' } });
+  const dot = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const sid = (await dot.newSession(f.cwd)).sessionId;
+  assert.equal((await bounded(dot.prompt(sid, brief))).result.stopReason, 'end_turn');
+  assert.match(dot.text('agent_message_chunk'), /LEGACY-DOT-RESULT/);
+  assert.equal(f.rows.size, 1, 'upgrade retry attaches without resubmission');
+  const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
+  const msid = (await muse.newSession(f.cwd)).sessionId;
+  const running = muse.prompt(msid, brief);
+  const current = parsePrompt(brief, {worker:'muse'}).requestRoot;
+  await waitFor(() => f.rows.has(current), 'separate Muse work');
+  f.rows.get(current).status = 'finished';
+  f.rows.get(current).report = {outcome:'completed',result:'MUSE-RESULT'};
+  await bounded(running);
+  assert.doesNotMatch(muse.text('agent_message_chunk'), /LEGACY-DOT-RESULT/);
+  assert.equal(f.rows.size,2);
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

@@ -109,9 +109,10 @@ const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), 
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal, admission = false) {
+async function readRow(rid, signal, admission = false, matchingWorkerOnly = false) {
   try {
     const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal });
+    if (WORKER !== null && row.target_worker !== WORKER && matchingWorkerOnly) return null;
     if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
     return row;
   }
@@ -131,6 +132,15 @@ const attachedAdmission = row => ({ status: row.status, execution: row.execution
 //   row cancelled or expired   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
 async function acquire(s, parsed, ctl) {
+  // Reuse work admitted before worker-scoped anonymous identities were introduced.
+  // A legacy row belongs to this retry only when its authenticated worker matches.
+  if (!parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const legacy = await readRow(attemptId(parsed.legacyRequestRoot, attempt), undefined, true, true);
+      if (!legacy) break;
+      if (legacy.status !== 'cancelled') { parsed = { ...parsed, requestRoot: parsed.legacyRequestRoot }; break; }
+    }
+  }
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
   let conflictExhausted = false;
