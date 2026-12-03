@@ -557,7 +557,9 @@ test('a second signal during the stop does not cut the cleanup short', { timeout
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');
 });
 
-test('one persisted trial home cleans up on EOF, rejects route changes and reuses its private port', { timeout: 120_000 }, async t => {
+// Five stage watchdogs can use 210 seconds; leave time for setup and cleanup
+// so a stage-specific error, not the parent timeout, names the failure.
+test('one persisted trial home cleans up on EOF, rejects route changes and reuses its private port', { timeout: 240_000 }, async t => {
   const home = path.join(tmp, 'eof');
   const port = await reservedPort();
   const other = await reservedPort();
@@ -640,7 +642,10 @@ test('one persisted trial home cleans up on EOF, rejects route changes and reuse
         await new Promise(resolve => admin.close(resolve));
         fs.rmSync(adminPath, { force: true });
       }
-    } finally { blocker.close(); }
+    } finally {
+      await new Promise((resolve, reject) => blocker.close(error => error ? reject(error) : resolve()));
+      assert.ok(await portClosed(port), 'the occupied-port fixture is closed before rebind');
+    }
   });
 
   await t.test('same-home EOF restart reuses the route port and restores private modes', async () => {
