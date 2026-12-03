@@ -144,7 +144,52 @@ try {
       return child;
     };
   };
-  const receipt = { enable_workspace: false, enable_t3: false };
+  const receipt = { unit: 'dalan-fixture.service', enable_workspace: false, enable_t3: false };
+  {
+    let unitQuery = 0;
+    const launchEnvironments = [];
+    let launches = 0;
+    const probe = await probeCandidate(home, receipt, candidate, {
+      execFileSync: (command, args) => {
+        unitQuery++;
+        assert.equal(command, 'systemctl');
+        assert.deepEqual(args, ['--user', 'show', '--property=Environment', '--value', 'dalan-fixture.service']);
+        return 'DALAN_CATALOG_PROFILE=batch-claim-v1 DALAN_GOZAR_SERVICE=1 DALAN_PRIVATE_FIXTURE="fixture value" DALAN_HOME=/real/bridge-home OTHER_VALUE=excluded';
+      },
+      spawn: (_command, _args, options) => {
+        launchEnvironments.push(options.env);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+        Object.assign(child, { pid: 123, exitCode: null, signalCode: null, spawned: true });
+        child.kill = signal => {
+          child.signalCode = signal;
+          child.emit('close');
+          return true;
+        };
+        if (++launches === 1) queueMicrotask(() => {
+          child.stderr.emit('data', Buffer.from('service catalog guard mismatch'));
+          child.exitCode = 1;
+          child.emit('close');
+        });
+        return child;
+      },
+      startupTimeoutMs: 100,
+      probeService: async () => ({ version: '0.6.0', catalogs: {} }),
+    });
+    assert.equal(probe.version, '0.6.0');
+    assert.equal(launchEnvironments.length, 2);
+    for (const env of launchEnvironments) {
+      assert.equal(env.DALAN_CATALOG_PROFILE, 'batch-claim-v1');
+      assert.equal(env.DALAN_GOZAR_SERVICE, '1');
+      assert.equal(env.DALAN_PRIVATE_FIXTURE, 'fixture value');
+      assert.equal(env.DALAN_HOME, env.HOME, 'candidate configuration stays in its disposable home');
+      assert.equal(env.OTHER_VALUE, undefined, 'the candidate receives only the service-specific DALAN environment');
+      assert.equal(env.DALAN_BIND_HOST, '127.0.0.1');
+      assert.equal(env.DALAN_PORT, '0');
+      assert.notEqual(env.HOME, home, 'candidate checks use their disposable home');
+    }
+    assert.equal(unitQuery, 1, 'the unit environment is read once and shared by the catalog guard and candidate');
+  }
   for (const [message, expected] of [
     ['service self-check version does not match selected package', 'candidate service did not pass its self-check: service self-check version does not match selected package'],
     ['connect ECONNREFUSED fixture-private-socket-path', 'candidate service did not pass its self-check before timeout'],
