@@ -395,7 +395,7 @@ registerCase(12, async () => fixture(async f => {
   assert.equal(f.rows.get('review_claimed').status,'claimed');
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_claimed; compute_stopped: unknown/);
 }));
-registerCase(46, async () => fixture(async f => {
+registerCase(50, async () => fixture(async f => {
   let cancelBody;
   f.hook(async ({url, body, res, json}) => {
     if (url.pathname !== '/cancel') return false;
