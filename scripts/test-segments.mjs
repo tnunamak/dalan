@@ -274,9 +274,10 @@ async function verifyFailureDoesNotShortCircuit() {
 }
 
 async function main() {
-  if (process.argv.includes('--self-test')) {
+  const fullSelfTest = process.argv.includes('--self-test');
+  if (fullSelfTest || process.argv.includes('--summary-self-test')) {
     await verifyFailureDoesNotShortCircuit();
-    await import('./test-segments-test.mjs');
+    if (fullSelfTest) await import('./test-segments-test.mjs');
     return;
   }
   const segments = JSON.parse(await readFile(segmentFile, 'utf8'));

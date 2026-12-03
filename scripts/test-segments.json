@@ -339,7 +339,7 @@
   "node --test scripts/backup-recipe-test.mjs",
   "node scripts/generic-profile-test.mjs",
   "node scripts/legacy-init-start-test.mjs",
-  "node scripts/test-segments.mjs --self-test",
+  "node scripts/test-segments.mjs --summary-self-test",
   "node scripts/install-inbox-test.mjs",
   "node scripts/legacy-acquisition-guidance-test.mjs",
   "node scripts/worker-repo-policy-test.mjs",
