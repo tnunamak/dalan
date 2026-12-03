@@ -522,10 +522,11 @@ registerCase(18, async () => fixture(async f => {
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
-const questionFixture = (f, rid, questions, { onAnswer } = {}) => {
+const questionFixture = (f, rid, questions, { onAnswer, onSubmit } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
+    if (url.pathname === '/submit') { onSubmit?.(body); return false; }
     if (url.pathname === '/questions') { json(res, { questions: questions().map(withQuestionClaim) }); return true; }
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
     if (url.pathname === '/wait' && row && row.status !== 'finished') {
@@ -1081,9 +1082,165 @@ registerCase(43, async () => fixture(async f => {
     else assert.match(message, /claim-to-report duration ~4 min \(claim to report, n 8\)/);
     if (worker_state === 'break') assert.match(message, /worker break estimated end 2099-01-01T00:00:00Z \(owner-reported\).*4 min/);
     if (worker_state === 'live') assert.match(message, /expired unclaimed 6.*claimed not started 4/);
+    if (worker_state !== 'no_live_subscription') assert.match(message, /3 jobs ahead \(oldest 4 min\)/);
     f.finish(id, 'forecasted');
     assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
   }
+}));
+
+// D1: ACP carries each normalized work field and gives the durable ID in its first child message.
+registerCase(46, async () => fixture(async f => {
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
+  };
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(f.cwd, 'README.md'), '# Fixture');
+  git('add', '.'); git('commit', '-qm', 'pushed base');
+  const base = git('rev-parse', 'HEAD');
+  git('remote', 'add', 'origin', 'https://github.com/example/selected.git');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  let submitted;
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submitted = body;
+    f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+    json(res, { status: 'queued', admission: { start: 'queued', worker_state: 'no_live_subscription' } });
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_d1_fields';
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\npriority: background\nrequires: shell, identified_questions\nRead README.md and report its title.`);
+  await waitFor(() => submitted, 'all-field ACP submit');
+  assert.deepEqual(submitted.assignment.inputs, [{ github_repo: 'example/selected', base_sha: base, head_sha: base }]);
+  assert.match(submitted.assignment.brief, /^Read README\.md and report its title\./);
+  assert.equal(submitted.background, true);
+  assert.deepEqual(submitted.required_capabilities, ['shell', 'identified_questions']);
+  assert.equal(submitted.delivery, 'none');
+  await waitFor(() => a.rawText('agent_message_chunk').startsWith(`Work ${rid}. Admission:`), 'first work ID message');
+  f.finish(rid, 'README title: Fixture');
+  const result = await bounded(prompt);
+  assert.equal(result.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), 'README title: Fixture');
+}));
+
+// D3: the child turn returns the result through ACP completion, with a stable host task ID and no bridge chat send.
+registerCase(47, async () => fixture(async f => {
+  const rid = 'review_d3_completion';
+  let submitted, chatSends = 0;
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname === '/submit') {
+      submitted = body;
+      f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+      json(res, { status: 'queued' }); return true;
+    }
+    if (url.pathname === '/message') { chatSends++; json(res, { accepted: true }); return true; }
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.send('session/prompt', { sessionId: sid, _meta: { delegatedTaskId: 'host-task-d3' },
+    prompt: [{ type: 'text', text: `[dot-decision:${rid}]\nComplete this task` }] });
+  await waitFor(() => submitted, 'child submission');
+  assert.equal(submitted.delivery, 'none');
+  f.finish(rid, 'D3 RESULT');
+  const completion = await bounded(prompt);
+  assert.equal(completion.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), 'D3 RESULT');
+  const state = await f.state(sid);
+  assert.equal(state.completed[0].original_host_task_id, 'host-task-d3');
+  assert.equal(state.completed[0].work_id, rid);
+  assert.equal(chatSends, 0);
+}));
+
+// D4: a pending parent question keeps its work/question identity through facade restart and records a typed answer.
+registerCase(48, async () => fixture(async f => {
+  const rid = 'review_d4_restart';
+  let answerBody, submissions = 0;
+  const answers = questionFixture(f, rid, () => answerBody ? [{ question_id: 'format', text: 'Which format?', purpose: 'clarification', answer: answerBody.text, answered_at: 'fixture' }] :
+    [{ question_id: 'format', text: 'Which format?', purpose: 'clarification' }], {
+    onSubmit: () => { submissions++; },
+    onAnswer: ({ res, json, body }) => { answerBody = body; json(res, { answered: true }); return true; },
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const original = a.send('session/prompt', { sessionId: sid, _meta: { delegatedTaskId: 'host-task-d4' },
+    prompt: [{ type: 'text', text: `[dot-decision:${rid}]\nAsk about output format` }] });
+  await waitFor(() => a.requests.length, 'first parent question');
+  await waitFor(() => f.rows.has(rid), 'work submission');
+  f.rows.get(rid).protocol_revision = 7;
+  const identity = a.requests[0].params.message;
+  assert.match(identity, /"work_id":"review_d4_restart".*"question_id":"format".*"purpose":"clarification".*"expected_respondent":"parent_agent"/);
+  await waitFor(async () => (await f.state(sid))?.pending?.rid === rid, 'pending identity persisted');
+  a.kill('SIGKILL'); await a.exited;
+  void original.catch(() => {});
+
+  const b = await f.adapter(); await b.loadSession(sid, f.cwd);
+  const resumed = b.prompt(sid, bridge.CONTINUE_PROMPT);
+  await waitFor(() => b.requests.length, 'question reattached after restart');
+  assert.equal(b.requests[0].params.message, identity, 'the same identified question is presented after restart');
+  b.respond(b.requests[0].id, { action: 'accept', content: { answer: 'JSON' } });
+  await waitFor(() => answerBody, 'typed answer posted');
+  assert.equal(answerBody.id, rid);
+  assert.equal(answerBody.question_id, 'format');
+  assert.equal(answerBody.text, 'JSON');
+  assert.equal(answerBody.command_key, 'answer:format');
+  assert.equal(answerBody.expected_revision, 7);
+  f.finish(rid, 'JSON RESULT');
+  assert.equal((await bounded(resumed)).result.stopReason, 'end_turn');
+  assert.equal(submissions, 1, 'restart did not create a second child job');
+  assert.equal(answers.length, 1);
+  const journal = JSON.parse(await readFile(join(f.home, 'state', 'answers', `${rid}.answers`, 'format.json'), 'utf8'));
+  assert.deepEqual({ job: journal.job, question_id: journal.question_id, key: journal.key, text: journal.text,
+    expected_revision: journal.expected_revision, state: journal.state },
+  { job: rid, question_id: 'format', key: 'answer:format', text: 'JSON', expected_revision: 7, state: 'committed' });
+}));
+
+// D4: a lost answer receipt followed by a facade restart reuses the original keyed envelope byte for byte.
+registerCase(49, async () => fixture(async f => {
+  const rid = 'review_d4_lost_receipt';
+  let answer, firstArrivedResolve, releaseFirst, submissions = 0;
+  const firstArrived = new Promise(resolve => { firstArrivedResolve = resolve; });
+  const envelopes = [];
+  questionFixture(f, rid, () => answer ? [{ question_id: 'format', text: 'Which format?', purpose: 'clarification', answer, answered_at: 'fixture' }] :
+    [{ question_id: 'format', text: 'Which format?', purpose: 'clarification' }], {
+    onSubmit: () => { submissions++; },
+    onAnswer: async ({ res, json, body }) => {
+      envelopes.push(body);
+      if (envelopes.length === 1) {
+        firstArrivedResolve();
+        await new Promise(resolve => { releaseFirst = () => { json(res, { error: 'simulated lost receipt' }, 503); resolve(); }; });
+      } else {
+        answer = body.text;
+        json(res, { answered: true });
+      }
+      return true;
+    },
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const original = a.send('session/prompt', { sessionId: sid, _meta: { delegatedTaskId: 'host-task-d4-retry' },
+    prompt: [{ type: 'text', text: `[dot-decision:${rid}]\nAsk about output format` }] });
+  await waitFor(() => a.requests.length, 'parent question');
+  await waitFor(() => f.rows.has(rid), 'work submission');
+  f.rows.get(rid).protocol_revision = 7;
+  await waitFor(async () => (await f.state(sid))?.pending?.rid === rid, 'pending identity persisted');
+  a.respond(a.requests[0].id, { action: 'accept', content: { answer: 'JSON' } });
+  await firstArrived;
+  releaseFirst();
+  a.kill('SIGKILL'); await a.exited;
+  void original.catch(() => {});
+
+  const b = await f.adapter(); await b.loadSession(sid, f.cwd);
+  const resumed = b.prompt(sid, bridge.CONTINUE_PROMPT);
+  await waitFor(() => envelopes.length === 2, 'saved answer resent after restart');
+  assert.deepEqual(envelopes[1], envelopes[0]);
+  assert.equal(envelopes[1].command_key, 'answer:format');
+  assert.equal(envelopes[1].expected_revision, 7);
+  assert.equal(b.requests.length, 0, 'the saved answer is not asked for again');
+  f.finish(rid, 'JSON RESULT');
+  assert.equal((await bounded(resumed)).result.stopReason, 'end_turn');
+  assert.equal(submissions, 1);
+  const journal = JSON.parse(await readFile(join(f.home, 'state', 'answers', `${rid}.answers`, 'format.json'), 'utf8'));
+  assert.deepEqual({ text: journal.text, expected_revision: journal.expected_revision, state: journal.state },
+    { text: 'JSON', expected_revision: 7, state: 'committed' });
 }));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;

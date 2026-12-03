@@ -13,6 +13,7 @@ export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '202
 export const RESULT_CAP_BYTES = 32 * 1024;
 export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
 const WAIT_DEFAULT = 120, WAIT_MAX = 300;
+const SUBMIT_NEXT = 'Check dalan_status or dalan_result later, or read the inbox.';
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
 
@@ -204,7 +205,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : value), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
+  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
   const error = cliError(run, forecast ? 'forecast' : 'submit');
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return asResult(error);
