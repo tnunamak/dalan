@@ -55,8 +55,9 @@ The following behavior informs adapter design; confirm it against the T3 version
 
 - **Steer is cancel then prompt.** T3 sends `session/cancel`. After the agent answers the active prompt with stop reason
   `cancelled`, T3 sends a NEW `session/prompt` about 200 ms later that carries only the steer text, not the original task.
-  An adapter must not treat cancel as "abandon the job". Keep the job and let the next prompt reattach (worker), or use a
-  grace window when the adapter requires one.
+  The adapter allows a two-second grace window before withdrawing work. A non-continuation prompt during that window
+  keeps the original work attached. Sending that text to the worker is a separate correction operation. Without a
+  follow-up prompt, withdrawal proceeds; an explicit withdrawal intent bypasses the grace window.
 - **No `_meta` from T3.** T3 sends no `_meta` in `initialize`, `session/new`, `session/prompt` or `session/load`, and does not
   replay a `_meta` that the agent returned from `session/new`. When an adapter is respawned, T3 sends `initialize`, a fresh
   `session/new`, then `session/load { cwd, sessionId (the original), mcpServers }`, then `session/prompt`. Reattach must
