@@ -1811,9 +1811,9 @@ const adminServer=http.createServer(async(req,res)=>{
         return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
-      const paused=store.paused(), dotBreak=!!store.holdingBreak();
-      const held=paused?'paused':dotBreak?'worker_break':null;
-      return json(res,200,{states,refill:{held,paused,worker_break:dotBreak,break_active:!!store.activeBreak(),throttled:false}});
+      const paused=store.paused(), ownedBreak=states.some(state=>state.worker_break===true);
+      const held=paused?'paused':ownedBreak?'worker_break':null;
+      return json(res,200,{states,refill:{held,paused,worker_break:ownedBreak,break_active:!!store.activeBreak(),throttled:false}});
     }
     if(url.pathname==='/tools'&&req.method==='GET') { adminOperator(req); return json(res,200,{tools:toolRegistry.list()}); }
     if(url.pathname.startsWith('/tools/')&&req.method==='POST') {

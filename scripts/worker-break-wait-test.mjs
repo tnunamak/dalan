@@ -155,6 +155,91 @@ clearInterval(keepAlive);
 console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
 
 
+// Exercise the admin projection through the actual private socket. All
+// workers, owners and assignments below exist only in this disposable fixture.
+{
+  const fs=await import('node:fs');
+  const path=await import('node:path');
+  const os=await import('node:os');
+  const http=await import('node:http');
+  const {spawn}=await import('node:child_process');
+  const {loadWorkers}=await import('../src/workers.mjs');
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-owner-hold-'));
+  const config=path.join(home,'.config/dot-bridge');
+  const data=path.join(home,'.local/share/dot-bridge');
+  const socketPath=path.join(data,'admin.sock');
+  const caller='owner-fixture', other='other-fixture';
+  let store,child,exited;
+  try {
+    fs.mkdirSync(config,{recursive:true,mode:0o700});
+    fs.mkdirSync(data,{recursive:true,mode:0o700});
+    const workersFile=path.join(config,'workers.json');
+    fs.writeFileSync(workersFile,JSON.stringify({default_execution:'none',workers:{
+      lark:{connections:[{issuer:'https://one.invalid',subject:'one',client_id:'one'}],repos:['test/fixture']},
+      wren:{connections:[{issuer:'https://two.invalid',subject:'two',client_id:'two'}],repos:['test/fixture']},
+    }}),{mode:0o600});
+    store=new Store(path.join(data,'bridge.db'),{workers:loadWorkers(workersFile)});
+    function add(request_id,worker,capability=caller) {
+      const a={schema_version:1,request_id,brief:'Read the synthetic fixture',inputs:[],
+        expected_output:'fixture report',execution_scope:'read-only'};
+      store.submit(a,{mode:'none'},null,capability,false,null,'normal',null,a,null,worker,'none');
+    }
+    add('fixture-queued','lark');
+    add('fixture-claimed','lark');
+    add('fixture-terminal','lark');
+    add('fixture-other-worker','wren');
+    add('fixture-other-owner','lark',other);
+    store.claim('fixture-claimed','fixture-worker','fixture-subject',8,null,'lark');
+    store.cancel('fixture-terminal','fixture complete');
+    store.setBreak('fixture hold',null,new Date(Date.now()+60_000).toISOString(),'lark');
+    const env={...process.env,HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+      DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1'};
+    child=spawn(process.execPath,['src/server.mjs'],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','ignore','pipe']});
+    let stderr='';
+    child.stderr.on('data',part=>{stderr+=part});
+    exited=new Promise(resolve=>child.once('exit',resolve));
+    for(let i=0;i<160&&!fs.existsSync(socketPath)&&child.exitCode===null;i++) await sleep(25);
+    assert.ok(fs.existsSync(socketPath),stderr);
+    function read(items) {
+      return new Promise((resolve,reject)=>{
+        const req=http.request({socketPath,path:'/owner-states',method:'POST',
+          headers:{'content-type':'application/json'},timeout:2000},res=>{
+          let output='';
+          res.on('data',chunk=>{output+=chunk});
+          res.on('end',()=>{try{assert.equal(res.statusCode,200,output);resolve(JSON.parse(output));}catch(error){reject(error);}});
+        });
+        req.on('timeout',()=>req.destroy(new Error('owner-states timed out')));
+        req.on('error',reject);
+        req.end(JSON.stringify({items:items.map(id=>({id,capability:caller}))}));
+      });
+    }
+    const lifecycleCount=()=>store.db.prepare("SELECT count(*) AS n FROM lifecycle_events WHERE type='consumed'").get().n;
+    const before=lifecycleCount();
+    for(const id of ['fixture-queued','fixture-claimed']) {
+      const {states,refill}=await read([id]);
+      assert.equal(states[0].worker_break,true,id);
+      assert.equal(refill.held,'worker_break',id+' holds refill');
+      assert.equal(refill.worker_break,true);
+      assert.equal(refill.throttled,false);
+    }
+    for(const ids of [[],['fixture-other-worker'],['fixture-terminal'],['fixture-other-owner']]) {
+      const {states,refill}=await read(ids);
+      assert.equal(refill.held,null,JSON.stringify(ids));
+      assert.equal(refill.worker_break,false);
+      if(ids[0]==='fixture-other-owner') assert.deepEqual(states,[{request_id:ids[0],error:'not_owned'}]);
+    }
+    store.setPause('fixture pause');
+    assert.equal((await read([])).refill.held,'paused');
+    assert.equal((await read(['fixture-queued'])).refill.held,'paused');
+    assert.equal(lifecycleCount(),before,'batch state reads do not consume owner work');
+  } finally {
+    if(child&&child.exitCode===null&&child.signalCode===null) child.kill('SIGKILL');
+    if(exited) await exited;
+    store?.db.close();
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+}
+
 // Run the production cancellation functions in isolation using saved session state.
 {
   const a=source.indexOf('\nasync function cancelYieldedSession('),b=source.indexOf('\n}',source.indexOf('\nasync function cancelPending(',a));
