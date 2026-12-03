@@ -959,9 +959,10 @@ try {
 
   await check('events: each worker\'s subscription hears only about its own jobs', async () => {
     for (let i = 0; i < 80 && !(hooks.some(h => h.sub === subscribed.dot && h.request_id === ids.a) && hooks.some(h => h.sub === subscribed.lark && h.request_id === ids.b)); i++) await sleep(100);
-    await sleep(1500);
     const heard = sub => hooks.filter(h => h.sub === sub).map(h => h.request_id);
     assert.ok(heard(subscribed.dot).includes(ids.a) && heard(subscribed.lark).includes(ids.b), 'owners were not woken');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id IN (?,?)', subscribed.dot, ids.b, ids.b2).map(row => row.request_id), [], 'dot must not have queued another worker\'s wake');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id IN (?,?,?)', subscribed.lark, ids.a, ids.a2, ids.none).map(row => row.request_id), [], 'lark must not have queued another worker\'s wake');
     for (const mine of [ids.b, ids.b2]) assert.ok(!heard(subscribed.dot).includes(mine), `worker heard ${mine}`);
     for (const theirs of [ids.a, ids.a2, ids.none]) assert.ok(!heard(subscribed.lark).includes(theirs), `lark heard ${theirs}`);
   });
@@ -971,9 +972,9 @@ try {
   server.submit(ids.p, 'grok');
   await check('a late subscriber is replayed nothing of other workers\' jobs and hears only its own', async () => {
     for (let i = 0; i < 80 && !hooks.some(h => h.sub === subscribed.grok && h.request_id === ids.p); i++) await sleep(100);
-    await sleep(1500);
     const heard = sub => hooks.filter(h => h.sub === sub).map(h => h.request_id).filter(Boolean);
     assert.deepEqual(heard(subscribed.grok), [ids.p]);
+    assert.deepEqual(dbRead(server, 'SELECT subscription_id FROM notifications WHERE request_id=? AND subscription_id IN (?,?)', ids.p, subscribed.dot, subscribed.lark).map(row => row.subscription_id), [], 'the queued job must not enter another worker\'s outbox');
     assert.ok(!heard(subscribed.dot).includes(ids.p) && !heard(subscribed.lark).includes(ids.p));
   });
 
@@ -1077,10 +1078,12 @@ try {
     const note = server.cli(['note', ids.b, 'only', 'for', 'lark', '--json']); assert.equal(note.code, 0, note.stderr);
     const told = JSON.parse(server.cli(['tell', '--worker', 'lark', 'psst', 'lark', '--json']).stdout), plain = JSON.parse(server.cli(['tell', 'for', 'the', 'dot', '--json']).stdout);
     for (let i = 0; i < 80 && !(hooks.some(h => h.sub === subscribed.lark && h.message_id === told.message_id) && hooks.some(h => h.sub === subscribed.dot && h.message_id === plain.message_id)); i++) await sleep(100);
-    await sleep(1000);
     const heard = sub => hooks.filter(h => h.sub === sub);
     assert.ok(heard(subscribed.lark).some(h => h.message_id === told.message_id) && !heard(subscribed.dot).some(h => h.message_id === told.message_id), 'tell --worker lark');
     assert.ok(heard(subscribed.dot).some(h => h.message_id === plain.message_id) && !heard(subscribed.lark).some(h => h.message_id === plain.message_id), 'plain tell goes to the worker');
+    assert.deepEqual(dbRead(server, 'SELECT message_id FROM notifications WHERE subscription_id=? AND message_id=?', subscribed.dot, told.message_id).map(row => row.message_id), [], 'lark tell must not enter dot\'s outbox');
+    assert.deepEqual(dbRead(server, 'SELECT message_id FROM notifications WHERE subscription_id=? AND message_id=?', subscribed.lark, plain.message_id).map(row => row.message_id), [], 'plain tell must not enter lark\'s outbox');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id=?', subscribed.dot, ids.b).map(row => row.request_id), [], 'owner note for lark must not enter dot\'s outbox');
     assert.equal(heard(subscribed.dot).filter(h => h.request_id === ids.b).length, 0, 'owner note for the lark woke the worker');
     const listedBy = async worker => (await server.tool(T[worker], 'list_pending')).value.assignments.filter(a => a.kind === 'message').map(a => a.message_id);
     assert.deepEqual(await listedBy('lark'), [told.message_id]); assert.deepEqual(await listedBy('dot'), [plain.message_id]);
