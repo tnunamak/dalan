@@ -19,10 +19,10 @@ try {
   store.destinationProfile=null;
   store.pullQueue=Object.create(PullQueue.prototype);
   store.pullQueue.db=db;store.pullQueue.store=store;
-  const queues=Object.fromEntries([...store.workers.workers.keys()].map(worker=>[worker,store.listPending(worker,{batch:true})]));
-  // Keep job text in the private receipt; stdout is redirected by the caller.
+  const queues=Object.fromEntries([...store.workers.workers.keys()].map(worker=>{
+    const pending=store.listPending(worker,{batch:true});
+    return [worker,{count:Array.isArray(pending)?pending.length:0}];
+  }));
   console.log(JSON.stringify({adapter:'inert OLD exported Store.prototype.listPending; batch:true',at:Number(at),queues,
-    counts:db.prepare('SELECT status,count(*) n FROM assignments GROUP BY status ORDER BY status').all(),
-    latest:db.prepare("SELECT request_id,status,created_at,payload,payload_hash FROM assignments ORDER BY created_at DESC,request_id DESC LIMIT 1").get(),
-    latest_fixture:db.prepare("SELECT request_id,status,created_at,payload,payload_hash FROM assignments WHERE request_id LIKE '%fixture%' ORDER BY created_at DESC LIMIT 1").get()}));
+    counts:db.prepare('SELECT status,count(*) n FROM assignments GROUP BY status ORDER BY status').all()}));
 } finally {db.close();}
