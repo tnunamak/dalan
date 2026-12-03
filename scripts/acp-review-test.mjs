@@ -671,6 +671,7 @@ registerCase(26, async () => fixture(async f => {
     json(res,{status:'queued',admission:{start:'queued',ahead:{count:3,oldest_age_ms:240000},
       latency:{window_days:7,claimed:{n:40,p50_ms:80000,p90_ms:300000},started:{n:2,insufficient_history:true}},worker_state:'live',
       track_record:{kind:'review',window_days:7,n:12,accepted:4,check_passed:3,
+        session_length:{source:'bridge_observed_acquisition_runs',n:5,p50_ms:180000,window_days:7},
         outcomes:{landed:2,check_passed:1,checks_failed:2,refused_by_provider:1,unable_to_run:1,owner_cancelled:1,finished_unchecked:4}}}});
     return true;
   });
@@ -685,6 +686,7 @@ registerCase(26, async () => fixture(async f => {
   assert.match(first,/track record for review \(n 12, 7 days\)/);
   assert.match(first,/accepted 4, check passed 3/);
   assert.match(first,/landed 2, checks failed 2/);
+  assert.match(first,/typical session estimate ~3 min \(bridge-observed claim-to-final-report per run, n 5, 7 days\)/);
 }));
 // A request id the bridge holds for another owner is a bridge response, not an admission refusal.
 registerCase(27, async () => fixture(async f => {
