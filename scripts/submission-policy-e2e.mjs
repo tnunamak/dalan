@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { awaitSubmissionScanner,validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
 // BEGIN clean scanner exit check
@@ -35,8 +36,13 @@ function git(args) { const r=spawnSync('git',args,{encoding:'utf8',env});assert.
 function cli(args,input='') { return new Promise(resolve=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env});let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>resolve({code,stdout,stderr}));c.stdin.end(input);}); }
 function admin(route,body,headers={}) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(body));}); }
 async function submit(a,extra={}) { return admin('/submit',{delivery:'none',assignment:a,owner_token:'policy-test-owner',...(a.execution_scope==='implementation'?{execution:'none'}:{}),...extra}); }
-async function denied(a,pattern,extra={}) {const r=await submit(a,extra);assert.equal(r.code,400,JSON.stringify(r));assert.match(r.body.error,pattern);const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.equal(store.hasAssignment(a.request_id),false);store.db.close();}
-let service;
+async function denied(a,pattern,extra={}) {
+  const r=await submit(a,extra);
+  assert.equal(r.code,400,JSON.stringify(r));
+  assert.match(r.body.error,pattern);
+  assert.equal(hasStoredAssignment.get(a.request_id),undefined,'a refusal cannot store the assignment');
+}
+let service,readDb,hasStoredAssignment;
 try {
   fs.mkdirSync(path.join(home,'bin'),{recursive:true});
   fs.writeFileSync(path.join(home,'bin','gh'),'#!/bin/sh\necho "unexpected gh call" >&2\nexit 1\n',{mode:0o755});
@@ -115,6 +121,9 @@ try {
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.db.close();
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,stderr='';service.stdout.on('data',b=>{if(String(b).includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
   for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
+  readDb=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
+  hasStoredAssignment=readDb.prepare('SELECT 1 FROM assignments WHERE request_id=?');
+  assert.ok(hasStoredAssignment.get(legacy.request_id),'the refusal oracle reads the serving database');
   assert.equal((await submit(legacy)).code,200,'existing oversized retry');
   const legacyConflict=await submit({...legacy,brief:legacy.brief+'x'});assert.equal(legacyConflict.code,400);assert.match(legacyConflict.body.error,/conflict|different|immutable|request_id/i);
   const legacyDb=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.equal(legacyDb.get(legacy.request_id).assignment.brief,legacy.brief);legacyDb.db.close();
@@ -419,4 +428,11 @@ try {
     const viaCli=await cli(['submit','--stdin','--json'],JSON.stringify(withOut(['notes/via-cli.md'])));assert.equal(viaCli.code,0,viaCli.stderr);
   }
   console.log('submission-policy-e2e: PASS');
-} finally { if(service&&service.exitCode===null) {service.kill('SIGTERM');await new Promise(r=>service.once('exit',r));}fs.rmSync(home,{recursive:true,force:true}); }
+} finally {
+  readDb?.close();
+  if(service&&service.exitCode===null) {
+    service.kill('SIGTERM');
+    await new Promise(resolve=>service.once('exit',resolve));
+  }
+  fs.rmSync(home,{recursive:true,force:true});
+}
