@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Catalog freeze gate: the advertised discover/initialize/tools/events definitions must stay byte-identical
-// to scripts/fixtures/catalog.golden.json. ChatGPT caches this catalog; any change breaks every call until the operator
-// refreshes the connector and restarts the worker conversation. Run with --update ONLY for a deliberate, announced catalog release.
+// to scripts/fixtures/catalog.golden.json except for the installed package version. Use --update only for an
+// announced catalog release, which requires the operator to refresh the connector and restart the worker conversation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,7 +36,11 @@ try {
   const text = JSON.stringify(catalog, null, 1) + '\n';
   if (process.argv.includes('--update')) { fs.writeFileSync(goldenPath, text); console.log('catalog golden updated'); }
   else {
-    assert.equal(text, fs.readFileSync(goldenPath, 'utf8'), 'advertised catalog changed: this needs a deliberate release with a Refresh + reboot');
+    const golden=JSON.parse(fs.readFileSync(goldenPath,'utf8'));
+    const {version}=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+    golden.discover._meta['io.modelcontextprotocol/serverInfo'].version=version;
+    golden.initialize.serverInfo.version=version;
+    assert.equal(text, JSON.stringify(golden,null,1)+'\n', 'advertised catalog changed: this needs a deliberate release with a Refresh + reboot');
     console.log(`PASS advertised catalog identical to golden (${catalog.tools.tools.length} tools)`);
   }
 } finally {

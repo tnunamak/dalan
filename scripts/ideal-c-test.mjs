@@ -103,11 +103,11 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
       return receipt(await tool('finish',{request_id,claim_id,outcome:'completed',result:'done',...(spanMin===null?{}:{session:{started_at,ended_at}})}));
     };
     const admission=async()=>(await submit('ideal_c_probe_'+Math.random().toString(36).slice(2,8),'/submit-preview')).value.admission;
-    // Before any session is reported the answer says so; claim-to-report time must not stand in for a session.
-    let before=await admission();
+    // With no reported sessions or complete acquisition spans, the fallback has no estimate.
+    const before=await admission();
     assert.equal(before.session_length.n,0);
     assert.equal(before.session_length.p50_ms,null);
-    assert.equal(before.session_length.source,'worker_reported_sessions');
+    assert.equal(before.session_length.source,'bridge_observed_acquisition_runs');
     for(const [i,span] of [7,8,9,10,12].entries()) {
       await finishWithSession('ideal_c_session_'+i,span,120+i*30);
       if(i<4) assert.equal((await admission()).session_length.p50_ms,null,'fewer than min_samples is insufficient history, not a number');
