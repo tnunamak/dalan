@@ -652,13 +652,25 @@ test('handoff text: the same text for the same inputs, with no unfilled value an
 });
 
 test('a trial states its local shutdown limit and attempts route cleanup when the limit expires; a saved route has no timer', async () => {
-  const run = await hostedRun('trial-time', { trialMs: 2 * 60_000, clock: virtualClock() });
+  const trialMs = 2 * 60_000;
+  let now = 0, pollSleeps = 0;
+  const trialClock = {
+    now: () => now,
+    sleep: async ms => {
+      assert.equal(ms, tryInternals.POLL_MS, 'only the hosted trial poll loop should advance this clock');
+      pollSleeps++;
+      assert.ok(pollSleeps <= 2, 'the poll loop should stop after reaching the virtual trial deadline');
+      now = pollSleeps === 1 ? tryInternals.DIAGNOSE_AFTER_MS : trialMs;
+    },
+  };
+  const run = await hostedRun('trial-time', { trialMs, clock: trialClock });
   const done = await run.finished;
   assert.match(run.out, /^This trial has a local shutdown limit of 2 min; the temporary link can stop earlier or without warning\./m);
   assert.ok(run.out.indexOf('local shutdown limit') < run.out.indexOf('Connector name:'));
   assert.match(done.error?.message ?? '', /The temporary trial reached its 2 min shutdown limit\. Route cleanup will be attempted\./);
   assert.match(run.out, /Local shutdown limit: \d+ (h \d+ )?min\./, 'reminders show the local shutdown limit');
   assert.equal(run.route.stopped, 1, 'cleanup closes the session route exactly once');
+  assert.equal(pollSleeps, 2, 'one poll reaches the reminder and the next reaches expiry');
   const real = await hostedRun('real-no-timer', { route: savedSetting('real-no-timer'), clock: virtualClock(), fetchImpl: async () => { throw new Error('fetch failed'); } });
   await real.finished; await real.close();
   assert.doesNotMatch(real.out, /shutdown limit|Temporary trial/);
