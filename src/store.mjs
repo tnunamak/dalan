@@ -127,6 +127,9 @@ const stamp = () => new Date().toISOString();
 const hash = value => createHash('sha256').update(value).digest('hex');
 const FACADE_GRACE_MS = 2000;
 const FACADE_PENDING_GRACE_TTL = 24 * 60 * 60 * 1000;
+class FacadeFinishCutoff extends Error {
+  constructor(at) { super('facade withdrawal won'); this.at=at; }
+}
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
 }
@@ -3385,16 +3388,28 @@ export class Store {
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
-    if(this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled')
-      return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
+    const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
     // Older worker runtimes report their safety rejection through ordinary finish.
     // Preserve the worker's text; only the explicit runtime cause changes classification.
-    if (outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
+    if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
       /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) outcome=PROVIDER_REFUSAL;
     const rollback=[];
+    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;
-    try { done=this.transaction(() => this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null,connectionId)); }
-    catch(error) {for(const cleanup of rollback)cleanup();throw error;}
+    try {
+      if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
+      done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
+    } catch(error) {
+      for(const cleanup of rollback)cleanup();
+      if(!(error instanceof FacadeFinishCutoff)) throw error;
+      // Discard the attempted result and its artifacts before recording audit-only output.
+      done=this.transaction(()=>{
+        const claim=this.assertFinishClaim(id,claimId,subject,worker);
+        this.assertMutationConnection(id,claim,connectionId);
+        if(!this.applyFacadeWithdrawalInTransaction(id,error.at)) throw error;
+        return writeReport(null);
+      });
+    }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
@@ -3464,8 +3479,11 @@ export class Store {
     }
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
-    const receipt=`report_${randomUUID()}`;
-    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,this.stamp(),0,evidence?JSON.stringify(evidence):null,worker);
+    const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+    // Authorize and timestamp the report at the insert, after evidence capture.
+    const recordedAt=this.nowMs();
+    if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
+    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
@@ -3535,12 +3553,14 @@ export class Store {
       .all(this.nowMs()).map(row=>row.request_id);
   }
   applyFacadeWithdrawal(id) {
-    if(!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND due_ms<=?').get(id,this.nowMs())) return false;
+    if(!this.facadeWithdrawalDue(id,this.nowMs())) return false;
     return this.transaction(()=>this.applyFacadeWithdrawalInTransaction(id));
   }
-  applyFacadeWithdrawalInTransaction(id) {
-    const intent = this.db.prepare('SELECT due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
-    if (!intent || intent.due_ms>this.nowMs()) return false;
+  facadeWithdrawalDue(id, at) {
+    return !!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND due_ms<=?').get(id,at);
+  }
+  applyFacadeWithdrawalInTransaction(id,at=this.nowMs()) {
+    if(!this.facadeWithdrawalDue(id,at)) return false;
     const row = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     const withdrew = row && ['queued','claimed'].includes(row.status);
     if (withdrew) {

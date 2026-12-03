@@ -218,6 +218,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       now=not_before;
       assert.throws(()=>store.finish(id,claim_id,'completed','Late','Late fixture output'),/assignment_cancelled/);
       assert.equal(store.get(id).report,null);
+
+      const slow='dec_finish_crosses_cutoff';
+      store.submit({...payload,request_id:slow},{mode:'none'},null,'owner');
+      const holder=store.claim(slow,'fixture');
+      const cutoff=store.armFacadeWithdrawal(slow,'slow-fixture-withdrawal').not_before;
+      now=cutoff-1;
+      let cleaned=false;
+      const capture=onRollback=>{onRollback(()=>{cleaned=true;}); now=cutoff; return null;};
+      assert.throws(()=>store.finish(slow,holder.claim_id,'completed','Late','Late captured output',
+        'local-principal',null,'dot',null,capture),/assignment_cancelled/);
+      assert.equal(cleaned,true,'the report capture is discarded');
+      assert.equal(store.get(slow).report,null);
+      assert.equal(store.get(slow).late_evidence?.full_sha256,sha256('LateLate captured output'));
     } finally { store.db.close(); }
   }
 
@@ -602,6 +615,11 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     assert.equal((await admit(unrelated,'a'.repeat(64))).status,'queued');
     const holder=await claim(unrelated); assert.ok(holder);
     await finish(unrelated,holder,'UNRELATED FIXTURE COMPLETED');
+    const expired='dec_expired_facade_submission';
+    await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:{owner_token:'a'.repeat(64),
+      facade_submit_until:Date.now()-1,assignment:{schema_version:1,request_id:expired,brief:'Past deadline fixture',
+        inputs:[],expected_output:'fixture',execution_scope:'read-only'}}}),/facade submission deadline expired/);
+    assert.equal(status(expired),undefined);
   }
 
   // T3 can retire the adapter as soon as its cancelled prompt settles.
