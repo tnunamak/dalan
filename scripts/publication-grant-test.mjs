@@ -47,7 +47,11 @@ try {
       const branch=lines.filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);const name=branch[branch.indexOf('--head')+1];
       const sha=require('node:child_process').spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
       const foreign=fs.existsSync(${JSON.stringify(path.join(root,'foreign-pr'))});
-      console.log((foreign?'foreign-owner/example-repo':'example-owner/example-repo')+' '+sha);
+      let mutation='';try{mutation=fs.readFileSync(${JSON.stringify(path.join(root,'pr-mutation'))},'utf8');}catch{}
+      console.log([(foreign?'foreign-owner/example-repo':'example-owner/example-repo'),sha,
+        mutation==='head-ref'?'other-branch':name,
+        mutation==='base-repo'?'foreign-owner/example-repo':'example-owner/example-repo',
+        mutation==='base-ref'?'other-base':'main',mutation==='closed'?'closed':'open',mutation==='ready'?'false':'true'].join(' '));
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
@@ -65,6 +69,9 @@ try {
     assert.ok(result.files.includes('a.txt'), label + ': the patch and its file list are kept');
     return result;
   };
+
+  const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
+  fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
 
   // Current work grant + install file + in-scope patch: branch and draft PR, no prompt.
   const ok = await publish(makeRow('pubgrant_ok_1'));
@@ -109,13 +116,21 @@ try {
     /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
   assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
-  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft repository or head does not match the sealed patch/);
+  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'move-head'));
   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
-  await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft repository or head does not match the sealed patch/);
+  await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'foreign-pr'));
-  const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
-  fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
+  for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
+    fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
+    const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
+    const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>row});
+    assert.match(reply,/Not published:.*draft identity or state changed; publication not verified/);
+    assert.match(reply,/git apply[\s\S]*dalan apply/);
+    assert.doesNotMatch(reply,/Verified head SHA:/);
+  }
+  fs.unlinkSync(path.join(root,'pr-mutation'));
+
   fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
   const stalled=makeRow('pubgrant_stalled_1');
   const started=Date.now();

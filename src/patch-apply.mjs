@@ -187,10 +187,10 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
         throw new Error('materialize did not receive the draft pull request URL');
       }
       const prHead=ghCmd(['api',`repos/${repo}/pulls/${pr_url.slice(prefix.length)}`,
-        '--jq','.head.repo.full_name + " " + .head.sha'],'verify draft repository and head');
-      const [headRepo,headSha,...extra]=prHead.split(/\s+/);
-      if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || extra.length) {
-        throw new Error('draft repository or head does not match the sealed patch');
+        '--jq','.head.repo.full_name + " " + .head.sha + " " + .head.ref + " " + .base.repo.full_name + " " + .base.ref + " " + .state + " " + (.draft|tostring)'],'verify draft repository and head');
+      const [headRepo,headSha,headRef,baseRepo,baseRef,prState,isDraft,...extra]=prHead.split(/\s+/);
+      if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || headRef!==branch || baseRepo?.toLowerCase()!==repo.toLowerCase() || baseRef!==targetBase || prState!=='open' || isDraft!=='true' || extra.length) {
+        throw new Error('draft identity or state changed; publication not verified');
       }
 
     } catch(error) {
