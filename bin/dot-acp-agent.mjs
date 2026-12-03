@@ -689,13 +689,15 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
-        if (text.trim() !== CONTINUE_PROMPT && Date.now() < intent.not_before) {
-          // A prompt keeps the work only if the bridge clears the same unexpired withdrawal.
-          const kept = !intent.bridge || (await call('/cancel-grace', intent.rid, {
-            method:'POST', signal:ctl.abort.signal, timeoutMs:1500,
-            payload:{id:intent.rid,intent:intent.bridge,action:'keep'},
-          })).kept;
-          if (kept) { fs.rmSync(cancellationFile(s.id), {force:true}); intent=null; }
+        const followUp = text.trim() !== CONTINUE_PROMPT;
+        const insideGrace = Date.now() < intent.not_before;
+        const kept = intent.bridge
+          ? (await askGraceBridge(intent, followUp && insideGrace ? 'keep' : 'state', ctl.abort.signal)).kept
+          : followUp && insideGrace;
+        if (kept) {
+          delete ctl.pending.cancel_requested; publishPending(s, ctl);
+          fs.rmSync(cancellationFile(s.id), {force:true});
+          intent=null;
         } else if (Date.now() < intent.not_before) {
           await sleep(intent.not_before-Date.now(), ctl.abort.signal);
         }
@@ -813,6 +815,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     ctl.abort.abort();
   });
 
+function askGraceBridge(intent, action, signal) {
+  return adminRequest(P.socket,'/cancel-grace',{method:'POST',token:tokenFor(intent.rid),timeoutMs:1500,signal,
+    payload:{id:intent.rid,intent:intent.bridge,action}});
+}
+
 async function armWithdrawalGrace(s, rid, ctl) {
   if (ctl) ctl.graceUnconfirmed=true;
   const file = cancellationFile(s.id);
@@ -822,8 +829,7 @@ async function armWithdrawalGrace(s, rid, ctl) {
   writeJsonPrivate(file,intent);
   try {
     if (intent.bridge) {
-      const reply = await call('/cancel-grace',rid,{method:'POST',timeoutMs:1500,
-        payload:{id:rid,intent:intent.bridge,action:'arm'}});
+      const reply = await askGraceBridge(intent,'arm');
       intent.not_before=reply.not_before;
       writeJsonPrivate(file,intent);
     }
@@ -934,6 +940,12 @@ async function cancelPending(s, ctl) {
     ctl.cancelledWorkId = pending.rid;
     let row = await readRowOrThrow(pending.rid);
     const grace = readJsonPrivate(cancellationFile(s.id));
+    if (grace?.bridge && !ctl.withdrawWork && (await askGraceBridge(grace,'state')).kept) {
+      delete pending.cancel_requested;
+      publishPending(s,ctl);
+      clearIntent();
+      return;
+    }
     const requestedAt = grace?.requested_at ?? (grace?.not_before-CANCEL_GRACE_MS);
     const finishedDuringGrace = Date.parse(row.report?.created_at)>=requestedAt;
     if (row.status === 'finished' && (pending.withdrawal_started || finishedDuringGrace)) {

@@ -1131,7 +1131,11 @@ export class Store {
       this.db.exec(`CREATE TABLE IF NOT EXISTS facade_withdrawals(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         intent TEXT NOT NULL, due_ms INTEGER NOT NULL
-      ); CREATE INDEX IF NOT EXISTS facade_withdrawals_due ON facade_withdrawals(due_ms);`);
+      ); CREATE INDEX IF NOT EXISTS facade_withdrawals_due ON facade_withdrawals(due_ms);
+      CREATE TABLE IF NOT EXISTS facade_withdrawal_keeps(
+        request_id TEXT REFERENCES assignments(request_id) ON DELETE CASCADE,
+        intent TEXT NOT NULL, due_ms INTEGER NOT NULL, PRIMARY KEY(request_id,intent)
+      ) WITHOUT ROWID;`);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -1859,10 +1863,10 @@ export class Store {
   }
   protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx,connectionId=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
-      throw new Error('assignment withdrawal pending');
     // HTTP authenticates the subject; native admission checks visibility before any receipt lookup.
     if(!this.mayAct(worker,id)||typeof subject!=='string'||!subject)throw new Error('assignment not found');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     this.assertProtocolAvailable(id);
     if(!ctx||typeof ctx.key!=='string'||!ctx.key||ctx.key.length>512||!protocolNat(ctx.revision))protocolError('command_context_required');
     const command={job:id,subject,worker,operation:'claim',key:ctx.key,expectedRevision:ctx.revision,
@@ -3017,11 +3021,11 @@ export class Store {
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
-      throw new Error('assignment withdrawal pending');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(acquisitionId!==null&&(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId))) throw new Error('invalid acquisition_id: use 1-128 letters, digits, underscores or hyphens');
     if(!this.mayAct(worker,id)) throw new Error('assignment not found');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     if (this.paused()) throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
@@ -3459,6 +3463,8 @@ export class Store {
       this.assertProtocolAvailable(id);
       const assignment = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
       if (!assignment) throw new Error('assignment not found');
+      const priorKeep=this.facadeKeepReceipt(id,intent);
+      if(priorKeep) return {not_before:priorKeep.due_ms,kept:true};
       const due = this.nowMs()+2000;
       this.db.prepare(`INSERT INTO facade_withdrawals(request_id,intent,due_ms)
         VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,intent,due);
@@ -3467,10 +3473,19 @@ export class Store {
       return {not_before:record.due_ms};
     });
   }
+  facadeKeepReceipt(id, intent) {
+    return this.db.prepare('SELECT due_ms FROM facade_withdrawal_keeps WHERE request_id=? AND intent=?').get(id,intent);
+  }
   keepFacadeWork(id, intent) {
-    const result = this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=? AND intent=? AND due_ms>?')
-      .run(id,intent,this.nowMs());
-    return {kept:result.changes===1};
+    return this.transaction(() => {
+      if(this.facadeKeepReceipt(id,intent)) return {kept:true};
+      const removed = this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=? AND intent=? AND due_ms>? RETURNING due_ms')
+        .get(id,intent,this.nowMs());
+      if(!removed) return {kept:false};
+      this.db.prepare('INSERT INTO facade_withdrawal_keeps(request_id,intent,due_ms) VALUES(?,?,?)')
+        .run(id,intent,removed.due_ms);
+      return {kept:true};
+    });
   }
   dueFacadeWithdrawals() {
     return this.db.prepare('SELECT request_id FROM facade_withdrawals WHERE due_ms<=? ORDER BY due_ms,request_id LIMIT 100')

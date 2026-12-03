@@ -1838,6 +1838,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const intent=id(body.intent,'intent');
       if(body.action==='arm') return json(res,200,store.armFacadeWithdrawal(requestId,intent));
       if(body.action==='keep') return json(res,200,store.keepFacadeWork(requestId,intent));
+      if(body.action==='state') return json(res,200,{kept:!!store.facadeKeepReceipt(requestId,intent)});
       throw new Error('invalid cancellation grace action');
     }
     if(url.pathname==='/cancel') {

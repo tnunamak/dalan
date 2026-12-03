@@ -601,6 +601,32 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     assert.equal(status(workId),'finished','worker finished without the adapter returning a result');
   }
   {
+    const workId='dec_keep_reply_lost';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep this job if the reply to the follow-up is lost.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    const stateFile=join(home,'.local/state/dot-bridge/acp',session+'.json.cancel');
+    const intent=JSON.parse(await readFile(stateFile,'utf8'));
+    const token=ownerToken(readOrCreateSecret(secretFile),workId);
+    const keep=()=>adminRequest(socket,'/cancel-grace',{method:'POST',token,
+      payload:{id:workId,intent:intent.bridge,action:'keep'}});
+    assert.equal((await keep()).kept,true);
+    // The server acknowledged keep. The adapter never received that reply or unlinked its intent.
+    child.kill('SIGKILL'); await child.exited;
+    await waitFor(()=>Date.now()>=intent.not_before,'retry after the original deadline');
+    assert.equal((await keep()).kept,true,'replay returns the previously committed decision');
+    const resumedChild=adapter(); await resumedChild.init(); await resumedChild.loadSession(session,noGit);
+    const resumed=resumedChild.prompt(session,'Continue where you left off.');
+    await waitFor(()=>resumedChild.rawText('agent_message_chunk').includes('re-attached'),'recover the kept job');
+    const holder=await claim(workId); assert.ok(holder);
+    await finish(workId,holder,'KEPT JOB COMPLETED');
+    assert.equal((await resumed).result?.stopReason,'end_turn');
+    assert.match(resumedChild.rawText('agent_message_chunk'), /KEPT JOB COMPLETED/);
+  }
+  {
     const workId='dec_keep_on_time_steer';
     const child=adapter(); await child.init();
     const session=(await child.newSession(noGit)).sessionId;
