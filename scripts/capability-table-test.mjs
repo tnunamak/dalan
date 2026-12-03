@@ -38,6 +38,7 @@ for (const state of Object.values(backend.capabilities)) assert(CAPABILITY_STATE
 
 await import('./require-host-sandbox.mjs');
 const measured = spawnSync(process.execPath, ['scripts/sandbox-probe-e2e.mjs', '--json'], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 240000 });
+if (measured.stderr) process.stderr.write(measured.stderr);
 let report;
 try { report = JSON.parse(measured.stdout); } catch { throw new Error(`probe suite printed no JSON (exit ${measured.status}): ${measured.stderr.slice(-800)}`); }
 for (const [capability, id] of [['native_darwin_execution', '13.1'], ['immutable_input_snapshot', '13.2']]) {

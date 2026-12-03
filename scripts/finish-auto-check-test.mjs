@@ -114,6 +114,17 @@ try {
   };
   const rows=(sql,...args)=>{const db=new Store(dbPath);try{return db.db.prepare(sql).all(...args);}finally{db.db.close();}};
   const events=id=>rows("SELECT type,actor,reason FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%' ORDER BY id",id);
+  const runningCheck=id=>{
+    const jobs=rows('SELECT id,status FROM check_jobs WHERE request_id=?',id);
+    assert.equal(jobs.length,1);
+    assert.equal(jobs[0].status,'running');
+    return jobs[0].id;
+  };
+  const sameCheckFinished=(id,runId)=>{
+    assert.deepEqual(rows('SELECT id FROM check_jobs WHERE request_id=?',id).map(job=>job.id),[runId]);
+    assert.deepEqual(events(id).map(event=>event.reason.match(/(?:^|;)check_run_id=([^;]+)/)?.[1]),[runId,runId]);
+    assert.deepEqual(rows('SELECT id FROM check_runs WHERE request_id=?',id).map(run=>run.id),[runId]);
+  };
   const claimJob=async id=>{const claim=await call('claim',{request_id:id,claimant:'dot'});assert(claim.claim_id,JSON.stringify(claim));return claim.claim_id;};
   const finish=(id,claim_id)=>call('finish',{request_id:id,claim_id,outcome:'completed',summary:'done',result:'done'});
   const finishRaw=async(id,claim_id)=>{
@@ -227,13 +238,13 @@ try {
   assert(early.isError,'a check still running after the wait must stop the finish '+JSON.stringify(early).slice(0,300)+JSON.stringify(events(g)));
   assert.match(early.content[0].text,/default check is still running; call finish again/);
   assert(!reported(g),'no report while the check runs');
-  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='running'",g)[0].n,1);
+  const gRunId=runningCheck(g);
   fs.unlinkSync(retryFixture);
   for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",g).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
   await finish(g,gClaim);
   assert(reported(g),'the retried finish stores the report');
   assert.deepEqual(events(g).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(g)));
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',g)[0].n,1,'the retry reuses the first check');
+  sameCheckFinished(g,gRunId);
   console.log('PASS a check still running after the wait stops finish with a retryable error and the retry stores the report');
 
   // 7. A check job that failed to complete does not stand in for a check of that diff.
@@ -299,14 +310,14 @@ try {
   assert(lateEarly.isError,JSON.stringify(lateEarly));
   assert.match(lateEarly.content[0].text,/default check is still running; call finish again/);
   assert(!reported(late),'no report while the late check runs');
-  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='running'",late)[0].n,1);
+  const lateRunId=runningCheck(late);
   fs.unlinkSync(retryFixture);
   for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",late).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
   await finish(late,lateClaim);
   assert(reported(late),'retry stores exactly one report after the failure');
   assert.deepEqual(events(late).map(e=>e.type),['check_started','check_failed']);
   assert.match(events(late)[1].reason,/phase=check/);
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',late)[0].n,1);
+  sameCheckFinished(late,lateRunId);
   console.log('PASS retry after a late failed automatic check stores the report without starting another check');
 
   // 13. A registered default outside the host allowlist is skipped, not started.
