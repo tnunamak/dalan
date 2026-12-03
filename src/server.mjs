@@ -513,6 +513,13 @@ const scopeFor=name=>t3ReadTools.has(name)||readTools.has(name)?'dalan.read':'da
 // Same name mapping as the protected-resource metadata and the 401 challenge, so all three surfaces agree.
 const advertisedScope=name=>wireScope(scopeFor(name),legacyScopeNames(oauth));
 if(oauth) for(const item of tools) item.securitySchemes=[{type:'oauth2',scopes:[advertisedScope(item.name)]}];
+// Existing clients may still report these fields. Keep the frozen discovery schemas stable.
+const advertisedTools=['stable','legacy-v46'].includes(catalogProfile)?tools.map(tool=>{
+  if(tool.name!=='finish') return tool;
+  const properties=Object.fromEntries(Object.entries(tool.inputSchema.properties)
+    .filter(([field])=>!['runs','session','run_limit'].includes(field)));
+  return {...tool,inputSchema:{...tool.inputSchema,properties}};
+}):tools;
 // During an update, refuse a changed catalog before either listener can expose it.
 const catalogGuardFile=path.join(configDir,'service-catalog.json');
 if(fs.existsSync(catalogGuardFile)) {
@@ -521,7 +528,7 @@ if(fs.existsSync(catalogGuardFile)) {
   const guard=JSON.parse(fs.readFileSync(catalogGuardFile,'utf8'));
   const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,normalize(value[key])])):value;
   const ordered=catalogs=>Object.fromEntries(Object.keys(catalogs).sort().map(worker=>[worker,[...catalogs[worker]].sort((a,b)=>a.name.localeCompare(b.name))]));
-  const actual=Object.fromEntries([...workers.workers.keys()].map(worker=>[worker,catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,worker,'t3')):tools]));
+  const actual=Object.fromEntries([...workers.workers.keys()].map(worker=>[worker,catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,worker,'t3')):advertisedTools]));
   if(guard.version!==packageVersion||JSON.stringify(normalize(ordered(guard.catalogs??{})))!==JSON.stringify(normalize(ordered(actual))))throw new Error('service catalog guard mismatch');
 }
 const refusalRegistration={
@@ -1399,7 +1406,7 @@ async function dispatch(message,principal,signal) {
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
-    case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):tools};
+    case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
     case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
