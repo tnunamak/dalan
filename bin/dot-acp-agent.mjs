@@ -77,7 +77,7 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, cancelledAt:s.cancelledAt ?? null, cancelledByGrace:s.cancelledByGrace === true, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
 const readSession = id => readJsonPrivate(sessionFile(id));
 // Independent of the session lock: never overwrite another process's live session record.
@@ -682,6 +682,8 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
       s.cancelledRid = saved?.cancelledRid ?? null;
+      s.cancelledAt = saved?.cancelledAt ?? null;
+      s.cancelledByGrace = saved?.cancelledByGrace === true;
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
         if (text.trim() !== CONTINUE_PROMPT && Date.now() < intent.not_before) {
@@ -703,6 +705,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
             : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
           return { stopReason: 'cancelled' };
         }
+      }
+      if (!ctl.pending && s.cancelledRid && s.cancelledByGrace && Date.now()-Date.parse(s.cancelledAt)<60000) {
+        s.cancelledByGrace=false;saveSession(s);
+        await say('agent_message_chunk', `Your earlier work ${s.cancelledRid} was cancelled at ${s.cancelledAt} (no follow-up within 2 s). This message was not submitted. Resend the full task if you want new work.\n`);
+        return {stopReason:'end_turn'};
       }
       if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
         await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
@@ -835,7 +842,8 @@ async function cancelYieldedSession(s, rid) {
   let lock;
   try {
     if (!rid || readSession(s.id)?.pending?.rid !== rid) return;
-    writeJsonPrivate(cancellationFile(s.id), { rid });
+    const intent=readJsonPrivate(cancellationFile(s.id));
+    writeJsonPrivate(cancellationFile(s.id), { ...(intent?.rid===rid?intent:{}), rid });
     lock = await lockSession(s.id, CANCEL_BUDGET_MS);
     const saved = readSession(s.id);
     if (saved?.pending?.rid !== rid) {
@@ -873,10 +881,15 @@ async function cancelPending(s, ctl) {
     if (currentTurn(s, ctl)) {
       pending.cancel_requested = true;
       publishPending(s, ctl);
-      writeJsonPrivate(cancellationFile(s.id), { rid: pending.rid });
+      const intent=readJsonPrivate(cancellationFile(s.id));
+      writeJsonPrivate(cancellationFile(s.id), { ...(intent?.rid===pending.rid?intent:{}), rid: pending.rid });
     }
     const clearIntent = () => {
-      if (currentTurn(s, ctl) && readJsonPrivate(cancellationFile(s.id))?.rid === pending.rid) {
+      const intent=readJsonPrivate(cancellationFile(s.id));
+      if (currentTurn(s, ctl) && intent?.rid === pending.rid) {
+        if(intent.not_before && s.cancelledRid===pending.rid) {
+          s.cancelledAt=new Date().toISOString();s.cancelledByGrace=true;saveSession(s);
+        }
         fs.rmSync(cancellationFile(s.id), { force: true });
       }
     };

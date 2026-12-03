@@ -1464,6 +1464,25 @@ registerCase(102, async () => fixture(async f => {
   assert.equal(cancels,0);
 }));
 
+registerCase(103, async () => fixture(async f => {
+  const rid='review_late_steer_no_new_job';
+  const adapter=await f.adapter();const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const first=adapter.prompt(sid,`[dot-decision:${rid}]\nOriginal full task.`);
+  await waitFor(()=>f.rows.has(rid),'original task');adapter.cancel(sid);await bounded(first);
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','grace-window withdrawal');
+  await waitFor(async()=> (await f.state(sid))?.cancelledByGrace===true,'durable grace withdrawal');
+  const late=await bounded(adapter.prompt(sid,'Use only CORRECTED-BLUE.'));
+  assert.equal(late.result.stopReason,'end_turn');
+  const text=adapter.rawText('agent_message_chunk');
+  assert.match(text,/Your earlier work review_late_steer_no_new_job was cancelled at .*no follow-up within 2 s/);
+  assert.match(text,/This message was not submitted. Resend the full task/);
+  assert.equal(f.rows.size,1,'late steer never becomes an unrelated task');
+  const fresh=adapter.prompt(sid,'[dot-decision:review_full_resubmitted]\nA complete independent task.');
+  await waitFor(()=>f.rows.has('review_full_resubmitted'),'explicit full-task retry');
+  assert.doesNotMatch(f.rows.get('review_full_resubmitted').assignment.brief,/Original full task|CORRECTED-BLUE/);
+  f.finish('review_full_resubmitted','FRESH RESULT');await bounded(fresh);
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
