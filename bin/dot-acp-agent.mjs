@@ -109,8 +109,8 @@ const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), 
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal) {
-  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1`, rid, { signal }); }
+async function readRow(rid, signal, admission = false) {
+  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal }); }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
@@ -118,6 +118,7 @@ async function readRow(rid, signal) {
     throw e;
   }
 }
+const attachedAdmission = row => ({ status: row.status, execution: row.execution, ...(row.status === 'queued' ? row.admission : {}) });
 
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
@@ -133,13 +134,13 @@ async function acquire(s, parsed, ctl) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
-    const row = await readRow(rid);
+    const row = await readRow(rid, undefined, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
-      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: {status:row.status, execution:row.execution},
+      return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
@@ -315,7 +316,7 @@ async function runTurn(s, ctl, text, say, client) {
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid) : await readRowOrThrow(ctl.pending.rid);
+    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid, undefined, true);
     if (!row) {
       const { rid, validUntil } = ctl.pending;
       if (Date.parse(validUntil ?? '') <= Date.now()) {
@@ -330,7 +331,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
-      ctl.pending.admission = { status: row.status, execution: row.execution };
+      ctl.pending.admission = attachedAdmission(row);
       delete ctl.pending.submission_pending;
     }
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
@@ -596,8 +597,8 @@ async function handleQuestions(s, ctl, say, client, notice) {
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
   }
 }
-async function readRowOrThrow(rid, signal) {
-  const row = await readRow(rid, signal);
+async function readRowOrThrow(rid, signal, admission = false) {
+  const row = await readRow(rid, signal, admission);
   if (!row) throw refuse(`assignment ${rid} disappeared from the bridge`,{failure_type:'adapter_error',failure_type_source:'dot_acp_bridge_response'});
   return row;
 }

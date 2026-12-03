@@ -1349,6 +1349,11 @@ export class Store {
     };
     return {worker,kind,window_days:days,min_samples:QUEUE_WINDOW.minSamples,claimed:summary(claimed),started:summary(started),censored};
   }
+  admissionForQueuedRequest(requestId) {
+    const row=this.db.prepare(`SELECT a.target_worker,a.priority,${queueKindSql} AS kind
+      FROM assignments a WHERE a.request_id=? AND a.status='queued'`).get(requestId);
+    return row?this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[requestId]}):null;
+  }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
   admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false}={}) {
     const now=this.nowMs(), at=iso(now), [first=null,second=null]=excludeIds;
