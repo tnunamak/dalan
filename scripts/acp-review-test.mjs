@@ -1315,9 +1315,17 @@ registerCase(92, async () => fixture(async f => {
 }));
 
 registerCase(90, async () => fixture(async f => {
-  const brief = 'Return the same synthetic worker-isolation marker.';
-  const primaryAdapter = await f.adapter({ DOT_ACP_WORKER: 'dot' });
-  const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
+  const repo='example-owner/example-project', base='a'.repeat(40);
+  const brief = `priority: background\nrequires: shell, pinned-review\nReview ${repo}@${base}.`;
+  const producer=join(f.home,'producer.json'), submissions=new Map();
+  await writeFile(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}),{mode:0o600});
+  const repoConfig={DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner'};
+  f.hook(async ({url,body,rid})=>{
+    if(url.pathname==='/submit') submissions.set(rid,body);
+    return false;
+  });
+  const primaryAdapter = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'dot' });
+  const muse = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'muse' });
   const dotSession = (await primaryAdapter.newSession(f.cwd)).sessionId;
   const museSession = (await muse.newSession(f.cwd)).sessionId;
   const dotResult = primaryAdapter.prompt(dotSession, brief);
@@ -1326,13 +1334,25 @@ registerCase(90, async () => fixture(async f => {
   await waitFor(() => f.rows.size === 2, 'distinct work for the same brief on two workers');
   const entries = [...f.rows.entries()];
   assert.deepEqual(entries.map(([, row]) => row.target_worker).sort(), ['dot', 'muse']);
-  for (const [id, row] of entries) f.finish(id, row.target_worker === 'dot' ? 'PRIMARY ONLY' : 'SECONDARY ONLY');
+  for (const [id, row] of entries) {
+    const submitted=submissions.get(id);
+    assert.equal(submitted.worker,row.target_worker);
+    assert.equal(submitted.background,true);
+    assert.deepEqual(submitted.required_capabilities,['shell','pinned-review']);
+    assert.deepEqual(row.assignment.inputs,[{github_repo:repo,base_sha:base,head_sha:base}]);
+    assert.equal(row.assignment.brief,`Review ${repo}@${base}.`);
+    const [child,session]=row.target_worker==='dot'?[primaryAdapter,dotSession]:[muse,museSession];
+    await waitFor(()=>child.rawText('agent_message_chunk').length>0,'first native message');
+    assert.ok(child.rawText('agent_message_chunk').startsWith(`Work ${id}.`));
+    assert.equal((await f.state(session)).pending.work_id,id);
+    f.finish(id, row.target_worker === 'dot' ? 'PRIMARY ONLY' : 'SECONDARY ONLY');
+  }
   assert.equal((await bounded(dotResult)).result.stopReason, 'end_turn');
   assert.equal((await bounded(museResult)).result.stopReason, 'end_turn');
   assert.match(primaryAdapter.text('agent_message_chunk'), /PRIMARY ONLY/);
   assert.doesNotMatch(primaryAdapter.text('agent_message_chunk'), /SECONDARY ONLY/);
   assert.match(muse.text('agent_message_chunk'), /SECONDARY ONLY/);
-  const retry = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const retry = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'dot' });
   const retrySession = (await retry.newSession(f.cwd)).sessionId;
   assert.equal((await bounded(retry.prompt(retrySession, brief))).result.stopReason, 'end_turn');
   assert.equal(f.rows.size, 2, 'same-worker retry attaches to its existing work');
