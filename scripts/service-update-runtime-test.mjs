@@ -181,7 +181,7 @@ try {
     for (const env of launchEnvironments) {
       assert.equal(env.DALAN_CATALOG_PROFILE, 'batch-claim-v1');
       assert.equal(env.DALAN_GOZAR_SERVICE, '1');
-      assert.equal(env.DALAN_PRIVATE_FIXTURE, 'fixture value');
+      assert.equal(env.DALAN_PRIVATE_FIXTURE, undefined, 'unit settings outside the catalog allowlist stay behind');
       assert.equal(env.DALAN_HOME, env.HOME, 'candidate configuration stays in its disposable home');
       assert.equal(env.OTHER_VALUE, undefined, 'the candidate receives only the service-specific DALAN environment');
       assert.equal(env.DALAN_BIND_HOST, '127.0.0.1');
@@ -190,6 +190,10 @@ try {
     }
     assert.equal(unitQuery, 1, 'the unit environment is read once and shared by the catalog guard and candidate');
   }
+  await assert.rejects(probeCandidate(home, receipt, candidate, {
+    serviceEnvironment: () => ({ DALAN_CATALOG_PROFILE: 'made-up-profile' }),
+    spawn: () => { throw new Error('candidate must not start with an unsupported catalog setting'); },
+  }), /unsupported DALAN_CATALOG_PROFILE/);
   for (const [message, expected] of [
     ['service self-check version does not match selected package', 'candidate service did not pass its self-check: service self-check version does not match selected package'],
     ['connect ECONNREFUSED fixture-private-socket-path', 'candidate service did not pass its self-check before timeout'],

@@ -59,7 +59,25 @@ function effectiveServiceEnvironment(receipt, options = {}) {
     const equals = assignment.indexOf('=');
     if (equals < 1) continue;
     const name = assignment.slice(0, equals);
-    if (/^DALAN_[A-Z0-9_]+$/.test(name)) result[name] = unescapeSystemdValue(assignment.slice(equals + 1));
+    if (Object.hasOwn(CATALOG_SETTINGS, name)) result[name] = unescapeSystemdValue(assignment.slice(equals + 1));
+  }
+  return result;
+}
+
+// Only settings that shape the tool catalog reach the candidate; paths, ports, credentials and every other unit value stay behind.
+const CATALOG_SETTINGS = Object.freeze({
+  DALAN_CATALOG_PROFILE: ['stable', 'questions-v1', 'protocol-v0', 'legacy-v46', 'batch-claim-v1'],
+  DALAN_GOZAR_SERVICE: ['0', '1'],
+  DALAN_ENABLE_T3_TOOLS: ['0', '1'],
+  DALAN_ENABLE_WORKSPACE: ['0', '1'],
+});
+
+function catalogSettings(serviceEnv) {
+  const result = {};
+  for (const [key, value] of Object.entries(serviceEnv ?? {})) {
+    if (!Object.hasOwn(CATALOG_SETTINGS, key)) continue;
+    if (!CATALOG_SETTINGS[key].includes(value)) fail(`service unit sets an unsupported ${key}`);
+    result[key] = value;
   }
   return result;
 }
@@ -337,7 +355,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
   try {
     prepareProbeConfig(home, scratch);
     const serviceEnv = await (options.serviceEnvironment?.(receipt) ?? effectiveServiceEnvironment(receipt, options));
-    const inherited = Object.fromEntries(Object.entries(serviceEnv).filter(([key, value]) => /^DALAN_[A-Z0-9_]+$/.test(key) && typeof value === 'string'));
+    const inherited = catalogSettings(serviceEnv);
     const env = {
       PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production',
       DALAN_ENABLE_WORKSPACE: receipt.enable_workspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: receipt.enable_t3 ? '1' : '0',
