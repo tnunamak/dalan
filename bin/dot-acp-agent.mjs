@@ -181,7 +181,7 @@ async function acquire(s, parsed, ctl) {
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
-        repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment),
+        repositoryContext: storedRepositoryContext(row.assignment, preparedByAttempt.get(rid)?.repositoryContext),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
@@ -321,11 +321,12 @@ function publishPending(s, ctl) {
   saveSession(s);
 }
 
-function storedRepositoryContext(assignment) {
+function storedRepositoryContext(assignment, preparedContext) {
   const input = assignment?.inputs?.[0];
-  if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  const context=`Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
-  return withReadScope(context,assignment.read_paths,assignment.paged_read_scope===true?assignment.scope_paths.length:undefined);
+  if (!input) return preparedContext ?? 'No repository input was submitted. The worker sees only the local material included in the brief.';
+  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  const fileCount = assignment.paged_read_scope === true ? assignment.scope_paths.length : undefined;
+  return withReadScope(context, assignment.read_paths, fileCount);
 }
 
 function admissionText(admission, attached) {
@@ -423,7 +424,7 @@ async function runTurn(s, ctl, text, say, client) {
     }
     ctl.pending.admission = attachedAdmission(row);
     ctl.pending.revises ??= row.revises?.request_id;
-    ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
+    ctl.pending.repositoryContext = storedRepositoryContext(row.assignment, ctl.pending.repositoryContext);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
     if(correction&&!correctionRetry) {
       const rawDelta=correction[2].trim();

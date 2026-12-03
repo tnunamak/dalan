@@ -1545,6 +1545,57 @@ registerCase(104, async () => fixture(async f => {
   assert.equal(submitted,1,'a changed or legacy broad row is never reused or resubmitted');
 }));
 
+function scopedAdmissionRecovery(restart) {
+  return fixture(async f => {
+    const repo = 'example-owner/example-project', base = 'a'.repeat(40);
+    const rid = 'review_pinned_scope_lost_submit';
+    const scope = ['a.mjs', 'b.mjs', 'c.mjs', 'd.mjs', 'e.mjs', 'f.mjs'];
+    const prompt = `[dot-decision:${rid}]\n[dalan-read] ${repo}@${base} ${scope.join(' ')}\nReview the selected files.`;
+    const producer = join(f.home, 'producer.json');
+    await writeFile(producer, JSON.stringify({repo_selection:{exclude:[]}, deny_path_terms:[]}), {mode:0o600});
+    const env = {DALAN_ACP_REPO_CONFIG:producer, DOT_ACP_BUILD_OWNERS:'example-owner'};
+    const reply = deferred();
+    let submitted = 0;
+    f.hook(async ({url, body, rid:id, res, json}) => {
+      if (url.pathname !== '/submit') return false;
+      submitted++;
+      f.rows.set(id, {assignment:body.assignment, status:'queued'});
+      if (restart) await reply.promise;
+      if (!res.destroyed) json(res, {error:'simulated lost submit receipt'}, 503);
+      return true;
+    });
+
+    let adapter = await f.adapter(env);
+    const sid = (await adapter.newSession(f.cwd)).sessionId;
+    let result = adapter.prompt(sid, prompt);
+    void result.catch(() => {});
+    try {
+      await waitFor(() => f.rows.has(rid), 'persisted scoped assignment');
+      if (restart) {
+        assert.equal((await f.state(sid)).pending.submission_pending, true);
+        assert.equal(adapter.rawText('agent_message_chunk'), '');
+        adapter.kill('SIGKILL');
+        await adapter.exited;
+        reply.resolve();
+        adapter = await f.adapter(env);
+        await adapter.loadSession(sid, f.cwd);
+        result = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+        void result.catch(() => {});
+      }
+      await waitFor(() => adapter.rawText('agent_message_chunk').startsWith(`Work ${rid}`), 'first work receipt after lost submit reply');
+      assert.ok(adapter.rawText('agent_message_chunk').includes(`Accepted read scope: ${JSON.stringify(scope)}.`),
+        'recovery reports the stored six-file scope');
+      assert.equal(submitted, 1, 'recovery does not submit a second assignment');
+      f.finish(rid, 'SCOPED RESULT');
+      assert.equal((await bounded(result)).result.stopReason, 'end_turn');
+    } finally {
+      reply.resolve();
+    }
+  });
+}
+registerCase(105, () => scopedAdmissionRecovery(false));
+registerCase(106, () => scopedAdmissionRecovery(true));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
