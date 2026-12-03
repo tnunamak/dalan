@@ -1833,6 +1833,13 @@ const adminServer=http.createServer(async(req,res)=>{
       runDrain();
       return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
     }
+    if(url.pathname==='/cancel-grace'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      const intent=id(body.intent,'intent');
+      if(body.action==='arm') return json(res,200,store.armFacadeWithdrawal(requestId,intent));
+      if(body.action==='keep') return json(res,200,store.keepFacadeWork(requestId,intent));
+      throw new Error('invalid cancellation grace action');
+    }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); adminOwner(req,requestId);
       // Read before the cancel: the scope text depends on whether a worker held the job.
@@ -2019,6 +2026,13 @@ async function drain() {
 }
 function maintain() {
   try {
+    for(const requestId of store.dueFacadeWithdrawals()) {
+      try {
+        if(!store.applyFacadeWithdrawal(requestId)) continue;
+        const waiter=waiters.get(requestId);
+        if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); }
+      } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
+    }
     sweepExpired();
     sweepSkipped();
     sweepStaleLeases();

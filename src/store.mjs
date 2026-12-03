@@ -1128,6 +1128,10 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS facade_withdrawals(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        intent TEXT NOT NULL, due_ms INTEGER NOT NULL
+      ); CREATE INDEX IF NOT EXISTS facade_withdrawals_due ON facade_withdrawals(due_ms);`);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -1855,6 +1859,8 @@ export class Store {
   }
   protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx,connectionId=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     // HTTP authenticates the subject; native admission checks visibility before any receipt lookup.
     if(!this.mayAct(worker,id)||typeof subject!=='string'||!subject)throw new Error('assignment not found');
     this.assertProtocolAvailable(id);
@@ -2888,7 +2894,7 @@ export class Store {
       } catch { return true; }
     };
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.blocked&&blocked(a.request_id)})).sort((a,b)=>Number(a.blocked)-Number(b.blocked)).filter(a=>handoffExclusions===null||!a.blocked&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)).filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
     const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
@@ -3011,6 +3017,8 @@ export class Store {
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
+    if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
+      throw new Error('assignment withdrawal pending');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(acquisitionId!==null&&(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId))) throw new Error('invalid acquisition_id: use 1-128 letters, digits, underscores or hyphens');
     if(!this.mayAct(worker,id)) throw new Error('assignment not found');
@@ -3445,6 +3453,44 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
     this.laneFreed();
     return {receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
+  }
+  armFacadeWithdrawal(id, intent) {
+    return this.transaction(() => {
+      this.assertProtocolAvailable(id);
+      const assignment = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      if (!assignment) throw new Error('assignment not found');
+      const due = this.nowMs()+2000;
+      this.db.prepare(`INSERT INTO facade_withdrawals(request_id,intent,due_ms)
+        VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,intent,due);
+      const record = this.db.prepare('SELECT intent,due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
+      if (record.intent!==intent) throw new Error('another withdrawal is already pending');
+      return {not_before:record.due_ms};
+    });
+  }
+  keepFacadeWork(id, intent) {
+    const result = this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=? AND intent=? AND due_ms>?')
+      .run(id,intent,this.nowMs());
+    return {kept:result.changes===1};
+  }
+  dueFacadeWithdrawals() {
+    return this.db.prepare('SELECT request_id FROM facade_withdrawals WHERE due_ms<=? ORDER BY due_ms,request_id LIMIT 100')
+      .all(this.nowMs()).map(row=>row.request_id);
+  }
+  applyFacadeWithdrawal(id) {
+    return this.transaction(() => {
+      const intent = this.db.prepare('SELECT due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
+      if (!intent || intent.due_ms>this.nowMs()) return false;
+      const row = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      const withdrew = row && ['queued','claimed'].includes(row.status);
+      if (withdrew) {
+        this.assertProtocolAvailable(id);
+        const reason = 'facade_cancelled';
+        this.cancelInTransaction(id,reason);
+        if (this.isProtocolJob(id)) this.protocolEventInTransaction(id,'cancelled',{reason});
+      }
+      this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=?').run(id);
+      return !!withdrew;
+    });
   }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
     const workCancelled=this.pullQueue.cancel(id,reason);if(workCancelled)return workCancelled;
