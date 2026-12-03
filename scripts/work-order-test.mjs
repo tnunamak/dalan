@@ -399,12 +399,30 @@ try {
         assert.deepEqual(record.sessionLength(worker),{source:'bridge_observed_acquisition_runs',n:5,min_samples:5,window_days:7,p50_ms:worker==='dot'?120000:240000});
       }
       assert.deepEqual(record.sessionLength('no-history'),{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null});
+      const windowEnd=nowTrack;
+      const sessionPart=(label,run,shouldReport=true)=>{
+        const id=add(label), grant=record.claim(id,'fixture','local-principal',20,null,'dot',run);
+        if(shouldReport) {
+          nowTrack+=1000;
+          record.finish(id,grant.claim_id,'completed','done','done','local-principal',null,'dot');
+        }
+      };
+      nowTrack=windowEnd-8*day;
+      sessionPart('outside_window','old_finished');
+      sessionPart('crossing_first','crossing');
+      sessionPart('old_without_report','incomplete',false);
+      nowTrack=windowEnd;
+      sessionPart('crossing_last','crossing');
+      sessionPart('recent_after_missing','incomplete');
+      assert.deepEqual(record.sessionLength('dot'),{source:'bridge_observed_acquisition_runs',n:6,min_samples:5,window_days:7,p50_ms:120000},
+        'one run finishes inside the window; an old incomplete claim still disqualifies its run');
     } finally { record.db.close(); }
     log('worker track record: distinct terminal outcomes; accepted alone is not landed; an earlier claim\'s check does not count');
   }
 
   // Construct an honest v44 fixture by removing only the additive v45 column, then upgrade twice.
   dropEmptyPost54FixtureState(store.db);
+  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
   assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75);
