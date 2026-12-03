@@ -1138,7 +1138,7 @@ export class Store {
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
       // Keep secondary-worker holds out of that table so a rollback can still read current data.
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_worker_breaks(
-        id INTEGER PRIMARY KEY, worker TEXT NOT NULL CHECK(worker<>'dot'),
+        id INTEGER PRIMARY KEY, worker TEXT NOT NULL CHECK(length(worker)>0),
         since TEXT NOT NULL, reason TEXT NOT NULL, until TEXT, expected_end TEXT,
         end_source TEXT, last_probe_at TEXT
       ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open

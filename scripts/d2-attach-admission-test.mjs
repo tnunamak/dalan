@@ -30,6 +30,7 @@ const payload=id=>({schema_version:1,request_id:id,brief,inputs:[],expected_outp
 function verifyReservationContention() {
   let now=Date.parse('2026-11-27T00:00:00Z');
   const workers=['dot','lark'];
+  const subscriptionId=worker=>`fixture-sub-${worker}`;
   const identity=worker=>({issuer:'https://fixture.invalid',subject:`fixture-${worker}`,client_id:`client-${worker}`});
   const profile=parseWorkers({workers:Object.fromEntries(workers.map(worker=>[worker,{connections:[identity(worker)]}]))});
   const db=join(home,'admission-reservations.db');
@@ -46,7 +47,7 @@ function verifyReservationContention() {
     store.cancel('reservation_no_live');
     for(const worker of workers) {
       const principal=identity(worker);
-      store.subscribe(`sub-${worker}`,'http://127.0.0.1:1/hook','fixture-signing-value',
+      store.subscribe(subscriptionId(worker),'http://127.0.0.1:1/hook','fixture-signing-value',
         new Date(now+60_000).toISOString(),principal.subject,worker,principal);
     }
     const first='reservation_first',waiting='reservation_waiting',other='reservation_other';
@@ -89,7 +90,7 @@ function verifyReservationContention() {
     store.cancelIfQueued(withdrawn);
     submit(replacement,'dot');
     assert.equal(answer(replacement).start,'now');
-    store.retireSubscription('sub-dot');
+    store.retireSubscription(subscriptionId('dot'));
     assert.equal(answer(replacement).start,'queued','a revoked subscription cannot advertise the hold');
   } finally { store.db.close(); }
 }
