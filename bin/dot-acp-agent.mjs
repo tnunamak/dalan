@@ -33,7 +33,7 @@ const MAX_ATTEMPTS = 6;
 const MAX_EXPIRIES = 3;
 // One adapter serves several bridge workers: DOT_ACP_WORKER picks the bridge worker that submissions target (unset = the
 // bridge default, the worker), and DOT_ACP_MODEL/DOT_ACP_LABEL name the T3 model. DOT_ACP_SOCKET picks the bridge.
-const WORKER = process.env.DOT_ACP_WORKER || null;
+let WORKER = process.env.DOT_ACP_WORKER || null;
 // Same rule as a worker name in workers.json (src/workers.mjs).
 if (WORKER !== null && !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Error('DOT_ACP_WORKER must be a worker name');
 const MODEL = process.env.DOT_ACP_MODEL || 'dot';
@@ -109,8 +109,13 @@ const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), 
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal, admission = false) {
-  try { return await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal }); }
+async function readRow(rid, signal, admission = false, matchingWorkerOnly = false) {
+  try {
+    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal });
+    if (WORKER !== null && row.target_worker !== WORKER && matchingWorkerOnly) return null;
+    if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
+    return row;
+  }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
@@ -127,11 +132,20 @@ const attachedAdmission = row => ({ status: row.status, execution: row.execution
 //   row cancelled or expired   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
 async function acquire(s, parsed, ctl) {
+  // Reuse work admitted before worker-scoped anonymous identities were introduced.
+  // A legacy row belongs to this retry only when its authenticated worker matches.
+  if (!parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const legacy = await readRow(attemptId(parsed.legacyRequestRoot, attempt), undefined, true, true);
+      if (!legacy || legacy.status === 'cancelled') continue;
+      parsed = { ...parsed, requestRoot: parsed.legacyRequestRoot, legacyAttempt: attempt }; break;
+    }
+  }
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
   let conflictExhausted = false;
   const preparedByAttempt=new Map();
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid, undefined, true);
@@ -312,7 +326,7 @@ function admissionText(admission, attached) {
 }
 
 async function runTurn(s, ctl, text, say, client) {
-  const incoming = parsePrompt(text);
+  const incoming = { ...parsePrompt(text, { worker: WORKER }), legacyRequestRoot: parsePrompt(text).requestRoot };
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
@@ -654,6 +668,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     try {
       lock = await lockSession(s.id);
       // session/load can precede another process finishing; read again under ownership.
+      if (WORKER === null) {
+        const status = await call('/status', null, { signal: ctl.abort.signal });
+        // Older bridges have only the legacy default and omit this field.
+        WORKER = status.default_worker === undefined ? 'dot' : status.default_worker;
+        if (typeof WORKER !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Refusal('the bridge requires an explicit worker');
+      }
       const saved = readSession(s.id);
       ctl.pending = s.pending = saved?.pending ?? null;
       s.builds = saved?.builds ?? s.builds ?? [];
