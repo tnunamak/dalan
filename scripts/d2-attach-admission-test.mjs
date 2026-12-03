@@ -18,8 +18,10 @@ const socket=adminSocketPath(data);
 const secretFile=join(home,'test-owner-secret');
 const secret=readOrCreateSecret(secretFile);
 const target='admission_attach_fixture';
+const second='admission_second_worker_fixture';
 const brief='Review the synthetic admission fixture.';
 const token=ownerToken(secret,target);
+const secondToken=ownerToken(secret,second);
 const dbPath=join(data,'bridge.db');
 const payload=id=>({schema_version:1,request_id:id,brief,inputs:[],expected_output:'test',execution_scope:'read-only'});
 const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
@@ -36,6 +38,8 @@ try {
       const work=payload(id);
       store.submit(work,{mode:'none'},'',id===target?token:`fixture-${id}`,false,null,'normal',null,work);
     }
+    const secondWork=payload(second);
+    store.submit(secondWork,{mode:'none'},'',secondToken,false,null,'normal',{task_kind:'build'},secondWork,null,'lark');
     store.cancel('admission_censored_fixture','fixture cancelled');
     const finished='admission_finished_fixture';
     const claim=store.claim(finished,'fixture-worker');
@@ -51,6 +55,7 @@ try {
   for(const stream of [server.stdout,server.stderr]) stream.on('data',b=>{startup+=b;});
   await until(()=>startup.includes('MCP listening'), 'test bridge listening',()=>startup);
   const route=`/get?id=${target}&peek=1`;
+  await assert.rejects(adminRequest(socket,route,{token:ownerToken(secret,'admission_wrong_owner_fixture')}),/invalid owner capability/);
   const plain=await adminRequest(socket,route,{token});
   assert.equal(plain.admission,undefined,'ordinary GET must retain its original shape');
   const observed=await adminRequest(socket,route+'&admission=1',{token});
@@ -67,17 +72,50 @@ try {
     assert.equal(actual.track_record.n,2);
   } finally { oracle.db.close(); }
 
+  const secondObserved=await adminRequest(socket,`/get?id=${second}&peek=1&admission=1`,{token:secondToken});
+  const secondOracle=new Store(dbPath);
+  try {
+    const expected=secondOracle.admissionAnswer('lark','build','normal',{excludeIds:[second]});
+    const {at: observedAt,ahead,...actual}=secondObserved.admission;
+    const {at: expectedAt,ahead:expectedAhead,...facts}=expected;
+    assert.deepEqual(actual,facts);
+    assert.equal(ahead.count,expectedAhead.count);
+    assert.ok(Math.abs(ahead.oldest_age_ms-expectedAhead.oldest_age_ms)<=Date.parse(expectedAt)-Date.parse(observedAt)+50);
+  } finally { secondOracle.db.close(); }
+
   adapter=startAdapter(env,home);
   await adapter.init();
   const {sessionId}=await adapter.newSession(home);
   const turn=adapter.prompt(sessionId,`[dot-decision:${target}]\n${brief}`);
   await until(()=>adapter.rawText('agent_message_chunk').includes(`Work ${target}.`),'adapter attachment',()=>adapter.stderr());
   const line=adapter.rawText('agent_message_chunk').split('\n').find(v=>v.startsWith(`Work ${target}.`));
+  assert.ok(line.includes('1 job ahead'),`initial attachment did not show the original queue position: ${line}`);
   for(const fragment of ['1 job ahead','observed start: not enough history','cancelled unclaimed 1','worker no live subscription','track record for read-only (n 2, 7 days)']) {
     assert.ok(line.includes(fragment),`reattach did not show ${fragment}: ${line}`);
   }
   adapter.kill('SIGKILL');
-  await turn;
+  await adapter.exited;
+  await turn.catch(()=>{});
+
+  const advanced=new Store(dbPath);
+  try {
+    advanced.db.prepare("UPDATE assignments SET priority='background' WHERE request_id=?").run(target);
+    for(const id of ['admission_later_ahead_one','admission_later_ahead_two']) {
+      const work=payload(id);
+      advanced.submit(work,{mode:'none'},'',`fixture-${id}`,false,null,'normal',null,work);
+    }
+  } finally { advanced.db.close(); }
+
+  adapter=startAdapter(env,home);
+  await adapter.init();
+  await adapter.loadSession(sessionId,home);
+  const resumed=adapter.prompt(sessionId,'Continue where you left off.');
+  await until(()=>adapter.rawText('agent_message_chunk').includes(`Work ${target}: re-attached.`),'resumed queued work',()=>adapter.stderr());
+  const resumedLine=adapter.rawText('agent_message_chunk').split('\n').find(v=>v.startsWith(`Work ${target}: re-attached.`));
+  assert.ok(resumedLine.includes('3 jobs ahead'),`resume kept stale queue admission: ${resumedLine}`);
+  adapter.kill('SIGKILL');
+  await adapter.exited;
+  await resumed.catch(()=>{});
 } finally {
   if(adapter) {adapter.kill('SIGKILL');await adapter.exited;}
   if(server) {server.kill('SIGTERM');await serverExited;}
