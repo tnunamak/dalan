@@ -326,7 +326,7 @@ function admissionText(admission, attached) {
 }
 
 async function runTurn(s, ctl, text, say, client) {
-  const incoming = parsePrompt(text, { worker: WORKER });
+  const incoming = { ...parsePrompt(text, { worker: WORKER }), legacyRequestRoot: parsePrompt(text).requestRoot };
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   if (ctl.pending) {
@@ -669,7 +669,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       lock = await lockSession(s.id);
       // session/load can precede another process finishing; read again under ownership.
       if (WORKER === null) {
-        const status = await call('/status', null);
+        const status = await call('/status', null, { signal: ctl.abort.signal });
         // Older bridges have only the legacy default and omit this field.
         WORKER = status.default_worker === undefined ? 'dot' : status.default_worker;
         if (typeof WORKER !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Refusal('the bridge requires an explicit worker');

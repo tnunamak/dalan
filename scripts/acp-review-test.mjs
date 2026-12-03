@@ -45,7 +45,7 @@ async function fixture(test) {
       const body = bytes ? JSON.parse(bytes) : {}, rid = url.searchParams.get('id') ?? body.id ?? body.assignment?.request_id;
       if (await hook({ req, res, url, body, rid, json })) return;
       const row = rows.get(rid);
-      if (url.pathname === '/get') return row ? json(res, row) : json(res, { error: 'assignment not found' }, 400);
+      if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',...row}) : json(res, { error: 'assignment not found' }, 400);
       if (url.pathname === '/status') return json(res, { counts: [], throttle: {} });
       if (url.pathname === '/submit-preview') return json(res, { dry_run: true, stored: false, verdict: 'admissible', reasons: [] });
       if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, target_worker: body.worker ?? 'dot', status: 'queued' }); return json(res, { status: 'queued' }); }
@@ -666,7 +666,7 @@ registerCase(26, async () => fixture(async f => {
   const id='review_admission_summary';
   f.hook(async ({url,res,rid,body,json}) => {
     if(url.pathname!=='/submit') return false;
-    f.rows.set(rid,{assignment:body.assignment,status:'queued'});
+    f.rows.set(rid,{assignment:body.assignment,target_worker:body.worker??'dot',status:'queued'});
     json(res,{status:'queued',admission:{start:'queued',ahead:{count:3,oldest_age_ms:240000},
       latency:{window_days:7,claimed:{n:40,p50_ms:80000,p90_ms:300000},started:{n:2,insufficient_history:true}},worker_state:'live',
       track_record:{kind:'review',window_days:7,n:12,accepted:4,check_passed:3,
