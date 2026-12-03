@@ -285,6 +285,7 @@
   "node scripts/acp-e2e.mjs",
   "node --test scripts/acp-artifact-test.mjs",
   "node scripts/acp-review-test.mjs",
+  "node scripts/d2-attach-admission-test.mjs",
   "node --test scripts/acp-question-failure-regression-test.mjs",
   "node scripts/admin-restart-retry-test.mjs",
   "node scripts/acp-settings-test.mjs",
