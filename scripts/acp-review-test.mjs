@@ -980,9 +980,9 @@ registerCase(40, async () => fixture(async f => {
   const prompt = a.prompt(sid, `[dot-decision:${id}]\noriginal brief`);
   await waitFor(() => a.rawText('agent_message_chunk').includes(`Work ${id}`), 'held prompt admitted');
   const steer = await bounded(a.prompt(sid, 'correct the original brief'));
-  assert.match(steer.error?.message, /steering a held ACP child is unprobed/i);
-  assert.match(steer.error.message, new RegExp(`dalan correct ${id}`));
-  assert.match(steer.error.message, new RegExp(`dalan_correct.*${id}`));
+  assert.match(steer.error?.message, /prompt already active/i);
+  assert.ok(steer.error.message.includes(`Correct ${id}`));
+  assert.ok(steer.error.message.includes(`dalan correct ${id}`));
   assert.equal(f.rows.size, 1);
   f.finish(id, 'original work');
   assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');

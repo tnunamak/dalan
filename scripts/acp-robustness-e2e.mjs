@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
+import { explicitReadIntent } from '../src/acp-bridge.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -33,7 +34,7 @@ import { startAdapter } from './acp-client.mjs';
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
-    sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
+    explicitReadIntent, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
     bridgeRefusal: () => null, withExpectedWait: ack => ack,
     prepareAssignmentWithContext: async () => ({ assignment: { execution_scope: 'read-only', inputs: [] }, repositoryContext }),

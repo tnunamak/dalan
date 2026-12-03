@@ -36,11 +36,12 @@ if(process.argv[2]==='--decide-child') {
   const file=path.join(root,'bridge.db');
   let s=new Store(file);
   const restart=()=>{ s.db.close(); s=new Store(file); };
-  // Every durable row that belongs to one request, in insertion order: what "byte-identical" compares.
-  const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name})=>{
-    const columns=s.db.prepare(`SELECT name FROM pragma_table_info('${name}')`).all().map(c=>c.name);
-    if(!columns.includes('request_id')||name==='job_revisions') return [];
-    return [[name,s.db.prepare(`SELECT * FROM ${name} WHERE request_id=? ORDER BY rowid`).all(id)]];
+  // Compare durable rows in a stable order, including tables keyed without rowid.
+  const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name,sql})=>{
+    const columns=s.db.prepare('SELECT name,pk FROM pragma_table_info(?)').all(name);
+    if(!columns.some(c=>c.name==='request_id')||name==='job_revisions') return [];
+    const order=/WITHOUT ROWID/i.test(sql)?columns.filter(c=>c.pk).sort((a,b)=>a.pk-b.pk).map(c=>'"'+c.name.replaceAll('"','""')+'"').join(','):'rowid';
+    return [[name,s.db.prepare(`SELECT * FROM ${name} WHERE request_id=? ORDER BY ${order}`).all(id)]];
   }));
   const claim=id=>s.claim(id,'W1','local-principal',100);
   const decisions=id=>s.db.prepare('SELECT decision,actor,via,note FROM decisions WHERE request_id=? ORDER BY id').all(id).map(r=>({...r}));
