@@ -221,6 +221,29 @@ try {
   assert.equal((await vendor.register()).status, 201);
   assert.equal((await vendorB.register()).status, 201);
 
+  await check('approve-relationship', 'reports a committed connection when relationship enrollment fails', async () => {
+    const bridge = await new Bridge('approval-enrollment').init();
+    try {
+      assert.equal(await bridge.start(), true, bridge.stderr);
+      assert.equal(bridge.cli(['connect', 'allow-callback', CALLBACK]).code, 0);
+      bridge.start_window('lark');
+      const client = new Vendor(bridge);
+      assert.equal((await client.register()).status, 201);
+      const pending = await client.begin();
+      assert.ok(pending.code, pending.page);
+      bridge.bridgeDb("DELETE FROM relationships WHERE counterpart_ref='lark'");
+      bridge.bridgeDb("CREATE TRIGGER enrollment_fault BEFORE INSERT ON relationships WHEN NEW.counterpart_ref='lark' BEGIN SELECT RAISE(ABORT,'fixture relationship enrollment failure'); END");
+
+      const response = bridge.approve(pending.code, 'lark');
+      const installed = bridge.list().connections.find(c => c.worker === 'lark' && c.revoked_at === null);
+      assert(installed, 'the fixture approval committed');
+      assert.equal(response.code, 0, response.stderr + response.stdout);
+      assert.equal(response.json().connection_id, installed.connection_id);
+      assert.match(response.json().relationship_warning, /relationship enrollment failed/);
+      assert.match(fs.readFileSync(path.join(bridge.home, '.local/state/dot-bridge/requests.jsonl'), 'utf8'), /connection_relationship_enrollment_failed/);
+    } finally { await bridge.stop(); }
+  });
+
   // ---- baseline: discovery, the positive flow, worker resolution -------------------------------------------------------------
   await check('P0', 'discovery: issuer and endpoints come from configuration; PRM names the single resource; client auth is none only', async () => {
     const meta = await main.metadata();
