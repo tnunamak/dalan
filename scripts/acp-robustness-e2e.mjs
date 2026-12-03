@@ -22,7 +22,7 @@ import { startAdapter } from './acp-client.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('async function acquire(', '\nasync function resultText(') + source.slice(turnStart, next);
+  const exact = slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
   const repositoryContext = 'Fixture requester repository context.';
@@ -324,11 +324,14 @@ try {
   const beforeSteer = rows().length;
   a.cancel(steerId);
   assert.equal((await within(first.done, 'cancel claimed turn', 9000)).result?.stopReason, 'cancelled');
-  assert.equal(rows(steerRid)[0].status, 'cancelled');
+  await waitFor(() => rows(steerRid)[0].status === 'cancelled', 'bridge applies the scheduled withdrawal');
   assert.deepEqual(messages(a, steerId), [], 'cancelled turn delivers no result');
-  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: stop_requested/);
+  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: withdrawal_scheduled/);
   assert.equal(rows().length,beforeSteer,'cancel creates no second assignment');
-  assert.deepEqual(await stateFiles(),[]);
+  await waitFor(() => {
+    const state=JSON.parse(readFileSync(stateFile(steerId),'utf8'));
+    return state.pending===null&&state.cancelledRid===steerRid;
+  },'the adapter retains a terminal withdrawal receipt');
   await closeAdapters([a]);
   console.log('PASS claimed cancel revokes authority and reports requester and compute separately');
   console.log(`ACP robustness completed in ${((Date.now() - started) / 1000).toFixed(1)} s`);
