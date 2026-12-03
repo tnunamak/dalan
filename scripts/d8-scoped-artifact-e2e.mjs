@@ -193,6 +193,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const bundle = JSON.parse(bytes);
     assert.equal(bundle.pin, base);
     assert.equal(bundle.schema_version, 1);
+    assert.equal(bundle.filtered, true, 'a filtered scoped bundle did not mark itself filtered');
+    assert.equal(bundle.complete_within_scope, false, 'a filtered scoped bundle claimed completeness within scope');
     assert.deepEqual(bundle.files.map(file => file.path).sort(), [...expected.keys()].sort());
     for (const file of bundle.files) {
       assert.deepEqual(Buffer.from(file.data_base64, 'base64'), expected.get(file.path));
@@ -217,8 +219,43 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(scannedTail.next_offset,null);
     const scannedBytes=Buffer.concat([scanned,scannedTail].map(part=>Buffer.from(part.data_base64,'base64')));
     assert.equal(digest(scannedBytes),scanned.sha256);
-    assert.deepEqual(JSON.parse(scannedBytes).files.map(file=>file.path).sort(),[...expected.keys()].sort());
+    const scannedBundle=JSON.parse(scannedBytes);
+    assert.deepEqual(scannedBundle.files.map(file=>file.path).sort(),[...expected.keys()].sort());
+    assert.equal(scannedBundle.filtered,true,'the secret-content canary was filtered without marking the manifest filtered');
+    assert.equal(scannedBundle.complete_within_scope,false,'the secret-content canary bundle claimed completeness within scope');
     assert(!scannedBytes.includes(fixtureSecret));
+    assert(!scannedBytes.includes(secretFile),'the filtered manifest named the omitted canary file');
+
+    // A determinate clean exact scope is complete within that scope, even though the repository holds other files.
+    const cleanId = 'req_scope_bundle_clean_exact';
+    const clean = await submit(cleanId, { scope_paths: [unicodeFile, 'src/safe.txt'], inputs: [{ github_repo: repoName, base_sha: base }] });
+    assert.equal(clean.status, 200, JSON.stringify(clean.body));
+    const cleanClaim = ok(await call('claim', { request_id: cleanId, claimant: 'fixture-worker' }));
+    const cleanBinding = { request_id: cleanId, claim_id: cleanClaim.claim_id };
+    const cleanParts = [];
+    let cleanPart = ok(await fetchArtifact(cleanBinding));
+    cleanParts.push(cleanPart);
+    while (cleanPart.next_offset) {
+      cleanPart = ok(await fetchArtifact({ ...cleanBinding, offset: cleanPart.next_offset, sha256: cleanPart.sha256 }));
+      cleanParts.push(cleanPart);
+    }
+    const cleanBytes = Buffer.concat(cleanParts.map(part => Buffer.from(part.data_base64, 'base64')));
+    assert.equal(digest(cleanBytes), cleanParts[0].sha256, 'the clean manifest digest covers the whole returned bundle');
+    assert.equal(cleanBytes.length, cleanParts[0].size);
+    const cleanBundle = JSON.parse(cleanBytes);
+    assert.equal(cleanBundle.pin, base);
+    assert.equal(cleanBundle.filtered, false, 'a clean exact scope was marked filtered');
+    assert.equal(cleanBundle.complete_within_scope, true, 'a clean exact scope did not say it was complete within scope');
+    assert.deepEqual(cleanBundle.files.map(file => file.path).sort(), [...expected.keys()].sort());
+    for (const file of cleanBundle.files) {
+      assert.deepEqual(Buffer.from(file.data_base64, 'base64'), expected.get(file.path));
+      assert.equal(file.sha256, digest(expected.get(file.path)));
+      assert.equal(file.length, expected.get(file.path).length);
+    }
+    assert(!cleanBytes.includes(fixtureSecret));
+    for (const omitted of ['outside.txt', 'src/.env', 'src/signature.txt', secretFile]) assert(!cleanBytes.includes(omitted), `clean exact bundle named ${omitted}`);
+    ok(await call('finish', { ...cleanBinding, outcome: 'completed', summary: 'clean exact scope fixture', result: 'fixture' }));
+
 
     const pagedId='req_paged_repository_read';
     const pagedAssignment={

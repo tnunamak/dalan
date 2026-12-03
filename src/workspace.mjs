@@ -522,6 +522,12 @@ export function pinnedScopedSource(mirror,assignment) {
   const tree=readGit(['ls-tree','-rlz','--full-tree',pin],16*1024*1024);
   if(tree.error||tree.status!==0) throw new Error('pinned source tree unavailable');
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+  // Content-free completeness, qualified to the approved scope only: filtered says an in-scope entry could not be
+  // returned, without naming it or giving a count or reason; complete_within_scope asserts nothing outside scope_paths.
+  const rawScope=assignment.scope_paths.map(p=>String(p).replace(/^\.\//,'').replace(/\/$/,''));
+  const inRawScope=file=>rawScope.includes('.')||rawScope.some(s=>file===s||file.startsWith(`${s}/`));
+  const rawBytesInScope=raw=>rawScope.includes('.')||rawScope.some(s=>{const b=Buffer.from(s);return raw.equals(b)||(raw.length>b.length&&raw.subarray(0,b.length).equals(b)&&raw[b.length]===47);});
+  let filtered=false;
   const entries=[],spellings=new Map();
   let total=0,offset=0;
   while(offset<tree.stdout.length) {
@@ -532,11 +538,11 @@ export function pinnedScopedSource(mirror,assignment) {
     const tab=entry.indexOf(9);
     if(tab<0) throw new Error('invalid pinned source tree');
     const meta=/^100(?:644|755) blob ([a-f0-9]+) +(\d+)$/.exec(entry.subarray(0,tab).toString('ascii'));
-    if(!meta||meta[1].length!==pin.length) continue;
     let file;
-    try { file=relative(decoder.decode(entry.subarray(tab+1))); } catch { continue; }
+    try { file=relative(decoder.decode(entry.subarray(tab+1))); } catch { if(rawBytesInScope(entry.subarray(tab+1))) filtered=true; continue; }
+    if(!meta||meta[1].length!==pin.length) { if(inRawScope(file)) filtered=true; continue; }
     if(file.split('/').some(part=>/[:]|[. ]$/.test(part))||canonicalPath(file).split('/').some(part=>part==='.git'||part==='.gitmodules')||!inScope(file,scope)||
-      withheldRepoPath(file,policy.paths)||secretContent.test(file)) continue;
+      withheldRepoPath(file,policy.paths)||secretContent.test(file)) { if(inRawScope(file)) filtered=true; continue; }
     const parts=file.split('/');
     for(let i=1;i<=parts.length;i++) {
       const spelling=parts.slice(0,i).join('/'),key=canonicalPath(spelling);
@@ -549,7 +555,7 @@ export function pinnedScopedSource(mirror,assignment) {
     entries.push({file,oid:meta[1],length});
   }
   const files=[],blobs=new Map();
-  if(!entries.length) return {manifest:{schema_version:1,pin,files},blobs};
+  if(!entries.length) return {manifest:{schema_version:1,pin,complete_within_scope:!filtered,filtered,files},blobs};
   const batch=readGit(['cat-file','--batch'],total+entries.length*96,entries.map(entry=>entry.oid).join('\n')+'\n');
   if(batch.error||batch.status!==0) throw new Error('pinned source blob unavailable');
   let cursor=0;
@@ -560,15 +566,15 @@ export function pinnedScopedSource(mirror,assignment) {
     const bytes=batch.stdout.subarray(cursor,cursor+length);
     cursor+=length;
     if(batch.stdout[cursor++]!==10) throw new Error('invalid pinned source batch');
-    if(bytes.includes(0)) continue;
+    if(bytes.includes(0)) { filtered=true; continue; }
     let content;
-    try { content=decoder.decode(bytes); } catch { continue; }
-    if(secretContent.test(content)||redactSecrets(content).redacted) continue;
+    try { content=decoder.decode(bytes); } catch { filtered=true; continue; }
+    if(secretContent.test(content)||redactSecrets(content).redacted) { filtered=true; continue; }
     files.push({path:file,length,sha256:sha(bytes)});
     blobs.set(file,bytes);
   }
   if(cursor!==batch.stdout.length) throw new Error('invalid pinned source batch');
-  return {manifest:{schema_version:1,pin,files},blobs};
+  return {manifest:{schema_version:1,pin,complete_within_scope:!filtered,filtered,files},blobs};
 }
 
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.
