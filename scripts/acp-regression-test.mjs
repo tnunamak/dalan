@@ -118,6 +118,7 @@ try {
     const active = new Set();
     const bridge = http.createServer((req, res) => {
       const url = new URL(req.url, 'http://fixture');
+      if (url.pathname === '/status') { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({default_worker:'dot'})); return; }
       if (url.pathname === '/get') { active.add(url.searchParams.get('id')); return; }
       res.writeHead(500); res.end('unexpected fixture call');
     });
@@ -196,7 +197,7 @@ try {
     // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
     const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
     runInNewContext('agent' + source.slice(start,end) + replaySource, {
-      agent, acp, AbortController, CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+      agent, acp, AbortController, WORKER:'dot', CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
