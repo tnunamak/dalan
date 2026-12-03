@@ -176,6 +176,8 @@ async function acquire(s, parsed, ctl) {
         : await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
       if(correction) {
+        // The bridge derives inherited exclusions after checking the prior owner capability.
+        delete assignment.scope_excluded;
         if(assignment.inputs.length) assignment.read_paths=assignment.scope_paths;
         body.revises={prior_id:correction.prior.rid,prior_token:tokenFor(correction.prior.rid),withdraw_prior:true,require_active_prior:true};
         body.command_key=`acp-correct:${rid}`;

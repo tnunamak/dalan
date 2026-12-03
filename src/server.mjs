@@ -1649,6 +1649,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       let order=null;
       if(isNew) {
+        const inheritedExclusions=revises?.require_active_prior===true?store.get(revises.prior_id).assignment.scope_excluded:undefined;
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -1658,7 +1659,7 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
-          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot'}),
+          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions}),
           admitReadiness:p=>{
             if(p.execution_scope!=='implementation') return null;
             const readiness=admitImplementation(p,{execution:jobExecution,worker:storedTarget??target??'dot'});

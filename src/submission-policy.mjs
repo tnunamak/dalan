@@ -438,7 +438,7 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
   }
 }
-export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker}={}) {
+export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[]}={}) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
@@ -487,9 +487,14 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     const rule=entry?'owner sensitive_paths entry '+entry:'soft sensitive name: '+(/auth/i.test(base)?'auth':/secret/i.test(base)?'secret':/credential/i.test(base)?'credential':/(?:^|[_.-])sign(?:ing|ature)?(?=[_.-]|$)/i.test(base)?'signing':'credential-style token name');
     return sensitivePathError(`sensitive scope path: ${file}; ${rule}; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths`,file);
   };
+  const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
+  const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
   function inspectPath(file) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
     if(hardSensitive(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    const parts=outputPathKeys[3](file).split('/');
+    if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
+      throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
     if((softName(file)||policyEntry(file))&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
   for(const file of scope) inspectPath(file);
@@ -541,7 +546,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // Every implementation directory keeps its write grant while withholding sensitive files.
   // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
   const withholdImplementation=rendered.execution_scope==='implementation';
-  const dropped=[];let narrowedScope=null;
+  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
@@ -695,6 +700,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
+      if(priorOmittedPaths.has(file)) continue;
       if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
       }

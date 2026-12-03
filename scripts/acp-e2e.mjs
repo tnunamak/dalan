@@ -665,6 +665,39 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
     }
   }
+  {
+    const id='dec_revise_scoped_read';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const active=child.prompt(session,`[dot-decision:${id}]\nReview a.txt at acme/packer@${buildBase}.`);
+    await Promise.race([
+      waitFor(()=>status(id)==='queued','scoped correction target queued'),
+      active.then(reply=>{ throw new Error(reply.error?.message??'scoped review ended before correction'); }),
+    ]);
+    const original=JSON.parse(rows(id)[0].payload);
+    assert.deepEqual(original.scope_excluded.map(entry=>entry.path),['.env.base']);
+    const holder=await claim(id); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await active).result?.stopReason,'cancelled');
+    const corrected=child.prompt(session,`Correct ${id}\nSummarize only a.txt.`);
+    const successor=()=>{
+      const read=db();
+      try { return read.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').get(id)?.request_id; }
+      finally { read.close(); }
+    };
+    await Promise.race([
+      waitFor(successor,'scoped correction successor'),
+      corrected.then(reply=>{ throw new Error(reply.error?.message??'correction ended before successor admission'); }),
+    ]);
+    const next=successor(), admitted=JSON.parse(rows(next)[0].payload);
+    assert.deepEqual(admitted.inputs,original.inputs);
+    assert.deepEqual(admitted.scope_paths,original.scope_paths);
+    assert.deepEqual(admitted.scope_excluded,original.scope_excluded);
+    await finish(next,await claim(next),'SCOPED CORRECTION COMPLETED');
+    assert.equal((await corrected).result?.stopReason,'end_turn');
+    assert.match(child.rawText('agent_message_chunk'),/SCOPED CORRECTION COMPLETED/);
+    console.log('PASS a held repository correction keeps its pinned input and prior path exclusions');
+  }
   // Hold admission before its write, commit the stop intent, then retire its requester.
   {
     const id='dec_cancel_during_admission';

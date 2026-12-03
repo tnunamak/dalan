@@ -172,6 +172,19 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
 
 // Without the option a hard name still refuses a directory scope.
 assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }), /(?:sensitive scope path|hard sensitive path exclusion): /);
+// A linked correction keeps its prior omissions even when current policy would allow the name.
+{
+  const original='docs/Résumé.md', alias='docs/re\u0301sume\u0301.md', safe='docs/README.md';
+  const scanDocs=()=>({files:[original,alias,safe],diffFiles:[],diff:'',symlinks:[]});
+  assert.doesNotThrow(()=>validateSubmission(task([alias]),{scanInput:scanDocs}));
+  const inheritedExclusions=[{path:original,reason:'previous owner policy'}];
+  const options={scanInput:scanDocs,excludeSensitive:true,inheritedExclusions};
+  assert.throws(()=>validateSubmission(task([alias]),options),/the prior assignment excluded this path/);
+  const corrected=validateSubmission(task(['docs']),options);
+  assert.deepEqual(corrected.scope_paths,[safe]);
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===original&&entry.reason==='previous owner policy'));
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===alias));
+}
 // a code file named for what it handles is not sensitive by name (auth_session.rs, credential-setup.test.ts); config and images still are
 { const code = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'docs/agent-authored/design.md', 'img/auth.png', 'src/auth.json', 'scripts/secrets.sh'];
   const r = validateSubmission(task(['src', 'docs', 'img', 'scripts']), { scanInput: () => ({ files: code, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true });
