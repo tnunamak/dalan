@@ -37,8 +37,15 @@ function stripTrailingT3Blocks(text) {
 
 // runtimeInstructions.ts supplies this as a separate final text block, not part of the user's text. Check its generated
 // shape and recognizable copy before dropping it; never cut at an embedded tag.
+const RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\n]+ harness[^<>\n]*\. No need to mention this otherwise\. You can embed (images and videos|images, video, and audio) in your response using Markdown with absolute file paths\.<\/runtime_info>$/;
+const PR_LINKING = /^<pull_request_linking>\nWhen the t3-code MCP server exposes link_pull_request, you must use it to register every pull request [\s\S]+call unwatch_pull_request first so the thread returns to their inbox\.\n<\/pull_request_linking>$/;
 export function isT3RuntimeBlock(text) {
-  return /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\n]+ harness[^<>\n]*\. No need to mention this otherwise\. You can embed images and videos in your response using Markdown with absolute file paths\.<\/runtime_info>\n\n<pull_request_linking>\nWhen the t3-code MCP server exposes link_pull_request, you must use it to register every pull request [\s\S]+call unwatch_pull_request first so the thread returns to their inbox\.\n<\/pull_request_linking>$/.test(text);
+  const split = text.indexOf('\n\n');
+  const info = RUNTIME_INFO.exec(split < 0 ? text : text.slice(0, split));
+  if (!info) return false;
+  if (split >= 0) return PR_LINKING.test(text.slice(split + 2));
+  // Newer T3 delegation can send runtime_info as its own full final block.
+  return info[1] === 'images, video, and audio';
 }
 
 // The user's text from a prompt's content blocks. One user block is never discarded, even if it looks like the runtime block.

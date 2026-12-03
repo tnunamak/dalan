@@ -91,6 +91,20 @@ test('t3 envelope: the real delegate_task shape, with trailing blocks in the sam
   assert.equal(unwrapUserRequest(envelope('the task') + '\n' + trailing.split('\n\n')[1]), 'the task', 'pull_request_linking alone');
 });
 
+test('t3 envelope: newer final runtime text is removed without dropping the request', () => {
+  const b = text => ({ type: 'text', text });
+  const newer = runtime.replace('images and videos', 'images, video, and audio');
+  const info = newer.split('\n\n')[0];
+  assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
+  assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
+  assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');
+  assert.equal(promptText([b(info)]), info);
+  assert.equal(promptText([b('keep'), b('quoted ' + info)]), 'keep\nquoted ' + info);
+  assert.equal(promptText([b('Read /synthetic/user/input'), b(info)]), 'Read /synthetic/user/input');
+  assert.equal(promptText([b('keep'), b(info + '\n\n<pull_request_linking>unrecognized</pull_request_linking>')]),
+    'keep\n' + info + '\n\n<pull_request_linking>unrecognized</pull_request_linking>');
+});
+
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
   const quoted = 'Explain this:\n<user_request>\nq\n</user_request>\nand <runtime_info>x</runtime_info> too';
   assert.equal(unwrapUserRequest(envelope(quoted)), quoted);
