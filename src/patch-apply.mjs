@@ -123,8 +123,8 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
   const run = (program, cwd, args, label) => {
-    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024});
-    if(r.error || r.status!==0) throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')'));
+    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024, timeout:10000, killSignal:'SIGKILL'});
+    if(r.error || r.status!==0) throw new Error('materialize: '+label+(r.error?.code === 'ETIMEDOUT' ? ' could not run (timed out)' : ' failed'+(r.status==null?'':' (exit '+r.status+')')));
     return r.stdout.trim();
   };
   const gitCmd = (cwd, args, label) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label);
@@ -165,6 +165,7 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
     if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+    const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
@@ -185,10 +186,24 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
         throw new Error('materialize did not receive the draft pull request URL');
       }
+      const prHead=ghCmd(['api',`repos/${repo}/pulls/${pr_url.slice(prefix.length)}`,
+        '--jq','.head.repo.full_name + " " + .head.sha + " " + .head.ref + " " + .base.repo.full_name + " " + .base.ref + " " + .state + " " + (.draft|tostring)'],'verify draft repository and head');
+      const [headRepo,headSha,headRef,baseRepo,baseRef,prState,isDraft,...extra]=prHead.split(/\s+/);
+      if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || headRef!==branch || baseRepo?.toLowerCase()!==repo.toLowerCase() || baseRef!==targetBase || prState!=='open' || isDraft!=='true' || extra.length) {
+        throw new Error('draft identity or state changed; publication not verified');
+      }
+
     } catch(error) {
       throw new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message);
     }
-    return {branch,pr_url};
+    // The existing scoped branch may have an equivalent tree under a different
+    // commit. Report its actual commit, and refuse success if the ref moved.
+    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
+    const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
+    if(head!==expectedHead || remoteRef!==ref || extra.length) {
+      throw new Error('materialize published head changed; draft may exist, publication not verified');
+    }
+    return {branch,pr_url,verified_head_sha:head};
   } catch(error) {
     failure=error;
     throw error;
