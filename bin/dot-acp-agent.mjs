@@ -14,7 +14,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
+  prepareAssignmentWithContext, explicitReadIntent, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -126,6 +126,25 @@ async function readRow(rid, signal, admission = false, matchingWorkerOnly = fals
 }
 const attachedAdmission = row => ({ status: row.status, execution: row.execution, ...(row.status === 'queued' ? row.admission : {}) });
 
+function assertReadIntent(intent,assignment) {
+  if(!intent) return;
+  const input=assignment.inputs?.[0], paths=assignment.scope_paths;
+  const original=explicitReadIntent(withoutNote(assignment.brief));
+  if(!original||original.repo.toLowerCase()!==intent.repo.toLowerCase()||original.sha!==intent.sha||
+      original.scope.length!==intent.scope.length||!original.scope.every(file=>intent.scope.includes(file))||
+      input?.github_repo?.toLowerCase()!==intent.repo.toLowerCase()||input.base_sha!==intent.sha||input.head_sha!==intent.sha||
+      !Array.isArray(paths)||!paths.length||!Array.isArray(assignment.read_paths)||
+      assignment.read_paths.length!==paths.length||!paths.every(file=>assignment.read_paths.includes(file)&&
+        intent.scope.some(entry=>file===entry||file.startsWith(entry+'/')))) {
+    throw new Refusal('The existing work does not match the requested repository revision and read scope. Submit new work with the full task.');
+  }
+}
+
+function withReadScope(context,scope) {
+  if(!Array.isArray(scope)||!scope.length) return context;
+  return `${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${JSON.stringify(scope)}.`;
+}
+
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
 //   no row                     -> check eligibility, submit
@@ -133,6 +152,7 @@ const attachedAdmission = row => ({ status: row.status, execution: row.execution
 //   row cancelled or expired   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
 async function acquire(s, parsed, ctl) {
+  const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
   // A legacy row belongs to this retry only when its authenticated worker matches.
   if (!parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
@@ -153,6 +173,7 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      assertReadIntent(readIntent,row.assignment);
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
@@ -219,7 +240,11 @@ async function acquire(s, parsed, ctl) {
     ctl.pending = intent;
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
-    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
+    try {
+      const admitted=await call('/submit',null,{method:'POST',payload:body,timeoutMs:SUBMIT_DEADLINE_MS});
+      prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths);
+    }
     catch (e) {
       if (e.message === 'request_id conflict') {
         if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
@@ -297,7 +322,8 @@ function publishPending(s, ctl) {
 function storedRepositoryContext(assignment) {
   const input = assignment?.inputs?.[0];
   if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  return `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  const context=`Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  return withReadScope(context,assignment.read_paths);
 }
 
 function admissionText(admission, attached) {
@@ -359,6 +385,7 @@ async function runTurn(s, ctl, text, say, client) {
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
   const correction=/^Correct ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(incoming.brief);
+  const incomingRead=explicitReadIntent(correction?correction[2].trim():incoming.brief);
   const correctionRoot=correction ? `acp-${sha256(JSON.stringify([WORKER,correction[1],correction[2].trim()])).slice(0,24)}` : null;
   let correctionRetry=correction&&ctl.pending?.revises===correction[1]&&ctl.pending.root===correctionRoot;
   if(correction&&!correctionRetry&&ctl.pending?.rid!==correction[1]) throw new Refusal('the named work is not held by this child; no correction was sent');
@@ -383,6 +410,7 @@ async function runTurn(s, ctl, text, say, client) {
       publishPending(s, ctl);
       if (!correction) await say('agent_message_chunk', `The correction was not admitted. Continuing earlier work ${prior.rid}.\n`);
     }
+    assertReadIntent(incomingRead,row.assignment);
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
@@ -396,7 +424,8 @@ async function runTurn(s, ctl, text, say, client) {
     ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
     if(correction&&!correctionRetry) {
-      const delta=correction[2].trim();
+      const rawDelta=correction[2].trim();
+      const delta=incomingRead?rawDelta.split(/\r?\n/).slice(1).join('\n').trim():rawDelta;
       const prior=ctl.pending;
       if(!delta)throw new Refusal('write the correction on the next line');
       ctl.correction={prior,row};

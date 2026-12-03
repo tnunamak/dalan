@@ -82,13 +82,47 @@ function pass(label) { console.log(`PASS packer: ${label}`); }
 try {
   assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
   assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
-  write('a.txt', 'base\n');write('remove.txt', 'delete me\n');
+  write('a.txt', 'base\n');write('remove.txt', 'delete me\n');write('src/neighbor.mjs','export {};\n');
+  for(const name of ['first','second','third','fourth']) write(`src/${name}.mjs`,'export {};\n');
   git('add', '.');git('commit', '-qm', 'base');git('remote', 'add', 'origin', bare);git('push', '-qu', 'origin', 'main');
   const base = git('rev-parse', 'HEAD');
   const clean = await pack();
   assert.deepEqual(clean.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+
+  // Scoped review must use the pinned source, never the dirty checkout fallback.
+  {
+    const pin = `acme/packer@${base}`;
+    const scopedFiles=['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
+    const line=`[dalan-read] ${pin} ${scopedFiles.join(' ')}`;
+    const allow = { ...options, allowedRepos: namedAllowed };
+    write('a.txt', 'uncommitted local content under a separate positive pin\n');
+    try {
+      const scoped = await prepareAssignment({ ...request, brief: `${line}\n\nReview the supplied files.` }, allow);
+      assert.deepEqual(scoped.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
+      assert.deepEqual(scoped.scope_paths,scopedFiles);
+      assert.deepEqual(scoped.read_paths, scoped.scope_paths);
+      assert.deepEqual(admitted(scoped).scope_paths,scopedFiles);
+      assert.doesNotMatch(scoped.brief, /uncommitted local content/);
+      assert.throws(() => admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }), /undeclared instruction path/i);
+      for(const brief of ['[dalan-read] a.txt',`[dalan-read] acme/packer@${base.slice(0,7)} a.txt`,`Review this.\n${line}`,`${line}\n${line}`,`[dot-build] a.txt\n${line}`,`${line}\n[dot-build] a.txt`]) {
+        await assert.rejects(prepareAssignment({...request,brief},allow),/first-line.*dalan-read/i);
+      }
+      for(const file of ['.','../a.txt','a.txt ./a.txt','src/*']) {
+        await assert.rejects(prepareAssignment({...request,brief:`[dalan-read] ${pin} ${file}\nReview it.`},allow),/distinct repository-relative paths/);
+      }
+      await assert.rejects(prepareAssignment({ ...request, brief: `[dalan-read] acme/private@${base} a.txt\nReview it.` }, allow), /allowlist/);
+      await assert.rejects(prepareAssignment({ ...request, brief: line },allow,{...process.env,DOT_ACP_TEXT_ONLY:'1'}),/no repository access/);
+      const hard = await prepareAssignment({ ...request, brief: `[dalan-read] ${pin} .env\nReview it.` }, allow);
+      assert.throws(() => admitted(hard), /sensitive path/i);
+      const unsupported = await prepareAssignment({ ...request, cwd: undefined, brief: 'Explain the supplied text.' }, allow);
+      assert.deepEqual(unsupported.inputs, []);
+      assert.equal(unsupported.read_paths, undefined);
+      assert.equal(unsupported.scope_paths, undefined);
+      pass('explicit pinned native review keeps its read scope and refuses fallback');
+    } finally { git('checkout', '--', 'a.txt'); }
+  }
 
   const namedOptions = { ...options, allowedRepos: namedAllowed };
   write('a.txt', 'dirty named-context fixture\n');

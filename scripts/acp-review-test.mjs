@@ -1505,6 +1505,46 @@ registerCase(103, async () => fixture(async f => {
   f.finish('review_full_resubmitted','FRESH RESULT');await bounded(fresh);
 }));
 
+registerCase(104, async () => fixture(async f => {
+  const repo='example-owner/example-project', base='a'.repeat(40), rid='review_pinned_typed_scope';
+  const scope=['a.mjs','b.mjs','c.mjs','d.mjs','e.mjs','f.mjs'];
+  const body=`[dalan-read] ${repo}@${base} ${scope.join(' ')}\nReview the selected files.`;
+  const prompt=`[dot-decision:${rid}]\n${body}`;
+  const producer=join(f.home,'producer.json');
+  await writeFile(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}),{mode:0o600});
+  const env={DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner'};
+  let submitted=0;
+  f.hook(async ({url,body:request,rid:id,res,json})=>{
+    if(url.pathname!=='/submit') return false;
+    submitted++;
+    const assignment=request.assignment;
+    f.rows.set(id,{assignment,status:'queued'});
+    json(res,{status:'queued',repository_scope:{github_repo:repo,base_sha:base,scope_paths:assignment.scope_paths}});
+    return true;
+  });
+  const first=await f.adapter(env), session=(await first.newSession(f.cwd)).sessionId;
+  const pending=first.prompt(session,prompt);
+  await waitFor(()=>first.rawText('agent_message_chunk').includes('Accepted read scope:'),'accepted scope in first message');
+  const stored=f.rows.get(rid).assignment;
+  assert.deepEqual(stored.inputs,[{github_repo:repo,base_sha:base,head_sha:base}]);
+  assert.deepEqual(stored.scope_paths,scope);
+  assert.deepEqual(stored.read_paths,scope);
+  f.finish(rid,'SCOPED RESULT');
+  assert.equal((await bounded(pending)).result.stopReason,'end_turn');
+  const next=await f.adapter(env), nextSession=(await next.newSession(f.cwd)).sessionId;
+  assert.equal((await bounded(next.prompt(nextSession,prompt))).result.stopReason,'end_turn');
+  assert.equal(submitted,1,'an identical scoped retry attaches across adapter processes');
+  for(const changed of [prompt.replace(base,'b'.repeat(40)),prompt.replace('f.mjs','g.mjs')]) {
+    const retrySession=(await next.newSession(f.cwd)).sessionId;
+    assert.match((await bounded(next.prompt(retrySession,changed))).error?.message??'',/different brief/);
+  }
+  // The same prompt may already exist under an adapter version that submitted broad scope.
+  f.rows.get(rid).assignment={...stored,scope_paths:['.'],read_paths:undefined};
+  const oldSession=(await next.newSession(f.cwd)).sessionId;
+  assert.match((await bounded(next.prompt(oldSession,prompt))).error?.message??'',/does not match.*read scope/);
+  assert.equal(submitted,1,'a changed or legacy broad row is never reused or resubmitted');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

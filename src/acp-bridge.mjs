@@ -12,7 +12,8 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, submissionLimits } from './submission-policy.mjs';
+import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { adminSocketPathError, adminSocketPath } from './admin-socket.mjs';
@@ -338,6 +339,35 @@ export async function prepareAssignmentWithContext(request, options, env = proce
     throw error;
   }
 }
+// Older hosts carry explicit repository intent in a marked first line. The
+// existing submission compiler still authorizes the pinned tree and paths.
+export function explicitReadIntent(brief) {
+  const lines=brief.split(/\r?\n/);
+  const markers=[];
+  let fence=null,buildMarker=false;
+  for(const [index,line] of lines.entries()) {
+    const delimiter=/^[ \t]*(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if(delimiter) {
+      if(!fence) fence=delimiter;
+      else if(delimiter[0]===fence[0]&&delimiter.length>=fence.length) fence=null;
+    } else if(!fence) {
+      if(/^[ \t]*\[dalan-read\b/i.test(line)) markers.push(index);
+      if(/^[ \t]*\[dot-build\b/i.test(line)) buildMarker=true;
+    }
+  }
+  if(!markers.length) return null;
+  const header=/^\[dalan-read\][ \t]+([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([a-f0-9]{40})[ \t]+(\S+(?:[ \t]+\S+)*)[ \t]*$/i.exec(lines[0]);
+  if(!header||markers.length!==1||markers[0]!==0||buildMarker) {
+    throw new Refusal('Use one first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.');
+  }
+  const [,repo,sha,list]=header;
+  const scope=list.split(/[ \t]+/).map(file=>file.replace(/^\.\//,''));
+  if(scope.length>200||new Set(scope).size!==scope.length||!scope.every(file=>readablePath(file)&&isLiteralScopePath(file))) {
+    throw new Refusal('The [dalan-read] line must name distinct repository-relative paths.');
+  }
+  return {repo,sha:sha.toLowerCase(),scope};
+}
+
 async function prepareUnexplained({ cwd, ...request }, options, env) {
   // A text-only worker cannot open host files, so a brief that names one would end BLOCKED after a wake-up cycle. Refuse
   // at submit, while the sender can still paste the content. URLs and repository-relative names are allowed.
@@ -347,9 +377,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  const explicitRead = explicitReadIntent(request.brief);
   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
   // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
-  const named = namedRepoInputs(request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
+  const named = namedRepoInputs(explicitRead ? `${explicitRead.repo}@${explicitRead.sha}` : request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
   const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
   const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
   if (named?.refused) {
@@ -392,7 +423,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
+  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
   if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
   else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
