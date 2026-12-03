@@ -20,7 +20,11 @@ import {fullSnapshot,fileSnapshot,changedColumns} from '../src/test-support/full
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const root=fs.mkdtempSync(path.join(scratch,'claim-binding-http-'));
-after(()=>fs.rmSync(root,{recursive:true,force:true}));
+const suiteTeardowns=[];
+after(async()=>{
+  try { for(const teardown of suiteTeardowns) await teardown(); }
+  finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
 const declaration=(provider='Fixture')=>({operator:'Fixture',provider,data_categories:['assignment','results'],retention:'30 days',training:'none',terms:'v1'});
 const REPO='acme/project';
 const protocol=()=>({profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',retain_until_ms:Date.now()+3600000});
@@ -60,8 +64,9 @@ import fs from 'node:fs';
 const iterate=http.IncomingMessage.prototype[Symbol.asyncIterator];
 http.IncomingMessage.prototype[Symbol.asyncIterator]=function(...args){
   // The MCP handler starts readBody only after verifyBearer and resolveWorker.
-  if(this.headers['x-claim-body-barrier']==='1'&&this.url?.endsWith('/mcp'))
-    fs.writeFileSync(process.env.TEST_CLAIM_BODY_READY,'authenticated');
+  const barrier=this.headers['x-claim-body-barrier'];
+  if(typeof barrier==='string'&&/^[0-9a-f-]{36}$/.test(barrier)&&this.url?.endsWith('/mcp'))
+    fs.writeFileSync(process.env.TEST_CLAIM_BODY_READY+'-'+barrier,'authenticated');
   return iterate.apply(this,args);
 };
 import {syncBuiltinESMExports} from 'node:module';
@@ -133,19 +138,19 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     if(!r.ok)return {error:`HTTP ${r.status}`};
     const b=await r.json();if(b.error)return {error:JSON.stringify(b.error)};if(b.result?.isError)return {error:b.result.content[0].text};return JSON.parse(b.result.content[0].text);
   }
-  async function heldRpc(c,name,args) {
-    const marker=path.join(home,'body-ready');fs.rmSync(marker,{force:true});
+  async function heldRpc(c,name,args,caseContext=t) {
+    const barrier=randomUUID(),marker=path.join(home,'body-ready-'+barrier);
     const body=JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}});
     let req;
     const result=new Promise((resolve,reject)=>{
       req=http.request(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json',
-        'content-length':Buffer.byteLength(body),'x-claim-body-barrier':'1'}},res=>{
+        'content-length':Buffer.byteLength(body),'x-claim-body-barrier':barrier}},res=>{
         let text='';res.on('data',b=>text+=b);res.on('end',()=>{
           try {resolve({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}
         });
       });req.on('error',reject);req.write(body.slice(0,-1));
     });
-    t.after(()=>req.destroy());
+    caseContext.after(()=>{req.destroy();fs.rmSync(marker,{force:true});});
     // Avoid an unhandled rejection if setup fails before the caller completes the body.
     result.catch(()=>{});
     for(let i=0;i<400&&!fs.existsSync(marker);i++)await delay(10);
@@ -564,16 +569,60 @@ test('workspace listing shows authorized future files before creation only on th
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+// Share only the serial native workspace matrix. Every case has a fresh
+// authenticated connection and work ID. The case closes its held requests,
+// withdraws its claim and revokes its credentials before the next test.
+// Tests with other profiles, configuration edits or restarts keep their own server.
+let workspaceBridge;
+let workspaceCase=0;
+async function workspaceFixture(t) {
+  const f=await (workspaceBridge??=fixture({after:fn=>suiteTeardowns.push(fn)},{workers:baseWorkers(),native:true}));
+  const caseId=++workspaceCase;
+  const grants=[],jobs=[],requests=[];
+  const c = {
+    ...f,
+    connect(name,...args) {
+      const grant=f.connect(caseId+'-'+name,...args);
+      grants.push(grant);
+      return grant;
+    },
+    async submit(id,...args) {
+      assert.equal(f.state(id).status,undefined,'case job already exists');
+      const result=await f.submit(id,...args);
+      jobs.push(id);
+      return result;
+    },
+    heldRpc:(client,name,args)=>f.heldRpc(client,name,args,{after:fn=>requests.push(fn)}),
+  };
+  t.after(async()=>{
+    try {
+      for(const close of requests) close();
+      for(const id of jobs) {
+        const result=await f.ownerPost('/cancel',{id,command_key:'fixture-close-'+id,expected_revision:f.revision(id)});
+        assert.equal(result.error,undefined,JSON.stringify(result));
+        assert.equal(f.state(id).status,'cancelled','case still has an active job');
+      }
+      assert.equal(fs.readFileSync(f.workersFile,'utf8'),JSON.stringify(baseWorkers()),'shared config changed');
+    } finally {
+      for(const grant of grants) f.auth.revokeGrant(grant.grantId,'fixture case complete');
+    }
+    for(const grant of grants) {
+      assert.equal((await f.rpc(grant,'list_tools')).error,'HTTP 401','previous case can still use its credential');
+    }
+  });
+  return c;
+}
+
 const WORKSPACE_TOOLS=['list_files','read_file','apply_patch','run_check','workspace_result'];
 for(const tool of WORKSPACE_TOOLS) test('control: held native '+tool+' by the live holder succeeds',{timeout:90000},async t=>{
-  const f=await fixture(t,{workers:baseWorkers(),native:true}),a=f.connect('held-a'),id='req_ws_control_'+tool;
+  const f=await workspaceFixture(t),a=f.connect('held-a'),id='req_ws_control_'+tool;
   await f.submit(id,{repo:true,implementation:true});const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
   const reply=await (await f.heldRpc(a,tool,workspaceArgs(tool,id,claim)))();
   assert.equal(reply.body.result?.isError,false,JSON.stringify(reply));
 });
 for(const tool of WORKSPACE_TOOLS) for(const change of ['revoke','replace'])
 test('held native '+tool+' refuses '+change+' and changes nothing (read-only tools included)',{timeout:90000},async t=>{
-  const f=await fixture(t,{workers:baseWorkers(),native:true}),a=f.connect('held-a'),id='req_ws_'+tool+'_'+change;
+  const f=await workspaceFixture(t),a=f.connect('held-a'),id='req_ws_'+tool+'_'+change;
   await f.submit(id,{repo:true,implementation:true});const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
   // Create the worktree first, so a refused call that wrote to it would show in the file snapshot.
   assert.equal((await f.rpc(a,'list_files',{request_id:id,claim_id:claim.claim_id})).error,undefined);
