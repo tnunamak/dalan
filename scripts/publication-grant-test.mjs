@@ -16,6 +16,7 @@ const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args],
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
 try {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
+  process.env.TMPDIR = path.join(root, 'scratch'); fs.mkdirSync(process.env.TMPDIR);
   const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
   git(root, 'init', '--bare', bare); git(root, 'init', '-b', 'main', work);
   git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
@@ -30,6 +31,9 @@ try {
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     if(fs.existsSync(${JSON.stringify(path.join(root,'private-failure'))}) && args.includes('--numstat')) {
       console.error('synthetic local detail at /private/fixture/path');process.exit(43);
+    }
+    if(fs.existsSync(${JSON.stringify(path.join(root,'remove-denied'))}) && args.includes('worktree') && args.includes('remove')) {
+      console.error('synthetic local cleanup detail');process.exit(44);
     }
     if(fs.existsSync(${JSON.stringify(path.join(root,'serial-latency'))}))
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
@@ -187,6 +191,37 @@ try {
   assert.match(authorityReply,/Not published:.*deadline reached.*may already exist/);
   assert.match(authorityReply,/git apply[\s\S]*dalan apply/);
   assert.doesNotMatch(authorityReply,/Verified head SHA:/);
+
+  fs.writeFileSync(path.join(root,'remove-denied'),'fixture');
+  for(const verified of [false,true]) {
+    const retained=makeRow('pubgrant_cleanup_'+Number(verified));
+    let reads=0;
+    const reply=await materializeBuildResult(retained,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>{
+      if(++reads===1||verified) return retained;
+      return {...retained,publication_authority:{...grantedAuthority,ended:true}};
+    }});
+    assert.match(reply,/Temporary checkout cleanup is pending/);
+    assert.doesNotMatch(reply,/synthetic local cleanup detail|dalan-materialize-/);
+    if(verified) {
+      assert.match(reply,/Published and verified by Dalan\./);
+      assert.doesNotMatch(reply,/dalan apply/);
+    } else {
+      assert.match(reply,/Not published: publication authority changed/);
+      assert.match(reply,/dalan apply/);
+    }
+    const [pending,...extra]=fs.readdirSync(process.env.TMPDIR);
+    assert.match(pending,/^dalan-materialize-/);
+    assert.deepEqual(extra,[]);
+    const temp=path.join(process.env.TMPDIR,pending), receipt=path.join(temp,'cleanup.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),{checkout:work,worktree:path.join(temp,'checkout')});
+    assert.equal(fs.statSync(receipt).mode&0o777,0o600);
+    const worktrees=()=>git(work,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
+    assert.deepEqual(worktrees(),['worktree '+work,'worktree '+path.join(temp,'checkout')]);
+    git(work,'worktree','remove','--force',path.join(temp,'checkout'));
+    fs.rmSync(temp,{recursive:true});
+    assert.deepEqual(worktrees(),['worktree '+work]);
+  }
+  fs.unlinkSync(path.join(root,'remove-denied'));
 
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {

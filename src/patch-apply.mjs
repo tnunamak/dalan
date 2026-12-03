@@ -73,6 +73,8 @@ export function publicationFailureText(error) {
 }
 
 function publicationBudget(timeoutMs) {
+  // Bound the publication stages and Git cleanup. Local filesystem cleanup
+  // still runs after those deadlines.
   if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1) throw new Error('invalid publication deadline');
   const end=performance.now()+timeoutMs;
   const workEnd=end-Math.min(2000,Math.floor(timeoutMs/5));
@@ -121,7 +123,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
   const budget=publicationBudget(timeoutMs);
-  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-'));
+  const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
+  let failure, cleanupPending=false;
   try {
     const body=Buffer.from(await budget.read(signal=>download(art,{signal})));
     if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
@@ -138,7 +141,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
       const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
-        repo,branch:decision.branch,title,summary,fetchBase,budget,recheck:async(phase='push')=>{
+        repo,branch:decision.branch,title,summary,fetchBase,budget,
+        rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
           if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
@@ -152,7 +156,16 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     }
     result.published=!!result.pr_url;
     return result;
-  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+  } catch(error) {
+    failure=error;
+    throw error;
+  } finally {
+    if(!cleanupPending) {
+      try { fs.rmSync(temp,{recursive:true,force:true}); }
+      catch { cleanupPending=true; }
+    }
+    if(cleanupPending) (failure??result).cleanup_pending=true;
+  }
 }
 
 // Only a matching GitHub push URL is eligible. Match the exact path, not a substring
@@ -163,7 +176,7 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-export async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck, fetchBase=false, budget=publicationBudget(30000)}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -195,7 +208,8 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify repository default branch');
   const worktree = path.join(temp,'checkout');
-  let failure;
+  // The receipt survives a failed removal. It names only this checkout and its linked worktree.
+  fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   try {
     gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
     applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
@@ -254,12 +268,15 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
     }
     budget.remaining();
     return {branch,pr_url,verified_head_sha:head};
-  } catch(error) {
-    failure=error;
-    throw error;
   } finally {
-    try {if(fs.existsSync(worktree)) gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true);}
-    catch(error) { if(!failure) throw error; }
+    try { gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
+    catch {
+      // A failed add or remove may leave a registration without a worktree directory.
+      try {
+        const records=gitCmd(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
+        if(records.split('\0').includes('worktree '+worktree)) rememberCleanup();
+      } catch { rememberCleanup(); }
+    }
   }
 }
 

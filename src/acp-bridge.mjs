@@ -622,7 +622,9 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
       grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
       download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
-  } catch(error) { publication={published:false,reason:publicationFailureText(error)}; }
+  } catch(error) {
+    publication={published:false,reason:publicationFailureText(error),cleanup_pending:error?.cleanup_pending===true};
+  }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
 
@@ -654,6 +656,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   lines.push(...workerRunEvidenceLines(row));
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   if (!published && publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
