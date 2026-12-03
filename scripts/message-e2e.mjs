@@ -10,6 +10,7 @@ import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const home = mkdtempSync(join(os.homedir(), '.tmp/dalan-bridge-message-'));
 process.once('exit', () => rmSync(home, {recursive: true, force: true}));
@@ -132,7 +133,7 @@ async function main() {
   assert((await cli('note','req_missing','answer')).code!==0,'note accepted missing receipt');
   const denied=await new Promise((resolveDenied,rejectDenied)=>{
     const body=JSON.stringify({id:requestId,text:'unauthorized'});
-    const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/note',method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{res.resume();res.on('end',()=>resolveDenied(res.statusCode));});
+    const req=http.request({socketPath:adminSocketPath(join(home,'.local/share/dot-bridge')),path:'/note',method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{res.resume();res.on('end',()=>resolveDenied(res.statusCode));});
     req.on('error',rejectDenied);req.end(body);
   });
   assert(denied===400,'note did not require owner capability');
