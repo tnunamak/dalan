@@ -4,6 +4,8 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.8.3 (2026-12-03)
+
 ## 0.8.2 (2026-12-03)
 
 - **A repository job that asks for a file in your home directory is refused at submission.** `$HOME/` and `${HOME}/` follow the same rule as `~/`. A warning alone used to let these jobs queue even though the worker could not read the file.
