@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import { Store } from '../src/store.mjs';
 
 const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function readRowOrThrow(', start);
@@ -27,6 +28,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       await say('agent_thought_chunk', 'heartbeat');
       await sleep(confirmMs);
       if (signal.aborted) return null;
+      if(breakActive && typeof breakActive==='object') return breakActive;
       return breakActive === null ? null : { refill: breakActive === 'absent' ? {} : { worker_break: breakActive } };
     },
     call: async (_path, _rid, { signal }) => {
@@ -106,8 +108,51 @@ for (const active of [true, 'absent', null]) {
   assert.equal(result.text,undefined);
   assert(s.seen.some(([,text])=>/last update/.test(text)));
 }
+// A held sibling survives another worker's MCP call; only that sibling can recover its wait.
+{
+  const store=new Store(':memory:');
+  try {
+    const expectedEnd=new Date(Date.now()+60_000).toISOString();
+    store.setBreak('primary owner hold');
+    store.setBreak('secondary owner hold',null,expectedEnd,'lark');
+    assert.notEqual(store.holdingBreak().id,store.holdingBreak('lark').id);
+    store.recordWorkerCall('dot-fixture','list_pending','dot');
+    assert.equal(store.holdingBreak(),null);
+    assert.equal(store.holdingBreak('lark')?.reason,'secondary owner hold');
+    assert.equal(store.admissionAnswer('lark','read-only','normal').until,expectedEnd);
+    assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
+    const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
+    assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,75);
+    store.setBreak('primary new hold');
+    store.recordWorkerCall('secondary-fixture','list_pending','lark');
+    assert.equal(store.holdingBreak('lark'),null);
+    assert.equal(store.holdingBreak()?.reason,'primary new hold');
+    store.setBreak('secondary new hold',null,undefined,'lark');
+    const sibling=store.clearBreak('lark');
+    assert.equal(sibling.cleared,true);
+    assert.equal(store.holdingBreak('lark'),null);
+    assert.equal(store.holdingBreak()?.reason,'primary new hold');
+  } finally { store.db.close(); }
+}
+{
+  const staleGlobal={states:[{request_id:'fixture',worker_break:false}],refill:{worker_break:true}};
+  const s=scenario(['worker_break','timeout',{status:'timeout',after:35},'finished'],staleGlobal,5,
+    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'lark'})});
+  const resumed=await s.completion;
+  assert.equal(resumed.resumable,true,'an owned release wins over the sibling legacy refill field');
+  assert.doesNotMatch(resumed.text,/synthetic result/);
+}
+{
+  const isolated={states:[{request_id:'fixture',worker_break:true}],refill:{worker_break:false}};
+  const s=scenario(['timeout',{status:'timeout',after:35},'finished'],isolated,5,
+    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'lark'})});
+  const settled=await s.completion;
+  assert.equal(settled.text,'synthetic result','a sibling legacy release does not end the owned wait');
+  assert.ok(s.seen.some(([,text])=>text.includes('usage break')));
+}
 clearInterval(keepAlive);
-console.log('worker-break-wait-test: PASS (15 held-break and cancel scenarios)');
+console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
 
 
 // Run the production cancellation functions in isolation using saved session state.

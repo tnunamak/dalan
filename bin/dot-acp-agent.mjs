@@ -165,7 +165,9 @@ async function acquire(s, parsed, ctl) {
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     const status = await call('/status', null);
-    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP+(ctl.correction?.row.status==='queued'?1:0), WORKER, parsed.priority, true);
+    const target = WORKER ?? status.default_worker ?? 'dot';
+    const workerBreak = status.by_worker?.[target]?.worker_break ?? (target==='dot'?status.worker_break:null);
+    const refusal = bridgeRefusal({...status,worker_break:workerBreak}, IN_FLIGHT_CAP+(ctl.correction?.row.status==='queued'?1:0), WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
@@ -533,9 +535,10 @@ async function waitLoop(s, ctl, say, client) {
       const timeoutAt = Date.now();
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
-      // Refill reports the default worker's break. A missing reply cannot clear a known break.
-      const confirmedBreak = status?.refill?.worker_break;
-      if ((row.target_worker === 'dot' || (breakActive && !row.target_worker)) && typeof confirmedBreak === 'boolean') {
+      const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
+      const legacyBreak = (row.target_worker==='dot'||(breakActive&&!row.target_worker)) ? status?.refill?.worker_break : undefined;
+      const confirmedBreak = typeof ownedBreak==='boolean' ? ownedBreak : legacyBreak;
+      if (typeof confirmedBreak === 'boolean') {
         if (confirmedBreak && !breakActive) {
           await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break; expected end: unknown. The child turn remains held.\n\n`);
         }

@@ -1133,6 +1133,14 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      // Older bridges read every open row of worker_breaks as a primary-worker hold.
+      // Keep secondary-worker holds out of that table so a rollback can still read current data.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_worker_breaks(
+        id INTEGER PRIMARY KEY, worker TEXT NOT NULL CHECK(worker<>'dot'),
+        since TEXT NOT NULL, reason TEXT NOT NULL, until TEXT, expected_end TEXT,
+        end_source TEXT, last_probe_at TEXT
+      ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open
+        ON scoped_worker_breaks(worker) WHERE until IS NULL;`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS facade_withdrawals(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         intent TEXT NOT NULL, due_ms INTEGER NOT NULL
@@ -1395,7 +1403,7 @@ export class Store {
       count++;
       if(oldest===null||row.created_at<oldest) oldest=row.created_at;
     }
-    const workerBreak=worker==='dot'?this.holdingBreak():null;
+    const workerBreak=this.holdingBreak(worker);
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
     const track_record=this.trackRecord(worker,kind);
@@ -1745,7 +1753,7 @@ export class Store {
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     if(disclosure)this.db.prepare('INSERT INTO destination_approvals(request_id,revision,snapshot,actor,approved_at) VALUES(?,?,?,?,?)').run(id,disclosure.revision,JSON.stringify(disclosure),JSON.stringify({kind:'owner_capability',id:ownerHash}),this.stamp());
     const requestedValidUntil=validUntilOf(payload);
-    const mayUseDefault=priority==='normal'&&!this.paused()&&!((targetWorker??'dot')==='dot'&&this.holdingBreak());
+    const mayUseDefault=priority==='normal'&&!this.paused()&&!this.holdingBreak(targetWorker??'dot');
     const effectiveValidUntil=requestedValidUntil??(mayUseDefault&&typeof defaultValidUntil==='string'?defaultValidUntil:null);
     this.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(effectiveValidUntil,requestedValidUntil?'requester':effectiveValidUntil?'queue_p90':null,id);
     this.recordPrPreflight(id,'submit',payload,preflight);
@@ -2015,7 +2023,11 @@ export class Store {
     return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} ORDER BY ${LIST_ORDER}`).all();
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
-  breakIntervals() { return this.db.prepare('SELECT since,until FROM worker_breaks ORDER BY since').all().map(b=>[Date.parse(b.since),b.until?Date.parse(b.until):Infinity]); }
+  breakIntervals(worker='dot') {
+    const rows=worker==='dot'?this.db.prepare('SELECT since,until FROM worker_breaks ORDER BY since').all():
+      this.db.prepare('SELECT since,until FROM scoped_worker_breaks WHERE worker=? ORDER BY since').all(worker);
+    return rows.map(b=>[Date.parse(b.since),b.until?Date.parse(b.until):Infinity]);
+  }
   // How long a row has been queued, minus usage-break time: the re-wake window and the unclaimed clock stand still during a break.
   queuedAgeMs(queuedAtText,now=this.nowMs(),breaks=this.breakIntervals()) {
     const from=Date.parse(queuedAtText);
@@ -2024,7 +2036,7 @@ export class Store {
   // Queued assignments that waited longer than the re-wake window, so re-wake no longer names them. Items with an uncertain or
   // sending owner delivery are left out: they wait for reconcile, not for the worker. Derived only: a requeue restarts the clock.
   unclaimedAfterReannounce(limits=this.limits,worker='dot') {
-    const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, breaks=worker==='dot'?this.breakIntervals():[];
+    const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, breaks=this.breakIntervals(worker);
     const rows=this.db.prepare(`SELECT a.request_id,${queuedAt} queued_at FROM assignments a WHERE a.target_worker=? AND a.status='queued' AND ${live(now)} ORDER BY queued_at`).all(worker).filter(r=>this.queuedAgeMs(r.queued_at,now,breaks)>=windowMs&&!this.uncertainDeliveries(r.request_id));
     return {count:rows.length,oldest_age_ms:rows.length?now-Date.parse(rows[0].queued_at):null,request_ids:rows.slice(0,10).map(r=>r.request_id)};
   }
@@ -2081,7 +2093,7 @@ export class Store {
       ON CONFLICT(worker,subject) DO UPDATE SET last_call_at=excluded.last_call_at,last_list_pending_at=COALESCE(excluded.last_list_pending_at,last_list_pending_at)`).run(worker,subject,at,tool==='list_pending'?at:null);
     this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,1,0) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET count=count+1').run(worker,subject,Math.floor(this.nowMs()/60000),tool);
     // The worker's next authenticated tool call ends an active usage break.
-    if(worker==='dot') { const active=this.activeBreak(); if(active) this.endBreak(active,'tool_call'); }
+    const active=this.activeBreak(worker); if(active) this.endBreak(active,'tool_call');
   }); }
   // Bytes of the serialized MCP response to one tool call, added once the response is written (the minute it was written).
   recordResponseBytes(subject,tool,bytes,worker='dot') {
@@ -2173,27 +2185,34 @@ export class Store {
     if(updated) this.db.prepare('UPDATE worker_breaks SET usage=? WHERE id=?').run(next,id);
     return {id,since:row.since,updated,usage_before:usage};
   }); }
-  // Limitation: usage breaks are tracked only for the default worker (`dot`). Break evidence and probe budgets are not per worker.
-  activeBreak() { return this.db.prepare('SELECT * FROM worker_breaks WHERE until IS NULL').get()??null; }
+  activeBreak(worker='dot') {
+    if(worker==='dot') return this.db.prepare('SELECT * FROM worker_breaks WHERE until IS NULL').get()??null;
+    return this.db.prepare("SELECT -id id,worker,since,reason,last_probe_at,'owner' source FROM scoped_worker_breaks WHERE worker=? AND until IS NULL").get(worker)??null;
+  }
   // The break that holds work: only an owner-confirmed one. An inferred break (silence) is reported and alerted, not held on.
-  holdingBreak() { const b=this.activeBreak(); return b?.source==='owner'?b:null; }
+  holdingBreak(worker='dot') { const b=this.activeBreak(worker); return b?.source==='owner'?b:null; }
   // The forecast is an operator observation tied to one break. The break row's
   // until remains the time that a worker call or owner clear actually ended it.
   breakForecast(id,now=this.nowMs()) {
-    const forecast=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(`break_expected_end:${id}`)?.value;
+    const forecast=id<0?this.db.prepare('SELECT expected_end FROM scoped_worker_breaks WHERE id=?').get(-id)?.expected_end:
+      this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(`break_expected_end:${id}`)?.value;
     const until=Date.parse(forecast)>now?forecast:null;
     return {until,until_source:until===null?null:'owner_reported'};
   }
-  breakState() {
-    const b=this.activeBreak();
+  breakState(worker='dot') {
+    const b=this.activeBreak(worker);
     if(!b) return {active:false,since:null,reason:null,source:null,duration_ms:null};
     const now=this.nowMs(),forecast=b.source==='owner'?this.breakForecast(b.id,now):null;
-    return {active:true,id:b.id,since:b.since,reason:b.reason,source:b.source,duration_ms:now-Date.parse(b.since),
+    return {active:true,id:b.id,since:b.since,reason:b.reason,source:b.source,duration_ms:now-Date.parse(b.since),...(b.worker?{worker:b.worker}:{}),
       last_probe_at:b.last_probe_at,...(forecast?.until?forecast:{})};
   }
   breaks() {
     return this.db.prepare('SELECT * FROM worker_breaks ORDER BY id').all().map(b=>({id:b.id,since:b.since,until:b.until,reason:b.reason,source:b.source,end_source:b.end_source,
       duration_ms:(b.until?Date.parse(b.until):this.nowMs())-Date.parse(b.since),usage_before:JSON.parse(b.usage),last_probe_at:b.last_probe_at}));
+  }
+  scopedBreaks(worker) {
+    return this.db.prepare("SELECT -id id,worker,since,until,reason,'owner' source,end_source,last_probe_at FROM scoped_worker_breaks WHERE worker=? ORDER BY scoped_worker_breaks.id")
+      .all(worker).map(b=>({...b,duration_ms:(b.until?Date.parse(b.until):this.nowMs())-Date.parse(b.since)}));
   }
   startBreak({since,reason,source}) {
     const usage=this.usageBefore(Date.parse(since));
@@ -2218,14 +2237,22 @@ export class Store {
       ...(learned[name]&&effective[name]<configured[name]?{learned:learned[name].value,break_id:learned[name].break_id}:{})}));
   }
   // Owner mark. Over an active break (e.g. an inferred one) it takes over: source owner, new reason, since if given, fresh snapshot.
-  setBreak(reason,since=null,until=undefined) { return this.transaction(() => {
+  setBreak(reason,since=null,until=undefined,worker='dot') { return this.transaction(() => {
     if(typeof reason!=='string'||!reason.trim()||reason.length>512) throw new Error('invalid reason');
-    const active=this.activeBreak(), now=this.nowMs(), at=since??active?.since??iso(now);
+    const active=this.activeBreak(worker), now=this.nowMs(), at=since??active?.since??iso(now);
     if(until!==undefined&&until!==null&&(typeof until!=='string'||!(Date.parse(until)>now)))
       throw new Error('until must be in the future');
     if(!Number.isFinite(Date.parse(at))||Date.parse(at)>now) throw new Error('since must not be in the future');
-    const ended=this.db.prepare('SELECT max(until) u FROM worker_breaks WHERE until IS NOT NULL').get().u;
+    const ended=worker==='dot'?this.db.prepare('SELECT max(until) u FROM worker_breaks WHERE until IS NOT NULL').get().u:
+      this.db.prepare('SELECT max(until) u FROM scoped_worker_breaks WHERE worker=? AND until IS NOT NULL').get(worker).u;
     if(ended&&Date.parse(at)<Date.parse(ended)) throw new Error(`since must not be before the end of the previous break (${ended})`);
+    if(worker!=='dot') {
+      if(active) this.db.prepare('UPDATE scoped_worker_breaks SET since=?,reason=?,expected_end=CASE WHEN ? THEN ? ELSE expected_end END WHERE id=?')
+        .run(at,reason,until!==undefined?1:0,until?iso(Date.parse(until)):null,-active.id);
+      else this.db.prepare('INSERT INTO scoped_worker_breaks(worker,since,reason,expected_end) VALUES(?,?,?,?)')
+        .run(worker,at,reason,until?iso(Date.parse(until)):null);
+      return this.breakState(worker);
+    }
     const id=active?.id??this.startBreak({since:at,reason,source:'owner'}).id;
     if(active) {
       const usage=this.usageBefore(Date.parse(at));
@@ -2238,15 +2265,20 @@ export class Store {
     else if(until!==undefined) this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,iso(Date.parse(until)));
     return this.breakState();
   }); }
-  clearBreak() { return this.transaction(() => {
-    const active=this.activeBreak();
+  clearBreak(worker='dot') { return this.transaction(() => {
+    const active=this.activeBreak(worker);
     if(active) this.endBreak(active,'owner');
-    return {cleared:!!active,...(active?{id:active.id,since:active.since}:{}),worker_break:this.breakState()};
+    return {cleared:!!active,...(active?{id:active.id,since:active.since}:{}),worker_break:this.breakState(worker)};
   }); }
   // End a usage break, by owner clear or by the worker's next tool call. A break never moves a claim's lease deadline: only the
   // claimant's own progress extends a lease, so a claim with no progress for one lease period is released even across a break.
   // Call inside a transaction.
   endBreak(active,endSource) {
+    if(active.id<0) {
+      this.db.prepare('UPDATE scoped_worker_breaks SET until=?,end_source=?,expected_end=NULL WHERE id=?')
+        .run(this.stamp(),endSource,-active.id);
+      return;
+    }
     this.db.prepare('UPDATE worker_breaks SET until=?,end_source=? WHERE id=?').run(this.stamp(),endSource,active.id);
     this.db.prepare('DELETE FROM bridge_state WHERE key=?').run(`break_expected_end:${active.id}`);
   }
@@ -2483,7 +2515,7 @@ export class Store {
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
     // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
-    const brk=this.holdingBreak();
+    const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT 1 FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake') LIMIT 1");
     const lastWake=this.db.prepare(`SELECT max(at) at FROM (SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE subscription_id=?1 AND state='delivered' AND wake_kind IN ('submit','rewake','owner_note')
@@ -2491,7 +2523,8 @@ export class Store {
     let announced=0;
     for (const sub of this.activeSubscriptions()) {
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
-      if(sub.worker==='dot'&&brk&&(probe||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
+      const brk=this.holdingBreak(sub.worker);
+      if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
       if(this.subscriptionFreeLanes(sub,limits.laneCapacity??6)<=0||outstanding.get(sub.id)) continue;
       const last=lastWake.get(sub.id).at;
       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
@@ -2499,7 +2532,11 @@ export class Store {
       if(!eligible.length) continue;
       this.queueEvent(eligible[0].request_id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
       announced++;
-      if(brk&&sub.worker==='dot') { this.db.prepare('UPDATE worker_breaks SET last_probe_at=? WHERE id=?').run(this.stamp(),brk.id); probe=true; }
+      if(brk) {
+        const table=brk.id<0?'scoped_worker_breaks':'worker_breaks';
+        this.db.prepare(`UPDATE ${table} SET last_probe_at=? WHERE id=?`).run(this.stamp(),Math.abs(brk.id));
+        probed.add(sub.worker); probe=true;
+      }
     }
     return {announced,...(probe?{probe:true}:{}),...(!announced&&heldBreak?{worker_break:true}:{}),...(!announced&&heldCapacity?{capacity_denied:true}:{})};
   }); }
@@ -2508,17 +2545,18 @@ export class Store {
   // by the callback with HTTP 410 or 413 (terminal), and, once queued rewakeWindowMs or longer, no wake delivered or sending
   // for the item in the last rewakeStaleMs (a backoff: a stale item stays eligible but is re-woken rarely).
   rewakeCandidates(subscriptionId,limits=this.limits) {
-    const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, staleMs=limits.rewakeStaleMs??defaultRedeliveryLimits.rewakeStaleMs, breaks=this.breakIntervals();
+    const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, staleMs=limits.rewakeStaleMs??defaultRedeliveryLimits.rewakeStaleMs;
     const latest=this.db.prepare("SELECT state,last_error FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') ORDER BY created_at DESC, rowid DESC LIMIT 1");
     const lastSent=this.db.prepare("SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE request_id=? AND subscription_id=? AND state IN ('delivered','sending') AND wake_kind IN ('submit','rewake')");
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(subscriptionId);
     if(!sub||!this.subscriptionVisible(sub)) return [];
+    const breaks=this.breakIntervals(sub.worker);
     const denied=new Set(this.deniedQueued(sub.worker).map(d=>d.request_id));
     return this.queuedRows().filter(row=>{
       if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
       const event=latest.get(row.request_id,subscriptionId);
       if(event?.state==='suppressed'&&/^HTTP 41[03]$/.test(event.last_error??'')) return false;
-      if(this.queuedAgeMs(row.queued_at,now,sub.worker==='dot'?breaks:[])<windowMs) return true;
+      if(this.queuedAgeMs(row.queued_at,now,breaks)<windowMs) return true;
       const sent=lastSent.get(row.request_id,subscriptionId).at;
       return !sent||now-Date.parse(sent)>=staleMs;
     });
@@ -4115,7 +4153,8 @@ export class Store {
       const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR ${live(this.nowMs())}) GROUP BY status`).all(worker).filter(row=>row.count>0);
       const liveQueued=this.queuedRows().filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
-      return [worker,{scope:'worker',...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      const hold=this.holdingBreak(worker);
+      return [worker,{scope:'worker',...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;

@@ -685,8 +685,8 @@ function breakWaitReply(breakId,requestIds,note) {
     request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
 }
 function activeBreakWait(row) {
-  if(row?.target_worker!=='dot'||!['queued','claimed'].includes(row.status)) return null;
-  const active=store.holdingBreak();
+  if(!row||!['queued','claimed'].includes(row.status)) return null;
+  const active=store.holdingBreak(row.target_worker??'dot');
   return active?breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'):null;
 }
 function waitSummary(requestId, attention=null) {
@@ -1669,7 +1669,7 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           preflight:p=>preflightPR(p),
           // Advisory only, like Store.submit: a supersede target leaves the queued count unchanged. Store.submit rechecks it in its transaction.
-          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:(r.target==='dot'?store.holdingBreak():null),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
+          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:store.holdingBreak(r.target),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
           defaultValidity:(kind,r)=>store.defaultValidUntil(r.target,kind),
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
@@ -1783,9 +1783,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        const row=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
+        const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
         const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-        return {request_id:requestId,status:row.status,blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+        return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -1955,7 +1955,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/break'&&req.method==='POST') {
       adminOperator(req);
-      if(body.clear===true) { const cleared=store.clearBreak(); sweepExpired(); return json(res,200,cleared); }
+      const worker=body.worker===undefined?'dot':assertTarget(workers,body.worker);
+      if(body.clear===true) { const cleared=store.clearBreak(worker); sweepExpired(); return json(res,200,cleared); }
       const time=field=>{
         const value=body[field];
         if(value==null) return value;
@@ -1963,7 +1964,7 @@ const adminServer=http.createServer(async(req,res)=>{
           throw new Error(`${field} must be an RFC 3339 time with offset`);
         return new Date(value).toISOString();
       };
-      const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'));
+      const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'),worker);
       log({kind:'worker_break_set',source:'owner',since:result.since});
       return json(res,200,result);
     }
@@ -1973,7 +1974,11 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req); if(body.clear!==true) throw new Error('learned accepts only {clear:true}');
       const result=store.clearLearnedLimits(); log({kind:'learned_limits_cleared',source:'owner',removed:result.removed}); return json(res,200,result);
     }
-    if(url.pathname==='/breaks'&&req.method==='GET') { adminOperator(req); return json(res,200,{worker_break:store.breakState(),breaks:store.breaks()}); }
+    if(url.pathname==='/breaks'&&req.method==='GET') {
+      adminOperator(req);
+      const worker=url.searchParams.has('worker')?assertTarget(workers,url.searchParams.get('worker')):'dot';
+      return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
+    }
     if(url.pathname==='/verify-stops'&&req.method==='POST') {
       adminOperator(req);
       const requestId=body.id===undefined?undefined:id(body.id);
