@@ -835,23 +835,41 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   waiters.set(requestId,waiter);
   notifyAttachedWaiter(requestId);
 }
+function logPendingReply(reply,{worker,subject},callId,batch={}) {
+  log({kind:'list_pending_result',call_id:callId,worker,subject,free_lanes:reply.free_lanes,claims_accepted:reply.claims_accepted,
+    total:reply.assignments.length,request_ids:reply.assignments.slice(0,20).map(item=>item.request_id),...batch});
+}
+
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchCapacityReply(name,reply,principal) {
-  if(!batchClaimProfile||!['list_pending','claim','progress','finish'].includes(name)) return reply;
+function batchCapacityReply(name,reply,principal,callId) {
+  if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
+  const recordListing=name==='list_pending'&&!!callId;
+  if(!batchClaimProfile) {
+    if(recordListing) logPendingReply(reply,principal,callId);
+    return reply;
+  }
   const {worker,subject}=principal;
   const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const ready_queued=store.listPending(worker,{batch:true}).filter(item=>!item.blocked).length;
+  const ready=store.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+  const ready_queued=ready.length;
   const hint=store.claimHint(worker);
   const hintFree=hint===null?Infinity:Math.max(0,hint-store.recentClaimCount(worker));
   const next=Math.min(free_lanes,ready_queued,8,hintFree);
-  const next_action=quiescing?restartQuiesceText:store.paused()?'Claims are paused; call list_pending again later.':
-    next>0?`claim with next=${next} now`:
-    free_lanes===0?'Continue held work and finish one before claiming more.':
-    ready_queued>0&&hintFree===0?'Lanes are free but the claim hint is full; claim again when the hint allows more.':
-    'No ready queued work; call list_pending again later.';
+  const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
+    store.paused()?['paused','Claims are paused; call list_pending again later.']:
+    next>0?['ready',`claim with next=${next} now`]:
+    free_lanes===0?['lanes_full','Continue held work and finish one before claiming more.']:
+    ready_queued>0&&hintFree===0?['hint_full','Lanes are free but the claim hint is full; claim again when the hint allows more.']:
+    ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
-  return {next_action,free_lanes,ready_queued,...rest};
+  const response={next_action,free_lanes,ready_queued,...rest};
+  if(recordListing) {
+    const recommended=reason==='ready'?next:0;
+    logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,
+      ready_head_ids:ready.slice(0,recommended).map(item=>item.request_id)});
+  }
+  return response;
 }
 // Result guidance only; tool descriptions stay fixed.
 const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
@@ -1263,7 +1281,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const assignments=store.listPending(worker);
       store.recordListed(assignments,free_lanes,worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
-      log({kind:'list_pending_result',subject,free_lanes,total:assignments.length,request_ids:assignments.slice(0,20).map(x=>x.request_id)});
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
@@ -1460,7 +1477,7 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal) {
+async function dispatch(message,principal,signal,callId) {
   const p=message.params??{};
   switch(message.method) {
     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
@@ -1469,7 +1486,7 @@ async function dispatch(message,principal,signal) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1515,7 +1532,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal)}},eventStream); }
+    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id)}},eventStream); }
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
