@@ -303,8 +303,8 @@ test('a blocked report with the right phrase is not a completed demo', async () 
     const { requestId, phrase } = await run.prompt();
     const call = await openSession(url, token);
     const { claim_id } = await call('claim', { request_id: requestId, claimant: 'x' });
-    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase }).catch(() => null);
-    await sleepMs(3500);
+    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase });
+    await run.until(/not as the demo asked \(outcome blocked\)/);
     assert.doesNotMatch(run.out, /Hosted worker completed the demo/);
   } finally { await run.close(); }
 });
