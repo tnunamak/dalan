@@ -361,6 +361,7 @@ async function inbox() {
     for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
+    if(read.error) throw read.error;
     if(read.partial_read) process.exitCode=1;
     return {...buildInbox(read.states,scopeAll?'all':producer,{cutoff}),...(read.partial_read?{partial_read:read.partial_read}:{})};
   }

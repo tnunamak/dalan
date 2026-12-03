@@ -70,7 +70,7 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
         const owned=new Set(page.map(x=>x.id)), states=[];
         for(const state of result.states) if(owned.delete(state?.request_id)) states.push(state);
         results[index]={states,missing:owned.size};
-      } catch(error) { results[index]={notFound:error?.http_status===404}; }
+      } catch(error) { results[index]={error}; }
     }
   }));
   const states=[], failed=[];
@@ -85,8 +85,11 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
     failed.push(index+1);
     unresolved+=part?.missing??page.length;
   }
-  if(resolvedPages===0&&results[0]?.notFound) return {legacy:true,states:[]};
-  return {states,...(failed.length?{partial_read:{failed_pages:failed,unresolved_receipts:unresolved}}:{})};
+  const partial = failed.length ? {partial_read:{failed_pages:failed,unresolved_receipts:unresolved}} : {};
+  if (resolvedPages > 0) return {states,...partial};
+  if (pages.every((_, index) => results[index]?.error?.http_status === 404)) return {legacy:true,states:[]};
+  const error = results.find(part => part?.error && part.error.http_status !== 404)?.error;
+  return {states,...partial,...(error ? {error} : {})};
 }
 
 export function formatInbox(inbox) {
