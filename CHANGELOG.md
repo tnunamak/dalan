@@ -4,6 +4,15 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.0
+
+- **Before upgrading, keep a verified backup and the previous installation.** The bridge still uses schema 75 and adds records for native withdrawal, lane reservations and worker-scoped breaks. Before rolling back, verify the old package can use the retained state. Keep newer reports, receipts, artifacts and delivery acknowledgments.
+- **Native cancellation survives the requester exiting.** Unclaimed work is withdrawn. The caller sees whether the requester stopped and what the bridge knows about the worker. An explicit correction creates a linked revision and keeps the original repository restrictions.
+- **Admission shows eligible work ahead of you.** It says work can start immediately only when a current worker subscription has a lane reserved for that request. Breaks hold work for the affected worker, and a worker's own refusal text remains visible.
+- **Reconnect to paused or interrupted work.** The native adapter restores the existing work handle and approved file list. The recovery inbox uses passive reads and reports a partial response when some receipts cannot be checked.
+- **Review an exact revision and file set.** Native repository reviews can name a pushed revision and approved files. Wide read-only scopes can be paged without passing excluded files or granting host execution.
+- **Use verified publication and check results.** Successful publication names the draft, its branch and verified commit. If a remote write may have occurred but verification is incomplete, the reply gives the known remote state and retains the patch. Worker-reported checks are labeled separately from bridge checks.
+
 ## 0.8.5 (2026-12-03)
 
 - Look up delegated work with `dalan get` and the ID from its first reply, even without an original local receipt. This read uses the installed bridge owner's existing permission.
