@@ -123,7 +123,7 @@ console.log('worker-break-wait-test: PASS (15 held-break and cancel scenarios)')
   const run=new Function('seams',`
     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
       currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep}=seams;
-    const CANCEL_BUDGET_MS=20, CONTINUE_PROMPT='Continue';
+    const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue';
     ${sourceSlice}
     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
   `)({
@@ -135,7 +135,7 @@ console.log('worker-break-wait-test: PASS (15 held-break and cancel scenarios)')
     resultText:async ()=>'completed before the stop',trackBuild(){},
     call:async()=>{backendCancels++;throw new Error('do not cancel a terminal job');},sleep:()=>new Promise(()=>{}),
   });
-  await run.cancelYieldedSession(state);
+  await run.cancelYieldedSession(state,'live');
   assert.equal(saved.pending,null,'Stop addresses the durable current job, not the stale memory job');
   assert.equal(saved.cancelledRid,null,'a completed job is not marked cancelled');
   assert.equal(saved.completed.at(-1)?.terminal?.text,'completed before the stop');
@@ -154,13 +154,13 @@ for (const failFirst of [false, true]) {
   const saved={pending:{rid:'running'},cancelledRid:null};
   const ctl={pending:saved.pending};
   const session={id:'test',ctl,cancelledRid:null};
-  let intent=null, requests=0;
+  let intent=null, requests=0, retries=0;
   const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
     currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
     cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
     readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
     readRowOrThrow:async()=>({status:'claimed'}), sleep:()=>new Promise(()=>{}),
-    CANCEL_BUDGET_MS:20, log(){},
+    CANCEL_BUDGET_MS:1000, CANCEL_GRACE_MS:2000, log(){}, retryWithdrawal(){retries++;},
     async call(_path,rid) {
       assert.equal(rid,'running');
       if(failFirst && ++requests===1) throw new Error('temporary service failure');
@@ -170,6 +170,7 @@ for (const failFirst of [false, true]) {
   });
   await run.cancelPending(session,ctl);
   if (failFirst) {
+    assert.equal(retries,1,'a failed stop schedules another attempt');
     assert.equal(saved.pending?.cancel_requested,true,'Continue sees the durable stop instead of waiting again');
     assert.equal(intent?.rid,'running');
     await run.withdrawSavedCancellation(session,ctl);

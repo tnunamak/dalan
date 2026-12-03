@@ -222,6 +222,7 @@ let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finishe
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
   if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: 'f'.repeat(40), github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
@@ -302,6 +303,7 @@ try {
   git(checkout,'remote','set-url','origin',remote);
   const gitBin = path.join(base,'materialize-git'), ghBin = path.join(base,'materialize-gh');
   const trace = path.join(base,'materialize-gh.log'), fail = path.join(base,'fail-materialize-push');
+  const pull = path.join(base,'draft-pull');
   const createFails = path.join(base,'fail-after-draft-created');
   const executable = (to, contents) => fs.writeFileSync(to, '#!'+process.execPath+'\n'+contents, {mode:0o700});
   executable(gitBin,`
@@ -312,16 +314,21 @@ try {
     process.exit(child.status ?? 1);
   `);
   executable(ghBin,`
-    const fs=require('node:fs');
+    const fs=require('node:fs'),{execFileSync}=require('node:child_process');
     const args=process.argv.slice(2);
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:args[args.indexOf('--head')+1],base:args[args.indexOf('--base')+1]}));
       // The draft is created, but the create call itself reports failure.
       if(fs.existsSync(${JSON.stringify(createFails)})) process.exit(1);
       console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(args[0]==='pr' && args[1]==='list' && fs.existsSync(${JSON.stringify(createFails)})) {
       console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(args[0]==='api' && args[1]==='repos/example-owner/example-repo/pulls/1') {
+      const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
+      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
+      console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
     } else process.exit(1);
   `);
   const materialize = (...flags) => new Promise(resolve => {

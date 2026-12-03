@@ -32,19 +32,25 @@ try {
   fs.writeFileSync(path.join(work,'a.txt'),'after\n');
   const patch=Buffer.from(git(work,'diff')+'\n'); git(work,'checkout','--','a.txt');
   git(work,'remote','set-url','origin',remote); git(behind,'remote','set-url','origin',remote);
-  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh');
+  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh'),pull=path.join(root,'draft-pull');
   process.env.DALAN_GIT=path.join(root,'git-stub'); process.env.DALAN_GH=path.join(root,'gh-stub');
   executable(process.env.DALAN_GIT,`const fs=require('node:fs'),{spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH,`const fs=require('node:fs');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
       const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
       if(fs.existsSync(marker)) process.exit(1);
+      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1]}));
       fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else if(a[0]==='api' && a[1]==='repos/example-owner/example-repo/pulls/1') {
+      const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
+      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
+      console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
+    }
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
@@ -58,6 +64,7 @@ try {
   assert.ok(published.includes('Branch: dalan/materialize_acp_1'),'standing grant must add Branch line to the build answer');
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
+  assert.ok(published.includes('Verified head SHA: '+tip));
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
