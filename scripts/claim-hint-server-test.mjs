@@ -16,14 +16,17 @@ import { Store } from '../src/store.mjs';
   const start=source.indexOf('function batchCapacityReply(');
   const end=source.indexOf('// Result guidance only',start);
   assert.ok(start>=0&&end>start);
-  const capacity=(free,hint,recent,queued=4)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
+  const capacity=(free,hint,recent,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
     batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
-    store:{laneState:()=>({free_lanes:free}),listPending:()=>Array.from({length:queued},()=>({})),
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved,
+      reservedId:reserved?'fixture-reserved':null}),
       claimHint:()=>hint,recentClaimCount:()=>recent,paused:()=>false},
   });
   assert.match(capacity(3,1,1),/Lanes are free.*hint is full.*claim again/);
   assert.equal(capacity(0,1,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(3,3,1),'claim with next=2 now');
+  assert.equal(capacity(0,3,1,4,1),'claim with next=1 now');
+  assert.equal(capacity(0,3,3,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,1,0),/No ready queued work/);
   console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
 }
@@ -106,6 +109,42 @@ try {
     const listed=parse(await rpc('list_pending'));
     assertBatchInstruction(listed,2);
     assert.match(listed.guidance,/next_action/);
+    const requestLog=path.join(home,'.local/state/dalan/requests.jsonl');
+    const records=()=>fs.readFileSync(requestLog,'utf8').trimEnd().split('\n').map(JSON.parse);
+    let previousCall;
+    const decision=async()=>{
+      for(let tries=0;tries<100;tries++) {
+        const events=records();
+        const outcome=events.findLast(row=>row.kind==='mcp_outcome'&&row.tool==='list_pending');
+        if(outcome&&outcome.call_id!==previousCall) {
+          previousCall=outcome.call_id;
+          const listing=events.find(row=>row.kind==='list_pending_result'&&row.call_id===outcome.call_id);
+          assert.ok(listing,'no eligibility record is linked to the actual list response');
+          return listing;
+        }
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert.fail('list response outcome was not recorded');
+    };
+    const acceptedList=await decision();
+    assert.equal(acceptedList.worker,'dot');
+    assert.equal(acceptedList.free_lanes,listed.free_lanes);
+    assert.equal(acceptedList.ready_queued,listed.ready_queued);
+    assert.equal(acceptedList.claims_accepted,true);
+    assert.equal(acceptedList.recommended_claims,1);
+    assert.equal(acceptedList.dispatch_reason,'ready');
+    assert.deepEqual(acceptedList.ready_head_ids,[pendingIds[0]]);
+    assert(!JSON.stringify(acceptedList).includes('Synthetic fixture'),'the receipt leaked task text');
+    const operator=fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim();
+    assert.equal((await admin('/pause',{reason:'fixture'},{'x-operator-key':operator})).status,200);
+    const paused=parse(await rpc('list_pending'));
+    assert.equal(paused.claims_accepted,false);
+    const pausedList=await decision();
+    assert.equal(pausedList.claims_accepted,false);
+    assert.equal(pausedList.recommended_claims,0);
+    assert.equal(pausedList.dispatch_reason,'paused');
+    assert.deepEqual(pausedList.ready_head_ids,[]);
+    assert.equal((await admin('/resume',{}, {'x-operator-key':operator})).status,200);
     const finished=parse(await rpc('finish',{request_id:one.request_id,claim_id:one.claim_id,outcome:'completed',result:'done'}));
     assertBatchInstruction(finished,1);
     assert.match(finished.guidance,/next_action/);

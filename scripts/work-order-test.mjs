@@ -230,6 +230,30 @@ try {
     log('admission answer: live rows ahead, priority, pause and thin history');
   }
 
+  // Only work the same worker could pick up belongs in the admission count.
+  {
+    let at=Date.parse('2026-01-03T00:00:00Z');
+    const store=new Store(':memory:',{now:()=>at,capacity:2});
+    const add=(id,worker='dot')=>{
+      const row=assignment({request_id:id});
+      store.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:'review'},row,null,worker);
+      at+=1000;
+    };
+    try {
+      add('ahead_policy_blocked'); add('ahead_withdrawal_fixture'); add('ahead_other_worker','muse'); add('ahead_eligible_fixture');
+      store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('ahead_policy_blocked','{}');
+      store.destinationProfile=()=>{throw new Error('fixture policy unavailable');};
+      store.armFacadeWithdrawal('ahead_withdrawal_fixture','fixture-withdrawal');
+      const pending=store.listPending('dot',{batch:true});
+      assert.ok(pending.some(row=>row.request_id==='ahead_policy_blocked'&&row.blocked));
+      assert.ok(pending.some(row=>row.request_id==='ahead_eligible_fixture'&&!row.blocked));
+      assert.ok(!pending.some(row=>row.request_id==='ahead_withdrawal_fixture'||row.request_id==='ahead_other_worker'));
+      const admission=store.admissionAnswer('dot','review','normal');
+      assert.equal(admission.start,'queued');
+      assert.deepEqual(admission.ahead,{count:1,oldest_age_ms:1000});
+    } finally { store.db.close(); }
+  }
+
   {
     let nowTrack=Date.parse('2026-01-12T00:00:00Z');
     const profile=parseWorkers({workers:{
@@ -375,12 +399,30 @@ try {
         assert.deepEqual(record.sessionLength(worker),{source:'bridge_observed_acquisition_runs',n:5,min_samples:5,window_days:7,p50_ms:worker==='dot'?120000:240000});
       }
       assert.deepEqual(record.sessionLength('no-history'),{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null});
+      const windowEnd=nowTrack;
+      const sessionPart=(label,run,shouldReport=true)=>{
+        const id=add(label), grant=record.claim(id,'fixture','local-principal',20,null,'dot',run);
+        if(shouldReport) {
+          nowTrack+=1000;
+          record.finish(id,grant.claim_id,'completed','done','done','local-principal',null,'dot');
+        }
+      };
+      nowTrack=windowEnd-8*day;
+      sessionPart('outside_window','old_finished');
+      sessionPart('crossing_first','crossing');
+      sessionPart('old_without_report','incomplete',false);
+      nowTrack=windowEnd;
+      sessionPart('crossing_last','crossing');
+      sessionPart('recent_after_missing','incomplete');
+      assert.deepEqual(record.sessionLength('dot'),{source:'bridge_observed_acquisition_runs',n:6,min_samples:5,window_days:7,p50_ms:120000},
+        'one run finishes inside the window; an old incomplete claim still disqualifies its run');
     } finally { record.db.close(); }
     log('worker track record: distinct terminal outcomes; accepted alone is not landed; an earlier claim\'s check does not count');
   }
 
   // Construct an honest v44 fixture by removing only the additive v45 column, then upgrade twice.
   dropEmptyPost54FixtureState(store.db);
+  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
   assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75);

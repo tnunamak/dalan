@@ -20,6 +20,8 @@ DOT_ACP_SOCKET=/path/to/admin.sock  # the bridge's admin socket; the default is 
 
 Add one entry for each worker, so a ChatGPT worker and Muse (muse.ai), a hosted cloud agent, each appear as a model. These adapter settings keep the `DOT_ACP_*` names. Builds also need `DALAN_ACP_BUILD_OWNERS`: see [Builds through the T3 worker provider](#builds-through-the-t3-worker-provider).
 
+If the adapter exits before returning the result, the owner can find unread native work in `dalan inbox --all` from the requester host. Use the same bridge home and private adapter configuration. When the adapter's private state lives outside that bridge home, set `DOT_ACP_STATE_DIR` and `DOT_ACP_SECRET_FILE` to the matching local paths on the owner CLI. `dalan inbox --producer ID` accepts the saved ACP session ID or the original host task ID when the host supplies it. The inbox and the native result count in `dalan status` are passive reads. The count describes results available to this CLI. It does not confirm whether T3 accepted a completion before the adapter stopped.
+
 A separate, opt-in feature lets a worker list, read and write T3 threads. It gives the worker write and control access to your T3 threads, so read [T3 tools](t3-reverse-control.md) before you enable it.
 
 <a id="t3-task-thread-delivery"></a>
@@ -43,6 +45,10 @@ After verifying the destination, submit with `dalan submit --worker NAME --execu
 `dalan submit` takes optional `--objective-key KEY --revision REV --task-kind KIND` (each at most 512 bytes) and `--source drainer|fix-loop|agent|unknown` (default `agent`; `drainer` and `fix-loop` must be proven by the request id, see [Consumers are assigned by code](#consumers-are-assigned-by-code)). They are stored beside the assignment, not in it, and recorded in the local receipt; a retry that omits a flag reuses the receipt's value, and a retry that changes one is a conflict. Metrics use them to count rework (same objective, new revision) and duplicates (same objective and revision, new request). `dalan backfill-objectives --dry-run --json` (operator key) shows how many older rows the receipts, manifests and legacy fix ledger can prove; without `--dry-run` it fills them. See [operations](operations.md#objective-identity).
 
 To send a corrected version of earlier work, add `--revises REQUEST_ID` and a new `--revision` (the same value as the earlier job is refused). `dalan submit` reads the earlier job's owner capability from its local receipt, so run it where the earlier job was submitted. It does not cancel the earlier job. A queued or running earlier job gets an owner note that it is superseded. When it finishes, `dalan get` shows `revised_by`, and `dalan decide`/`accept`/`apply` refuse it with `stale_revision`; the report stays readable as evidence, and `dalan decide ID not_useful` still works. A job that finished before the correction arrived is unchanged, and the correction is queued as new work. `--revises` cannot be combined with `--eligible` or `--policy`.
+
+## Scoped reviews through the T3 worker provider
+
+Start a scoped review with `[dalan-read] OWNER/REPO@FULL_SHA path/to/file another/file` after any decision, priority or requirements lines. Put the review question below it. Dalan reads from the authorized repository revision and reports the accepted paths on admission and recovery. To change the revision or path list, start a new task.
 
 ## Builds through the T3 worker provider
 

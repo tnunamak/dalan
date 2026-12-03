@@ -16,6 +16,7 @@ const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args],
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
 try {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
+  process.env.TMPDIR = path.join(root, 'scratch'); fs.mkdirSync(process.env.TMPDIR);
   const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
   git(root, 'init', '--bare', bare); git(root, 'init', '-b', 'main', work);
   git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
@@ -28,11 +29,21 @@ try {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    if(fs.existsSync(${JSON.stringify(path.join(root,'private-failure'))}) && args.includes('--numstat')) {
+      console.error('synthetic local detail at /private/fixture/path');process.exit(43);
+    }
+    if(fs.existsSync(${JSON.stringify(path.join(root,'remove-denied'))}) && args.includes('worktree') && args.includes('remove')) {
+      console.error('synthetic local cleanup detail');process.exit(44);
+    }
+    if(fs.existsSync(${JSON.stringify(path.join(root,'serial-latency'))}))
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
     if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') &&
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
       setTimeout(()=>process.exit(88),30000);
     } else {
-      const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);
+      const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});
+      if(r.status===0 && args.includes('push') && fs.existsSync(${JSON.stringify(path.join(root,'lost-push-reply'))})) process.exit(45);
+      process.exit(r.status??1);
     }`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
@@ -79,7 +90,12 @@ try {
   assert.equal(pushes(), 1); assert.equal(drafts(), 1);
   const pushed = git(root, 'ls-remote', bare, 'refs/heads/' + ok.branch).split(/\s+/)[0];
   assert.equal(ok.verified_head_sha, pushed, 'published receipt identifies the verified remote commit');
-  const publishedText = buildResultText(makeRow('pubgrant_ok_1'), 'Changed a.txt', patch, null, ok);
+  const originalWorkerReport = 'Changed a.txt. I did not publish anything. Apply this patch yourself.';
+  const publishedText = buildResultText(makeRow('pubgrant_ok_1'), originalWorkerReport, patch, null, ok);
+  assert.match(publishedText, /^Published and verified by Dalan\./);
+  assert.ok(publishedText.indexOf('Verified head SHA:') < publishedText.indexOf(originalWorkerReport));
+  assert.match(publishedText, /Worker report \(before publication verification\):/);
+  assert.ok(publishedText.includes(originalWorkerReport), 'original worker evidence is preserved');
   assert.ok(publishedText.includes('Branch: ' + ok.branch));
   assert.ok(publishedText.includes('Draft PR: ' + ok.pr_url));
   assert.ok(publishedText.includes('Verified head SHA: ' + pushed));
@@ -115,6 +131,34 @@ try {
   await assert.rejects(publish(late, async () => ++reads < 2 ? late : { ...late, publication_authority: { ...grantedAuthority, ended: true } }),
     /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
   assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
+  const lostAuthority = makeRow('pubgrant_late_reply_1');
+  const beforeLostAuthority = [pushes(), drafts()];
+  reads = 0;
+  const lostAuthorityReply = await materializeBuildResult(lostAuthority, 'Changed a.txt', patch, null, {
+    cwd: work,
+    getCurrent: async () => ++reads < 2 ? lostAuthority : {
+      ...lostAuthority, publication_authority: {...grantedAuthority, ended:true},
+    },
+  });
+  assert.deepEqual([pushes(), drafts()], [beforeLostAuthority[0]+1, beforeLostAuthority[1]]);
+  assert.match(git(root, 'ls-remote', bare, 'refs/heads/dalan/pubgrant_late_reply_1'), /^[a-f0-9]{40}/);
+  assert.match(lostAuthorityReply, /Publication unverified: publication authority changed/);
+  assert.match(lostAuthorityReply, /Branch push succeeded: dalan\/pubgrant_late_reply_1/);
+  assert.match(lostAuthorityReply, /Check the existing branch and any draft before retrying/);
+  assert.match(lostAuthorityReply, /patch: .*artifact artifact-test/);
+  assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Verified head SHA:/);
+  fs.writeFileSync(path.join(root,'lost-push-reply'),'fixture');
+  const lostPush = makeRow('pubgrant_lost_push_1'), beforeLostPush = [pushes(), drafts()];
+  const lostPushReply = await materializeBuildResult(lostPush, 'Changed a.txt', patch, null, {
+    cwd:work, getCurrent:async()=>lostPush,
+  });
+  fs.unlinkSync(path.join(root,'lost-push-reply'));
+  assert.deepEqual([pushes(), drafts()], [beforeLostPush[0]+1, beforeLostPush[1]]);
+  assert.match(git(root, 'ls-remote', bare, 'refs/heads/dalan/pubgrant_lost_push_1'), /^[a-f0-9]{40}/);
+  assert.match(lostPushReply, /Branch push unconfirmed: dalan\/pubgrant_lost_push_1/);
+  assert.match(lostPushReply, /Check the existing branch and any draft before retrying/);
+  assert.doesNotMatch(lostPushReply, /dalan apply|push only|Verified head SHA:/);
+
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'move-head'));
@@ -125,22 +169,94 @@ try {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
     const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>row});
-    assert.match(reply,/Not published:.*draft identity or state changed; publication not verified/);
-    assert.match(reply,/git apply[\s\S]*dalan apply/);
+    assert.match(reply,/Publication unverified:.*draft identity or state changed/);
+    assert.match(reply,/Check the existing branch and any draft before retrying/);
+    assert.doesNotMatch(reply,/dalan apply|push only/);
     assert.doesNotMatch(reply,/Verified head SHA:/);
   }
   fs.unlinkSync(path.join(root,'pr-mutation'));
 
+  fs.writeFileSync(path.join(root,'private-failure'),'fixture');
+  const failed=makeRow('pubgrant_private_failure_1');
+  const failedReply=await materializeBuildResult(failed,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>failed});
+  assert.match(failedReply,/Not published:.*could not verify publication/i);
+  assert.doesNotMatch(failedReply,/synthetic local detail|\/private\/fixture\/path/);
+  assert.match(failedReply,/git apply[\s\S]*dalan apply/);
+  fs.unlinkSync(path.join(root,'private-failure'));
+
+  fs.writeFileSync(path.join(root,'serial-latency'),'fixture');
+  const slow=makeRow('pubgrant_serial_deadline_1'),beforeSlow=[pushes(),drafts()];
+  const serialStarted=Date.now();
+  const slowReply=await materializeBuildResult(slow,'Changed a.txt',patch,null,
+    {cwd:work,getCurrent:async()=>slow,timeoutMs:1900});
+  assert.match(slowReply,/Not published:.*deadline/i);
+  assert.match(slowReply,/git apply[\s\S]*dalan apply/);
+  assert.deepEqual([pushes(),drafts()],beforeSlow,'the cumulative budget must expire before any publication');
+  assert(Date.now()-serialStarted<3800,'slow sequential lookup cannot renew the watchdog');
+  fs.unlinkSync(path.join(root,'serial-latency'));
+
   fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
   const stalled=makeRow('pubgrant_stalled_1');
   const started=Date.now();
-  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled});
-  assert.match(timedText,/Not published:.*verify published head could not run \(timed out\)/);
-  assert.match(timedText,/git apply[\s\S]*dalan apply/);
+  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
+  assert.match(timedText,/Publication unverified:.*deadline reached/);
+  assert.match(timedText,/A draft pull request may already exist/);
+  assert.match(timedText,/Check the existing branch and any draft before retrying/);
+  assert.doesNotMatch(timedText,/dalan apply|push only/);
   assert.doesNotMatch(timedText,/Verified head SHA:/);
-  assert(Date.now()-started<15000,'stalled verification returns a usable patch reply within the bound');
+  assert(Date.now()-started<8500,'stalled verification returns a usable patch reply within the bound');
   fs.unlinkSync(path.join(root,'stall-verification'));
 
+  const stalledAuthority=makeRow('pubgrant_stalled_authority_1');
+  const beforeAuthority=[pushes(),drafts()];
+  let authorityReads=0, authorityAborted=false;
+  const authorityReply=await materializeBuildResult(stalledAuthority,'Changed a.txt',patch,null,
+    {cwd:work,timeoutMs:6500,getCurrent:({signal})=>{
+      if(++authorityReads===1) return stalledAuthority;
+      return new Promise(resolve=>signal.addEventListener('abort',()=>{
+        authorityAborted=true;
+        resolve(stalledAuthority);
+      },{once:true}));
+    }});
+  assert.equal(authorityReads,2);
+  assert.equal(authorityAborted,true);
+  assert.deepEqual([pushes(),drafts()],[beforeAuthority[0]+1,beforeAuthority[1]]);
+  assert.match(authorityReply,/Publication unverified:.*deadline reached/);
+  assert.match(authorityReply,/Branch push succeeded: dalan\/pubgrant_stalled_authority_1/);
+  assert.doesNotMatch(authorityReply,/draft pull request may already exist|dalan apply|push only/);
+  assert.doesNotMatch(authorityReply,/Verified head SHA:/);
+
+  fs.writeFileSync(path.join(root,'remove-denied'),'fixture');
+  for(const verified of [false,true]) {
+    const retained=makeRow('pubgrant_cleanup_'+Number(verified));
+    let reads=0;
+    const reply=await materializeBuildResult(retained,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>{
+      if(++reads===1||verified) return retained;
+      return {...retained,publication_authority:{...grantedAuthority,ended:true}};
+    }});
+    assert.match(reply,/Temporary checkout cleanup is pending/);
+    assert.doesNotMatch(reply,/synthetic local cleanup detail|dalan-materialize-/);
+    if(verified) {
+      assert.match(reply,/Published and verified by Dalan\./);
+      assert.doesNotMatch(reply,/dalan apply/);
+    } else {
+      assert.match(reply,/Publication unverified: publication authority changed/);
+      assert.match(reply,/Check the existing branch and any draft before retrying/);
+      assert.doesNotMatch(reply,/dalan apply|push only/);
+    }
+    const [pending,...extra]=fs.readdirSync(process.env.TMPDIR);
+    assert.match(pending,/^dalan-materialize-/);
+    assert.deepEqual(extra,[]);
+    const temp=path.join(process.env.TMPDIR,pending), receipt=path.join(temp,'cleanup.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),{checkout:work,worktree:path.join(temp,'checkout')});
+    assert.equal(fs.statSync(receipt).mode&0o777,0o600);
+    const worktrees=()=>git(work,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
+    assert.deepEqual(worktrees(),['worktree '+work,'worktree '+path.join(temp,'checkout')]);
+    git(work,'worktree','remove','--force',path.join(temp,'checkout'));
+    fs.rmSync(temp,{recursive:true});
+    assert.deepEqual(worktrees(),['worktree '+work]);
+  }
+  fs.unlinkSync(path.join(root,'remove-denied'));
 
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {

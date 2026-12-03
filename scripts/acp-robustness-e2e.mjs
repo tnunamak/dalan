@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
+import { explicitReadIntent } from '../src/acp-bridge.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -22,7 +23,7 @@ import { startAdapter } from './acp-client.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('async function acquire(', '\nasync function resultText(') + source.slice(turnStart, next);
+  const exact = slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
   const repositoryContext = 'Fixture requester repository context.';
@@ -33,7 +34,7 @@ import { startAdapter } from './acp-client.mjs';
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
-    sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
+    explicitReadIntent, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
     bridgeRefusal: () => null, withExpectedWait: ack => ack,
     prepareAssignmentWithContext: async () => ({ assignment: { execution_scope: 'read-only', inputs: [] }, repositoryContext }),
@@ -324,11 +325,14 @@ try {
   const beforeSteer = rows().length;
   a.cancel(steerId);
   assert.equal((await within(first.done, 'cancel claimed turn', 9000)).result?.stopReason, 'cancelled');
-  assert.equal(rows(steerRid)[0].status, 'cancelled');
+  await waitFor(() => rows(steerRid)[0].status === 'cancelled', 'bridge applies the scheduled withdrawal');
   assert.deepEqual(messages(a, steerId), [], 'cancelled turn delivers no result');
-  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: stop_requested/);
+  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: withdrawal_scheduled/);
   assert.equal(rows().length,beforeSteer,'cancel creates no second assignment');
-  assert.deepEqual(await stateFiles(),[]);
+  await waitFor(() => {
+    const state=JSON.parse(readFileSync(stateFile(steerId),'utf8'));
+    return state.pending===null&&state.cancelledRid===steerRid;
+  },'the adapter retains a terminal withdrawal receipt');
   await closeAdapters([a]);
   console.log('PASS claimed cancel revokes authority and reports requester and compute separately');
   console.log(`ACP robustness completed in ${((Date.now() - started) / 1000).toFixed(1)} s`);

@@ -32,19 +32,25 @@ try {
   fs.writeFileSync(path.join(work,'a.txt'),'after\n');
   const patch=Buffer.from(git(work,'diff')+'\n'); git(work,'checkout','--','a.txt');
   git(work,'remote','set-url','origin',remote); git(behind,'remote','set-url','origin',remote);
-  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh');
+  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh'),pull=path.join(root,'draft-pull');
   process.env.DALAN_GIT=path.join(root,'git-stub'); process.env.DALAN_GH=path.join(root,'gh-stub');
   executable(process.env.DALAN_GIT,`const fs=require('node:fs'),{spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH,`const fs=require('node:fs');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
       const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
       if(fs.existsSync(marker)) process.exit(1);
+      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1]}));
       fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else if(a[0]==='api' && a[1]==='repos/example-owner/example-repo/pulls/1') {
+      const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
+      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
+      console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
+    }
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
@@ -58,6 +64,7 @@ try {
   assert.ok(published.includes('Branch: dalan/materialize_acp_1'),'standing grant must add Branch line to the build answer');
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
+  assert.ok(published.includes('Verified head SHA: '+tip));
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
@@ -66,22 +73,35 @@ try {
   assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
   setGrant(); fs.writeFileSync(fail,'fail');
-  const failed=await answer({...row,request_id:'materialize_acp_fail'}); assert.ok(failed.includes('Not published:')); assert.ok(failed.includes('```diff\n'+patch));
+  const failed=await answer({...row,request_id:'materialize_acp_fail'});
+  assert.match(failed,/Publication unverified: could not verify publication/);
+  assert.match(failed,/Branch push succeeded: dalan\/materialize_acp_fail/);
+  assert.match(failed,/A draft pull request may already exist/);
+  assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
+  assert.ok(failed.includes('```diff\n'+patch));
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
   assert.ok(fetched.includes('Branch: dalan/materialize_acp_fetch'),fetched);
   assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
   assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
-  assert.ok((await answer(row,root)).includes('Not published: materialize: verify checkout failed'));
+  const badCheckout=await answer(row,root);
+  assert.match(badCheckout,/Not published: could not verify publication/);
+  assert.doesNotMatch(badCheckout,/verify checkout failed/);
   const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{getCurrent:async()=>row});
-  assert.ok(noDirectory.includes('Not published: materialize requires a checkout directory'));
+  assert.match(noDirectory,/Not published: could not verify publication/);
+  assert.doesNotMatch(noDirectory,/materialize requires a checkout directory/);
   // Ambiguous push remotes and stale publication authority must fail without losing evidence.
   git(work,'remote','add','duplicate',remote);
-  assert.ok((await answer()).includes('Not published: materialize requires one matching GitHub push URL'));
+  const ambiguous=await answer();
+  assert.match(ambiguous,/Not published: could not verify publication/);
+  assert.doesNotMatch(ambiguous,/matching GitHub push URL/);
   git(work,'remote','remove','duplicate');
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
-  assert.ok(stale.includes('Not published: materialize result changed before publication')); assert.ok(stale.includes('```diff\n'+patch));
+  assert.match(stale,/Publication unverified: could not verify publication/);
+  assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
+  assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
+  assert.ok(stale.includes('```diff\n'+patch));
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

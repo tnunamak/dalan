@@ -14,7 +14,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignmentWithContext, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait,
+  prepareAssignmentWithContext, explicitReadIntent, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -77,7 +77,7 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, cancelledAt:s.cancelledAt ?? null, cancelledByGrace:s.cancelledByGrace === true, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, cancelledRid: s.cancelledRid ?? null, cancelledAt:s.cancelledAt ?? null, cancelledByGrace:s.cancelledByGrace === true, finishedAfterCancel:s.finishedAfterCancel===true, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
 const readSession = id => readJsonPrivate(sessionFile(id));
 // Independent of the session lock: never overwrite another process's live session record.
@@ -126,6 +126,26 @@ async function readRow(rid, signal, admission = false, matchingWorkerOnly = fals
 }
 const attachedAdmission = row => ({ status: row.status, execution: row.execution, ...(row.status === 'queued' ? row.admission : {}) });
 
+function assertReadIntent(intent,assignment) {
+  if(!intent) return;
+  const input=assignment.inputs?.[0], paths=assignment.scope_paths;
+  const original=explicitReadIntent(withoutNote(assignment.brief));
+  if(!original||original.repo.toLowerCase()!==intent.repo.toLowerCase()||original.sha!==intent.sha||
+      original.scope.length!==intent.scope.length||!original.scope.every(file=>intent.scope.includes(file))||
+      input?.github_repo?.toLowerCase()!==intent.repo.toLowerCase()||input.base_sha!==intent.sha||input.head_sha!==intent.sha||
+      !Array.isArray(paths)||!paths.length||!Array.isArray(assignment.read_paths)||
+      assignment.read_paths.length!==paths.length||!paths.every(file=>assignment.read_paths.includes(file)&&
+        intent.scope.some(entry=>file===entry||file.startsWith(entry+'/')))) {
+    throw new Refusal('The existing work does not match the requested repository revision and read scope. Submit new work with the full task.');
+  }
+}
+
+function withReadScope(context,scope,count) {
+  const accepted=Number.isSafeInteger(count)&&count>0?`${count} files. Use list_files to page through them`
+    :Array.isArray(scope)&&scope.length?JSON.stringify(scope):null;
+  return accepted===null?context:`${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${accepted}.`;
+}
+
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
 //   no row                     -> check eligibility, submit
@@ -133,6 +153,7 @@ const attachedAdmission = row => ({ status: row.status, execution: row.execution
 //   row cancelled or expired   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
 async function acquire(s, parsed, ctl) {
+  const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
   // A legacy row belongs to this retry only when its authenticated worker matches.
   if (!parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
@@ -153,22 +174,41 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      assertReadIntent(readIntent,row.assignment);
+      if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
+      if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
-        repositoryContext: preparedByAttempt.get(rid)?.repositoryContext ?? storedRepositoryContext(row.assignment),
+        ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
+        repositoryContext: storedRepositoryContext(row.assignment, preparedByAttempt.get(rid)?.repositoryContext),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     const status = await call('/status', null);
-    const refusal = bridgeRefusal(status, IN_FLIGHT_CAP, WORKER, parsed.priority, true);
+    const target = WORKER ?? status.default_worker ?? 'dot';
+    const workerBreak = status.by_worker?.[target]?.worker_break ?? (target==='dot'?status.worker_break:null);
+    const refusal = bridgeRefusal({...status,worker_break:workerBreak}, IN_FLIGHT_CAP+(ctl.correction?.row.status==='queued'?1:0), WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
     let prepared=preparedByAttempt.get(rid);
     if(!prepared) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
-      const {assignment, repositoryContext} = await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
+      const correction=ctl.correction;
+      const {assignment, repositoryContext} = correction
+        ? {assignment:{...correction.row.assignment,request_id:rid,brief:parsed.brief,valid_until:validUntil,acp_brief_hash:briefHash},repositoryContext:correction.prior.repositoryContext}
+        : await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
+      if(correction) {
+        // The bridge derives inherited exclusions after checking the prior owner capability.
+        delete assignment.scope_excluded;
+        delete assignment.paged_read_scope;
+        if(assignment.inputs.length) assignment.read_paths=assignment.scope_paths;
+        body.revises={prior_id:correction.prior.rid,prior_token:tokenFor(correction.prior.rid),withdraw_prior:true,require_active_prior:true};
+        body.command_key=`acp-correct:${rid}`;
+        if(correction.row.execution) body.execution=correction.row.execution;
+        if(correction.row.review) body.review=true;
+      }
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil,repositoryContext}; preparedByAttempt.set(rid,prepared);
     }
@@ -191,14 +231,22 @@ async function acquire(s, parsed, ctl) {
     // A late response may arrive after bounded cancel has released the session lock.
     ctl.abort.signal.throwIfAborted();
     if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
+    // All retries use the same deadline, within the bridge's pre-admission withdrawal retention.
+    body.facade_submit_until ??= Math.min(Date.parse(validUntil),Date.now()+600_000);
     const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid, correctionPrior:ctl.correction.prior,
+        admitUntil:body.facade_submit_until } : {}),
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
     ctl.pending = intent;
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
-    try { const admitted = await call('/submit', null, { method: 'POST', payload: body, timeoutMs: SUBMIT_DEADLINE_MS }); prepared.admission = admitted.admission ?? {status:admitted.status ?? 'queued', execution:admitted.execution, submission_warnings:admitted.submission_warnings}; }
+    try {
+      const admitted=await call('/submit',null,{method:'POST',payload:body,timeoutMs:SUBMIT_DEADLINE_MS});
+      prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
+    }
     catch (e) {
       if (e.message === 'request_id conflict') {
         if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
@@ -222,6 +270,7 @@ async function acquire(s, parsed, ctl) {
       throw e;
     }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
@@ -232,12 +281,15 @@ async function resultText(row, s) {
   if (r?.outcome === 'refused_by_provider') return `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
-  if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) return `${text}\n\n${decideHint(row.request_id)}`;
+  if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) {
+    const evidence = workerRunEvidenceLines(row);
+    return [text, ...(evidence.length ? [evidence.join('\n')] : []), decideHint(row.request_id)].join('\n\n');
+  }
   const art = r?.workspace_evidence?.patch_artifact;
   const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
   return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
-    getCurrent:()=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id)});
+    getCurrent:({signal})=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id,{signal})});
 }
 
 // ---------------------------------------------------------------- patch observations
@@ -269,19 +321,21 @@ function publishPending(s, ctl) {
   saveSession(s);
 }
 
-function storedRepositoryContext(assignment) {
+function storedRepositoryContext(assignment, preparedContext) {
   const input = assignment?.inputs?.[0];
-  if (!input) return 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  return `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  if (!input) return preparedContext ?? 'No repository input was submitted. The worker sees only the local material included in the brief.';
+  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  const fileCount = assignment.paged_read_scope === true ? assignment.scope_paths.length : undefined;
+  return withReadScope(context, assignment.read_paths, fileCount);
 }
 
 function admissionText(admission, attached) {
-  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings} = admission ?? {};
+  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until} = admission ?? {};
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
   const window = days => count(days) ? `, ${days} days` : '';
-  const line = [start === 'now' ? 'starts now' : start === 'queued' ? 'queued' :
+  const line = [start === 'now' && Date.parse(reserved_until)>Date.now() ? 'starts now' : ['queued','now'].includes(start) ? 'queued' :
     ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
   if (count(ahead?.count)) {
@@ -333,39 +387,72 @@ async function runTurn(s, ctl, text, say, client) {
   const incoming = { ...parsePrompt(text, { worker: WORKER }), legacyRequestRoot: parsePrompt(text).requestRoot };
   let parsed = incoming;
   const notes = ctl.pending?.notes ?? [];
+  const correction=/^Correct ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(incoming.brief);
+  const incomingRead=explicitReadIntent(correction?correction[2].trim():incoming.brief);
+  const correctionRoot=correction ? `acp-${sha256(JSON.stringify([WORKER,correction[1],correction[2].trim()])).slice(0,24)}` : null;
+  let correctionRetry=correction&&ctl.pending?.revises===correction[1]&&ctl.pending.root===correctionRoot;
+  if(correction&&!correctionRetry&&ctl.pending?.rid!==correction[1]) throw new Refusal('the named work is not held by this child; no correction was sent');
   if (ctl.pending) {
-    const row = ctl.pending.submission_pending ? await readRow(ctl.pending.rid, undefined, true) : await readRowOrThrow(ctl.pending.rid, undefined, true);
+    const pending = ctl.pending;
+    // Take the deadline sample before the authoritative read. A read that
+    // started before the deadline can still miss a concurrent first admission.
+    const admissionExpired = (pending.admitUntil ?? Date.parse(pending.validUntil ?? '')) <= Date.now();
+    let row = pending.submission_pending ? await readRow(pending.rid, undefined, true) : await readRowOrThrow(pending.rid, undefined, true);
     if (!row) {
-      const { rid, validUntil } = ctl.pending;
-      if (Date.parse(validUntil ?? '') <= Date.now()) {
-        // The authoritative lookup still found no row after its admission window.
-        // Clear the stale intent, but never reinterpret a continuation as new work.
+      if (!admissionExpired) throw new Refusal(`submission ${pending.rid} is not yet confirmed; retained its identity and did not submit again`);
+      const prior = pending.correctionPrior;
+      if (prior) row = await readRow(prior.rid, undefined, true);
+      if (!row || !['queued','claimed'].includes(row.status) || row.cancellation_requested) {
         ctl.pending = null;
         publishPending(s, ctl);
-        throw new Refusal(`submission ${rid} did not appear before its admission window ended; no new work was submitted`);
+        const priorLocation = prior ? ` Find the earlier work with dalan get ${prior.rid}.` : '';
+        throw new Refusal(`submission ${pending.rid} did not appear before its admission window ended; no new work was submitted.${priorLocation}`);
       }
-      throw new Refusal(`submission ${rid} is not yet confirmed; retained its identity and did not submit again`);
+      ctl.pending = prior;
+      correctionRetry = false;
+      publishPending(s, ctl);
+      if (!correction) await say('agent_message_chunk', `The correction was not admitted. Continuing earlier work ${prior.rid}.\n`);
     }
+    assertReadIntent(incomingRead,row.assignment);
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
+      if (ctl.pending.revises && row.revises?.request_id !== ctl.pending.revises) throw new Refusal('the stored work does not match the requested correction');
       delete ctl.pending.submission_pending;
+      delete ctl.pending.correctionPrior;
+      delete ctl.pending.admitUntil;
     }
     ctl.pending.admission = attachedAdmission(row);
-    ctl.pending.repositoryContext ??= storedRepositoryContext(row.assignment);
+    ctl.pending.revises ??= row.revises?.request_id;
+    ctl.pending.repositoryContext = storedRepositoryContext(row.assignment, ctl.pending.repositoryContext);
     parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
+    if(correction&&!correctionRetry) {
+      const rawDelta=correction[2].trim();
+      const delta=incomingRead?rawDelta.split(/\r?\n/).slice(1).join('\n').trim():rawDelta;
+      const prior=ctl.pending;
+      if(!delta)throw new Refusal('write the correction on the next line');
+      ctl.correction={prior,row};
+      parsed.brief=`${parsed.brief}\n\nRequester correction:\n${delta}`;
+      parsed.requestRoot=correctionRoot;
+      // Save the successor only when acquire has a durable submit identity to reconcile.
+      ctl.pending=null;
+    }
   }
   for (let expiries = 0; ; expiries++) {
     const attached = !!ctl.pending;
     if (ctl.pending) {
       // Attached already (a steer, or T3's continuation prompt after a restart): do not submit; report what was not sent.
       const steerText = text.trim();
-      if (steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
+      if (!correctionRetry && steerText && steerText !== CONTINUE_PROMPT && sha256(incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
       try { ctl.pending = await acquire(s, parsed, ctl); }
-      catch (e) { if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl); throw e; }
-      ctl.pending.notes = notes;
+      catch (e) {
+        if(!ctl.pending&&ctl.correction) { ctl.pending=ctl.correction.prior; publishPending(s,ctl); }
+        if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl);
+        throw e;
+      }
+      ctl.pending.notes = ctl.correction ? [] : notes;
       if (ctl.cancelled) {
         if (ctl.withdrawWork) {
           ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
@@ -388,7 +475,7 @@ async function runTurn(s, ctl, text, say, client) {
     const contextLine = ctl.pending.repositoryContext ? `\n${ctl.pending.repositoryContext}` : '';
     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
       ? `\n${ctl.pending.expectedWaitLine}` : '';
-    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
+    await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
     for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
     if (ctl.cancelled) {
@@ -398,6 +485,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
+      if(ctl.pending.revises) throw refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       await say('agent_thought_chunk', `${ctl.pending.rid} expired unclaimed; resubmitting\n`);
       ctl.pending = null;
@@ -479,9 +567,10 @@ async function waitLoop(s, ctl, say, client) {
       const timeoutAt = Date.now();
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
-      // Refill reports the default worker's break. A missing reply cannot clear a known break.
-      const confirmedBreak = status?.refill?.worker_break;
-      if ((row.target_worker === 'dot' || (breakActive && !row.target_worker)) && typeof confirmedBreak === 'boolean') {
+      const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
+      const legacyBreak = (row.target_worker==='dot'||(breakActive&&!row.target_worker)) ? status?.refill?.worker_break : undefined;
+      const confirmedBreak = typeof ownedBreak==='boolean' ? ownedBreak : legacyBreak;
+      if (typeof confirmedBreak === 'boolean') {
         if (confirmedBreak && !breakActive) {
           await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break; expected end: unknown. The child turn remains held.\n\n`);
         }
@@ -662,9 +751,9 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     if (s.ctl) {
       const rid = s.ctl.pending?.rid;
       const correction = rid
-        ? `Submit corrected work with dalan correct ${rid} or dalan_correct with revises=${rid}.`
+        ? `Steer with "Correct ${rid}" on the first line and your correction on the next. You can also submit corrected work with dalan correct ${rid}.`
         : 'Once the work ID is available, submit corrected work with dalan correct WORK_ID or dalan_correct with revises=WORK_ID.';
-      throw acp.RequestError.invalidRequest(null, `prompt already active. Steering a held ACP child is unprobed. ${correction}`);
+      throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
     const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
@@ -686,11 +775,18 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.cancelledRid = saved?.cancelledRid ?? null;
       s.cancelledAt = saved?.cancelledAt ?? null;
       s.cancelledByGrace = saved?.cancelledByGrace === true;
+      s.finishedAfterCancel = saved?.finishedAfterCancel === true;
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
-        if (text.trim() !== CONTINUE_PROMPT && Date.now() < intent.not_before) {
-          // A prompt in the native steer window keeps the original work attached.
-          fs.rmSync(cancellationFile(s.id), {force:true}); intent=null;
+        const followUp = text.trim() !== CONTINUE_PROMPT;
+        const insideGrace = Date.now() < intent.not_before;
+        const kept = intent.bridge
+          ? (await askGraceBridge(intent, followUp && insideGrace ? 'keep' : 'state', ctl.abort.signal)).kept
+          : followUp && insideGrace;
+        if (kept) {
+          delete ctl.pending.cancel_requested; publishPending(s, ctl);
+          fs.rmSync(cancellationFile(s.id), {force:true});
+          intent=null;
         } else if (Date.now() < intent.not_before) {
           await sleep(intent.not_before-Date.now(), ctl.abort.signal);
         }
@@ -710,7 +806,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       if (!ctl.pending && s.cancelledRid && s.cancelledByGrace && Date.now()-Date.parse(s.cancelledAt)<60000) {
         s.cancelledByGrace=false;saveSession(s);
-        await say('agent_message_chunk', `Your earlier work ${s.cancelledRid} was cancelled at ${s.cancelledAt} (no follow-up within 2 s). This message was not submitted. Resend the full task if you want new work.\n`);
+        const state = s.finishedAfterCancel
+          ? 'finished after cancellation was requested. Its result was not delivered to this turn.'
+          : `was cancelled at ${s.cancelledAt} (no follow-up within 2 s).`;
+        await say('agent_message_chunk', `Your earlier work ${s.cancelledRid} ${state} This message was not submitted. Resend the full task if you want new work.\n`);
         return {stopReason:'end_turn'};
       }
       if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
@@ -761,7 +860,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       if (outcome.cancelled) {
         await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
         await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
-        if (ctl.withdrawWork && ctl.pending?.cancel_requested) throw refuse('Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.', {failure_type:'transport_error',failure_type_source:'dot_acp_cancel_pending'});
+        if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested) throw refuse('Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.', {failure_type:'transport_error',failure_type_source:'dot_acp_cancel_pending'});
         return { stopReason: 'cancelled' };
       }
       if (outcome.resumable) {
@@ -792,21 +891,58 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     const s = sessions.get(params.sessionId);
     const ctl = s?.ctl;
     if (!s) return;
+    if (ctl?.cancelled) return;
     const explicitControl = params._meta?.dalanControl !== undefined;
     const withdrawalRid = explicitControl ? explicitWithdrawalRid(params._meta)
       : ctl?.pending?.rid ?? s.pending?.rid ?? readSession(s.id)?.pending?.rid;
-    if (!explicitControl && withdrawalRid) {
-      writeJsonPrivate(cancellationFile(s.id), {rid:withdrawalRid,not_before:Date.now()+CANCEL_GRACE_MS});
-      retryWithdrawal(s,withdrawalRid);
-    }
+    const grace = !explicitControl && withdrawalRid ? armWithdrawalGrace(s, withdrawalRid, ctl) : null;
     if (!ctl) { if (explicitControl && withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
-    if (ctl.cancelled) return;
     ctl.cancelled = true;
     ctl.withdrawWork = explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
     if(!explicitControl) ctl.workerState='withdrawal_pending_grace';
-    ctl.cancelDone = ctl.withdrawWork ? cancelPending(s, ctl) : Promise.resolve();
+    ctl.cancelDone = ctl.withdrawWork ? cancelPending(s, ctl) : grace ?? Promise.resolve();
     ctl.abort.abort();
   });
+
+function askGraceBridge(intent, action, signal) {
+  return adminRequest(P.socket,'/cancel-grace',{method:'POST',token:tokenFor(intent.rid),timeoutMs:1500,signal,
+    payload:{id:intent.rid,intent:intent.bridge,action,...(intent.before_admission?{before_admission:true}:{})}});
+}
+
+async function armWithdrawalGrace(s, rid, ctl) {
+  if (ctl) ctl.graceUnconfirmed=true;
+  const file = cancellationFile(s.id);
+  const saved = readJsonPrivate(file);
+  const newIntent=()=>({rid,requested_at:Date.now(),not_before:Date.now()+CANCEL_GRACE_MS,bridge:randomUUID(),
+    before_admission:(ctl?.pending??s.pending)?.submission_pending===true});
+  let intent = saved?.rid===rid && saved.not_before ? saved :newIntent();
+  writeJsonPrivate(file,intent);
+  try {
+    if (intent.bridge) {
+      let reply = await askGraceBridge(intent,'arm');
+      if(reply.kept) {
+        // A new cancellation of this session must not inherit an earlier keep decision.
+        intent=newIntent(); writeJsonPrivate(file,intent);
+        reply=await askGraceBridge(intent,'arm');
+      }
+      intent.not_before=reply.not_before;
+      writeJsonPrivate(file,intent);
+    }
+    if (ctl) {
+      ctl.graceUnconfirmed=false;
+      ctl.workerState=intent.bridge ? 'withdrawal_scheduled' : 'withdrawal_pending_grace';
+    }
+  } catch (error) {
+    if (error.http_status===404 || error.message==='unknown route') {
+      // Compatibility with a serving bridge from before durable withdrawal.
+      delete intent.bridge; writeJsonPrivate(file,intent);
+      if (ctl) ctl.graceUnconfirmed=false;
+    } else {
+      log(`grace withdrawal was not confirmed for ${rid}: ${error.message}`);
+    }
+  }
+  retryWithdrawal(s,rid);
+}
 
 function explicitWithdrawalRid(meta) {
   const control = meta?.dalanControl;
@@ -890,14 +1026,32 @@ async function cancelPending(s, ctl) {
       const intent=readJsonPrivate(cancellationFile(s.id));
       if (currentTurn(s, ctl) && intent?.rid === pending.rid) {
         if(intent.not_before && s.cancelledRid===pending.rid) {
-          s.cancelledAt=new Date().toISOString();s.cancelledByGrace=true;saveSession(s);
+          s.cancelledAt=new Date().toISOString();s.cancelledByGrace=true;
+          s.finishedAfterCancel=ctl.workerState==='finished_after_withdrawal_request';saveSession(s);
         }
         fs.rmSync(cancellationFile(s.id), { force: true });
       }
     };
     ctl.cancelledWorkId = pending.rid;
     let row = await readRowOrThrow(pending.rid);
-    if (row.status === 'finished' && pending.withdrawal_started) {
+    const grace = readJsonPrivate(cancellationFile(s.id));
+    if (grace?.bridge && !ctl.withdrawWork) {
+      const decision=await askGraceBridge(grace,'settle');
+      if(decision.kept) {
+        delete pending.cancel_requested;
+        publishPending(s,ctl);
+        clearIntent();
+        return;
+      }
+      if(decision.status==='queued'||decision.status==='claimed') {
+        if(!decision.pending) await askGraceBridge(grace,'arm');
+        return;
+      }
+      if(decision.status!==row.status) row=await readRowOrThrow(pending.rid);
+    }
+    const requestedAt = grace?.requested_at ?? (grace?.not_before-CANCEL_GRACE_MS);
+    const finishedDuringGrace = Date.parse(row.report?.created_at)>=requestedAt;
+    if (row.status === 'finished' && (pending.withdrawal_started || finishedDuringGrace)) {
       ctl.workerState = 'finished_after_withdrawal_request';
       s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl); clearIntent(); return;
     }

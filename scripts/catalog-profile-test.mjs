@@ -30,6 +30,9 @@ try {
   const stable=await start(undefined),stableCatalog=await snapshot(stable);
   assert(!stableCatalog.tools.tools.some(tool=>questionNames.has(tool.name)));
   const golden=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.golden.json',import.meta.url),'utf8'));
+  const {version}=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+  golden.discover._meta['io.modelcontextprotocol/serverInfo'].version=version;
+  golden.initialize.serverInfo.version=version;
   // The OAuth fixture uses a 60-second configured lease maximum. All other fields
   // must match the frozen no-auth golden, including order and descriptions.
   for(const tool of golden.tools.tools){
@@ -48,8 +51,19 @@ try {
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
-  const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog,questions:enabledCatalog,batch:batchCatalog})
-    .map(([name,catalog])=>[name,createHash('sha256').update(encode(catalog.tools)).digest('hex')]));
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'}},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
+  function withoutFinishEvidence(catalog) {
+    const tools=structuredClone(catalog.tools);
+    const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
+    for(const [field,schema] of Object.entries(finishEvidence)) {
+      assert.deepEqual(properties[field],schema,`finish evidence ${field}`);
+      assert(!required.includes(field),`finish evidence ${field} must be optional`);
+      delete properties[field];
+    }
+    return tools;
+  }
+  const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog.tools,questions:withoutFinishEvidence(enabledCatalog),batch:withoutFinishEvidence(batchCatalog)})
+    .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
     stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
@@ -76,8 +90,9 @@ try {
     assert.equal(adapter.q1('SELECT count(*) n FROM assignments WHERE request_id=?','req_protocol_hidden').n,0);
   }
   assert.deepEqual(enabledCatalog.tools.tools.filter(tool=>questionNames.has(tool.name)).map(tool=>tool.name),[...questionNames]);
-  enabledCatalog.tools.tools=enabledCatalog.tools.tools.filter(tool=>!questionNames.has(tool.name));
-  assert.equal(encode(enabledCatalog),encode(stableCatalog),'opt-in changed an existing definition');
+  const enabledTools=withoutFinishEvidence(enabledCatalog);
+  enabledTools.tools=enabledTools.tools.filter(tool=>!questionNames.has(tool.name));
+  assert.equal(encode({...enabledCatalog,tools:enabledTools}),encode(stableCatalog),'opt-in changed an existing definition beyond finish evidence');
   const id=enabled.requestId('profile_enabled'),owner=enabled.ownerToken('profile_enabled');
   let response=await enabled.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:'profile test',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:owner});assert(response.value);
   const grant=(await enabled.mcp('W1','claim',{request_id:id,claimant:'W1'})).value;assert(grant);

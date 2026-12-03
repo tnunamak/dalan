@@ -114,7 +114,7 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
 }
 const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. Its receipt is bridge-verified evidence; a test you ran yourself is not. available_check_details says what each id runs. If you finish with a patch and have not run the default check on it, the bridge runs default itself before it stores your report.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
-function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
+function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
 // scope_paths is the assignment's read/write allow-list (submission-policy `within`). No scope_paths, or the repo-wide
 // scope ".", means unrestricted, as before. Entries are normalised the same way submission-policy normalises them.
@@ -127,6 +127,15 @@ export const isExcludedPath=(p,excluded)=>{const parts=canonicalPath(p).split('/
 function scopeOf(assignment) {
   const raw=assignment.scope_paths, excluded=new Set((assignment.scope_excluded||[]).map(d=>canonicalPath(d.path)));
   const scope=Array.isArray(raw)&&raw.length?raw.map(p=>String(p).replace(/^\.\//,'').replace(/\/$/,'')):[];
+  if(assignment.paged_read_scope===true) {
+    const files=new Set(scope),dirs=new Set();
+    for(const file of files) {
+      for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) dirs.add(file.slice(0,i));
+    }
+    const sensitive=sensitivePolicyPaths();
+    if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    return {files,dirs,excluded,outputs:new Set(),sensitive};
+  }
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
   const sensitive=assignment.execution_scope==='implementation'&&excluded.size?sensitivePolicyPaths():null;
@@ -144,9 +153,10 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
 // A directory that holds a scope entry may be listed so the walk can reach it.
-const leadsToScope=(p,scope)=>!scope||!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`));
+const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
+  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
 function outputDirectoryHint(file,outputs) {
   const parent=[...outputs].find(p=>file.startsWith(`${p}/`));
   return parent?` output_paths entry ${parent} names one new file, not a directory. List each new file in output_paths (for example ${file}); ask the owner to resubmit with the exact file paths.`:'';
@@ -157,7 +167,7 @@ function realRelative(dir,file,fallback) { try { const rel=path.relative(fs.real
 function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path outside scope_paths: ${p}${outputDirectoryHint(p,scope?.outputs??[])}`); }
 // Walk from `start` and stop at `max` files. Large repos used to throw 'file tree limit' on every call,
 // so the worker could not list anything; now it gets the first `max` files and truncated:true.
-export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
+export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false;
   for(const line of patch.split('\n')) {
@@ -492,6 +502,79 @@ export function excludedPathsAccountedAtBase(mirror,assignment) {
   try { excluded=new Set(assignment.scope_excluded.map(entry=>relative(entry.path))); } catch { return false; }
   return listed.stdout.split('\0').filter(file=>file&&!excluded.has(file)).every(file=>!withheldRepoPath(file,policy.paths));
 }
+// Internal producer only: the caller must supply a persisted, validated assignment
+// and its trusted mirror. Do not accept a request-supplied path/ref or reuse checkout files.
+export const SCOPED_SOURCE_MAX_BYTES=512*1024;
+export function pinnedScopedSource(mirror,assignment) {
+  if(assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
+  const pin=assignmentInput(assignment).base_sha;
+  if(typeof pin!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)||
+    !Array.isArray(assignment.scope_paths)||!assignment.scope_paths.length)
+    throw new Error('validated pinned source scope required');
+  const scope=scopeOf({...assignment,output_paths:[]});
+  const policy=sensitivePolicyPaths();
+  if(policy.error) throw new Error('sensitive_policy_unavailable');
+  const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0'};
+  const readGit=(args,maxBuffer,input)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer,input});
+  const anchor=readGit(['cat-file','-t',pin],1024);
+  if(anchor.status!==0||anchor.stdout.toString().trim()!=='commit')
+    throw new Error('pinned source commit unavailable');
+  const tree=readGit(['ls-tree','-rlz','--full-tree',pin],16*1024*1024);
+  if(tree.error||tree.status!==0) throw new Error('pinned source tree unavailable');
+  const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+  const entries=[],spellings=new Map();
+  let total=0,offset=0;
+  while(offset<tree.stdout.length) {
+    const end=tree.stdout.indexOf(0,offset);
+    if(end<0) throw new Error('invalid pinned source tree');
+    const entry=tree.stdout.subarray(offset,end);
+    offset=end+1;
+    const tab=entry.indexOf(9);
+    if(tab<0) throw new Error('invalid pinned source tree');
+    const meta=/^100(?:644|755) blob ([a-f0-9]+) +(\d+)$/.exec(entry.subarray(0,tab).toString('ascii'));
+    if(!meta||meta[1].length!==pin.length) continue;
+    let file;
+    try { file=relative(decoder.decode(entry.subarray(tab+1))); } catch { continue; }
+    if(file.split('/').some(part=>/[:]|[. ]$/.test(part))||canonicalPath(file).split('/').some(part=>part==='.git'||part==='.gitmodules')||!inScope(file,scope)||
+      withheldRepoPath(file,policy.paths)||secretContent.test(file)) continue;
+    const parts=file.split('/');
+    for(let i=1;i<=parts.length;i++) {
+      const spelling=parts.slice(0,i).join('/'),key=canonicalPath(spelling);
+      if(spellings.has(key)&&spellings.get(key)!==spelling) throw new Error('pinned source paths collide');
+      spellings.set(key,spelling);
+    }
+    const length=Number(meta[2]);
+    total+=length;
+    if(entries.length>=256||total>SCOPED_SOURCE_MAX_BYTES) throw new Error('pinned source snapshot exceeds limits');
+    entries.push({file,oid:meta[1],length});
+  }
+  const files=[],blobs=new Map();
+  const manifest={schema_version:1,pin,scope_complete:false,files};
+  if(!entries.length) return {manifest,blobs};
+  const batch=readGit(['cat-file','--batch'],total+entries.length*96,entries.map(entry=>entry.oid).join('\n')+'\n');
+  if(batch.error||batch.status!==0) throw new Error('pinned source blob unavailable');
+  let cursor=0;
+  for(const {file,oid,length} of entries) {
+    const header=Buffer.from(`${oid} blob ${length}\n`);
+    if(!batch.stdout.subarray(cursor,cursor+header.length).equals(header)) throw new Error('invalid pinned source batch');
+    cursor+=header.length;
+    const bytes=batch.stdout.subarray(cursor,cursor+length);
+    cursor+=length;
+    if(batch.stdout[cursor++]!==10) throw new Error('invalid pinned source batch');
+    if(bytes.includes(0)) continue;
+    let content;
+    try { content=decoder.decode(bytes); } catch { continue; }
+    if(secretContent.test(content)||redactSecrets(content).redacted) continue;
+    files.push({path:file,length,sha256:sha(bytes)});
+    blobs.set(file,bytes);
+  }
+  if(cursor!==batch.stdout.length) throw new Error('invalid pinned source batch');
+  // Claim completeness only for an exact file list. Directory scopes always
+  // describe the approved subset without disclosing whether paths were withheld.
+  manifest.scope_complete=Boolean(scope?.paths?.length&&!scope.excluded.size&&scope.paths.every(file=>blobs.has(file)));
+  return {manifest,blobs};
+}
+
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.
 const preview=(list,shown)=>list===null?null:({preview:list.slice(0,shown),total:list.length,truncated:list.length>shown});
 // The lists go to one bounded artifact; null when every list is empty. The cap counts the serialized JSON, envelope and separators
@@ -614,7 +697,9 @@ export class Workspace {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
-    const missing=p&&!fs.lstatSync(safePath(dir,p),{throwIfNoEntry:false});
+    const start=p?safePath(dir,p):null;
+    if(start&&!leadsToScope(realRelative(dir,start,p),scope)) throw new Error(`path outside scope_paths: ${p}`);
+    const missing=start&&!fs.lstatSync(start,{throwIfNoEntry:false});
     const outputs=outputsOf(a.assignment);
     const creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
       if(!inScope(output,scope)||(p&&!output.startsWith(p+'/'))) return false;
@@ -1335,6 +1420,7 @@ export class Workspace {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
+    if(a.assignment.paged_read_scope===true) throw new Error('paged read scope only supports listing and reading files');
     const artifacts=this.store.db.prepare("SELECT COALESCE(client_artifact_id,id) id,size,sha256 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='upload' AND sealed=1").all(requestId,claimId);
     if(!a.assignment.inputs?.some(input=>input.github_repo)) return {checks:[],artifacts:artifacts};
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
@@ -1378,6 +1464,7 @@ export class Workspace {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
+    if(a.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
     if(typeof id!=='string'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact_id: must match art_ followed by 8 to 128 letters, digits, _ or -');
     if(!Number.isInteger(offset)||offset<0) throw new Error('invalid offset: must be a whole number, 0 or more, equal to the bytes stored so far');
     if(typeof base64!=='string') throw new Error('invalid data_base64: must be a string (an empty string is allowed)');

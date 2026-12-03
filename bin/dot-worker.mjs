@@ -17,7 +17,7 @@ import { formatStatusSummary } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -41,6 +41,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal } from '../src/answer-journal.mjs';
+import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -92,7 +93,7 @@ function bridgeNotRunning(error) {
   if(selected) return Object.assign(error,{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]});
   return Object.assign(error,{message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]});
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const transportFailure=error=>reject(Object.assign(error.syscall==='connect'&&['ENOENT','ECONNREFUSED'].includes(error.code)?bridgeNotRunning(error):error,{kind:'transport'}));
@@ -110,7 +111,11 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000) {
         else resolve(value);
       });
     });
-    if(timeoutMs>0) req.setTimeout(timeoutMs,()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'})));
+    if(timeoutMs>0) {
+      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'}));
+      if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
+      else req.setTimeout(timeoutMs,expire);
+    }
     req.on('error',transportFailure); req.end(bytes);
   });
 }
@@ -163,12 +168,18 @@ function receipt(id) {
 }
 // A row the ACP adapter (T3 worker provider) submitted has no CLI receipt: its owner token is HMAC(acp-secret, request id).
 // Deriving it lets the T3 parent get, download, accept and reject that row. The bridge still checks the token.
-function acpReceipt(id) {
+function acpOwnerSecret() {
   const file=process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
-  let secret;
-  try { if((fs.statSync(file).mode&0o777)!==0o600) return null; secret=fs.readFileSync(file,'utf8').trim(); } catch { return null; }
-  if(secret.length<32) return null;
-  return {request_id:id,token:createHmac('sha256',secret).update(id).digest('hex'),acp:true};
+  try {
+    if((fs.statSync(file).mode&0o777)!==0o600) return null;
+    const secret=fs.readFileSync(file,'utf8').trim();
+    return secret.length>=32?secret:null;
+  } catch { return null; }
+}
+const acpOwnerToken=(secret,id)=>createHmac('sha256',secret).update(id).digest('hex');
+function acpReceipt(id) {
+  const secret=acpOwnerSecret();
+  return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
 function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
@@ -272,6 +283,35 @@ function producerReceipts(producer,cache) {
   }
   return [...cache.values()].filter(Boolean);
 }
+// Native sessions are a local discovery index, never proof of owner authority.
+function nativeInboxReceipts(producer) {
+  const dir=process.env.DOT_ACP_STATE_DIR||defaultPath(home,'.local/state/dot-bridge/acp');
+  let files;
+  try { files=fs.readdirSync(dir,{withFileTypes:true}); }
+  catch(error) { if(error.code==='ENOENT') return []; throw error; }
+  const secret=acpOwnerSecret();
+  if(!secret) return [];
+  const owned=new Map();
+  for(const file of files) {
+    const sessionId=file.name.slice(0,-5);
+    if(!file.isFile()||!file.name.endsWith('.json')||!SESSION_ID.test(sessionId)) continue;
+    let saved;
+    try { saved=readJsonPrivate(sessionPath(dir,sessionId)); }
+    catch(error) { if(['invalid_session_state','state_permissions'].includes(error.code)) continue; throw error; }
+    if(saved?.id!==sessionId) continue;
+    const completed=Array.isArray(saved.completed)?saved.completed:[];
+    for(const work of [saved.pending,...completed]) {
+      const id=work?.rid;
+      if(typeof id!=='string'||!/^[-\w]{8,128}$/.test(id)||owned.has(id)) continue;
+      if(producer!==null&&producer!==sessionId&&producer!==work.original_host_task_id) continue;
+      if(fs.existsSync(receiptPath(id))) continue;
+      owned.set(id,{id,token:acpOwnerToken(secret,id)});
+    }
+  }
+  return [...owned.values()];
+}
+const peekInboxPage=(items,timeoutMs)=>request('/owner-states','POST',{items},{},timeoutMs,true);
+
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
@@ -316,9 +356,17 @@ async function inbox() {
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
+  if(!markRead) {
+    const owned=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+    for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
+    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
+    if(read.error) throw read.error;
+    if(read.partial_read) process.exitCode=1;
+    return {...buildInbox(read.states,scopeAll?'all':producer,{cutoff}),...(read.partial_read?{partial_read:read.partial_read}:{})};
+  }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
-  if(!markRead) return buildInbox(read.states,scopeAll?'all':producer,{cutoff});
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>i.group!=='question'&&i.group!=='undecided'&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
@@ -572,6 +620,10 @@ async function main() {
           // scope paths dropped) are applied and the submit retried once only with --allow-scope-prune (--fix-scope is its old spelling).
           // The refused first submit stored nothing, so the same request_id and receipt stay valid.
           if(!(error.kind==='http'&&error.http_status===400&&error.suggested_scope_paths)) throw error;
+          if(body.read_paths!==undefined||body.read_list!==undefined) {
+            error.fix=['Correct the explicit read paths and scope_paths together in the assignment.'];
+            throw error;
+          }
           const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
           const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
           if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
@@ -624,13 +676,25 @@ async function main() {
     case 'status': {
       refuseUnknownOptions('status',{flags:['--json','--explain']});
       result = await request('/status');
+      let recoveryLine='';
+      const native=nativeInboxReceipts(producerId());
+      if(native.length) {
+        const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500});
+        if(!recovery.legacy) {
+          const available=buildInbox(recovery.states,'native').counts.finished_unread;
+          result={...result,native_results_available:available,
+            ...(recovery.partial_read?{native_recovery_partial:recovery.partial_read}:{})};
+          if(available) recoveryLine=`\n${available} unread native result(s) available (dalan inbox --all).`;
+          if(recovery.partial_read) recoveryLine+='\nNative inbox scan incomplete (dalan inbox --all).';
+        }
+      }
       if (args.includes('--explain')) {
         let metrics = null;
         try { metrics = await request('/metrics'); if (!metrics?.window) metrics = null; } catch { /* an older bridge has no /metrics */ }
         const explanation = explainStatus(result) + '\n' + (metrics ? explainMetrics(metrics) : 'metrics=unavailable');
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
-        else { result = explanation; plainOutput = true; }
-      } else if (!json) { result = formatStatusSummary(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME }); plainOutput = true; }
+        else { result = explanation+recoveryLine; plainOutput = true; }
+      } else if (!json) { result = formatStatusSummary(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
       break;
     }
     case 'tool': {

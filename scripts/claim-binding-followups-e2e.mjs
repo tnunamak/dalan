@@ -187,12 +187,45 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
   function claimRow(id) {const d=db();try {return d.prepare('SELECT * FROM claims WHERE request_id=?').get(id);}finally{d.close();}}
   function revision(id) {const d=db();try {return d.prepare('SELECT revision FROM claim_command_revisions WHERE job=?').get(id)?.revision;}finally{d.close();}}
   // Owner-side calls go through the admin socket with the capability the fixture submits with.
-  function ownerPost(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json','x-owner-capability':'owner'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function ownerPost(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json','x-owner-capability':'owner',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
   return {auth,connect,submit,submitRaw,rpc,heldRpc,mutationState,snapshot,claimRow,revision,ownerPost,claimArgs,state,writeWorkers,workersFile,home,config,stop,start,getOutput:()=>stdout+stderr,logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
 }
 
 const baseWorkers=(over={})=>({default_execution:'worker',workers:{dot:{destination:declaration(),repos:[REPO],workspaceAllowed:true,...over},other:{}}});
 const noDestination=()=>({default_execution:'worker',workers:{dot:{repos:[REPO],workspaceAllowed:true},other:{}}});
+
+test('scoped artifact requires the live granting connection even for the same subject',{timeout:60000},async t=>{
+  const f=await fixture(t,{workers:noDestination()});
+  const a=f.connect('scoped-a');
+  const id='req_scoped_holder',control='req_scoped_other_holder';
+  await f.submit(id,{repo:true});
+  await f.submit(control);
+  const granted=await f.rpc(a,'claim',f.claimArgs(id));
+  assert.ok(granted.claim_id,JSON.stringify(granted));
+  const tool='fetch_scoped_input';
+  const operator=fs.readFileSync(path.join(f.config,'operator.key'),'utf8').trim();
+  const permission=await f.ownerPost('/tools/grant',{name:tool,worker:'dot'},{'x-operator-key':operator});
+  assert.ok(!permission.error,JSON.stringify(permission));
+  const listed=await f.rpc(a,'list_tools');
+  const schema_hash=listed.tools.find(definition=>definition.name===tool)?.schema_hash;
+  assert.ok(schema_hash,JSON.stringify(listed));
+  const args={tool,schema_hash,arguments:{request_id:id,claim_id:granted.claim_id}};
+  const controlResult=await f.rpc(a,'call_tool_read',args);
+  assert.ok(controlResult.data_base64,JSON.stringify(controlResult));
+  const complete=await f.heldRpc(a,'call_tool_read',args);
+  const b=f.connect('scoped-b','dot',true);
+  const other=await f.rpc(b,'claim',f.claimArgs(control));
+  assert.ok(other.claim_id,JSON.stringify(other));
+  assert.equal(f.claimRow(id).subject,f.claimRow(control).subject);
+  assert.notEqual(f.claimRow(id).connection_id,f.claimRow(control).connection_id);
+  const refused=await f.rpc(b,'call_tool_read',args);
+  assert.match(refused.error,/granting connection is not live or does not match/);
+  assert.doesNotMatch(JSON.stringify(refused),/data_base64/);
+  const after=await complete();
+  assert.equal(after.body.result?.isError,true,JSON.stringify(after));
+  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match/);
+  assert.doesNotMatch(JSON.stringify(after),/data_base64/);
+});
 
 const CANARY='PRIVATE_CONFIG_CANARY_7f3a';
 // Mirrors Store.destinationConfigurationError: the only text a caller may receive for any configuration failure.

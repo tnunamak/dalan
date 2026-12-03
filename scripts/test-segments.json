@@ -181,6 +181,7 @@
   "node scripts/submission-policy-e2e.mjs",
   "node --test scripts/scanner-stderr-test.mjs",
   "node scripts/status-evidence-test.mjs",
+  "node --test scripts/status-running-version-test.mjs",
   "node scripts/db-read-volume-test.mjs",
   "node scripts/loopback-probe-test.mjs",
   "node scripts/pr-preflight-test.mjs",
@@ -339,7 +340,7 @@
   "node --test scripts/backup-recipe-test.mjs",
   "node scripts/generic-profile-test.mjs",
   "node scripts/legacy-init-start-test.mjs",
-  "node scripts/test-segments.mjs --self-test",
+  "node scripts/test-segments.mjs --summary-self-test",
   "node scripts/install-inbox-test.mjs",
   "node scripts/legacy-acquisition-guidance-test.mjs",
   "node scripts/worker-repo-policy-test.mjs",
@@ -360,7 +361,6 @@
   "node scripts/integration-store-immutability-test.mjs",
   "node scripts/integration-verification-binding-test.mjs",
   "node scripts/patch-apply-default-test.mjs",
-  "node scripts/integrator-verifier-test.mjs",
   "node scripts/integrator-worktree-filter-context-test.mjs",
   "node scripts/integration-candidate-upsert-race-test.mjs",
   "node scripts/integrator-policy-rejection-test.mjs",
@@ -465,5 +465,6 @@
   "node scripts/worker-bridge-setup-partial-test.mjs",
   "node --test src/nr-*.test.mjs",
   "node --test scripts/ideal-c-test.mjs",
-  "node scripts/publication-grant-test.mjs"
+  "node scripts/publication-grant-test.mjs",
+  "node --test scripts/d8-scoped-artifact-e2e.mjs"
 ]

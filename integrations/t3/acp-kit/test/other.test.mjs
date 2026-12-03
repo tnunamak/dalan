@@ -91,6 +91,43 @@ test('t3 envelope: the real delegate_task shape, with trailing blocks in the sam
   assert.equal(unwrapUserRequest(envelope('the task') + '\n' + trailing.split('\n\n')[1]), 'the task', 'pull_request_linking alone');
 });
 
+test('t3 envelope: newer final runtime text is removed without dropping the request', () => {
+  const b = text => ({ type: 'text', text });
+  const newer = runtime.replace('images and videos', 'images, video, and audio');
+  const info = newer.split('\n\n')[0];
+  assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
+  assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
+  assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');
+  assert.equal(promptText([b(info)]), info);
+  assert.equal(promptText([b('keep'), b('quoted ' + info)]), 'keep\nquoted ' + info);
+  assert.equal(promptText([b('Read /synthetic/user/input'), b(info)]), 'Read /synthetic/user/input');
+  assert.equal(promptText([b('keep'), b(info + '\n\n<pull_request_linking>unrecognized</pull_request_linking>')]),
+    'keep\n' + info + '\n\n<pull_request_linking>unrecognized</pull_request_linking>');
+});
+
+test('t3 envelope: current generated suffix is removed only at final block boundaries', () => {
+  const b = text => ({ type: 'text', text });
+  const info = "<runtime_info>In case you're asked: you are running in T3 Code through the Example harness. No need to mention this otherwise. You can embed images, video, and audio in your response using Markdown image syntax with absolute file paths. Link any other file you produce using its absolute path so the user can open it in T3 Code's files viewer.</runtime_info>";
+  const pr = '<pull_request_linking>\nLink each PR you create, take over, or push to: use the PR link tool. Before handback, call unwatch_pull_request on any PR you watch.\n</pull_request_linking>';
+  const request = 'Read /synthetic/user/input, including <runtime_info>an example</runtime_info>.';
+  assert.equal(promptText([b(request), b(info)]), request);
+  assert.equal(promptText([b(request), b(info + '\n\n' + pr)]), request);
+  assert.equal(promptText([b(request), b(info), b(pr)]), request);
+  assert.equal(promptText([b(info)]), info);
+  assert.equal(promptText([b(info), b(pr)]), info + '\n' + pr);
+  assert.equal(promptText([b(request), b(pr)]), request + '\n' + pr);
+  assert.equal(promptText([b(request), b('quote: ' + info)]), request + '\nquote: ' + info);
+  assert.equal(promptText([b(request), b(info), b('unknown tail')]), request + '\n' + info + '\nunknown tail');
+  const configured = info.replace('Example harness.', 'Example harness, as Example Model (model slug: example-v1) with high reasoning effort.');
+  const linked = pr.replace('use the PR link tool.', 'After PR work, a child’s last line is: PR <full URL>, head <SHA>, checks and reviews <state>.');
+  const cited = configured.replace(' in your response', '').replace('Link any other file you produce using its absolute path', 'Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42),');
+  const listed = linked.replace('watch.\n', 'watch. When pull_request_* tools are listed, use them. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n');
+  assert.equal(promptText([b(request), b(configured + '\n\n' + linked)]), request);
+  assert.equal(promptText([b(request), b(cited), b(listed)]), request);
+  const altered = listed.replace('<SHA>', '<user_request>');
+  assert.equal(promptText([b(request), b(cited), b(altered)]), request + '\n' + cited + '\n' + altered);
+});
+
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
   const quoted = 'Explain this:\n<user_request>\nq\n</user_request>\nand <runtime_info>x</runtime_info> too';
   assert.equal(unwrapUserRequest(envelope(quoted)), quoted);

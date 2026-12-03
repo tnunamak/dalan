@@ -1,4 +1,4 @@
-import { materialize } from './patch-apply.mjs';
+import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
 // request-id rules, submit eligibility and the payload builder. Nothing here speaks ACP.
@@ -12,7 +12,8 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, submissionLimits } from './submission-policy.mjs';
+import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { adminSocketPathError, adminSocketPath } from './admin-socket.mjs';
@@ -338,6 +339,35 @@ export async function prepareAssignmentWithContext(request, options, env = proce
     throw error;
   }
 }
+// Older hosts carry explicit repository intent in a marked first line. The
+// existing submission compiler still authorizes the pinned tree and paths.
+export function explicitReadIntent(brief) {
+  const lines=brief.split(/\r?\n/);
+  const markers=[];
+  let fence=null,buildMarker=false;
+  for(const [index,line] of lines.entries()) {
+    const delimiter=/^[ \t]*(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if(delimiter) {
+      if(!fence) fence=delimiter;
+      else if(delimiter[0]===fence[0]&&delimiter.length>=fence.length) fence=null;
+    } else if(!fence) {
+      if(/^[ \t]*\[dalan-read\b/i.test(line)) markers.push(index);
+      if(/^[ \t]*\[dot-build\b/i.test(line)) buildMarker=true;
+    }
+  }
+  if(!markers.length) return null;
+  const header=/^\[dalan-read\][ \t]+([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([a-f0-9]{40})[ \t]+(\S+(?:[ \t]+\S+)*)[ \t]*$/i.exec(lines[0]);
+  if(!header||markers.length!==1||markers[0]!==0||buildMarker) {
+    throw new Refusal('Use one first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.');
+  }
+  const [,repo,sha,list]=header;
+  const scope=list.split(/[ \t]+/).map(file=>file.replace(/^\.\//,''));
+  if(scope.length>200||new Set(scope).size!==scope.length||!scope.every(file=>readablePath(file)&&isLiteralScopePath(file))) {
+    throw new Refusal('The [dalan-read] line must name distinct repository-relative paths.');
+  }
+  return {repo,sha:sha.toLowerCase(),scope};
+}
+
 async function prepareUnexplained({ cwd, ...request }, options, env) {
   // A text-only worker cannot open host files, so a brief that names one would end BLOCKED after a wake-up cycle. Refuse
   // at submit, while the sender can still paste the content. URLs and repository-relative names are allowed.
@@ -347,9 +377,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  const explicitRead = explicitReadIntent(request.brief);
   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
   // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
-  const named = namedRepoInputs(request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
+  const named = namedRepoInputs(explicitRead ? `${explicitRead.repo}@${explicitRead.sha}` : request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
   const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
   const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
   if (named?.refused) {
@@ -392,7 +423,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
+  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
   if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
   else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
   else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
@@ -487,7 +518,11 @@ export function buildAssignment({ requestId, brief, inputs, validUntil, build = 
     schema_version: 1, request_id: requestId, brief, inputs,
     ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
     ...(inputs.length && created.length ? { output_paths: created } : {}),
-    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
+    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
+      (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
+        'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+
+        'Leave the source unchanged and do not push. Record each command and exit code in finish.runs. '+
+        'If the workspace, shell, or other required access is unavailable, report that limit and which checks did not run.' : ''),
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
 }
@@ -611,32 +646,58 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
-export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent}) {
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs}) {
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true});
+      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
-  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+  } catch(error) {
+    publication={published:false,reason:publicationFailureText(error),
+      remote_effect:error?.remote_effect,cleanup_pending:error?.cleanup_pending===true};
+  }
   return buildResultText(row,text,patch,proseCheck,publication);
+}
+
+export function workerRunEvidenceLines(row) {
+  const lines = [];
+  const runs = (row.worker_runs ?? []).map(run => `${run.command} exit ${run.exit_code}`);
+  if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
+  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
+  return lines;
 }
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
-  const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
+  const art = ev.patch_artifact;
+  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
+  const lines = [];
+  if (published) {
+    lines.push('Published and verified by Dalan.',
+      `Branch: ${publication.branch}`, `Draft PR: ${publication.pr_url}`,
+      `Verified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`,
+      '', 'Worker report (before publication verification):');
+  }
+  lines.push(text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`);
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
   const skippedReason=ev.checks_skipped?.at(-1)?.reason;
   // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
-  const runs = (row.worker_runs ?? []).map(run => `${run.command} exit ${run.exit_code}`);
-  if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
-  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
+  lines.push(...workerRunEvidenceLines(row));
   if (proseCheck) lines.push(proseCheckText(proseCheck));
-  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
-  if (published) lines.push(`Branch: ${publication.branch}\nDraft PR: ${publication.pr_url}\nVerified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`);
-  else if (publication) lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  const remote = published ? null : publication?.remote_effect;
+  if (remote) {
+    lines.push(`Publication unverified: ${publication.reason}`);
+    const branchStatus = remote.branch_state === 'push_succeeded' ? 'Branch push succeeded'
+      : remote.branch_state === 'observed' ? 'Observed remote branch' : 'Branch push unconfirmed';
+    lines.push(`${branchStatus}: ${remote.branch}.`);
+    if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+  } else if (!published && publication) {
+    lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  }
+  if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
@@ -646,6 +707,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   }
   if (published) {
     lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (remote) {
+    lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
     return lines.join('\n');
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);

@@ -11,11 +11,11 @@ function fixture(t) {
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   store.submit(payload(prior),delivery,null,priorToken);
-  const submit=(withdraw=true)=>{
+  const submit=(withdraw=true,requireActive=false)=>{
     const next=payload(successor);
     return store.submit(next,delivery,null,successorToken,false,null,'normal',null,next,
       1,undefined,null,'host',null,null,'correction-fixture',null,null,null,null,null,
-      {prior_id:prior,prior_token:priorToken,...(withdraw?{withdraw_prior:true}:{})});
+      {prior_id:prior,prior_token:priorToken,...(withdraw?{withdraw_prior:true}:{}),...(requireActive?{require_active_prior:true}:{})});
   };
   return {store,submit};
 }
@@ -58,4 +58,23 @@ test('an exact correction retry reuses the receipt and cannot change withdrawal 
   assert.deepEqual(submit(),{...first,duplicate:true});
   assert.throws(()=>submit(false),/KEY_CONFLICT/);
   assert.equal(store.get(prior).lifecycle_events.filter(event=>event.type==='withdraw_work').length,1);
+});
+
+test('a held correction cannot allocate a successor after the prior result was accepted',t=>{
+  const {store,submit}=fixture(t);
+  const held=store.claim(prior,'fixture-worker');
+  store.finish(prior,held.claim_id,'completed','old fixture','old fixture');
+  store.decide(prior,'accepted');
+  assert.throws(()=>submit(true,true),/revises_prior_not_active/);
+  assert.equal(store.hasAssignment(successor),false);
+  assert.equal(store.get(prior).revised_by,null);
+});
+
+test('a held correction retries once and cannot shed its active-prior condition',t=>{
+  const {store,submit}=fixture(t);
+  const first=submit(true,true);
+  assert.deepEqual(submit(true,true),{...first,duplicate:true});
+  assert.throws(()=>submit(true,false),/KEY_CONFLICT/);
+  assert.equal(store.get(prior).status,'cancelled');
+  assert.equal(store.get(prior).revised_by.request_id,successor);
 });

@@ -45,6 +45,19 @@ try {
   write('a.py', 'x = 1\n'); git('add', '.'); git('commit', '-qm', 'base'); git('remote', 'add', 'origin', bare); git('push', '-qu', 'origin', 'main');
   const head = git('rev-parse', 'HEAD');
 
+  await step('pinned read-only work explains worker-run check evidence', async () => {
+    const pinned = await prep('Look at a.py and run its requested check.');
+    assert.equal(pinned.execution_scope,'read-only');
+    assert.equal(pinned.inputs[0]?.base_sha,head);
+    assert.match(pinned.expected_output,/authorized files at the pinned commit/);
+    assert.match(pinned.expected_output,/command and exit code in finish\.runs/);
+    assert.match(pinned.expected_output,/report that limit/);
+    const textOnly = await prepareAssignment({cwd:root,requestId:'fixture_text_only',brief:'Return a marker.',
+      validUntil:'2099-01-01T00:00:00Z'},options);
+    assert.deepEqual(textOnly.inputs,[]);
+    assert.equal(textOnly.expected_output,'A complete answer as plain text. Put the result in the finish call.');
+  });
+
   // ---- F1: a T3 delegate_task prompt reduces to the request
   await step('T3 delegate_task envelope and trailing blocks are not in the brief', async () => {
     const task = '[dot-decision:fixture_envelope_1]\nReview the retry logic in the sync module and list the three riskiest paths.\n' + 'Detail line for the review. '.repeat(100);

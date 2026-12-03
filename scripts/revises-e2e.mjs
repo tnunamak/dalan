@@ -24,7 +24,7 @@ const read=(sql,...params)=>{const db=new DatabaseSync(join(root,'bridge.db'),{r
 // Every durable row that belongs to one request, as JSON: what "byte-identical" compares.
 const rowsOf=id=>JSON.stringify(read("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").flatMap(({name})=>{
   if(name==='job_revisions'||!read(`SELECT name FROM pragma_table_info('${name}')`).some(c=>c.name==='request_id')) return [];
-  return [[name,read(`SELECT * FROM ${name} WHERE request_id=? ORDER BY rowid`,id)]];
+  return [[name,read(`SELECT * FROM ${name} WHERE request_id=?`,id).map(row=>JSON.stringify(row)).sort()]];
 }));
 let service=null;
 async function start() {

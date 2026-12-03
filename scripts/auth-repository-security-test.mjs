@@ -10,6 +10,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 
 // Synthetic fixtures are removed on exit; set DALAN_KEEP_TEST_FIXTURES=1 to keep them for debugging.
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-auth-repository-'));
@@ -487,7 +488,7 @@ test('I5: real MCP denials are bounded and rate-limited per principal before arg
     assert.equal(legacy.isError, false);
     assert(!JSON.stringify(legacy).includes(longKey.trim().split('\n').at(-2)), 'legacy diff or check output exposed a headerless PEM body');
     const ownerPatch = await new Promise((resolve, reject) => {
-      const request = http.get({ socketPath: path.join(data, 'admin.sock'), path: `/artifact?id=${finishedJob.artifact.artifact_id}`, headers: { 'x-owner-capability': 'owner' } }, response => {
+      const request = http.get({ socketPath: adminSocketPath(data), path: `/artifact?id=${finishedJob.artifact.artifact_id}`, headers: { 'x-owner-capability': 'owner' } }, response => {
         const bytes = []; response.on('data', b => bytes.push(b)); response.on('end', () => resolve({ status: response.statusCode, bytes: Buffer.concat(bytes) }));
       }); request.on('error', reject);
     });

@@ -13,12 +13,44 @@ import { test } from 'node:test';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
-import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
+import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>{
+    const r=spawnSync('git',['-C',root,...args],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    return r.stdout.trim();
+  };
+  git('init','-q');
+  fs.mkdirSync(join(root,'safe'));
+  fs.writeFileSync(join(root,'safe','allowed.txt'),'approved at pin\n');
+  fs.writeFileSync(join(root,'safe','omitted.txt'),'synthetic withheld marker\n');
+  fs.writeFileSync(join(root,'outside.txt'),'different scope marker\n');
+  fs.writeFileSync(join(root,'safe','unscannable.bin'),Buffer.from([0,255]));
+  fs.symlinkSync('allowed.txt',join(root,'safe','alias.txt'));
+  git('add','--all');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','synthetic pin');
+  const pin=git('rev-parse','HEAD');
+  fs.writeFileSync(join(root,'safe','allowed.txt'),'dirty replacement\n');
+  const assignment=task(['safe'],{
+    inputs:[{github_repo:'test/fixture',base_sha:pin}],
+    scope_excluded:[{path:'safe/omitted.txt',reason:'fixture exclusion'}],
+  });
+  const {manifest,blobs}=pinnedScopedSource(root,assignment);
+  const approved=Buffer.from('approved at pin\n');
+  assert.deepEqual(manifest,{
+    schema_version:1,pin,scope_complete:false,
+    files:[{path:'safe/allowed.txt',length:approved.length,sha256:createHash('sha256').update(approved).digest('hex')}],
+  });
+  assert.deepEqual([...blobs],[['safe/allowed.txt',approved]]);
+});
 
 await test('Git can mark more omitted paths than a single argument vector can hold',t=>{
   // Insert tracked empty blobs directly, so the fixture needs only one index.
@@ -140,6 +172,19 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
 
 // Without the option a hard name still refuses a directory scope.
 assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }), /(?:sensitive scope path|hard sensitive path exclusion): /);
+// A linked correction keeps its prior omissions even when current policy would allow the name.
+{
+  const original='docs/Résumé.md', alias='docs/re\u0301sume\u0301.md', safe='docs/README.md';
+  const scanDocs=()=>({files:[original,alias,safe],diffFiles:[],diff:'',symlinks:[]});
+  assert.doesNotThrow(()=>validateSubmission(task([alias]),{scanInput:scanDocs}));
+  const inheritedExclusions=[{path:original,reason:'previous owner policy'}];
+  const options={scanInput:scanDocs,excludeSensitive:true,inheritedExclusions};
+  assert.throws(()=>validateSubmission(task([alias]),options),/the prior assignment excluded this path/);
+  const corrected=validateSubmission(task(['docs']),options);
+  assert.deepEqual(corrected.scope_paths,[safe]);
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===original&&entry.reason==='previous owner policy'));
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===alias));
+}
 // a code file named for what it handles is not sensitive by name (auth_session.rs, credential-setup.test.ts); config and images still are
 { const code = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'docs/agent-authored/design.md', 'img/auth.png', 'src/auth.json', 'scripts/secrets.sh'];
   const r = validateSubmission(task(['src', 'docs', 'img', 'scripts']), { scanInput: () => ({ files: code, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true });

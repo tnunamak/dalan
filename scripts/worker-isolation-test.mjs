@@ -14,6 +14,8 @@ import { generateKeyPairSync, sign, randomUUID, randomBytes, createHash } from '
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Store } from '../src/store.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
@@ -849,6 +851,90 @@ try {
   await check('two workers with one subject and one webhook URL get two distinct subscriptions', async () => {
     assert.ok(subscribed.dot && subscribed.lark); assert.notEqual(subscribed.dot, subscribed.lark);
     assert.deepEqual(dbRead(server, 'SELECT id,worker FROM subscriptions ORDER BY worker').map(r => r.worker), ['dot', 'lark']);
+  });
+
+  await check('a live HTTP admission holds the last lane for its own request', async () => {
+    const busy=[];
+    const request=(id,worker,opts=[])=>{
+      const reply=server.submit(id,worker,opts);
+      assert.equal(reply.code,0,reply.stderr);
+      return JSON.parse(reply.stdout);
+    };
+    const claim=(id,bearer=T.dot)=>server.tool(bearer,'claim',{request_id:id,claimant:'reservation-fixture'});
+    const finish=async (id,claimId)=>{
+      const reply=await server.tool(T.dot,'finish',{request_id:id,claim_id:claimId,outcome:'completed',summary:'fixture',result:'fixture'});
+      assert.equal(reply.ok,true,reply.error);
+    };
+    for(let i=0;i<2;i++) {
+      const id=rid('busy');
+      request(id,'dot');
+      const result=await claim(id);
+      assert.equal(result.ok,true,result.error);
+      busy.push([id,result.value.claim_id]);
+    }
+    const first=rid('reserve'),next=rid('waiting');
+    assert.equal(request(first,'dot',['--dry-run','--caller-waiting']).admission.start,'queued');
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    const admitted=request(first,'dot',['--caller-waiting']).admission;
+    assert.equal(admitted.start,'now');
+    assert.ok(Date.parse(admitted.reserved_until)>Date.now());
+    const replay=request(first,'dot',['--caller-waiting']);
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.admission.reserved_until,admitted.reserved_until);
+    assert.equal(request(next,'dot',['--caller-waiting']).admission.start,'queued');
+    const listed=await server.tool(T.dot,'list_pending');
+    assert.equal(listed.ok,true,listed.error);
+    assert.equal(listed.value.free_lanes,0);
+    assert.equal(listed.value.reserved_request_id,first);
+    assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
+    const wrongWorker=await claim(first,T.lark);
+    assert.equal(wrongWorker.ok,false);
+    assert.match(wrongWorker.error,/assignment not found/);
+    const rival=await claim(next);
+    assert.equal(rival.ok,false);
+    assert.match(rival.error,/capacity_full/);
+    let holder;
+    if(process.env.DALAN_CATALOG_PROFILE==='batch-claim-v1') {
+      assert.equal(listed.value.next_action,'claim with next=1 now');
+      const args={next:8,claimant:'reservation-fixture',acquisition_id:rid('reservation-batch')};
+      const batch=await server.tool(T.dot,'claim',args);
+      assert.equal(batch.ok,true,batch.error);
+      assert.deepEqual(batch.value.claims.map(job=>job.request_id),[first]);
+      holder=batch.value.claims[0];
+      const replay=await server.tool(T.dot,'claim',args);
+      assert.equal(replay.ok,true,replay.error);
+      assert.deepEqual(replay.value.claims.map(job=>job.claim_id),[holder.claim_id]);
+    } else {
+      const result=await claim(first);
+      assert.equal(result.ok,true,result.error);
+      holder=result.value;
+    }
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    await finish(first,holder.claim_id);
+    const admittedNext=await claim(next);
+    assert.equal(admittedNext.ok,true,admittedNext.error);
+    await finish(next,admittedNext.value.claim_id);
+    for(const [id,claimId] of busy) await finish(id,claimId);
+    const quiesce=on=>new Promise((resolve,reject)=>{
+      const socketPath=adminSocketPath(path.dirname(server.dbPath));
+      const operator=fs.readFileSync(defaultPath(server.home,'.config/dot-bridge/operator.key'),'utf8').trim();
+      const req=http.request({socketPath,path:'/quiesce',method:'POST',headers:{'content-type':'application/json','x-operator-key':operator}},res=>{
+        let body='';
+        res.on('data',chunk=>body+=chunk);
+        res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(body)}));
+      });
+      req.on('error',reject);
+      req.end(JSON.stringify({on}));
+    });
+    const beforeRestart=rid('before-restart'),duringRestart=rid('during-restart');
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'now');
+    assert.equal((await quiesce(true)).code,200);
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal((await quiesce(false)).code,200);
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    for(const id of [beforeRestart,duringRestart]) assert.equal(server.cli(['cancel',id]).code,0);
   });
 
   const ids = { a: rid('a'), a2: rid('a2'), b: rid('b'), b2: rid('b2'), p: rid('p'), none: rid('none') };

@@ -25,7 +25,7 @@ import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
-import { Workspace, NOT_IDENTIFIED } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
@@ -39,7 +39,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { loadCapacity } from './projects.mjs';
+import { assignmentInput, loadCapacity } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -146,11 +146,12 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   console.error(`dalan: startup: no worker is configured (${workersFile} is missing); run \`dalan init --worker NAME\` to create one, or \`dalan init --legacy\` (or set DALAN_LEGACY_PROFILE=1) to keep the single-worker legacy profile`);
   process.exit(1);
 }
+let quiescing=false;
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -177,12 +178,62 @@ const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const guardArtifactDownload = createArtifactDownloadGuard({log});
+const scopedSourceChunk=18*1024;
 const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   t3_post:t3PostHandler,
+  scoped_input_artifact:{
+    effectClass:'read',
+    requireCurrentRead:true,
+    validateConfig(_config,{name}) {
+      if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
+    },
+    authorizeReplay({args,context}) {
+      const {worker,subject,builtin,connection_id}=context,connection=builtin?(connection_id??''):null;
+      const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+      try {
+        if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
+        store.assertProtocolAvailable(requestId);
+        const row=store.get(requestId);
+        if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
+        const claim=store.assertClaim(requestId,claimId,subject,worker);
+        store.assertMutationConnection(requestId,claim,connection);
+        if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
+        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
+        assertRepoAllowed(worker,row.assignment);
+        return [requestId,claim.claim_id,claim.epoch,subject,connection];
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+    run({args,context:{worker,subject}}) {
+      const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+      const offset=args.offset??0;
+      if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
+      try {
+        const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
+        if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
+        const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
+        if(!manifest.files.length) throw new Error('no approved scoped input files');
+        const files=manifest.files.map(file=>{
+          const bytes=blobs.get(file.path);
+          guardArtifactDownload({bytes,sha256:file.sha256,id:'scoped-input-file',requestId});
+          return {...file,data_base64:bytes.toString('base64')};
+        });
+        const bytes=Buffer.from(JSON.stringify({...manifest,files}));
+        if(bytes.length>SCOPED_SOURCE_MAX_BYTES) throw new Error('scoped input exceeds the download limit; use a smaller scope');
+        const hash=createHash('sha256').update(bytes).digest('hex');
+        guardArtifactDownload({bytes,sha256:hash,id:'scoped-input',requestId});
+        if(args.sha256!==undefined&&args.sha256!==hash) throw new Error('scoped input changed');
+        if(offset>=bytes.length) throw new Error('invalid scoped input offset');
+        const end=Math.min(offset+scopedSourceChunk,bytes.length);
+        const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
+        if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
+        return result;
+      } catch(error) { throw assignmentRegistryRefusal(error); }
+    },
+  },
   worker_refusal:{
     effectClass:'write',
     validateConfig(_config,{name}) {
@@ -321,6 +372,17 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
 // Worker-written text in an owner read is masked on the way out. The database keeps the exact text, so a retried finish
 // with the same body stays the same finish.
 const maskText=value=>typeof value==='string'?redactOutput(value):value;
+function repositoryReadScope(assignment) {
+  if(assignment?.execution_scope!=='read-only'||(!Array.isArray(assignment.read_paths)&&assignment.paged_read_scope!==true)||!assignment.scope_paths?.length) return {};
+  // Older stored requests can predate pinned-input validation. Do not claim a verified scope for those rows.
+  let input;
+  try { input=assignmentInput(assignment); } catch { return {}; }
+  const {github_repo,base_sha,head_sha,input_patch}=input;
+  const scope=assignment.paged_read_scope===true
+    ?{file_count:assignment.scope_paths.length,paged:true}
+    :{scope_paths:assignment.scope_paths};
+  return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
+}
 function maskedForOwner(response) {
   const out={...response};
   if(out.report) out.report={...out.report,summary:maskText(out.report.summary),result:maskText(out.report.result)};
@@ -513,6 +575,13 @@ const scopeFor=name=>t3ReadTools.has(name)||readTools.has(name)?'dalan.read':'da
 // Same name mapping as the protected-resource metadata and the 401 challenge, so all three surfaces agree.
 const advertisedScope=name=>wireScope(scopeFor(name),legacyScopeNames(oauth));
 if(oauth) for(const item of tools) item.securitySchemes=[{type:'oauth2',scopes:[advertisedScope(item.name)]}];
+// Existing clients may still report these fields. Keep the frozen discovery schemas stable.
+const advertisedTools=['stable','legacy-v46'].includes(catalogProfile)?tools.map(tool=>{
+  if(tool.name!=='finish') return tool;
+  const properties=Object.fromEntries(Object.entries(tool.inputSchema.properties)
+    .filter(([field])=>!['runs','session','run_limit'].includes(field)));
+  return {...tool,inputSchema:{...tool.inputSchema,properties}};
+}):tools;
 // During an update, refuse a changed catalog before either listener can expose it.
 const catalogGuardFile=path.join(configDir,'service-catalog.json');
 if(fs.existsSync(catalogGuardFile)) {
@@ -521,7 +590,7 @@ if(fs.existsSync(catalogGuardFile)) {
   const guard=JSON.parse(fs.readFileSync(catalogGuardFile,'utf8'));
   const normalize=value=>Array.isArray(value)?value.map(normalize):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,normalize(value[key])])):value;
   const ordered=catalogs=>Object.fromEntries(Object.keys(catalogs).sort().map(worker=>[worker,[...catalogs[worker]].sort((a,b)=>a.name.localeCompare(b.name))]));
-  const actual=Object.fromEntries([...workers.workers.keys()].map(worker=>[worker,catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,worker,'t3')):tools]));
+  const actual=Object.fromEntries([...workers.workers.keys()].map(worker=>[worker,catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,worker,'t3')):advertisedTools]));
   if(guard.version!==packageVersion||JSON.stringify(normalize(ordered(guard.catalogs??{})))!==JSON.stringify(normalize(ordered(actual))))throw new Error('service catalog guard mismatch');
 }
 const refusalRegistration={
@@ -534,9 +603,15 @@ const refusalRegistration={
 const refusalFinish={inputSchema:schema({
   ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
 },['request_id','claim_id','result','outcome'])};
+const scopedInputRegistration={
+  name:'fetch_scoped_input',
+  description:'Read the approved pinned files for this live assignment. Concatenate decoded data_base64 chunks until next_offset is null. For later calls pass that offset and the first sha256. Verify the assembled artifact hash before using the files. Omit idempotency_key.',
+  class:'read',handler:{kind:'scoped_input_artifact'},
+  inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},sha256:hashField},['request_id','claim_id']),
+};
 if(toolNames.has('list_tools')) {
   const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of toolRegistry.initializeWorkerTools(specs,workers.workers.keys()))
+  for(const name of [...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
 function assignmentRegistryRefusal(error) {
@@ -623,8 +698,8 @@ function breakWaitReply(breakId,requestIds,note) {
     request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
 }
 function activeBreakWait(row) {
-  if(row?.target_worker!=='dot'||!['queued','claimed'].includes(row.status)) return null;
-  const active=store.holdingBreak();
+  if(!row||!['queued','claimed'].includes(row.status)) return null;
+  const active=store.holdingBreak(row.target_worker??'dot');
   return active?breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'):null;
 }
 function waitSummary(requestId, attention=null) {
@@ -773,23 +848,40 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   waiters.set(requestId,waiter);
   notifyAttachedWaiter(requestId);
 }
+function logPendingReply(reply,{worker,subject},callId,batch={}) {
+  log({kind:'list_pending_result',call_id:callId,worker,subject,free_lanes:reply.free_lanes,claims_accepted:reply.claims_accepted,
+    total:reply.assignments.length,request_ids:reply.assignments.slice(0,20).map(item=>item.request_id),...batch});
+}
+
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchCapacityReply(name,reply,principal) {
-  if(!batchClaimProfile||!['list_pending','claim','progress','finish'].includes(name)) return reply;
+function batchCapacityReply(name,reply,principal,callId) {
+  if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
+  const recordListing=name==='list_pending'&&!!callId;
+  if(!batchClaimProfile) {
+    if(recordListing) logPendingReply(reply,principal,callId);
+    return reply;
+  }
   const {worker,subject}=principal;
-  const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const ready_queued=store.listPending(worker,{batch:true}).filter(item=>!item.blocked).length;
+  const {free_lanes,ready,available,reservedId}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const ready_queued=ready.length;
   const hint=store.claimHint(worker);
-  const hintFree=hint===null?Infinity:Math.max(0,hint-store.recentClaimCount(worker));
-  const next=Math.min(free_lanes,ready_queued,8,hintFree);
-  const next_action=quiescing?restartQuiesceText:store.paused()?'Claims are paused; call list_pending again later.':
-    next>0?`claim with next=${next} now`:
-    free_lanes===0?'Continue held work and finish one before claiming more.':
-    ready_queued>0&&hintFree===0?'Lanes are free but the claim hint is full; claim again when the hint allows more.':
-    'No ready queued work; call list_pending again later.';
+  const hintFree=hint===null?Infinity:Math.max(Number(!!reservedId),hint-store.recentClaimCount(worker));
+  const next=Math.min(available,ready_queued,8,hintFree);
+  const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
+    store.paused()?['paused','Claims are paused; call list_pending again later.']:
+    next>0?['ready',`claim with next=${next} now`]:
+    available===0?['lanes_full','Continue held work and finish one before claiming more.']:
+    ready_queued>0&&hintFree===0?['hint_full','Lanes are free but the claim hint is full; claim again when the hint allows more.']:
+    ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
-  return {next_action,free_lanes,ready_queued,...rest};
+  const response={next_action,free_lanes,ready_queued,...rest};
+  if(recordListing) {
+    const recommended=reason==='ready'?next:0;
+    logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,
+      ready_head_ids:ready.slice(0,recommended).map(item=>item.request_id)});
+  }
+  return response;
 }
 // Result guidance only; tool descriptions stay fixed.
 const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
@@ -1050,7 +1142,7 @@ async function submitPolicy(body,req,dryRun) {
   return {...result,execution,excluded_workers:excludedWorkers};
 }
 
-let quiescing=false,admittedInFlight=0;
+let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
 function quiesceStatus() {
   return {on:quiescing,admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
@@ -1197,24 +1289,24 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
-      const {free_lanes,worker_max_claims}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,free_lanes,worker,!quiescing);
+      store.recordListed(assignments,free_lanes+Number(!!reserved_request_id),worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
-      log({kind:'list_pending_result',subject,free_lanes,total:assignments.length,request_ids:assignments.slice(0,20).map(x=>x.request_id)});
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing&&!store.paused();
-      const next=claims_accepted?store.nextQueued(free_lanes,null,worker):{};
+      const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
         const claimant=str(a.claimant,'claimant',128);
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-        const {claims,retry}=await store.claimBatch({next:a.next,available:lanes(),worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
+        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        const {claims,retry}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
           (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms})},principal,undefined,signal,mode));
         return {claims,...(retry?{retry:true}:{}),free_lanes:lanes()};
       }
@@ -1245,8 +1337,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,a.lease_ms,ctx,principal.builtin?(principal.connection_id??''):null,batchMode);
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
-      const {free_lanes,queued}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1286,12 +1378,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.assertFinishClaim(requestId,claimId,subject,worker);
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
+        store.applyFacadeWithdrawal(requestId);
         const existing=store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(requestId);
         let captureEvidence=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         if(!existing) {
           store.assertQuestionsResolved(requestId,claimId,a.outcome);
           const request=store.get(requestId);
+          const pagedRead=request.assignment.paged_read_scope===true;
+          if(pagedRead&&a.artifact_ids?.length) throw new Error('paged read scope does not support artifacts');
           const needsWorkspace=workspaceEnabled&&(a.artifact_ids?.length||request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length);
           const assignmentNeedsWorkspace=request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length;
           const requiredWorkspaceEvidence=!!(a.artifact_ids?.length||request.assignment.output_paths?.length);
@@ -1313,7 +1408,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(workerWorkspaceEnabled&&request.status==='claimed'&&a.outcome==='completed') { await workspace.checkBeforeFinish(requestId,claimId,subject,worker);workspaceFence(); }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
-          if(request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
+          if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
             captureEvidence=onRollback=>{
               const base=snapshot?snapshot(onRollback):null;
@@ -1322,7 +1417,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        if(!existing) { store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession); }
+        if(!existing) {
+          const capture=captureEvidence;
+          captureEvidence=onRollback=>{
+            store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
+            return capture?.(onRollback)??null;
+          };
+        }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -1391,7 +1492,7 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal) {
+async function dispatch(message,principal,signal,callId) {
   const p=message.params??{};
   switch(message.method) {
     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
@@ -1399,8 +1500,8 @@ async function dispatch(message,principal,signal) {
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
-    case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?tools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):tools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1446,7 +1547,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal)}},eventStream); }
+    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id)}},eventStream); }
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
@@ -1488,7 +1589,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
       const supersedes=body.supersedes===undefined?null:body.supersedes;
-      // {prior_id, prior_token}: this job corrects that one. Shape and authority are checked by the Store, in the submit transaction.
+      // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
       const follows=body.follows===undefined?null:body.follows;
       const destinationRevision=body.destination_revision??null;
@@ -1534,6 +1635,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const dryRun=url.pathname==='/submit-preview';
       if(body.dry_run!==undefined&&typeof body.dry_run!=='boolean') throw new Error('invalid dry_run');
       if(body.assignment&&Object.hasOwn(body.assignment,'scope_excluded')) throw new Error('assignment declares scope_excluded; only the bridge records what it dropped from a scope');
+      if(body.assignment&&Object.hasOwn(body.assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
       const declaredSource=body.meta?.source??'agent';
       for(const [value,label] of [[body,'submit request'],[body.meta,'meta'],[body.assignment,'assignment']]) assertNoDeclaredConsumer(value,label,declaredSource);
       const meta=normalizeMeta(body.meta);
@@ -1563,6 +1665,9 @@ const adminServer=http.createServer(async(req,res)=>{
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       let order=null;
       if(isNew) {
+        // checkRetry has already verified the prior owner's capability and the active worker.
+        const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
+        const inheritedExclusions=priorAssignment?.scope_excluded;
         order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -1572,7 +1677,9 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
-          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot'}),
+          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+            allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
+            pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{
             if(p.execution_scope!=='implementation') return null;
             const readiness=admitImplementation(p,{execution:jobExecution,worker:storedTarget??target??'dot'});
@@ -1581,7 +1688,7 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           preflight:p=>preflightPR(p),
           // Advisory only, like Store.submit: a supersede target leaves the queued count unchanged. Store.submit rechecks it in its transaction.
-          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:(r.target==='dot'?store.holdingBreak():null),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
+          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:store.holdingBreak(r.target),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
           defaultValidity:(kind,r)=>store.defaultValidUntil(r.target,kind),
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
@@ -1597,7 +1704,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
+        const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
@@ -1608,6 +1716,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
+      if(body.facade_submit_until!==undefined&&!store.hasAssignment(payload.request_id)) {
+        const until=body.facade_submit_until;
+        if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
+        if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+      }
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
@@ -1618,7 +1731,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
-      return json(res,200,{...result,admission:admission(),execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      const observedAdmission=store.admissionForQueuedRequest(payload.request_id)??admission();
+      return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(url.pathname==='/get') {
@@ -1630,6 +1744,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      Object.assign(got,repositoryReadScope(got.assignment));
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
         if(snapshot) got.admission=snapshot;
@@ -1647,6 +1762,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
       if(!row) throw new Error('artifact not found');
       adminOwner(req,row.request_id);
+      if(store.get(row.request_id).assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
       try {
         guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
@@ -1690,9 +1806,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        const row=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
+        const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
         const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-        return {request_id:requestId,status:row.status,blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+        return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -1710,7 +1826,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -1813,7 +1929,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
         // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
-        if(body.on!==quiescing) store.restartSkipClock();
+        if(body.on!==quiescing) store.restartSkipClock({releaseReservations:body.on});
         quiescing=body.on;
       }
       return json(res,200,quiesceStatus());
@@ -1825,6 +1941,28 @@ const adminServer=http.createServer(async(req,res)=>{
       log({kind:'claim_abandoned',request_id:requestId,epoch:result.abandoned.epoch,actor:'operator'});
       runDrain();
       return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
+    }
+    if(url.pathname==='/cancel-grace'&&req.method==='POST') {
+      const requestId=id(body.id);
+      const intent=id(body.intent,'intent');
+      if(body.before_admission===true&&!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)&&['arm','keep','state'].includes(body.action)) {
+        const token=str(req.headers['x-owner-capability'],'owner capability',128);
+        if(token.length<32) throw new Error('invalid owner capability');
+        return json(res,200,store.facadeWithdrawalBeforeAdmission(requestId,intent,body.action,token));
+      }
+      adminOwner(req,requestId);
+      if(body.action==='arm') return json(res,200,store.armFacadeWithdrawal(requestId,intent));
+      if(body.action==='keep') return json(res,200,store.keepFacadeWork(requestId,intent));
+      if(body.action==='state') return json(res,200,{kept:!!store.facadeKeepReceipt(requestId,intent)});
+      if(body.action==='settle') {
+        const kept=!!store.facadeKeepReceipt(requestId,intent);
+        const pending=!!store.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND intent=?').get(requestId,intent);
+        if(pending) store.applyFacadeWithdrawal(requestId);
+        const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status;
+        if(status==='cancelled') notifyAttachedWaiter(requestId);
+        return json(res,200,{kept,pending,status});
+      }
+      throw new Error('invalid cancellation grace action');
     }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -1840,7 +1978,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/break'&&req.method==='POST') {
       adminOperator(req);
-      if(body.clear===true) { const cleared=store.clearBreak(); sweepExpired(); return json(res,200,cleared); }
+      const worker=body.worker===undefined?'dot':assertTarget(workers,body.worker);
+      if(body.clear===true) { const cleared=store.clearBreak(worker); sweepExpired(); return json(res,200,cleared); }
       const time=field=>{
         const value=body[field];
         if(value==null) return value;
@@ -1848,7 +1987,7 @@ const adminServer=http.createServer(async(req,res)=>{
           throw new Error(`${field} must be an RFC 3339 time with offset`);
         return new Date(value).toISOString();
       };
-      const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'));
+      const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'),worker);
       log({kind:'worker_break_set',source:'owner',since:result.since});
       return json(res,200,result);
     }
@@ -1858,7 +1997,11 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req); if(body.clear!==true) throw new Error('learned accepts only {clear:true}');
       const result=store.clearLearnedLimits(); log({kind:'learned_limits_cleared',source:'owner',removed:result.removed}); return json(res,200,result);
     }
-    if(url.pathname==='/breaks'&&req.method==='GET') { adminOperator(req); return json(res,200,{worker_break:store.breakState(),breaks:store.breaks()}); }
+    if(url.pathname==='/breaks'&&req.method==='GET') {
+      adminOperator(req);
+      const worker=url.searchParams.has('worker')?assertTarget(workers,url.searchParams.get('worker')):'dot';
+      return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
+    }
     if(url.pathname==='/verify-stops'&&req.method==='POST') {
       adminOperator(req);
       const requestId=body.id===undefined?undefined:id(body.id);
@@ -2012,6 +2155,13 @@ async function drain() {
 }
 function maintain() {
   try {
+    for(const requestId of store.dueFacadeWithdrawals()) {
+      try {
+        if(!store.applyFacadeWithdrawal(requestId)) continue;
+        const waiter=waiters.get(requestId);
+        if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); }
+      } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
+    }
     sweepExpired();
     sweepSkipped();
     sweepStaleLeases();

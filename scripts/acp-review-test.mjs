@@ -980,9 +980,9 @@ registerCase(40, async () => fixture(async f => {
   const prompt = a.prompt(sid, `[dot-decision:${id}]\noriginal brief`);
   await waitFor(() => a.rawText('agent_message_chunk').includes(`Work ${id}`), 'held prompt admitted');
   const steer = await bounded(a.prompt(sid, 'correct the original brief'));
-  assert.match(steer.error?.message, /steering a held ACP child is unprobed/i);
-  assert.match(steer.error.message, new RegExp(`dalan correct ${id}`));
-  assert.match(steer.error.message, new RegExp(`dalan_correct.*${id}`));
+  assert.match(steer.error?.message, /prompt already active/i);
+  assert.ok(steer.error.message.includes(`Correct ${id}`));
+  assert.ok(steer.error.message.includes(`dalan correct ${id}`));
   assert.equal(f.rows.size, 1);
   f.finish(id, 'original work');
   assert.equal((await bounded(prompt)).result.stopReason, 'end_turn');
@@ -1315,9 +1315,17 @@ registerCase(92, async () => fixture(async f => {
 }));
 
 registerCase(90, async () => fixture(async f => {
-  const brief = 'Return the same synthetic worker-isolation marker.';
-  const primaryAdapter = await f.adapter({ DOT_ACP_WORKER: 'dot' });
-  const muse = await f.adapter({ DOT_ACP_WORKER: 'muse' });
+  const repo='example-owner/example-project', base='a'.repeat(40);
+  const brief = `priority: background\nrequires: shell, pinned-review\nReview ${repo}@${base}.`;
+  const producer=join(f.home,'producer.json'), submissions=new Map();
+  await writeFile(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}),{mode:0o600});
+  const repoConfig={DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner'};
+  f.hook(async ({url,body,rid})=>{
+    if(url.pathname==='/submit') submissions.set(rid,body);
+    return false;
+  });
+  const primaryAdapter = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'dot' });
+  const muse = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'muse' });
   const dotSession = (await primaryAdapter.newSession(f.cwd)).sessionId;
   const museSession = (await muse.newSession(f.cwd)).sessionId;
   const dotResult = primaryAdapter.prompt(dotSession, brief);
@@ -1326,13 +1334,25 @@ registerCase(90, async () => fixture(async f => {
   await waitFor(() => f.rows.size === 2, 'distinct work for the same brief on two workers');
   const entries = [...f.rows.entries()];
   assert.deepEqual(entries.map(([, row]) => row.target_worker).sort(), ['dot', 'muse']);
-  for (const [id, row] of entries) f.finish(id, row.target_worker === 'dot' ? 'PRIMARY ONLY' : 'SECONDARY ONLY');
+  for (const [id, row] of entries) {
+    const submitted=submissions.get(id);
+    assert.equal(submitted.worker,row.target_worker);
+    assert.equal(submitted.background,true);
+    assert.deepEqual(submitted.required_capabilities,['shell','pinned-review']);
+    assert.deepEqual(row.assignment.inputs,[{github_repo:repo,base_sha:base,head_sha:base}]);
+    assert.equal(row.assignment.brief,`Review ${repo}@${base}.`);
+    const [child,session]=row.target_worker==='dot'?[primaryAdapter,dotSession]:[muse,museSession];
+    await waitFor(()=>child.rawText('agent_message_chunk').length>0,'first native message');
+    assert.ok(child.rawText('agent_message_chunk').startsWith(`Work ${id}.`));
+    assert.equal((await f.state(session)).pending.work_id,id);
+    f.finish(id, row.target_worker === 'dot' ? 'PRIMARY ONLY' : 'SECONDARY ONLY');
+  }
   assert.equal((await bounded(dotResult)).result.stopReason, 'end_turn');
   assert.equal((await bounded(museResult)).result.stopReason, 'end_turn');
   assert.match(primaryAdapter.text('agent_message_chunk'), /PRIMARY ONLY/);
   assert.doesNotMatch(primaryAdapter.text('agent_message_chunk'), /SECONDARY ONLY/);
   assert.match(muse.text('agent_message_chunk'), /SECONDARY ONLY/);
-  const retry = await f.adapter({ DOT_ACP_WORKER: 'dot' });
+  const retry = await f.adapter({ ...repoConfig,DOT_ACP_WORKER: 'dot' });
   const retrySession = (await retry.newSession(f.cwd)).sessionId;
   assert.equal((await bounded(retry.prompt(retrySession, brief))).result.stopReason, 'end_turn');
   assert.equal(f.rows.size, 2, 'same-worker retry attaches to its existing work');
@@ -1484,6 +1504,97 @@ registerCase(103, async () => fixture(async f => {
   assert.doesNotMatch(f.rows.get('review_full_resubmitted').assignment.brief,/Original full task|CORRECTED-BLUE/);
   f.finish('review_full_resubmitted','FRESH RESULT');await bounded(fresh);
 }));
+
+registerCase(104, async () => fixture(async f => {
+  const repo='example-owner/example-project', base='a'.repeat(40), rid='review_pinned_typed_scope';
+  const scope=['a.mjs','b.mjs','c.mjs','d.mjs','e.mjs','f.mjs'];
+  const body=`[dalan-read] ${repo}@${base} ${scope.join(' ')}\nReview the selected files.`;
+  const prompt=`[dot-decision:${rid}]\n${body}`;
+  const producer=join(f.home,'producer.json');
+  await writeFile(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}),{mode:0o600});
+  const env={DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner'};
+  let submitted=0;
+  f.hook(async ({url,body:request,rid:id,res,json})=>{
+    if(url.pathname!=='/submit') return false;
+    submitted++;
+    const assignment=request.assignment;
+    f.rows.set(id,{assignment,status:'queued'});
+    json(res,{status:'queued',repository_scope:{github_repo:repo,base_sha:base,scope_paths:assignment.scope_paths}});
+    return true;
+  });
+  const first=await f.adapter(env), session=(await first.newSession(f.cwd)).sessionId;
+  const pending=first.prompt(session,prompt);
+  await waitFor(()=>first.rawText('agent_message_chunk').includes('Accepted read scope:'),'accepted scope in first message');
+  const stored=f.rows.get(rid).assignment;
+  assert.deepEqual(stored.inputs,[{github_repo:repo,base_sha:base,head_sha:base}]);
+  assert.deepEqual(stored.scope_paths,scope);
+  assert.deepEqual(stored.read_paths,scope);
+  f.finish(rid,'SCOPED RESULT');
+  assert.equal((await bounded(pending)).result.stopReason,'end_turn');
+  const next=await f.adapter(env), nextSession=(await next.newSession(f.cwd)).sessionId;
+  assert.equal((await bounded(next.prompt(nextSession,prompt))).result.stopReason,'end_turn');
+  assert.equal(submitted,1,'an identical scoped retry attaches across adapter processes');
+  for(const changed of [prompt.replace(base,'b'.repeat(40)),prompt.replace('f.mjs','g.mjs')]) {
+    const retrySession=(await next.newSession(f.cwd)).sessionId;
+    assert.match((await bounded(next.prompt(retrySession,changed))).error?.message??'',/different brief/);
+  }
+  // The same prompt may already exist under an adapter version that submitted broad scope.
+  f.rows.get(rid).assignment={...stored,scope_paths:['.'],read_paths:undefined};
+  const oldSession=(await next.newSession(f.cwd)).sessionId;
+  assert.match((await bounded(next.prompt(oldSession,prompt))).error?.message??'',/does not match.*read scope/);
+  assert.equal(submitted,1,'a changed or legacy broad row is never reused or resubmitted');
+}));
+
+function scopedAdmissionRecovery(restart) {
+  return fixture(async f => {
+    const repo = 'example-owner/example-project', base = 'a'.repeat(40);
+    const rid = 'review_pinned_scope_lost_submit';
+    const scope = ['a.mjs', 'b.mjs', 'c.mjs', 'd.mjs', 'e.mjs', 'f.mjs'];
+    const prompt = `[dot-decision:${rid}]\n[dalan-read] ${repo}@${base} ${scope.join(' ')}\nReview the selected files.`;
+    const producer = join(f.home, 'producer.json');
+    await writeFile(producer, JSON.stringify({repo_selection:{exclude:[]}, deny_path_terms:[]}), {mode:0o600});
+    const env = {DALAN_ACP_REPO_CONFIG:producer, DOT_ACP_BUILD_OWNERS:'example-owner'};
+    const reply = deferred();
+    let submitted = 0;
+    f.hook(async ({url, body, rid:id, res, json}) => {
+      if (url.pathname !== '/submit') return false;
+      submitted++;
+      f.rows.set(id, {assignment:body.assignment, status:'queued'});
+      if (restart) await reply.promise;
+      if (!res.destroyed) json(res, {error:'simulated lost submit receipt'}, 503);
+      return true;
+    });
+
+    let adapter = await f.adapter(env);
+    const sid = (await adapter.newSession(f.cwd)).sessionId;
+    let result = adapter.prompt(sid, prompt);
+    void result.catch(() => {});
+    try {
+      await waitFor(() => f.rows.has(rid), 'persisted scoped assignment');
+      if (restart) {
+        assert.equal((await f.state(sid)).pending.submission_pending, true);
+        assert.equal(adapter.rawText('agent_message_chunk'), '');
+        adapter.kill('SIGKILL');
+        await adapter.exited;
+        reply.resolve();
+        adapter = await f.adapter(env);
+        await adapter.loadSession(sid, f.cwd);
+        result = adapter.prompt(sid, bridge.CONTINUE_PROMPT);
+        void result.catch(() => {});
+      }
+      await waitFor(() => adapter.rawText('agent_message_chunk').startsWith(`Work ${rid}`), 'first work receipt after lost submit reply');
+      assert.ok(adapter.rawText('agent_message_chunk').includes(`Accepted read scope: ${JSON.stringify(scope)}.`),
+        'recovery reports the stored six-file scope');
+      assert.equal(submitted, 1, 'recovery does not submit a second assignment');
+      f.finish(rid, 'SCOPED RESULT');
+      assert.equal((await bounded(result)).result.stopReason, 'end_turn');
+    } finally {
+      reply.resolve();
+    }
+  });
+}
+registerCase(105, () => scopedAdmissionRecovery(false));
+registerCase(106, () => scopedAdmissionRecovery(true));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

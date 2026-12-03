@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { startAdapter } from './acp-client.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(homedir(),'.tmp/dalan-bridge-inbox-'));
 let port=null;
@@ -207,6 +208,117 @@ try {
     assert(Object.hasOwn(json(waited),'report_summary'));assert(Array.isArray(json(waited).artifact_ids));
     assert.equal(json(waited).recovery.wake,'wait_returned');assert.equal(json(waited).recovery.producer,bound);
     assert.equal(await readFile(receiptFile,'utf8'),bytes);assert.equal(consumed(),beforeRead+1);
+  }
+
+  // An admitted native task can lose its facade before a result exists.
+  // Recovery reads the existing private requester state and uses the same owner authority.
+  {
+    const nativeId='req_native_inbox_fixture';
+    const nativeHome=join(home,'native-owner'),stateDir=join(nativeHome,'sessions');
+    await mkdir(nativeHome);
+    const nativeEnv={...env,DOT_ACP_SOCKET:join(home,'.local/share/dot-bridge/admin.sock'),
+      DOT_ACP_SECRET_FILE:join(nativeHome,'capability'),DOT_ACP_STATE_DIR:stateDir,DOT_ACP_WORKER:'dot'};
+    const adapter=startAdapter(nativeEnv,nativeHome);
+    try {
+      assert.ok(await adapter.init());
+      const session=(await adapter.newSession(nativeHome)).sessionId;
+      const pending=adapter.prompt(session,`[dot-decision:${nativeId}]
+Native recovery fixture`);
+      pending.catch(()=>{});
+      await waitFor(()=>adapter.rawText('agent_message_chunk').includes(nativeId),'native admission');
+      adapter.kill('SIGKILL'); await adapter.exited;
+      await finish(await claim(nativeId));
+
+      const boundary=(...a)=>run([process.execPath,'bin/dalan.mjs',...a],undefined,nativeEnv);
+      const nativeInbox=(...a)=>boundary('inbox','--json',...a);
+      const before=consumed();
+      const all=await nativeInbox('--all');
+      assert.equal(all.code,0,all.stderr);
+      assert.deepEqual(json(all).items.filter(i=>i.request_id===nativeId).map(i=>i.group),['finished_unread']);
+      const owner=await nativeInbox('--producer',session);
+      assert.equal(owner.code,0,owner.stderr);
+      assert.deepEqual(ids(json(owner),'finished_unread'),[nativeId]);
+      assert(!json(await nativeInbox('--producer',other)).items.some(i=>i.request_id===nativeId));
+      const status=await boundary('status','--json');
+      assert.equal(status.code,0,status.stderr);
+      assert.equal(json(status).native_results_available,1);
+      assert.equal(consumed(),before,'native recovery listing must be passive');
+
+      const impostor=randomUUID();
+      const bogus=join(stateDir,impostor+'.json');
+      await writeFile(bogus,JSON.stringify({id:impostor,pending:{rid:foreign.request_id}}),{mode:0o600});
+      const denied=await nativeInbox('--producer',impostor);
+      assert.equal(denied.code,0,denied.stderr);
+      assert.deepEqual(json(denied).items,[],'the bridge must reject a derived capability for ordinary work');
+
+      const decided=await boundary('decide',nativeId,'useful_no_change');
+      assert.equal(decided.code,0,decided.stderr);
+      assert.equal(consumed(),before+1);
+      assert(!json(await nativeInbox('--all')).items.some(i=>i.request_id===nativeId));
+    } finally {
+      if(adapter.child.exitCode===null&&adapter.child.signalCode===null) adapter.kill('SIGKILL');
+      await adapter.exited;
+    }
+  }
+
+  // An isolated second Unix socket serves one prompt page and withholds the next.
+  // The passive inbox is allowed to show known unread work, but cannot mark it read.
+  {
+    const slowHome=join(home,'slow');
+    const dir=join(slowHome,'.local/share/dot-bridge'), slowReceipts=join(dir,'receipts');
+    await mkdir(slowReceipts,{recursive:true});
+    const known='req_known_unread', hidden='req_slow_tail', foreignId='req_foreign_scope';
+    const fixtures=Array.from({length:501},(_,i)=>({
+      id:'req_filler_'+i,
+      name:String(i).padStart(4,'0'), producer,
+    }));
+    fixtures.push({id:foreignId,name:'foreign',producer:other});
+    for(const row of fixtures) await writeFile(join(slowReceipts,row.name+'.json'),
+      JSON.stringify({request_id:row.id,token:'fixture-capability-'+row.id,producer:row.producer}));
+    // Use the directory order the real receipt scan will see; it need not be alphabetical.
+    const ownFiles=readdirSync(slowReceipts).filter(name=>name!=='foreign.json');
+    assert.equal(ownFiles.length,501);
+    for(const [name,id] of [[ownFiles[0],known],[ownFiles[500],hidden]]) {
+      await writeFile(join(slowReceipts,name),JSON.stringify({request_id:id,token:'fixture-capability-'+id,producer}));
+    }
+    const seen=[];
+    const delayed=new Set();
+    const faux=http.createServer((req,res)=>{
+      if(req.url!=='/owner-states'){seen.push(req.url);res.writeHead(404).end('{}');return;}
+      let data='';
+      req.on('data',chunk=>data+=chunk);
+      req.on('end',()=>{
+        const {items}=JSON.parse(data);
+        for(const item of items) seen.push(item);
+        if(items.some(item=>item.id===hidden)){
+          const timer=setTimeout(()=>{delayed.delete(timer);res.writeHead(503).end('{"error":"fixture page withheld"}');},3800);
+          delayed.add(timer);
+          return;
+        }
+        const states=items.map(item=>item.id===known?{
+          request_id:known,status:'finished',inbox:{target_worker:'dot',brief:'Readable fixture',finished_at:new Date().toISOString()},
+        }:{request_id:item.id,status:'queued',inbox:{target_worker:'dot',brief:'Queued fixture'}});
+        res.setHeader('Content-Type','application/json');res.end(JSON.stringify({states}));
+      });
+    });
+    await new Promise((resolve,reject)=>{faux.once('error',reject);faux.listen(join(dir,'admin.sock'),resolve);});
+    try {
+      const extra={HOME:slowHome,DALAN_HOME:slowHome};
+      const jsonRun=await run([process.execPath,'bin/dalan.mjs','inbox','--json','--producer',producer,'--since','all'],undefined,extra);
+      assert.notEqual(jsonRun.code,0);
+      assert.ok(jsonRun.stdout,'a slow page must not hide the readable result');
+      const got=JSON.parse(jsonRun.stdout);
+      assert.deepEqual(got.items.map(item=>item.request_id),[known]);
+      assert.equal(got.items[0].group,'finished_unread');
+      assert.deepEqual(got.partial_read,{failed_pages:[2],unresolved_receipts:1});
+      assert.equal(seen.length,501);
+      assert.ok(seen.every(item=>item.id!==foreignId&&item.capability==='fixture-capability-'+item.id));
+      assert.ok(seen.some(item=>item.id===hidden),'the independent second page was attempted');
+    } finally {
+      for(const timer of delayed) clearTimeout(timer);
+      faux.closeAllConnections?.();
+      await new Promise(resolve=>faux.close(resolve));
+    }
   }
   console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(home,{recursive:true,force:true}); }
