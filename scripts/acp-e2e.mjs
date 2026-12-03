@@ -3,6 +3,7 @@
 // temp HOME. A fake worker claims and finishes assignments through the MCP tools, as scripts/wait-e2e.mjs does.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { statSync, readFileSync, existsSync } from 'node:fs';
@@ -14,6 +15,7 @@ import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
 import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, buildScope, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { Store } from '../src/store.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
 let port = null;
@@ -202,6 +204,22 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const finish = async (rid, claim_id, result) => rpc('finish', { request_id: rid, claim_id, outcome: 'completed', summary: 'done', result });
   const operator = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
   const noGit = join(workDirs, 'plain'); await mkdir(noGit);
+
+  // Advance directly to the cutoff, with no maintenance tick in between.
+  {
+    let now=Date.now();
+    const store=new Store(':memory:',{now:()=>now});
+    try {
+      const id='dec_finish_at_cutoff';
+      const payload={schema_version:1,request_id:id,brief:'Fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+      store.submit(payload,{mode:'none'},null,'owner');
+      const {claim_id}=store.claim(id,'fixture');
+      const {not_before}=store.armFacadeWithdrawal(id,'fixture-withdrawal');
+      now=not_before;
+      assert.throws(()=>store.finish(id,claim_id,'completed','Late','Late fixture output'),/assignment_cancelled/);
+      assert.equal(store.get(id).report,null);
+    } finally { store.db.close(); }
+  }
 
   // ---- 1. initialize, free session/new, result round trip, heartbeat, stdout hygiene
   let a = adapter();
@@ -533,6 +551,59 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  // Hold admission before its write, commit the stop intent, then retire its requester.
+  {
+    const id='dec_cancel_during_admission';
+    const received=Promise.withResolvers(), release=Promise.withResolvers(), admitted=Promise.withResolvers();
+    const proxy=createServer(async(req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      const submit=req.url==='/submit';
+      if(submit) { received.resolve(); await release.promise; }
+      try {
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability']});
+        if(submit) admitted.resolve(reply);
+        res.end(JSON.stringify(reply));
+      } catch(error) {
+        if(submit) admitted.resolve({error:error.message});
+        res.statusCode=error.http_status??500; res.end(JSON.stringify({error:error.message}));
+      }
+    });
+    const proxySocket=join(workDirs,'hold.sock');
+    await new Promise(resolve=>proxy.listen(proxySocket,resolve));
+    try {
+      const child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
+      const session=(await child.newSession(noGit)).sessionId;
+      const pending=child.prompt(session,`[dot-decision:${id}]\nDelayed admission fixture.`);
+      await received.promise;
+      assert.equal(status(id),undefined);
+      child.cancel(session);
+      assert.equal((await pending).result?.stopReason,'cancelled');
+      assert.match(child.rawText('agent_message_chunk'),/worker_state: withdrawal_scheduled/);
+      child.kill('SIGKILL'); await child.exited;
+      const file=join(home,'.local/state/dot-bridge/acp',session+'.json.cancel');
+      const {not_before}=JSON.parse(await readFile(file,'utf8'));
+      service.kill('SIGKILL'); await new Promise(resolve=>service.once('exit',resolve));
+      await startFixtureBridge();
+      await waitFor(()=>Date.now()>=not_before,'withdrawal cutoff before delayed admission');
+      release.resolve();
+      assert.equal((await admitted.promise).status,'cancelled');
+      assert.equal(status(id),'cancelled');
+      await assert.rejects(claim(id),/assignment cancelled/);
+    } finally {
+      release.resolve(); proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
+    }
+    const admit=(id,owner_token)=>adminRequest(socket,'/submit',{method:'POST',payload:{owner_token,
+      assignment:{schema_version:1,request_id:id,brief:'Delayed fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'}}});
+    const unrelated='dec_cancel_wrong_capability';
+    await adminRequest(socket,'/cancel-grace',{method:'POST',token:'b'.repeat(64),
+      payload:{id:unrelated,intent:'wrong-capability-intent',action:'arm',before_admission:true}});
+    assert.equal((await admit(unrelated,'a'.repeat(64))).status,'queued');
+    const holder=await claim(unrelated); assert.ok(holder);
+    await finish(unrelated,holder,'UNRELATED FIXTURE COMPLETED');
+  }
+
   // T3 can retire the adapter as soon as its cancelled prompt settles.
   for (const exitMode of ['eof', 'kill']) {
     const workId = `dec_cancel_terminates_${exitMode}`;

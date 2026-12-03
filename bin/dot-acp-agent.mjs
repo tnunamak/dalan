@@ -802,12 +802,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     const s = sessions.get(params.sessionId);
     const ctl = s?.ctl;
     if (!s) return;
+    if (ctl?.cancelled) return;
     const explicitControl = params._meta?.dalanControl !== undefined;
     const withdrawalRid = explicitControl ? explicitWithdrawalRid(params._meta)
       : ctl?.pending?.rid ?? s.pending?.rid ?? readSession(s.id)?.pending?.rid;
     const grace = !explicitControl && withdrawalRid ? armWithdrawalGrace(s, withdrawalRid, ctl) : null;
     if (!ctl) { if (explicitControl && withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
-    if (ctl.cancelled) return;
     ctl.cancelled = true;
     ctl.withdrawWork = explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
     if(!explicitControl) ctl.workerState='withdrawal_pending_grace';
@@ -817,19 +817,25 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
 
 function askGraceBridge(intent, action, signal) {
   return adminRequest(P.socket,'/cancel-grace',{method:'POST',token:tokenFor(intent.rid),timeoutMs:1500,signal,
-    payload:{id:intent.rid,intent:intent.bridge,action}});
+    payload:{id:intent.rid,intent:intent.bridge,action,...(intent.before_admission?{before_admission:true}:{})}});
 }
 
 async function armWithdrawalGrace(s, rid, ctl) {
   if (ctl) ctl.graceUnconfirmed=true;
   const file = cancellationFile(s.id);
   const saved = readJsonPrivate(file);
-  const intent = saved?.rid===rid && saved.not_before ? saved :
-    {rid,requested_at:Date.now(),not_before:Date.now()+CANCEL_GRACE_MS,bridge:randomUUID()};
+  const newIntent=()=>({rid,requested_at:Date.now(),not_before:Date.now()+CANCEL_GRACE_MS,bridge:randomUUID(),
+    before_admission:(ctl?.pending??s.pending)?.submission_pending===true});
+  let intent = saved?.rid===rid && saved.not_before ? saved :newIntent();
   writeJsonPrivate(file,intent);
   try {
     if (intent.bridge) {
-      const reply = await askGraceBridge(intent,'arm');
+      let reply = await askGraceBridge(intent,'arm');
+      if(reply.kept) {
+        // A new cancellation of this session must not inherit an earlier keep decision.
+        intent=newIntent(); writeJsonPrivate(file,intent);
+        reply=await askGraceBridge(intent,'arm');
+      }
       intent.not_before=reply.not_before;
       writeJsonPrivate(file,intent);
     }
@@ -940,11 +946,19 @@ async function cancelPending(s, ctl) {
     ctl.cancelledWorkId = pending.rid;
     let row = await readRowOrThrow(pending.rid);
     const grace = readJsonPrivate(cancellationFile(s.id));
-    if (grace?.bridge && !ctl.withdrawWork && (await askGraceBridge(grace,'state')).kept) {
-      delete pending.cancel_requested;
-      publishPending(s,ctl);
-      clearIntent();
-      return;
+    if (grace?.bridge && !ctl.withdrawWork) {
+      const decision=await askGraceBridge(grace,'settle');
+      if(decision.kept) {
+        delete pending.cancel_requested;
+        publishPending(s,ctl);
+        clearIntent();
+        return;
+      }
+      if(decision.status==='queued'||decision.status==='claimed') {
+        if(!decision.pending) await askGraceBridge(grace,'arm');
+        return;
+      }
+      if(decision.status!==row.status) row=await readRowOrThrow(pending.rid);
     }
     const requestedAt = grace?.requested_at ?? (grace?.not_before-CANCEL_GRACE_MS);
     const finishedDuringGrace = Date.parse(row.report?.created_at)>=requestedAt;

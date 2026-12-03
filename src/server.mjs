@@ -1286,6 +1286,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.assertFinishClaim(requestId,claimId,subject,worker);
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
+        store.applyFacadeWithdrawal(requestId);
         const existing=store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(requestId);
         let captureEvidence=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
@@ -1322,7 +1323,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             };
           }
         }
-        if(!existing) { store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession); }
+        store.applyFacadeWithdrawal(requestId);
+        if(!existing && store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status<>'cancelled'").get(requestId)) {
+          store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
+        }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -1827,11 +1831,25 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
     }
     if(url.pathname==='/cancel-grace'&&req.method==='POST') {
-      const requestId=id(body.id); adminOwner(req,requestId);
+      const requestId=id(body.id);
       const intent=id(body.intent,'intent');
+      if(body.before_admission===true&&!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)&&['arm','keep','state'].includes(body.action)) {
+        const token=str(req.headers['x-owner-capability'],'owner capability',128);
+        if(token.length<32) throw new Error('invalid owner capability');
+        return json(res,200,store.facadeWithdrawalBeforeAdmission(requestId,intent,body.action,token));
+      }
+      adminOwner(req,requestId);
       if(body.action==='arm') return json(res,200,store.armFacadeWithdrawal(requestId,intent));
       if(body.action==='keep') return json(res,200,store.keepFacadeWork(requestId,intent));
       if(body.action==='state') return json(res,200,{kept:!!store.facadeKeepReceipt(requestId,intent)});
+      if(body.action==='settle') {
+        const kept=!!store.facadeKeepReceipt(requestId,intent);
+        const pending=!!store.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND intent=?').get(requestId,intent);
+        if(pending) store.applyFacadeWithdrawal(requestId);
+        const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status;
+        if(status==='cancelled') notifyAttachedWaiter(requestId);
+        return json(res,200,{kept,pending,status});
+      }
       throw new Error('invalid cancellation grace action');
     }
     if(url.pathname==='/cancel') {

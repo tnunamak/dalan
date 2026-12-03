@@ -125,6 +125,8 @@ export function nonterminalOutcome(id,receipt) {
 }
 const stamp = () => new Date().toISOString();
 const hash = value => createHash('sha256').update(value).digest('hex');
+const FACADE_GRACE_MS = 2000;
+const FACADE_PENDING_GRACE_TTL = 24 * 60 * 60 * 1000;
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
 }
@@ -1135,6 +1137,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS facade_withdrawal_keeps(
         request_id TEXT REFERENCES assignments(request_id) ON DELETE CASCADE,
         intent TEXT NOT NULL, due_ms INTEGER NOT NULL, PRIMARY KEY(request_id,intent)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS facade_withdrawal_admissions(
+        request_id TEXT NOT NULL, owner_hash TEXT NOT NULL, intent TEXT NOT NULL,
+        due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(request_id,owner_hash)
       ) WITHOUT ROWID;`);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
@@ -1746,8 +1753,18 @@ export class Store {
       }
     }
     if(follows) this.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run(id,follows.prior_id,this.stamp());
-    for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
-    const receipt={request_id:id,status:'queued',duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:1}:{}),...this.destinationFields(id)};
+    const waitingWithdrawal=this.db.prepare(`DELETE FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?
+      RETURNING intent,due_ms,expires_ms,kept`).get(id,ownerHash);
+    let status='queued';
+    if(waitingWithdrawal && waitingWithdrawal.expires_ms>this.nowMs()) {
+      if(waitingWithdrawal.kept) this.db.prepare('INSERT INTO facade_withdrawal_keeps(request_id,intent,due_ms) VALUES(?,?,?)').run(id,waitingWithdrawal.intent,waitingWithdrawal.due_ms);
+      else {
+        this.db.prepare('INSERT INTO facade_withdrawals(request_id,intent,due_ms) VALUES(?,?,?)').run(id,waitingWithdrawal.intent,waitingWithdrawal.due_ms);
+        if(this.applyFacadeWithdrawalInTransaction(id)) status='cancelled';
+      }
+    }
+    if(status==='queued') for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
+    const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);
@@ -3366,6 +3383,8 @@ export class Store {
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
+    // The same deadline that closes keep also closes result authority, even before the sweep runs.
+    this.applyFacadeWithdrawal(id);
     if(this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled')
       return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
     // Older worker runtimes report their safety rejection through ordinary finish.
@@ -3465,7 +3484,7 @@ export class Store {
       if (!assignment) throw new Error('assignment not found');
       const priorKeep=this.facadeKeepReceipt(id,intent);
       if(priorKeep) return {not_before:priorKeep.due_ms,kept:true};
-      const due = this.nowMs()+2000;
+      const due = this.nowMs()+FACADE_GRACE_MS;
       this.db.prepare(`INSERT INTO facade_withdrawals(request_id,intent,due_ms)
         VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,intent,due);
       const record = this.db.prepare('SELECT intent,due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
@@ -3475,6 +3494,30 @@ export class Store {
   }
   facadeKeepReceipt(id, intent) {
     return this.db.prepare('SELECT due_ms FROM facade_withdrawal_keeps WHERE request_id=? AND intent=?').get(id,intent);
+  }
+  facadeWithdrawalBeforeAdmission(id,intent,action,token) {
+    // This can affect only an eventual admission carrying the same owner capability.
+    const ownerHash=hash(token),now=this.nowMs();
+    return this.transaction(()=>{
+      if(action==='arm') {
+        this.db.prepare('DELETE FROM facade_withdrawal_admissions WHERE expires_ms<=?').run(now);
+        const exists=this.db.prepare('SELECT 1 FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?').get(id,ownerHash);
+        if(!exists && this.db.prepare('SELECT count(*) AS n FROM facade_withdrawal_admissions').get().n>=1024)
+          throw new Error('too many cancellations awaiting admission');
+        this.db.prepare(`INSERT INTO facade_withdrawal_admissions(request_id,owner_hash,intent,due_ms,expires_ms)
+          VALUES(?,?,?,?,?) ON CONFLICT(request_id,owner_hash) DO NOTHING`).run(id,ownerHash,intent,now+FACADE_GRACE_MS,now+FACADE_PENDING_GRACE_TTL);
+      }
+      const row=this.db.prepare(`SELECT intent,due_ms,kept FROM facade_withdrawal_admissions
+        WHERE request_id=? AND owner_hash=? AND expires_ms>?`).get(id,ownerHash,now);
+      if(action==='arm') {
+        if(row.intent!==intent) throw new Error('another withdrawal is already pending');
+        return {not_before:row.due_ms,...(row.kept?{kept:true}:{})};
+      }
+      if(!row || row.intent!==intent) return {kept:false};
+      if(row.kept || action!=='keep' || row.due_ms<=now) return {kept:!!row.kept};
+      this.db.prepare('UPDATE facade_withdrawal_admissions SET kept=1 WHERE request_id=? AND owner_hash=?').run(id,ownerHash);
+      return {kept:true};
+    });
   }
   keepFacadeWork(id, intent) {
     return this.transaction(() => {
@@ -3492,20 +3535,22 @@ export class Store {
       .all(this.nowMs()).map(row=>row.request_id);
   }
   applyFacadeWithdrawal(id) {
-    return this.transaction(() => {
-      const intent = this.db.prepare('SELECT due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
-      if (!intent || intent.due_ms>this.nowMs()) return false;
-      const row = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
-      const withdrew = row && ['queued','claimed'].includes(row.status);
-      if (withdrew) {
-        this.assertProtocolAvailable(id);
-        const reason = 'facade_cancelled';
-        this.cancelInTransaction(id,reason);
-        if (this.isProtocolJob(id)) this.protocolEventInTransaction(id,'cancelled',{reason});
-      }
-      this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=?').run(id);
-      return !!withdrew;
-    });
+    if(!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=? AND due_ms<=?').get(id,this.nowMs())) return false;
+    return this.transaction(()=>this.applyFacadeWithdrawalInTransaction(id));
+  }
+  applyFacadeWithdrawalInTransaction(id) {
+    const intent = this.db.prepare('SELECT due_ms FROM facade_withdrawals WHERE request_id=?').get(id);
+    if (!intent || intent.due_ms>this.nowMs()) return false;
+    const row = this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    const withdrew = row && ['queued','claimed'].includes(row.status);
+    if (withdrew) {
+      this.assertProtocolAvailable(id);
+      const reason = 'facade_cancelled';
+      this.cancelInTransaction(id,reason);
+      if (this.isProtocolJob(id)) this.protocolEventInTransaction(id,'cancelled',{reason});
+    }
+    this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=?').run(id);
+    return !!withdrew;
   }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
     const workCancelled=this.pullQueue.cancel(id,reason);if(workCancelled)return workCancelled;
