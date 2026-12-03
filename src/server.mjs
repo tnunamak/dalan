@@ -526,7 +526,7 @@ if(fs.existsSync(catalogGuardFile)) {
 }
 const refusalRegistration={
   name:'finish_provider_refusal',
-  description:'Finish a held assignment when the provider explicitly refuses it. Put the provider’s exact refusal text in result.',
+  description:'Finish a held assignment when the provider or runtime safety check explicitly refuses it. Put the runtime’s exact refusal text in result without paraphrasing; safety redaction still applies.',
   class:'write',
   handler:{kind:'worker_refusal'},
   inputSchema:schema({request_id:string,claim_id:string,result:{type:'string',minLength:1,maxLength:8000}},['request_id','claim_id','result']),

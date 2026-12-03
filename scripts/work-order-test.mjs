@@ -347,6 +347,19 @@ try {
       record.lifecycle(completed,'completed','system','most recent outcome');
       record.lifecycle(wrongEvent,'cancelled','system','matching cancellation event');
       present(3); // two more outcomes enter regardless of legacy classification
+      const beforeRefusals=record.trackRecord('muse','review').outcomes.refused_by_provider;
+      const recordedSafetyBlocks=[
+        "BLOCKED: The claimed assignment content did not pass this runtime's safety check, so this worker cannot act on it.\n",
+        "BLOCKED: The claim tool result for this assignment did not pass a prompt-injection safety check. No action was taken.\n",
+      ];
+      for(const [index,text] of recordedSafetyBlocks.entries()) {
+        const id=add('runtime_safety_'+index,'review',{},'muse');finish(id,'blocked',text,0,'muse');
+        assert.equal(record.get(id).report.outcome,'refused_by_provider');
+        assert.equal(record.get(id).report.result,text,'runtime refusal report is preserved verbatim');
+      }
+      const ordinary=add('ordinary_block','review',{},'muse');finish(ordinary,'blocked','The checkout is unavailable.',0,'muse');
+      assert.equal(record.get(ordinary).report.outcome,'blocked','ordinary inability is not a provider refusal');
+      assert.equal(record.trackRecord('muse','review').outcomes.refused_by_provider,beforeRefusals+2);
     } finally { record.db.close(); }
     log('worker track record: distinct terminal outcomes; accepted alone is not landed; an earlier claim\'s check does not count');
   }
