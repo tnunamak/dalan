@@ -37,9 +37,9 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       if (step === 'hang') {
         await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
       }
-      const { status, after = 0 } = typeof step === 'string' ? { status: step } : step;
+      const { status, after = 0, ...evidence } = typeof step === 'string' ? { status: step } : step;
       now += after;
-      return { status };
+      return { status, ...evidence };
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
     readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
@@ -99,6 +99,40 @@ for (const active of [true, 'absent', null]) {
   const result=await s.completion;
   assert.equal(result.resumable,true);
   assert.match(result.text,/Request fixture stays queued/);
+}
+// Synthetic admission and wait responses establish distinct paths, not a provider observation.
+{
+  const fixture=new Store(':memory:');
+  try {
+    const actual=fixture.admissionAnswer('dot','read-only','normal');
+    assert.equal(actual.worker_state,'no_live_subscription');
+    const view=(result,seen)=>({resumable:result.resumable===true,
+      queued:/stays queued/.test(result.text??''),finished:result.text==='synthetic result',
+      breakNotice:seen.some(([channel,text])=>channel==='agent_message_chunk'&&text.includes('worker usage break'))});
+    const assertOrdinary=observed=>assert.deepEqual(observed,{resumable:true,queued:true,finished:false,breakNotice:false});
+    const waiting=scenario(['timeout',{status:'timeout',after:35}], 'absent', 5,
+      {queueWaitMs:20,row:()=>({status:'queued', target_worker:'dot', admission:actual})});
+    const ordinary=view(await waiting.completion,waiting.seen);
+    assertOrdinary(ordinary);
+    assert.throws(()=>assertOrdinary({...ordinary,breakNotice:true}),{name:'AssertionError'});
+
+    const provider=scenario([{status:'worker_break',notice:'fixture observed provider break'},'timeout',
+      {status:'timeout',after:35},'finished'],'absent',5,
+      {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+    assert.deepEqual(view(await provider.completion,provider.seen),{resumable:false,queued:false,finished:true,breakNotice:true});
+    assert.ok(provider.seen.some(([,text])=>text.includes('fixture observed provider break')));
+
+    fixture.setBreak('fixture owner-confirmed hold');
+    const hold=fixture.breakState();
+    assert.equal(hold.active,true);
+    assert.equal(hold.source,'owner');
+    assert.equal(fixture.admissionAnswer('dot','read-only','normal').worker_state,'break');
+    const confirmed={states:[{request_id:'fixture',status:'queued',worker_break:hold.active}],refill:{worker_break:false}};
+    const owner=scenario(['timeout',{status:'timeout',after:35},'finished'],confirmed,5,
+      {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+    assert.deepEqual(view(await owner.completion,owner.seen),{resumable:false,queued:false,finished:true,breakNotice:true});
+    assert.ok(owner.seen.some(([,text])=>text.includes('expected end: unknown')));
+  } finally { fixture.db.close(); }
 }
 // Cancel inside the awaited progress relay on the iteration that would otherwise yield.
 {
