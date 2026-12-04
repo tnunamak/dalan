@@ -1248,7 +1248,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const authorize=()=>{
           const threads=toolRegistry.t3Threads(name,principal);
           if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
-            log({kind:'t3_destination_denied',tool:name,worker:principal.worker,call_id:audit.call_id,reason:'no_live_destination_grant'});
+            log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
             throw new RegistryError('tool_unavailable','tool unavailable');
           }
           return threads;

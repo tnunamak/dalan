@@ -24,7 +24,7 @@ import { authorizationServerMetadataUrl, verifyPublicReady, watchPublicIdentity 
 import { registerChild, sweepChildren } from '../src/child-registry.mjs';
 import { writeRouteSetting } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { listenFixtureLoopback, reservedPort } from '../src/test-support/port.mjs';
 
 // BEGIN isolated owner check error
 test('invalid owner check is an error while an absent check is not', () => {
@@ -93,9 +93,9 @@ function fakeRoute({ legacyOnExpose } = {}) {
       forward.on('error', () => { res.writeHead(502); res.end(); });
       req.pipe(forward);
     });
-    await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+    const relayPort = await listenFixtureLoopback(relay);
     record.servers.push(relay);
-    relays.set(new URL(origin).host, relay.address().port); record.hosts.push(new URL(origin).host);
+    relays.set(new URL(origin).host, relayPort); record.hosts.push(new URL(origin).host);
   };
   for (const name of ['expose', 'ensureRoute']) {
     const original = gozar[name];
@@ -712,12 +712,25 @@ test('a saved durable route reuses one home, so its address and sign-in survive 
 });
 
 test('the shutdown limit also ends an unanswered approval question and attempts cleanup', async () => {
-  const run = await hostedRun('expire-prompt', { trialMs: 6000 });
-  await approveAs(run, { answer: null });
-  await run.until(/Approve this connection\? \[y\/N\] /);
-  const done = await run.finished;
-  assert.match(done.error?.message ?? '', /The temporary trial reached its .* shutdown limit\. Route cleanup will be attempted/);
-  assert.equal(run.route.stopped, 1);
+  const trialMs = 6000;
+  let expire, cancelled = false;
+  const timer = Symbol('trial expiry');
+  const clock = {
+    now: () => 0,
+    sleep: sleepMs,
+    setTimeout(callback, delay) { assert.equal(delay, trialMs); expire = callback; return timer; },
+    clearTimeout(handle) { assert.equal(handle, timer); cancelled = true; },
+  };
+  const run = await hostedRun('expire-prompt', { trialMs, clock });
+  try {
+    await approveAs(run, { answer: null });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    expire();
+    const done = await withHostedDeadline(run.finished, 5000, 'expiry did not interrupt approval');
+    assert.match(done.error?.message ?? '', /The temporary trial reached its .* shutdown limit\. Route cleanup will be attempted/);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(cancelled, true);
+  } finally { await run.close(); }
 });
 
 test('a run that loses the home lock removes nothing of the winner', async () => {
