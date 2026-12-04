@@ -518,6 +518,86 @@ try {
     pass('only_when_empty: queued work is listed, not handed, and not waited for; an empty queue hands the job that arrives in the wait');
   }
 
+  // The live profile is { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 } with no only_when_empty. These cases
+  // pin that profile: (1) queued work is handed at once, (2) only_when_empty keeps the old behaviour,
+  // (3) a repeated finish returns the same handed job, (4) an empty queue hands nothing.
+  {
+    const live = { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 };
+    const b = await start('live', { finish_handoff: live });
+    const first = await b.claimNew('req_live_first');
+    await b.submit('req_live_q1');
+    const started = Date.now();
+    const done = await b.finish(first);
+    assert.ok(Date.now() - started < 1000, 'no wait when a job is queued');
+    assert.equal(done.next_job?.request_id, 'req_live_q1', JSON.stringify(done));
+    assert.equal(done.next_job.already_claimed, true, 'machine-readable claim status');
+    assert.match(done.guidance, /Do not call claim again/);
+    assert.equal(done.next_queued, undefined, 'a claimed job is no longer advertised as queued');
+    const left = Date.parse(done.next_job.lease_expires_at) - Date.now();
+    assert.ok(left > 20000 && left <= 30500, `idle lease is about 30 s, not 120 s: ${left} ms`);
+    // The handed claim carries acquisition handoff-<finished claim_id>: an exact retry with that acquisition
+    // returns the same claim, and a rival acquisition is refused the job.
+    assert.equal(HANDOFF_ACQUISITION_PREFIX, 'handoff-');
+    const retry = await b.ok('claim', { request_id: 'req_live_q1', claimant: 'fixture-worker', acquisition_id: `${HANDOFF_ACQUISITION_PREFIX}${first.claim_id}` });
+    assert.equal(retry.claim_id, done.next_job.claim_id, 'the exact retry of the handoff claim returns the same claim');
+    const rival = await b.rpc('claim', { request_id: 'req_live_q1', claimant: 'fixture-worker', acquisition_id: 'handoff-rival' });
+    assert.equal(rival.isError, true, `a rival claim must be refused: ${JSON.stringify(rival)}`);
+    const last = await b.finish(done.next_job);
+    assert.equal(last.queue_empty, true, JSON.stringify(last));
+    pass('live profile, no only_when_empty: queued work is handed at once with a handoff-<claim_id> claim on a ~30 s idle lease');
+  }
+
+  // Same live profile with only_when_empty: queued work is listed, not handed, and the finish does not wait.
+  {
+    const e = await start('live-only', { finish_handoff: { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000, only_when_empty: true } });
+    const first = await e.claimNew('req_live_eo_first');
+    await e.submit('req_live_eo_q1');
+    const started = Date.now();
+    const done = await e.finish(first);
+    assert.ok(Date.now() - started < 1000, 'no wait when a job is queued');
+    assert.equal(done.next_job, undefined, `work is queued, so nothing is handed: ${JSON.stringify(done)}`);
+    assert.equal(done.queue_empty, undefined);
+    assert.deepEqual(done.next_queued?.map(x => x.request_id), ['req_live_eo_q1'], 'the reply lists the queued job for the worker to claim');
+    assert.deepEqual(await e.queuedIds(), ['req_live_eo_q1'], 'the job stays queued and visible: no handed claim hides it');
+    pass('live profile with only_when_empty: queued work is listed, not handed, and not waited for');
+  }
+
+  // A repeated finish of the same claim under the live profile returns the same handed job and takes no second grant.
+  {
+    const b = await start('live-retry', { finish_handoff: { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 } });
+    const job = await b.claimNew('req_live_r_first');
+    for (const id of ['req_live_r1', 'req_live_r2']) await b.submit(id);
+    const one = await b.finish(job);
+    assert.equal(one.next_job?.request_id, 'req_live_r1', JSON.stringify(one));
+    const two = await b.finish(job);
+    assert.equal(two.duplicate, true);
+    assert.equal(two.next_job?.request_id, one.next_job.request_id, 'same job on retry');
+    assert.equal(two.next_job.claim_id, one.next_job.claim_id, 'same claim on retry');
+    assert.deepEqual(await b.queuedIds(), ['req_live_r2'], 'the retry took no extra job');
+    // Once the handed job is finished, a late retry of the first finish must not take another queued job.
+    const chained = await b.finish(one.next_job);
+    assert.equal(chained.next_job?.request_id, 'req_live_r2', 'finishing the handed job hands out the next one');
+    await b.submit('req_live_r3');
+    const late = await b.finish(job);
+    assert.equal(late.next_job, undefined, `a late retry took a second job: ${JSON.stringify(late)}`);
+    assert.deepEqual(await b.queuedIds(), ['req_live_r3'], 'the late retry took no job');
+    pass('live profile: a repeated finish returns the same next_job and takes no second job, even after the first one finished');
+  }
+
+  // Empty queue under the live profile: no wait, no next_job, queue_empty.
+  {
+    const b = await start('live-empty', { finish_handoff: { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 } });
+    const job = await b.claimNew('req_live_e_first');
+    const started = Date.now();
+    const done = await b.finish(job);
+    const waited = Date.now() - started;
+    assert.equal(done.queue_empty, true, JSON.stringify(done));
+    assert.equal(done.next_job, undefined);
+    assert.ok(waited < 1000, `no wait on an empty queue: ${waited} ms`);
+    assert.ok(done.receipt_id, 'the report is stored whatever the wait does');
+    pass('live profile, empty queue: finish answers queue_empty at once with no next_job');
+  }
+
   // At the hint after a finish: don't ask a worker to take more work.
   // Below it after the next finish: point to the oldest queued job.
   {
