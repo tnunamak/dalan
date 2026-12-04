@@ -206,6 +206,29 @@ require('node:module').syncBuiltinESMExports();`);
     assert.throws(() => assertReceipts([lines[0], '{', lines[2]]), SyntaxError);
   });
 
+  await check('byte-identical commands keep separate ordered profile receipts when the second fails', async () => {
+    const marker = path.join(root, 'identical-command-first-pass');
+    const run = `const fs=require('node:fs'), marker=${JSON.stringify(marker)};if(fs.existsSync(marker))process.exit(7);fs.writeFileSync(marker,'first');`;
+    const command = `${node} -e ${quote(run)}`;
+    const profile = path.join(root, 'identical-command-profile.jsonl');
+    const f = await fixture('profile-identical-command', [command, command], {DALAN_TEST_PROFILE_JSONL:profile});
+    const result = await f.ended;
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /^FAIL #2\/2 exit=7:/m);
+    const rows = (await fs.readFile(profile, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
+    const assertOrdinals = receipts => assert.deepEqual(
+      receipts.map(row => [row.segment, row.total, row.exit_code]),
+      [[1, 2, 0], [2, 2, 7]],
+      'the two receipt ordinals must remain distinct and ordered',
+    );
+    assertOrdinals(rows);
+    assert.equal(rows[0].run_id, rows[1].run_id);
+    assert.equal(rows[0].manifest_sha256, rows[1].manifest_sha256);
+    assert.equal(rows[0].command_sha256, rows[1].command_sha256);
+    const deduplicated = [...new Map(rows.map(row => [row.command_sha256, row])).values()];
+    assert.throws(() => assertOrdinals(deduplicated), /receipt ordinals/);
+  });
+
   await check('segment lines carry wall-clock seconds and the slowest list is ordered slowest first', async () => {
     const f = await fixture('timing', [`${node} -e 'setTimeout(()=>{},300)'`, `${node} -e 'setTimeout(()=>{},50)'`, `${node} -e 'setTimeout(()=>{},150)'`]);
     const result = await f.ended;
