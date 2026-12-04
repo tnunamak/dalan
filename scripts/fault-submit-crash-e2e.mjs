@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,8 @@ let service, startup, webhook, home, env, port, secret;
 let attempt = 0;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const summary = { kills: 0, acknowledged: 0, committedLostResponses: 0, absentLostResponses: 0 };
+const observedKills = [];
+const roundHomes = new Set();
 process.once('exit', () => { service?.kill('SIGKILL'); });
 async function stop(signal = 'SIGTERM') {
   if (!startup) return;
@@ -119,12 +121,19 @@ try {
     else res.writeHead(204).end();
   });
   await new Promise(resolve => webhook.listen(0, '127.0.0.1', resolve));
+  // Only these two immutable inputs are shared. No database, runtime config,
+  // socket, credential or output from a service is copied to any round.
+  const template = join(root, 'immutable-inputs');
+  await mkdir(join(template, 'bin'), { recursive: true });
+  await mkdir(join(template, '.config/dot-bridge'), { recursive: true });
+    await writeFile(join(template, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
+    await writeFile(join(template, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
   for (const { round, delay, burst } of schedule) {
     home = join(root, String(round));
-    await mkdir(join(home, 'bin'), { recursive: true });
-    await mkdir(join(home, '.config/dot-bridge'), { recursive: true });
-    await writeFile(join(home, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
-    await writeFile(join(home, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
+    await cp(template, home, { recursive: true, force: false, errorOnExist: true });
+    const {dev,ino}=await stat(home);
+    assert(!roundHomes.has(`${dev}:${ino}`), 'a crash round reused its mutable home');
+    roundHomes.add(`${dev}:${ino}`);
     env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0',
       DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ENABLE_WORKSPACE: '0',
       DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
@@ -171,6 +180,7 @@ try {
     await stop('SIGKILL');
     assert.equal(child.signalCode, 'SIGKILL', 'service was not killed');
     summary.kills++;
+    observedKills.push({ round, delay, burst });
     await Promise.all(pending);
     const before = inspect(expected, acknowledged, subscriptions);
     assert(before.has(unread.request_id), 'committed unread response lost');
@@ -199,6 +209,7 @@ try {
     await stop();
   }
   assert.equal(summary.kills, 30);
+  assert.deepEqual(observedKills, schedule, 'every scheduled kill point must observe an actual exit');
   assert(summary.committedLostResponses >= 30, 'no committed lost-response coverage');
   assert(summary.absentLostResponses > 0, 'no pre-commit loss coverage; retry this seed and investigate timing');
   console.log('PASS submit crash durability/outbox ' + JSON.stringify(summary));
