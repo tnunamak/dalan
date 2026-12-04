@@ -132,6 +132,37 @@ try {
     window: 'rolling_24h', calls_used: 0, calls_cap: 7000,
     bytes_used: 0, bytes_cap: 70000000, remaining_fraction: 1,
   }, 'usage leaves rolling window');
+  // This uses the persisted assignment and first-claim rows, not session or report durations.
+  const admissionStore = new Store(path.join(home, 'admission-fixture.db'), { now: () => now });
+  try {
+    const measure = () => admissionStore.admissionEvidence('dot', 'read-only');
+    const expectedUnavailable = n => ({ n, p50_ms: null, p90_ms: null, insufficient_history: true });
+    const empty = measure();
+    const min = empty.min_samples;
+    assert.ok(min > 1, 'the fixture must give the below-minimum case a positive count');
+    assert.equal(empty.worker, 'dot');
+    assert.equal(empty.kind, 'read-only');
+    assert.deepEqual(empty.claimed, expectedUnavailable(0));
+    assert.deepEqual(empty.started, expectedUnavailable(0));
+    for (let i = 1; i <= min; i++) {
+      const id = `req_admission_fixture_${i}`;
+      admissionStore.submit(assignment(id), { mode: 'none' }, null, 'fixture-admission-owner');
+      now += i * 1000;
+      const claim = admissionStore.claim(id, 'admission-fixture', 'subject-admission');
+      admissionStore.finish(id, claim.claim_id, 'completed', 'Synthetic receipt', 'No start observation', 'subject-admission');
+      const observed = measure();
+      if (i < min) {
+        assert.deepEqual(observed.claimed, expectedUnavailable(i));
+      } else {
+        assert.deepEqual(observed.claimed, {
+          n: min, p50_ms: Math.ceil(min * 0.5) * 1000,
+          p90_ms: Math.ceil(min * 0.9) * 1000, insufficient_history: false,
+        });
+      }
+      assert.deepEqual(observed.started, expectedUnavailable(0));
+    }
+  } finally { admissionStore.db.close(); }
+  console.log('PASS admission claim evidence: zero, below threshold, exact minimum, and no fabricated start samples');
   console.log('PASS status budget: empty usage, calls/bytes binding, rounding, over-cap clamps, learned caps, and rolling window');
   console.log('PASS Store and CLI status preserve legacy JSON, explain old and new responses, keep cursor-independent denial clues, and omit report text/secrets');
 } finally {
