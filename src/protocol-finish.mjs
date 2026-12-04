@@ -67,6 +67,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
+        // Only a fresh result must account for notes the holder has not read.
+        if(store.db.prepare('SELECT 1 FROM owner_notes WHERE request_id=? AND sequence>? LIMIT 1')
+          .get(id,claim.last_seen_note_seq??0)) fail('owner_notes_pending');
         const refs=ids.map(selected=>nativeArtifact(store,id,claimId,claim.epoch,selected));
         const byId=new Map(refs.map(ref=>[ref.id,ref]));
         if(byId.size!==refs.length)fail('duplicate_artifact_reference');

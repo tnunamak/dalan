@@ -49,6 +49,21 @@ try {
     assert.equal(snapshot(id),after);
     assert.equal(store.protocolFacts(id).filter(x=>x.type==='finished').length,1);
   }
+  {
+    const id='native-finish-note-fence', claim=submit(id), cmd=context(id,'finish',claim.epoch);
+    const note=store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)');
+    note.run('fixture-unseen-note',id,new Date(now).toISOString(),'Consider the clarification before finishing.');
+    unchanged(id,()=>finish(id,claim,cmd),/owner_notes_pending/);
+    assert.equal(store.markNotesSeenByHolder(id,'foreign-subject','dot'),false);
+    unchanged(id,()=>finish(id,claim,cmd),/owner_notes_pending/);
+    assert.equal(store.markNotesSeenByHolder(id,subject,'dot'),true);
+    const receipt=finish(id,claim,cmd);
+    assert.equal(receipt.result_authority,true);
+    const after=snapshot(id);
+    note.run('fixture-later-note',id,new Date(now).toISOString(),'Record kept after finishing.');
+    assert.deepEqual(finish(id,claim,cmd),receipt);
+    assert.equal(snapshot(id),after,'replay does not create a new report or receipt');
+  }
   const id='finish-case',c=submit(id),ctx=context(id,'finish',c.epoch);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'wrong',policy:'policy'})),/binding_mismatch/);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'source',policy:'wrong'})),/binding_mismatch/);
