@@ -1670,6 +1670,8 @@ registerCase(107, async () => fixture(async f => {
   }
 }));
 
+cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
