@@ -28,6 +28,29 @@ import { Store } from '../src/store.mjs';
   assert.equal(capacity(0,3,1,4,1),'claim with next=1 now');
   assert.equal(capacity(0,3,3,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,1,0),/No ready queued work/);
+
+  const waiting=['fixture-normal-one','fixture-normal-two','fixture-background'];
+  const logged=[];
+  const reply=runInNewContext(source.slice(start,end)
+    +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list")',{
+    batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    visible:waiting.map(request_id=>({request_id})),
+    store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
+      claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
+    logPendingReply:(_reply,_principal,callId,evidence)=>logged.push({callId,evidence}),
+  });
+  assert.equal(reply.ready_queued,3);
+  assert.equal(reply.next_action,'claim with next=2 now');
+  assert.equal(logged.length,1);
+  const assertOffer=({callId,evidence})=>{
+    assert.equal(callId,'fixture-list');
+    assert.equal(evidence.ready_queued,3);
+    assert.equal(evidence.recommended_claims,2);
+    assert.deepEqual([...evidence.ready_head_ids],waiting.slice(0,2),'offer must authorize exactly the ordered listed prefix');
+    assert(!evidence.ready_head_ids.includes(waiting[2]),'deferred background is never offered in this batch, not claim-denied');
+  };
+  assert.throws(()=>assertOffer({...logged[0],evidence:{...logged[0].evidence,ready_head_ids:[waiting[2],waiting[0]]}}),/ordered listed prefix/);
+  assertOffer(logged[0]);
   console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
 }
 // END capacity hint wording fixture
