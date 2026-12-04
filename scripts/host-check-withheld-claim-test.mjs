@@ -116,9 +116,22 @@ try {
   assert.equal(ran.status, 'completed', JSON.stringify(ran));
   assert.equal(ran.exit_code, 0, JSON.stringify(ran));
   assert.match(ran.output_preview, /WITHHELD_ABSENT_OK/);
+  // Claim and get can still advertise from the pinned tree after the checkout changes.
+  const generated = path.join(home, 'work', 'worktrees', one.id, '.env.local');
+  fs.writeFileSync(generated, '', { flag: 'wx' });
+  try {
+    const advertised = await call('get', { request_id: one.id });
+    assert.deepEqual(advertised.available_checks, ['default']);
+    assert.equal(advertised.host_execution_available, true);
+    const blocked = await call('run_check', { request_id: one.id, claim_id: claim.claim_id, check_id: 'default' });
+    assert.equal(blocked.status, 'capability_not_available', JSON.stringify(blocked));
+    assert.match(blocked.reason, /scope_paths_read_isolation_unavailable/);
+  } finally {
+    fs.unlinkSync(generated);
+  }
   const finish = (id, claim_id) => call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'Fixture is done', result: 'Fixture is done.' });
   await finish(one.id, claim.claim_id);
-  console.log('PASS withheld host job: claim and get advertise the check from the persisted exclusions; the check runs without the sensitive file');
+  console.log('PASS withheld host job: claim and get advertise the check from the persisted exclusions; the check runs only while the checkout has no sensitive files');
 
   // 2. Negative: the record does not account for a sensitive file in the pinned tree (a policy change or a hand-edited record).
   const partial = open(baseTwo, a => ({ ...a, scope_excluded: a.scope_excluded.filter(e => e.path === '.env') }));

@@ -488,9 +488,9 @@ export function excludedPathsAbsent(dir,assignment) {
     return false;
   }
 }
-// The same proof as excludedPathsAbsent, made from the pinned tree for callers with no checkout. Withholding removes exactly the paths in
-// scope_excluded, so the proof holds when no other file in the pinned tree is withheld under the current policy.
-// A sensitive file the record does not list, a malformed record, an unreadable tree or an unreadable policy all give false.
+// Claim and get use the pinned tree to check that the record covers every tracked
+// path the current policy would withhold. Execution checks the prepared checkout
+// separately for physical absence, including directories and untracked files.
 export function excludedPathsAccountedAtBase(mirror,assignment) {
   if(!assignment.scope_excluded?.length) return false;
   const policy=sensitivePolicyPaths();
