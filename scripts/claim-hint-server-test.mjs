@@ -9,6 +9,24 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
+
+function test_H0338() {
+  const opts={id:'fixture',cli:'dalan',decideWords:'accepted|not_useful'};
+  for (const outcome of ['failed','blocked','refused_by_provider']) {
+    const job={status:'finished',report:{outcome,summary:'Why it stopped'}};
+    const line=formatGetSummary(job,opts);
+    assert.match(line,/Why it stopped/);
+    assert.doesNotMatch(line,/decide.*accepted/);
+    assert.equal(formatGetEndNote(job,opts),null);
+  }
+  const done={status:'finished',report:{outcome:'completed'}};
+  assert.match(formatGetSummary(done,opts),/decide fixture accepted/);
+  assert.match(formatGetEndNote(done,opts),/decide fixture accepted/);
+  const revised={status:'finished',report:{outcome:'failed'},revised_by:{request_id:'fixed'}};
+  assert.equal(formatGetEndNote(revised,opts),'Next: dalan get fixed');
+}
+test_H0338();
 
 // BEGIN capacity hint wording fixture
 {
