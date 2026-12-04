@@ -51,12 +51,14 @@ test('unknown tool, not granted, disabled', async () => {
 });
 
 test('a live read rechecks its grant and claim after collecting the reply', async () => {
-  for(const revokeTool of [true,false]) {
+  for (const transition of ['revoke ordinary grant', 'end claim', 'revoke assignment grant', 'expire assignment grant']) {
     let release,entered;
     const gathering=new Promise(resolve=>{entered=resolve;});
     const resume=new Promise(resolve=>{release=resolve;});
     let claimLive=true;
-    const {registry}=fixture({handlers:{echo:{requireCurrentRead:true,
+    const {registry,time}=fixture({handlers:{echo:{requireCurrentRead:true,
+      prepareGrant({scope}) { return scope; },
+      authorizeGrant(scope,args) { return scope.work===args.text; },
       authorizeReplay() {
         if(!claimLive) throw new RegistryError('assignment_refused','claim is no longer live');
         return ['fixture-claim',1];
@@ -64,15 +66,18 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
       async run() { entered(); await resume; return {text:'private fixture data'}; },
     }}});
     registry.register(spec());
-    registry.grant('echo_tool','dot');
+    const expiresAt=time.ms+1000;
+    const scope=transition.endsWith('assignment grant') ? {work:'fixture',expires_at:new Date(expiresAt).toISOString()} : undefined;
+    registry.grant('echo_tool','dot',scope);
     const input={worker:'dot',tool:'echo_tool',class:'read',args:{text:'fixture'}};
     assert.equal(await code(registry.callTool({...input,idempotency_key:'cached-result'})),'invalid_arguments');
     const result=code(registry.callTool(input));
     await gathering;
-    if(revokeTool) registry.revoke('echo_tool','dot');
-    else claimLive=false;
+    if (transition === 'end claim') claimLive=false;
+    else if (transition === 'expire assignment grant') time.ms=expiresAt;
+    else registry.revoke('echo_tool','dot');
     release();
-    assert.equal(await result,revokeTool?'tool_unavailable':'assignment_refused');
+    assert.equal(await result,transition==='end claim'?'assignment_refused':'tool_unavailable',transition);
   }
 });
 
