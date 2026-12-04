@@ -15,16 +15,7 @@ DALAN_HOST_CHECKS=0 npm test
 
 `DALAN_HOST_CHECKS=0` turns host checks off by default; tests that exercise host checks may still turn them on.
 
-Install `strace` on Linux for affected testing. `npm test` uses the Git diff to select
-original test segments, following first-party imports and script references.
-A segment with an unresolved dynamic import runs on every source change.
-Changes to global inputs, unknown files, or an unverifiable checkout run the full suite.
-The runner checks narrowed segments for source reads missing from the graph,
-including reads by their subprocesses. To add a dependency, use a literal
-module specifier or script path where possible.
-
-Use `npm test -- --full` for a complete serial run. Exact release qualification
-continues to run every segment.
+Install `strace` on Linux for affected testing. Use `npm test -- --full` to run every segment serially. See [pull request feedback](docs/test-suite-isolation.md#pull-request-feedback) for how the runner chooses and checks affected segments.
 
 For concurrent runs, use a separate Git worktree and a separate short `TMPDIR` for each run (for example `/tmp/s-a-$$` and `/tmp/s-b-$$`). The temporary directory must exist before the run starts. Unix socket paths must fit within 107 bytes. Each test owns its temporary homes, databases, listeners, and host-check systemd units; installed dependencies and the toolchain may be shared read-only. Host-check resource ceilings apply per check, so concurrent runs add their resource use together.
 
