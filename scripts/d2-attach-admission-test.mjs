@@ -144,6 +144,50 @@ function verifyReservationContention() {
     assert.throws(()=>claim(first,'dot'),/capacity_full/);
     store.cancel(waiting);
     store.cancel(first);
+    // Re-subscribing a stable ID releases its reservation; it does not renew it.
+    const renewalPrevious='reservation_renewal_previous', renewalSibling='reservation_renewal_sibling';
+    submit(renewalPrevious,'dot');
+    submit(renewalSibling,'dot');
+    const renewal=answer(renewalPrevious);
+    assert.equal(renewal.start,'now');
+    assert.ok(Date.parse(renewal.reserved_until)>now,'re-subscribe must happen before the original deadline');
+    assert.equal(answer(renewalSibling).start,'queued');
+    assert.equal(answer(renewalSibling).reserved_until,undefined);
+    assert.throws(()=>claim(renewalSibling,'dot'),/capacity_full/);
+    const renewalPeers=['reservation_renewal_peer_one','reservation_renewal_peer_two'];
+    store.setBreak('fixture renewal peer hold',null,new Date(now+30_000).toISOString(),'lark');
+    try {
+      for(const id of renewalPeers) submit(id,'lark');
+      const heldPeer=project(renewalPeers[1],'lark');
+      assert.equal(heldPeer.workerState,'break');
+      assert.equal(heldPeer.ahead.count,1);
+      assert.equal(store.admissionReservation('dot').request_id,renewalPrevious);
+      assert.equal(store.admissionReservation('dot').subscription_id,subscriptionId('dot'));
+      const assertReleased=()=>{
+        assert.equal(store.admissionReservation('dot'),null,'re-subscribe must not preserve or transfer the reservation');
+        const previous=answer(renewalPrevious), sibling=answer(renewalSibling);
+        assert.equal(previous.start,'queued');
+        assert.equal(previous.worker_state,'live');
+        assert.equal(previous.reserved_until,undefined,'previous request must lose its old reserved-until');
+        assert.equal(sibling.start,'queued');
+        assert.equal(sibling.worker_state,'live');
+        assert.equal(sibling.reserved_until,undefined,'sibling must not inherit the reservation');
+      };
+      // Negative control: the released-state oracle fails while the seeded reservation is preserved.
+      assert.throws(assertReleased,{name:'AssertionError'});
+      const principal=identity('dot');
+      store.subscribe(subscriptionId('dot'),'http://127.0.0.1:1/hook','fixture-signing-value',
+        new Date(now+60_000).toISOString(),principal.subject,'dot',principal);
+      assertReleased();
+      assert.deepEqual(project(renewalPeers[1],'lark'),heldPeer,'held peer forecast must stay isolated');
+      assert.equal(store.laneState(identity('dot').subject,'dot').free_lanes,1);
+      assert.equal(claim(renewalSibling,'dot').request_id,renewalSibling,'eligible same-worker work can use the released lane');
+    } finally {
+      for(const id of renewalPeers) store.cancel(id);
+      store.clearBreak('lark');
+    }
+    store.cancel(renewalSibling);
+    store.cancel(renewalPrevious);
     store.capacity=3;
     store.limits={...store.limits,workerCallerReserve:{dot:1}};
     const withdrawn='reservation_withdrawn', replacement='reservation_replacement';
