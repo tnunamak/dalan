@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {sign} from 'node:crypto';
 import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
 import {parseWorkers} from '../src/workers.mjs';
@@ -121,7 +122,28 @@ try {
     assignment:{schema_version:1,request_id:id,brief:'Keyed registry question',inputs:[],expected_output:'answer',execution_scope:'read-only'},
     owner_token:'registry-owner',delivery:'none',worker,execution:'none',required_capabilities:['identified_questions'],
   });
-  await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'batch-claim-v1'});
+  const inspector=path.join(adapter.home,'inspect-fixture');
+  fs.writeFileSync(inspector,`#!${process.execPath}
+const fs=require('node:fs'),path=require('node:path');
+const {setTimeout:delay}=require('node:timers/promises');
+(async()=>{
+  const thread=process.argv.at(-1);
+  if(!process.argv.includes('inspect')||!['registry-replay-thread','registry-new-thread'].includes(thread)) process.exit(2);
+  const marker=path.join(__dirname,thread);
+  let first=false;
+  try { fs.closeSync(fs.openSync(marker+'.entered','wx')); first=true; }
+  catch(error) { if(error.code!=='EEXIST') throw error; }
+  if(first) {
+    const end=Date.now()+10000;
+    while(!fs.existsSync(marker+'.release')) {
+      if(Date.now()>=end) throw new Error('fixture did not release destination inspection');
+      await delay(10);
+    }
+  }
+  console.log(JSON.stringify({ok:true,data:{thread:{id:thread},runtime:{environmentId:'registry-fixture'}}}));
+})().catch(error=>{console.error(error.message);process.exitCode=1;});
+`,{mode:0o700});
+  await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'batch-claim-v1',DALAN_T3CODE_BIN:inspector});
   const id='registry_qualified_answer';
   const body=registryRequest(id);
   const preview=await adapter.admin('POST','/submit-preview',body);
@@ -166,6 +188,40 @@ try {
     assert.match(denied.error,/capability_not_available: identified_questions/);
     assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?',deniedId)[0].n,0);
     assert.equal(await registryGrant('grant',name),200);
+  }
+  for(const duplicate of [true,false]) {
+    const thread=duplicate?'registry-replay-thread':'registry-new-thread';
+    const raceId=duplicate?'registry_race_replay':'registry_race_new';
+    const body={...registryRequest(raceId),delivery:'t3:'+thread};
+    const marker=path.join(adapter.home,thread);
+    const delayed=adapter.admin('POST','/submit',body);
+    delayed.catch(()=>{});
+    try {
+      const end=Date.now()+5000;
+      while(!fs.existsSync(marker+'.entered')) {
+        if(Date.now()>=end) assert.fail('initial request did not reach destination inspection');
+        await delay(10);
+      }
+      if(duplicate) {
+        const first=await adapter.admin('POST','/submit',body);
+        assert.equal(first.value?.request_id,raceId,first.error);
+        assert.equal(first.value?.duplicate,false);
+      }
+      assert.equal(await registryGrant('revoke','ask_question'),200);
+    } finally {
+      fs.writeFileSync(marker+'.release','');
+    }
+    const reply=await delayed;
+    const count=adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?',raceId)[0].n;
+    if(duplicate) {
+      assert.equal(reply.value?.duplicate,true,'committed duplicate must survive later revocation: '+reply.error);
+      assert.equal(reply.value.request_id,raceId);
+      assert.equal(count,1);
+    } else {
+      assert.match(reply.error,/capability_not_available: identified_questions/);
+      assert.equal(count,0);
+    }
+    assert.equal(await registryGrant('grant','ask_question'),200);
   }
   await adapter.killServer();
   await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'stable'});

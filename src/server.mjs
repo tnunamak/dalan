@@ -1725,13 +1725,15 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
-      if(body.facade_submit_until!==undefined&&!store.hasAssignment(payload.request_id)) {
-        const until=body.facade_submit_until;
-        if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
-        if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+      // I/O can outlive a grant or an overlapping submit. Store.submit checks the immutable identity of any replay.
+      if(!store.hasAssignment(payload.request_id)) {
+        if(body.facade_submit_until!==undefined) {
+          const until=body.facade_submit_until;
+          if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
+          if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+        }
+        admitWorkerAdapter();
       }
-      // Destination and repository checks can await I/O. A revoked registry grant must not pass the final admission.
-      if(isNew) admitWorkerAdapter();
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
