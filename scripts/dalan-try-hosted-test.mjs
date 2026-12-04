@@ -53,6 +53,17 @@ fs.mkdirSync(tempRoot, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(tempRoot, 'dhost-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+// The child finishing is the barrier; clear the losing deadline so a fast
+// transition does not keep the test process alive for the rest of the budget.
+async function withHostedDeadline(child, ms, message) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
+    return await Promise.race([child, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const CHATGPT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 const URL_LINE = /^(https:\/\/fake-\d+\.route\.invalid\/[0-9a-f]{64}\/mcp)$/m;
@@ -892,7 +903,7 @@ test('route loss during approval revokes connections and closes bridge and gate'
     await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
     for (let i = 0; (run.out.match(/Approve this connection\?/g) ?? []).length < 2; i++) { assert.ok(i < 200); await sleepMs(25); }
     run.route.die();
-    const result = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('hosted run stayed alive'); })]);
+    const result = await withHostedDeadline(run.finished, 5000, 'hosted run stayed alive');
     assert.match(result.error?.message ?? '', /The temporary demo link stopped responding\. The connector cannot use this URL; the trial is stopping\./);
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(path.join(run.home, '.config/dalan/as.sqlite'), { readOnly: true });
@@ -909,7 +920,7 @@ test('a route whose address changes ends the trial as changed and prints a fresh
   try {
     await run.handoff();
     run.gozar.fake.change(run.route.id, { published: 'https://fake-777.route.invalid', state: 'address_changed' });
-    const done = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('the trial stayed alive after the address changed'); })]);
+    const done = await withHostedDeadline(run.finished, 5000, 'the trial stayed alive after the address changed');
     assert.match(done.error?.message ?? '', /The temporary demo link changed its address\./);
     assert.match(tryInternals.formatTryError(done.error, run.errorContext), /Start fresh with:/);
     assert.equal(run.route.stopped, 1);
@@ -931,7 +942,7 @@ test('two public identity failures interrupt an unanswered approval and ignore l
     const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
     await run.until(/Approve this connection\? \[y\/N\] /);
     failIdentity = true;
-    const done = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('identity loss did not interrupt the approval question'); })]);
+    const done = await withHostedDeadline(run.finished, 5000, 'identity loss did not interrupt the approval question');
     assert.match(done.error?.message ?? '', /temporary demo link stopped responding/);
     assert.equal(failedChecks, 2, 'two consecutive 502 identity checks mark the route lost');
     assert.equal(run.route.stopped, 1, 'the lost route is cleaned up once');
