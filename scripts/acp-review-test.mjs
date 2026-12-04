@@ -490,9 +490,10 @@ registerCase(16, async () => fixture(async f => {
   assert.equal(settled,false);
   f.rows.get('review_progress').progress=[{note:'Stored progress',created_at:'2026-01-01T00:00:00Z'}];
   await waitFor(()=>a.rawText('agent_message_chunk').includes('Stored progress'),'stored progress relay');
-  await sleep(100);
-  assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g).length,1);
+  const storedProgressPoll=polls;
+  await waitFor(()=>polls>storedProgressPoll,'child polls again after stored progress receipt');
   f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
+  assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g)?.length,1,'one durable progress receipt across the completed child turn');
   if(host.childRunning){host.childRunning=false;host.parentWakeCount++;}
   assert.equal(host.childRunning,false);assert.equal(host.parentWakeCount,1,'completion creates exactly one parent wake');
 }));
