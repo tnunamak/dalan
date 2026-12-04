@@ -331,8 +331,8 @@ try {
       console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
     } else process.exit(1);
   `);
-  const materialize = (...flags) => new Promise(resolve => {
-    const child=spawn(process.execPath,[new URL('../bin/dot-worker.mjs',import.meta.url).pathname,'materialize',RID,'--dir',checkout,'--json',...flags],{
+  const materializeWithOutput = (json, ...flags) => new Promise(resolve => {
+    const child=spawn(process.execPath,[new URL('../bin/dot-worker.mjs',import.meta.url).pathname,'materialize',RID,'--dir',checkout,...(json ? ['--json'] : []),...flags],{
       env:{...process.env,HOME:home,DALAN_GIT:gitBin,DALAN_GH:ghBin},stdio:['ignore','pipe','pipe']
     });
     let stdout='',stderr='';
@@ -343,6 +343,24 @@ try {
   const branch='refs/heads/dalan/'+RID;
   const worktrees=git(checkout,'worktree','list','--porcelain');
   const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads'),'');
+  const materialize=(...flags)=>materializeWithOutput(true,...flags);
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'standing'}));
+  const planned=await materialize('--dry-run');
+  assert.equal(planned.code,0,planned.stderr);
+  const plan=JSON.parse(planned.stdout);
+  assert.equal(plan.decision.push,true);
+  assert.equal(plan.decision.branch,'dalan/'+RID);
+  assert.equal(plan.pr_url ?? null,null);
+  const humanPlan=await materializeWithOutput(false,'--dry-run');
+  assert.equal(humanPlan.code,0,humanPlan.stderr);
+  assert.match(humanPlan.stdout + humanPlan.stderr,/Dry run only/);
+  assert.doesNotMatch(humanPlan.stdout + humanPlan.stderr,/\/pull\/1\b/);
+  empty();
+  assert.equal(git(checkout,'branch','--list','dalan/'+RID),'');
+  assert.equal(fs.existsSync(trace),false);
+  assert.equal(fs.existsSync(pull),false);
+  assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr'}));
   const denied=await materialize();
   assert.equal(denied.code,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).decision.needs_approval,true);
@@ -362,7 +380,8 @@ try {
   fs.unlinkSync(createFails);
   assert.equal(published.code,0,published.stderr);
   assert.equal(JSON.parse(published.stdout).branch,'dalan/'+RID);
-  assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
+  assert.equal(JSON.parse(published.stdout).pr_url,'https://github.com/example-owner/example-repo/pull/1');
+  assert.notEqual(git(bare,'rev-parse',branch),CLI_BASE);
   assert.equal(git(bare,'cat-file','-t',branch+':new.txt'),'blob');
   assert.equal(git(bare,'show','-s','--format=%ae',branch),'materialize@example.test');
   const args=JSON.parse(fs.readFileSync(trace,'utf8').trim());
