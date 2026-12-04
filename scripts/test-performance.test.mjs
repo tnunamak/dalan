@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -13,30 +13,6 @@ const b = 'scripts/b-test.mjs';
 const edited = file => ({status: 'modified', path: file});
 const manifest = JSON.stringify(['node --test ' + a, 'node ' + b, 'node  --test  ' + a]);
 const hash = text => createHash('sha256').update(text).digest('hex');
-const approved = [a, b];
-const plan = (changes, source = manifest, digest = hash(source)) =>
-  planAffectedOrdinals({manifest: source, manifestSha256: digest, changes, reviewedFixtures: approved});
-
-test('affected feedback keeps every original ordinal of a reviewed test', () => {
-  assert.deepEqual(plan([edited(a)]).ordinals, [1, 3]);
-  assert.deepEqual(plan([edited(b), edited(a)]).ordinals, [1, 2, 3]);
-  assert.equal(plan([edited(a)]).selection, 'affected');
-});
-
-test('mixed, unknown, added, deleted and ambiguous changes run the full manifest', () => {
-  for (const changes of [
-    null, [], [edited(a), edited('src/server.mjs')], [edited('scripts/helper.mjs')],
-    [{status:'A', path:a}], [{status:'D', path:a}], [edited('scripts/../scripts/a-test.mjs')],
-  ]) {
-    assert.deepEqual(plan(changes).ordinals, [1, 2, 3]);
-    assert.equal(plan(changes).selection, 'full');
-  }
-  assert.equal(plan([edited(a)], manifest, '0'.repeat(64)).reason, 'manifest-mismatch');
-  for (const ambiguous of [`node --test ${a} ${b}`, 'node --test scripts/*-test.mjs']) {
-    assert.equal(plan([edited(a)], JSON.stringify(['node ' + a, ambiguous])).selection, 'full');
-  }
-});
-
 test('Git discovery sees local edits and PR merge commits, while detached merge gates stay full', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'd-selection-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
@@ -47,14 +23,16 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   const write = (file, text) => writeFileSync(path.join(dir, file), text);
   write(a, 'console.log("A ran")');
   write(b, 'console.log("B ran")');
+  write('.gitignore', 'node_modules\n');
+  write('scripts/hidden.mjs', 'export const hidden = true');
   write('package.json', JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
   write('scripts/test-segments.json', manifest);
   write('scripts/test-qualification-policy.json', JSON.stringify({manifest_sha256:hash(manifest)}));
-  write('scripts/test-affected.json', JSON.stringify(approved));
-  for (const file of ['test-segments.mjs', 'test-affected.mjs']) {
+  for (const file of ['test-segments.mjs', 'test-affected.mjs', 'test-dependencies.mjs']) {
     copyFileSync(new URL('./' + file, import.meta.url), path.join(dir, 'scripts', file));
   }
   git('add', '.');
+  symlinkSync(path.resolve(import.meta.dirname, '../node_modules'), path.join(dir, 'node_modules'), 'dir');
   git('commit', '-qm', 'base');
   const base = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/main', base);
@@ -71,6 +49,14 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   assert.match(affected, /SEGMENT 3\/3/);
   assert.match(affected, /A ran with local change/);
   assert.doesNotMatch(affected, /B ran/);
+  write(a, `import {readFileSync} from 'node:fs';
+    readFileSync('scripts/' + ['hid', 'den'].join('') + '.mjs');`);
+  assert.throws(() => run(), error => {
+    assert.equal(error.status, 1);
+    assert.match(error.stdout, /source read outside the test dependency graph: scripts\/hidden\.mjs/);
+    return true;
+  });
+  write(a, 'console.log("A ran with local change")');
   git('add', a);
   write(a, 'console.log("A ran")');
   write('untracked', 'unknown');
@@ -91,6 +77,36 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   assert.match(run('--pr-base', base), /TEST SELECTION: affected .*2\/3 segments/);
   assert.match(run(), /TEST SELECTION: full .*3\/3 segments/);
   assert.match(run('--full'), /B ran/);
+});
+
+test('source feedback follows imports, spawned scripts and grouped commands', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'd-source-graph-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const write = (file, text) => {
+    mkdirSync(path.dirname(path.join(dir, file)), {recursive:true});
+    writeFileSync(path.join(dir, file), text);
+  };
+  write(a, "import './support.mjs';");
+  write(b, "console.log('independent');");
+  write('scripts/support.mjs', "import { spawnSync } from 'node:child_process'; spawnSync(process.execPath, ['bin/tool.mjs']);");
+  write('bin/tool.mjs', "export { value } from '../src/value.mjs';");
+  write('src/value.mjs', 'export const value = 1;');
+  const source = JSON.stringify([`node --test ${a}`, `node ${b}`, `node ${b} && node ${a}`]);
+  const pick = (changes, commands = source, digest = hash(commands)) => planAffectedOrdinals({
+    root: dir, manifest: commands, manifestSha256: digest, changes,
+  });
+  const ordinals = file => pick([edited(file)]).ordinals;
+  assert.deepEqual(ordinals('src/value.mjs'), [1, 3]);
+  assert.deepEqual(ordinals('scripts/support.mjs'), [1, 3]);
+  assert.deepEqual(ordinals('bin/tool.mjs'), [1, 3]);
+  assert.deepEqual(pick([{status:'A', path:'src/value.mjs'}]).ordinals, [1, 3]);
+  assert.equal(pick([edited('src/value.mjs'), edited('package.json')]).selection, 'full');
+  assert.equal(pick([{status:'D', path:'src/value.mjs'}]).selection, 'full');
+  assert.equal(pick([edited('src/missing.mjs')]).reason, 'unknown-source-dependency');
+  assert.equal(pick([edited('src/value.mjs')], source, '0'.repeat(64)).reason, 'manifest-mismatch');
+  assert.equal(pick([edited('src/value.mjs')], JSON.stringify(['node --test'])).reason, 'unverifiable-segment-command');
+  write(b, "await import(process.env.TEST_MODULE);");
+  assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3]);
 });
 
 test('fixture performance checks name each violated decision', () => {

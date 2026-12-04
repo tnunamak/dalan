@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { planAffectedOrdinals } from './test-affected.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -143,21 +142,6 @@ export function checkPerformance(dir = root) {
   'Run the scaling and indexed-read performance tests during full qualification.');
   check(policy.host.some(ordinal => segments[ordinal - 1]?.includes('scripts/prepared-pnpm-test.mjs')),
     'Keep prepared pnpm checks in the host lane to preserve filesystem ownership and nested sandbox access.');
-
-  const affected = json('scripts/test-affected.json');
-  check(affected.length > 0 && new Set(affected).size === affected.length,
-    'Keep an explicit set of reviewed standalone tests so ordinary edits get affected feedback.');
-  for (const file of affected) {
-    const plan = planAffectedOrdinals({
-      manifest, manifestSha256: digest, reviewedFixtures: affected, changes:[{status:'modified', path:file}],
-    });
-    check(/^(?:scripts\/)(?:[\w-]+\/)*[\w.-]+(?:-test|\.test|-e2e)\.mjs$/.test(file) &&
-      plan.selection === 'affected' && Object.hasOwn(files,file),
-    `${file}: keep affected tests behind a direct manifest command with no ambiguous invocation.`);
-    const basename = path.basename(file);
-    const users = Object.entries(files).filter(([other, text]) => other !== file && other !== 'scripts/test-performance.test.mjs' && text.includes(basename));
-    check(users.length === 0, `${file}: affected selection requires a standalone test. Used by ${users.map(([other]) => other).join(', ')}.`);
-  }
 
   const scripts = json('package.json').scripts;
   check(scripts.test === 'node scripts/check-test-performance.mjs && node scripts/test-segments.mjs',

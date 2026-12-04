@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -16,7 +16,8 @@ const qualificationRequested = process.argv.length === 4 && process.argv[2] === 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const segmentFile = path.join(root, 'scripts/test-segments.json');
 const packageFile = path.join(root, 'package.json');
-const shell = process.env.npm_config_script_shell ?? '/bin/sh';
+const shellOverride = process.env.npm_config_script_shell;
+const shell = shellOverride ?? '/bin/sh';
 const profilePath = process.env.DALAN_TEST_PROFILE_JSONL;
 const timingTool = '/usr/bin/time';
 const canProfileCpu = profilePath && process.platform === 'linux' && existsSync(timingTool);
@@ -170,11 +171,19 @@ if (invoked) for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 
-async function runCommand(command, { cwd = root, env = process.env, quiet = false, cpuFile = null } = {}) {
-  const args = cpuFile
-    ? ['-q', '-f', '%U %S', '-o', cpuFile, shell, '-c', command]
-    : ['-c', command];
-  const child = spawn(cpuFile ? timingTool : shell, args, {
+async function runCommand(command, { cwd = root, env = process.env, quiet = false, cpuFile = null, traceFile = null } = {}) {
+  let executable = shell;
+  let args = ['-c', command];
+  if (cpuFile) {
+    args = ['-q', '-f', '%U %S', '-o', cpuFile, executable, ...args];
+    executable = timingTool;
+  }
+  if (traceFile) {
+    args = ['-f', '--seccomp-bpf', '-qq', '-z', '-y', '-e', 'trace=open,openat,openat2', '-o', traceFile,
+      '--', executable, ...args];
+    executable = 'strace';
+  }
+  const child = spawn(executable, args, {
     cwd,
     env,
     stdio: quiet ? ['ignore', 'ignore', 'ignore'] : 'inherit',
@@ -224,14 +233,23 @@ function failureSummary(results, total = results.length) {
 }
 
 // Each segment gets its own report file in DALAN_TEST_SKIP_REPORT; skipCheck appends one JSON line per skipped check.
-async function runSegment(command) {
+async function runSegment(command, verifyReads) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dalan-skips-'));
   const report = path.join(dir, 'skips.jsonl');
   try {
     const cpuFile = canProfileCpu ? path.join(dir, 'cpu') : null;
     const env = { ...process.env, DALAN_TEST_SKIP_REPORT: report };
     delete env.DALAN_TEST_PROFILE_JSONL;
-    const result = await runCommand(command, { env, cpuFile });
+    const traceFile = verifyReads ? path.join(dir, 'reads') : null;
+    const result = await runCommand(command, { env, cpuFile, traceFile });
+    if (traceFile && [0, 77].includes(exitStatus(result))) {
+      try {
+        const missing = verifyReads(await readFile(traceFile, 'utf8'));
+        if (missing.length) throw new Error('source read outside the test dependency graph: ' + missing.join(', '));
+      } catch (error) {
+        return {...result, code:1, error, skippedChecks:[]};
+      }
+    }
     if (cpuFile) {
       const timing = await readFile(cpuFile, 'utf8').catch(() => '');
       const numbers = timing.trim().match(/^(\d+[.,]\d+) (\d+[.,]\d+)$/);
@@ -500,6 +518,7 @@ async function main() {
     return;
   }
   let ordinals = segments.map((_,i)=>i+1);
+  let graph, verifyReads;
   const full = args.length === 1 && args[0] === '--full';
   const pr = args.length === 2 && args[0] === '--pr-base';
   if (!full && !pr && args.length) {
@@ -512,15 +531,24 @@ async function main() {
     if (existsSync(path.join(root, '.git')) && existsSync(path.join(root, 'scripts/test-affected.mjs'))) {
       const { planAffectedOrdinals, readTestChanges } = await import('./test-affected.mjs');
       const changes = readTestChanges(root, pr ? args[1] : undefined);
-      const reviewedFixtures = JSON.parse(await readFile(path.join(root,'scripts/test-affected.json'),'utf8'));
       const {manifest_sha256: manifestSha256} = JSON.parse(await readFile(path.join(root,'scripts/test-qualification-policy.json'),'utf8'));
-      const plan = planAffectedOrdinals({manifest, manifestSha256, changes, reviewedFixtures});
+      const canTrace = process.platform === 'linux' && !shellOverride &&
+        spawnSync('strace', ['-f', '-qq', '-e', 'trace=none', '--', '/bin/true'], {stdio:'ignore'}).status === 0;
+      const plan = planAffectedOrdinals({manifest, manifestSha256, changes: canTrace ? changes : null, root});
+      if (canTrace) graph = plan.graph;
       ordinals = plan.ordinals;
       console.log(`TEST SELECTION: ${plan.selection} (${plan.reason}), ${ordinals.length}/${segments.length} segments`);
     } else {
       console.log(`TEST SELECTION: full (no-verifiable-checkout), ${segments.length}/${segments.length} segments`);
     }
   }
+  // CI also audits unselected graphs on its explicit full run. Qualification
+  // and its exact ordinal workers never enter dependency auditing.
+  if ((pr || full) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
+    const {buildTestDependencies} = await import('./test-dependencies.mjs');
+    graph ??= buildTestDependencies(root, segments);
+  }
+  if (graph) ({untrackedTestReads: verifyReads} = await import('./test-dependencies.mjs'));
   const results = [];
   const profile = profilePath ? { runId: randomUUID(), manifest: digest(manifest) } : null;
   for (const index of ordinals) {
@@ -531,7 +559,9 @@ async function main() {
       break;
     }
     const segmentStart = performance.now();
-    const result = await runSegment(command);
+    const reachable = graph?.unresolved.includes(index) ? null : graph?.bySegment.get(index);
+    const result = await runSegment(command,
+      reachable ? trace => verifyReads(trace, root, reachable) : undefined);
     const exitCode = exitStatus(result);
     const seconds = (performance.now() - segmentStart) / 1000;
     results.push({ index, command, exitCode, error: result.error, seconds, skippedChecks: result.skippedChecks });
