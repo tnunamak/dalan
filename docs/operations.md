@@ -266,9 +266,9 @@ to remove the grant earlier. A grant for a single assignment supersedes a
 worker-wide grant on this tool. Revoke it before deliberately adding a
 worker-wide grant. Older versions cannot use the assignment grant.
 
-The download is a JSON bundle. Its `pin` is the anchor commit. Each file includes its path, length, SHA-256 and base64-encoded bytes. After decoding the chunks, verify the bundle SHA-256 and then each file hash. The requester can see the matching manifests in `dalan get ID --json`, under `scoped_input_manifests`. Each receipt names the worker and claim epoch. `all_chunks_served` records whether the bridge served every chunk. The requester receipt contains file metadata without file contents.
+The download is a JSON bundle. Its `pin` is the anchor commit. Each file includes its path, length, SHA-256 and base64-encoded bytes. After decoding the chunks, verify the bundle SHA-256 and then each file hash. The requester can see the matching manifests in `dalan get ID --json`, under `scoped_input_manifests`. Each receipt names the worker and claim epoch. `all_chunks_served` records whether the bridge authorized and prepared every chunk for its reply. The worker verifies receipt by hashing the assembled bytes. The requester receipt contains file metadata without file contents.
 
-Use `dalan relationships share RELATIONSHIP_ID --repo OWNER/REPO` to restrict repository file delivery for a relationship. Repeat `--repo` to specify the complete allowed list. `share RELATIONSHIP_ID --revoke` denies subsequent repository file reads, including downloads already in progress. It leaves publication permissions in place. Relationships without a configured sharing list use the worker's existing repository and assignment grants. Standing publication policy remains in the owner's `materialize.json` and publishing still needs the relationship's current publication grant.
+Scoped-file grants authorize reads only. The owner's standing policy in `materialize.json` and the relationship's current publication grant must both cover a result before Dalan can publish it. Use `dalan relationships publish RELATIONSHIP_ID --revoke` to withdraw publication permission separately from the scoped-file grant.
 
 ## Upgrade and rollback
 

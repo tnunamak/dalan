@@ -451,10 +451,8 @@ async function main() {
       if(action==='list'&&!relationshipId&&!extra.length) result=await request('/relationships','GET',null,headers);
       else if(action==='publish'&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant')))
         result=await request('/relationships/publish','POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:extra.filter((_,i)=>i%2).map(String)},headers);
-      else if(action==='share'&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=2&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--repo')))
-        result=await request('/relationships/share','POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:extra.filter((_,i)=>i%2)},headers);
       else if(action==='end'&&relationshipId&&!extra.length) result=await request('/relationships/end','POST',{relationship_id:relationshipId},headers);
-      else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke | share RELATIONSHIP_ID (--repo OWNER/REPO)... | share RELATIONSHIP_ID --revoke [--json]');
+      else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke [--json]');
       break;
     }
     case 'grants': {

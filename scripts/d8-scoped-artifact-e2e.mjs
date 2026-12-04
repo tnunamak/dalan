@@ -163,7 +163,6 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,'dot','outbound_only','unknown','none',?)")
         .run(relationshipId, '["requester"]', new Date().toISOString());
     } finally { db.close(); }
-    const share = grant => admin('/relationships/share', {relationship_id:relationshipId,grant}, operator);
     const publishGrant = grant => admin('/relationships/publish', {relationship_id:relationshipId,grant}, operator);
     const ownerGet = async id => {
       const response = await admin('/get?id='+id+'&peek=1', {});
@@ -203,7 +202,6 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
 
     definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
     assert.equal(definition?.class,'read');
-    assert.equal((await share([repoName])).status, 200);
     assert.equal((await publishGrant(['repo:'+repoName])).status, 200);
     const restrictedFirst = ok(await fetchArtifact(scopedBinding));
     const restrictedTail = ok(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}));
@@ -215,20 +213,17 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const installGrantFile = join(config, 'materialize.json');
     const installGrant = JSON.stringify({mode:'standing',grant:['repo:'+repoName]});
     fs.writeFileSync(installGrantFile,installGrant,{mode:0o600});
-    assert.equal((await share(null)).status, 200);
-    denied(await fetchArtifact(scopedBinding), /relationship.*sharing/i);
-    denied(await call('read_file',{...scopedBinding,path:'src/safe.txt'}), /relationship.*sharing/i);
-    assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);
-    assert.deepEqual((await ownerGet(scopedId)).publication_authority.publish_grant, ['repo:'+repoName]);
-    assert.equal((await share([repoName])).status, 200);
     assert.equal((await publishGrant(null)).status, 200);
-    fs.unlinkSync(installGrantFile);
+    assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);
     assert.equal(ok(await fetchArtifact(scopedBinding)).sha256, restrictedFirst.sha256);
+    assert.equal((await publishGrant(['repo:'+repoName])).status, 200);
     denied(await fetchArtifact({request_id:sameScopeId,claim_id:peerClaim.claim_id}),/tool unavailable/);
     denied(await fetchArtifact({...scopedBinding,claim_id:'wrong-claim'}),/tool unavailable/);
     denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden/i);
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
     denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
+    assert.deepEqual((await ownerGet(scopedId)).publication_authority.publish_grant, ['repo:'+repoName]);
+    fs.unlinkSync(installGrantFile);
     const expiresAt = Date.now()+900;
     assert.equal((await restrict(scopedBinding,expiresAt)).status,200);
     definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);

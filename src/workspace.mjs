@@ -659,7 +659,6 @@ export class Workspace {
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(write&&a.assignment.execution_scope!=='implementation'&&!(allowOutputs&&outputsOf(a.assignment).size)) throw coded('read_only_assignment',`${requestId} is read-only (execution_scope ${a.assignment.execution_scope}); apply_patch is not allowed for it. This affects only this action on ${requestId}; reads and checks still work.`);
     const input=assignmentInput(a.assignment);
-    this.store.assertRelationshipSharing(requestId,input.github_repo);
     const saved=this.store.db.prepare('SELECT claim_id,path FROM workspaces WHERE request_id=?').get(requestId);
     let mirror=saved?.claim_id===claimId?savedWorkspaceMirror(saved.path,requestId):null;
     if(!mirror) mirror=mirrorPath(input.github_repo,{worker});

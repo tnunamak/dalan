@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship, parseRepoPattern } from './workers.mjs';
+import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
@@ -214,7 +214,6 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
           !scope_paths?.length||scope_paths.includes('.'))
         throw new RegistryError('invalid_tool','scoped input grant requires a pinned read-only assignment with explicit paths');
       assertRepoAllowed(worker,row.assignment);
-      store.assertRelationshipSharing(requestId,input.github_repo);
       return {request_id:requestId,claim_id:claimId,expires_at:new Date(expires).toISOString(),assignment_digest:scopedInputIdentity(row)};
     },
     authorizeGrant(scope,args) {
@@ -237,7 +236,6 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
-        store.assertRelationshipSharing(requestId,assignmentInput(row.assignment).github_repo);
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
@@ -1946,13 +1944,6 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
       return json(res,200,{relationship:store.setPublishGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
-    }
-    if(url.pathname==='/relationships/share'&&req.method==='POST') {
-      adminOperator(req);
-      const grant=body.grant===null?[]:body.grant;
-      if(!Array.isArray(grant)||grant.length>64) throw new Error('invalid share grant: expected up to 64 exact OWNER/REPO entries or null to revoke');
-      const repos=[...new Set(grant.map(repo=>parseRepoPattern(repo).toLowerCase()))];
-      return json(res,200,{relationship:store.setShareGrant(str(body.relationship_id,'relationship_id',128),repos)});
     }
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);

@@ -1184,8 +1184,6 @@ export class Store {
             UNIQUE(worker,subject,started_at));`);
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
       }
-      // Sharing pinned input and publishing a result have independent revocation paths.
-      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='share_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN share_grant TEXT');
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_input_receipts(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         epoch INTEGER NOT NULL, sha256 TEXT NOT NULL, worker TEXT NOT NULL, metadata TEXT NOT NULL,
@@ -2744,19 +2742,6 @@ export class Store {
   }
   setPublishGrant(relationshipId,grant) {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
-    if(!changed.changes) throw new Error('relationship_not_found');
-    return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
-  }
-  assertRelationshipSharing(id, repo) {
-    const row=this.db.prepare('SELECT r.ended_at,r.share_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
-    if(!row) return;
-    if(row.ended_at!==null) throw new Error('relationship sharing ended');
-    if(row.share_grant!==null&&!JSON.parse(row.share_grant).includes(repo.toLowerCase())) {
-      throw new Error('relationship sharing grant does not cover the repository');
-    }
-  }
-  setShareGrant(relationshipId, repos) {
-    const changed=this.db.prepare('UPDATE relationships SET share_grant=? WHERE relationship_id=?').run(JSON.stringify(repos),relationshipId);
     if(!changed.changes) throw new Error('relationship_not_found');
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
   }
