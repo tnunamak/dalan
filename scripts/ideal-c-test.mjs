@@ -108,6 +108,11 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(before.session_length.n,0);
     assert.equal(before.session_length.p50_ms,null);
     assert.equal(before.session_length.source,'bridge_observed_acquisition_runs');
+    // A claim and report alone are not a worker-reported session.
+    await finishWithSession('ideal_c_claim_report_only',null,120);
+    const noSession=await admission();
+    assert.deepEqual(noSession.session_length,before.session_length);
+    assert.deepEqual(noSession.track_record.session_length,noSession.session_length);
     for(const [i,span] of [7,8,9,10,12].entries()) {
       await finishWithSession('ideal_c_session_'+i,span,120+i*30);
       if(i<4) assert.equal((await admission()).session_length.p50_ms,null,'fewer than min_samples is insufficient history, not a number');
