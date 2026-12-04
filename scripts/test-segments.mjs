@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // Run the package's ordered test segments to completion and report every exit.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const invoked = !new URL(import.meta.url).search && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const segmentFile = path.join(root, 'scripts/test-segments.json');
 const packageFile = path.join(root, 'package.json');
@@ -21,14 +22,14 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 // Node 24 tags SQLite's startup warning as ExperimentalWarning. This suppresses
 // that warning class in test subprocesses that assert clean JSON or diagnostics.
 const sqliteWarningFlag = '--disable-warning=ExperimentalWarning';
-if (!process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
+if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
   process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, sqliteWarningFlag].filter(Boolean).join(' ');
 }
 // Tests make their own commits. A developer's global git config (commit signing with a key that this machine lacks, for
 // example) must not decide whether they pass. A caller can still set GIT_CONFIG_GLOBAL to use another file.
-process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
+if (invoked) process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
 // One host-check reservation per suite, inherited by every segment and bridge.
-process.env.DALAN_HOST_CHECK_UNIT_SUFFIX = `suite-${process.pid}-${randomUUID()}`;
+if (invoked) process.env.DALAN_HOST_CHECK_UNIT_SUFFIX = `suite-${process.pid}-${randomUUID()}`;
 let suiteRoot = null, suiteHome = null;
 let interrupted = null;
 let activeRun = null;
@@ -159,10 +160,11 @@ function interruptRun(run, signal) {
   })();
 }
 
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+if (invoked) for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => {
     interrupted ??= signal;
     if (activeRun) interruptRun(activeRun, interrupted);
+    for (const child of qualificationChildren) child.kill(interrupted);
   });
 }
 
@@ -291,9 +293,177 @@ async function verifyFailureDoesNotShortCircuit() {
   console.log('PASS segment runner continues after failures and reports every failed segment');
 }
 
+
+// Opt-in qualification only. Caller stages separate, reviewed worktrees with
+// the identical commit and shared dependencies, and starts the parent inside its governor.
+function selectedOrdinals(value, size) {
+  assert(Array.isArray(value) && value.length > 0 &&
+    value.every(n => Number.isSafeInteger(n) && n > 0 && n <= size), 'invalid manifest ordinal selection');
+  assert.equal(new Set(value).size, value.length, 'duplicate manifest ordinal');
+  return [...value];
+}
+
+export async function observeQualificationGovernor() {
+  assert.equal(process.platform,'linux','qualification needs a shared Linux cgroup v2 governor');
+  const entry = (await readFile('/proc/self/cgroup','utf8')).split('\n').find(line => line.startsWith('0::'));
+  const cgroup = entry?.slice(3);
+  assert(cgroup?.startsWith('/') && cgroup !== '/' && path.posix.normalize(cgroup) === cgroup,
+    'qualification must run inside a dedicated owner cgroup');
+  const dir = await realpath(path.join('/sys/fs/cgroup', cgroup));
+  assert(dir.startsWith('/sys/fs/cgroup/'), 'cannot verify qualification governor directory');
+  const values = await Promise.all(['cpu.max','memory.max','pids.max'].map(async key =>
+    (await readFile(path.join(dir,key),'utf8')).trim()));
+  assert(/^[1-9]\d* [1-9]\d*$/.test(values[0]) && values.slice(1).every(v => /^[1-9]\d*$/.test(v)),
+    'qualification governor must have explicit CPU, memory and PID limits');
+  return {cgroup,cpu_max:values[0],memory_max:values[1],pids_max:values[2]};
+}
+
+export function validateQualificationReceipts(records, ordinals, segments, manifestHash) {
+  assert.equal(records.length, ordinals.length, 'missing or extra ordinal receipts');
+  const remaining = new Set(ordinals);
+  const runId = records[0]?.run_id;
+  assert(typeof runId === 'string' && runId.length > 0, 'missing lane run identity');
+  for (const row of records) {
+    assert(row?.schema === 'dalan-test-segment-v1' && row.run_id === runId &&
+      row.manifest_sha256 === manifestHash && row.total === segments.length, 'wrong lane or manifest receipt');
+    assert(remaining.delete(row.segment), 'unexpected or duplicate ordinal receipt');
+    assert.equal(row.command_sha256, digest(segments[row.segment-1]), 'wrong command at original ordinal');
+    assert(Number.isSafeInteger(row.exit_code) && row.exit_code >= 0 && row.exit_code <= 255 &&
+      Number.isSafeInteger(row.skipped_checks) && row.skipped_checks >= 0, 'invalid exit or skip evidence');
+    assert(Number.isSafeInteger(row.wall_ms) && row.wall_ms >= 0 &&
+      (row.waited_cpu_ms === null ? row.cpu_source === 'unavailable' :
+        Number.isSafeInteger(row.waited_cpu_ms) && row.waited_cpu_ms >= 0 &&
+        row.cpu_source === 'gnu_time_waited_children'), 'invalid timing evidence');
+  }
+  assert.equal(remaining.size, 0, 'missing original ordinal receipt');
+  return runId;
+}
+
+const qualificationChildren = new Set();
+export const runQualificationLane = async ({ name, checkout, network, ordinals, manifestHash, outputDir }) => {
+  const log = path.join(outputDir,name + '.log');
+  const profile = path.join(outputDir,name + '.jsonl');
+  const file = await open(log,'wx',0o600);
+  try {
+    const args = [path.join(checkout,'scripts/test-segments.mjs'),'--ordinals',ordinals.join(','),
+      '--manifest-sha256',manifestHash];
+    // Loopback lanes keep identical ports available in independent network namespaces.
+    // Run nested sandbox and external-network fixtures in the host lane instead.
+    const loopback = network === 'loopback';
+    const executable = loopback ? '/usr/bin/bwrap' : process.execPath;
+    const argv = loopback ? ['--dev-bind','/','/','--unshare-net','--die-with-parent','--',process.execPath,...args] : args;
+    const child = spawn(executable,argv,{
+      cwd:checkout,env:{...process.env,DALAN_TEST_PROFILE_JSONL:profile},stdio:['ignore',file.fd,file.fd],
+    });
+    qualificationChildren.add(child);
+    if (interrupted) child.kill(interrupted);
+    let exit;
+    try {
+      exit = await new Promise((resolve,reject) => {
+        child.once('error',reject);
+        child.once('close',(code,signal)=>resolve({code,signal}));
+      });
+    } finally { qualificationChildren.delete(child); }
+    const records = (await readFile(profile,'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    return {...exit,records};
+  } finally { await file.close(); }
+};
+
+async function verifyCheckout(checkout, commit, manifestHash) {
+  const git = (...args) => execFileSync('git',['-C',checkout,...args],{
+    encoding:'utf8',env:{...process.env,GIT_OPTIONAL_LOCKS:'0'},
+  }).trim();
+  assert.equal(await realpath(git('rev-parse','--show-toplevel')),checkout,'not a Git checkout root');
+  assert.equal(git('rev-parse','HEAD'),commit,'checkout is not at the approved commit');
+  assert.equal(git('status','--porcelain','--untracked-files=all','--','.', ':(exclude)node_modules'),
+    '', 'qualification checkout is dirty');
+  assert.equal(digest(await readFile(path.join(checkout,'scripts/test-segments.json'))),manifestHash,'checkout manifest mismatch');
+  try { return await realpath(path.join(checkout,'node_modules')); }
+  catch(error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+// The CLI always uses the actual governor and subprocess runner. Injection is
+// only through this module API for disposable fixtures; it is not a CLI knob.
+export async function runTestQualification(plan, {manifest,segments, sourceRoot=root,
+  observeGovernor=observeQualificationGovernor, runLane=runQualificationLane} ) {
+  assert(plan && Object.keys(plan).sort().join(',') === 'commit,governor,lanes,manifest_sha256,output_dir',
+    'invalid qualification plan fields');
+  assert(typeof plan.commit === 'string' && /^[0-9a-f]{40}$/.test(plan.commit),'exact qualification commit required');
+  const manifestHash = digest(manifest);
+  assert.equal(plan.manifest_sha256,manifestHash,'qualification manifest mismatch');
+  assert(Array.isArray(plan.lanes) && plan.lanes.length >= 2 && plan.lanes.length <= 12,
+    'qualification requires 2 to 12 reviewed lanes');
+  assert(typeof plan.output_dir === 'string' && path.isAbsolute(plan.output_dir),'absolute fresh output directory required');
+  const governor = await observeGovernor();
+  assert.deepEqual(plan.governor,governor,'running governor differs from approved envelope');
+  const source = await realpath(sourceRoot);
+  const dependencyRoot = await verifyCheckout(source,plan.commit,manifestHash);
+  const selected = new Set(), roots = [source], lanes = [];
+  for (const [i,lane] of plan.lanes.entries()) {
+    assert(lane && Object.keys(lane).sort().join(',') === 'network,ordinals,root','invalid reviewed lane');
+    assert(['loopback','host'].includes(lane.network),'invalid lane network');
+    assert(lane.network !== 'host' || !lanes.some(other=>other.network==='host'),
+      'qualification permits one shared-network lane');
+    assert(typeof lane.root === 'string' && path.isAbsolute(lane.root),'absolute staged worktree required');
+    const checkout = await realpath(lane.root);
+    assert(!roots.some(r=>r===checkout || r.startsWith(checkout+path.sep) || checkout.startsWith(r+path.sep)),
+      'qualification worktrees must be separate');
+    roots.push(checkout);
+    assert.equal(await verifyCheckout(checkout,plan.commit,manifestHash),dependencyRoot,
+      'lane dependencies differ from the source checkout');
+    const ordinals = selectedOrdinals(lane.ordinals,segments.length);
+    for (const n of ordinals) {
+      assert(!selected.has(n),'ordinal appears in more than one reviewed lane');
+      selected.add(n);
+    }
+    lanes.push({name:'lane-'+(i+1),checkout,network:lane.network,ordinals});
+  }
+  const exclusive = segments.map((_,i)=>i+1).filter(i=>!selected.has(i));
+  const outputDir = path.join(await realpath(path.dirname(plan.output_dir)),path.basename(plan.output_dir));
+  assert(!roots.some(checkout=>outputDir===checkout || outputDir.startsWith(checkout+path.sep)),
+    'qualification evidence must be outside the worktrees');
+  await mkdir(outputDir,{mode:0o700}); // exclusive; never append to previous evidence
+  const runIds = new Set(), records = [], failures = [];
+  const run = async spec => {
+    try {
+      const result = await runLane({...spec,manifestHash,outputDir});
+      const id = validateQualificationReceipts(result.records,spec.ordinals,segments,manifestHash);
+      assert(!runIds.has(id),'lane run identity repeats');
+      runIds.add(id);
+      records.push(...result.records);
+      if (result.code !== 0 || result.signal || result.records.some(r=>r.exit_code!==0 && r.exit_code!==77))
+        failures.push(spec.name + ': lane failed');
+    } catch(error) { failures.push(spec.name + ': ' + error.message); }
+  };
+  await Promise.all(lanes.map(run));
+  // Do not run unreviewed commands alongside another lane.
+  if (!interrupted && exclusive.length > 0) await run({name:'serial',checkout:source,ordinals:exclusive});
+  if (records.length !== segments.length) failures.push('combined coverage incomplete');
+  if (interrupted) failures.push('qualification interrupted');
+  try { assert.deepEqual(await observeGovernor(),governor,'governor changed during qualification'); }
+  catch(error) { failures.push(error.message); }
+  for (const checkout of roots) {
+    try {
+      assert.equal(await verifyCheckout(checkout,plan.commit,manifestHash),dependencyRoot,
+        'dependencies changed during qualification');
+    } catch(error) { failures.push(error.message); }
+  }
+  records.sort((a,b)=>a.segment-b.segment);
+  const runId = randomUUID();
+  const result = {ok:failures.length===0,commit:plan.commit,run_id:runId,manifest_sha256:manifestHash,governor,
+    parallel_lanes:lanes.map(({network,ordinals})=>({network,ordinals})),serial_ordinals:exclusive,records,failures};
+  if (records.length === segments.length) {
+    const rows = records.map(row=>JSON.stringify({...row,lane_run_id:row.run_id,run_id:runId}));
+    await writeFile(path.join(outputDir,'segments.jsonl'),rows.join('\n')+'\n',{flag:'wx',mode:0o600});
+  }
+  await writeFile(path.join(outputDir,'qualification.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
+  return result;
+}
+
 async function main() {
-  const fullSelfTest = process.argv.includes('--self-test');
-  if (fullSelfTest || process.argv.includes('--summary-self-test')) {
+  const requested = process.argv.slice(2);
+  const fullSelfTest = requested.length === 1 && requested[0] === '--self-test';
+  if (fullSelfTest || (requested.length === 1 && requested[0] === '--summary-self-test')) {
     await verifyFailureDoesNotShortCircuit();
     if (fullSelfTest) await import('./test-segments-test.mjs');
     return;
@@ -305,10 +475,24 @@ async function main() {
   assert(segments.every(command => typeof command === 'string' && command.trim()), 'test segments must contain non-empty command strings');
   assert.equal(pkg.scripts.test, 'node scripts/test-segments.mjs', 'npm test must use the sequential runner');
 
+  const args = process.argv.slice(2);
+  if (args.length === 2 && args[0] === '--qualification-plan') {
+    const result = await runTestQualification(JSON.parse(await readFile(args[1],'utf8')), {manifest,segments});
+    console.log(JSON.stringify({ok:result.ok, receipt_count:result.records.length, failures:result.failures}));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+  let ordinals = segments.map((_,i)=>i+1);
+  if (args.length) {
+    assert(args.length === 4 && args[0] === '--ordinals' && args[2] === '--manifest-sha256' &&
+      /^[1-9]\d*(?:,[1-9]\d*)*$/.test(args[1]), 'use --ordinals N,N --manifest-sha256 SHA or --qualification-plan FILE');
+    assert.equal(args[3],digest(manifest),'ordinal manifest mismatch');
+    ordinals = selectedOrdinals(args[1].split(',').map(Number),segments.length);
+  }
   const results = [];
   const profile = profilePath ? { runId: randomUUID(), manifest: digest(manifest) } : null;
-  for (const [offset, command] of segments.entries()) {
-    const index = offset + 1;
+  for (const index of ordinals) {
+    const command = segments[index-1];
     console.log(`\n=== SEGMENT ${index}/${segments.length}: ${command} ===`);
     if (interrupted) {
       results.push({ index, command, exitCode: signalStatus(interrupted) });
@@ -351,7 +535,7 @@ async function main() {
 }
 
 // Register the finalizer and signal handlers before allocating any suite state.
-try {
+if (invoked) try {
   await initializeSuite();
   if (interrupted) process.exitCode = signalStatus(interrupted);
   else await main();

@@ -126,18 +126,40 @@ registerCase(1, async () => fixture(async f => {
 }));
 registerCase(2, async () => fixture(async f => {
   const shim = join(f.home, 'slowgit'), marker = join(f.home, 'git-started');
+  const release = join(f.home, 'release-git');
+  const lateSubmit = deferred(), previewEntered = deferred(), releasePreview = deferred(), previewSent = deferred();
+  f.hook(async ({ res, url }) => {
+    if (url.pathname === '/submit-preview') {
+      res.once('finish', previewSent.resolve);
+      previewEntered.resolve();
+      await releasePreview.promise;
+    }
+    if (url.pathname === '/submit') lateSubmit.resolve(true);
+    return false;
+  });
   await mkdir(shim);
-  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nsleep 12\nexit 1\n', { mode: 0o755 });
-  const a = await f.adapter({ PATH: `${shim}:${process.env.PATH}`, GIT_STARTED: marker, DOT_ACP_CANCEL_BUDGET_MS: '5000' });
-  const sid = (await a.newSession(f.cwd)).sessionId;
-  const prompt = a.prompt(sid, '[dot-decision:review_slow_git]\nslow git acquisition');
-  await waitFor(async () => { try { await readFile(marker); return true; } catch { return false; } }, 'git started');
-  const start = Date.now(); a.cancel(sid);
-  assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
-  assert.ok(Date.now() - start < 10000, 'cancel response must arrive before slow git returns');
-  // Cancelled while git was still preparing, so acquire stops before /submit: no job appears.
-  await sleep(13000);
-  assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
+  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nwhile [ ! -e "$GIT_RELEASE" ]; do sleep 0.01; done\nexit 1\n', { mode: 0o755 });
+  const a = await f.adapter({ PATH: `${shim}:${process.env.PATH}`, GIT_STARTED: marker, GIT_RELEASE: release, DOT_ACP_CANCEL_BUDGET_MS: '5000' });
+  try {
+    const sid = (await a.newSession(f.cwd)).sessionId;
+    const prompt = a.prompt(sid, '[dot-decision:review_slow_git]\nslow git acquisition');
+    await waitFor(async () => { try { await readFile(marker); return true; } catch { return false; } }, 'git started');
+    const start = performance.now(); a.cancel(sid);
+    assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
+    assert.ok(performance.now() - start < 10000, 'cancel response must arrive while git is still held');
+    // Keep git blocked until the cancellation response, then wait for the post-Git preview boundary.
+    await writeFile(release, 'release');
+    await bounded(previewEntered.promise, 5000);
+    releasePreview.resolve();
+    await bounded(previewSent.promise);
+    const submitted = await Promise.race([lateSubmit.promise, sleep(500).then(() => false)]);
+    assert.equal(submitted, false, 'the cancelled turn must not submit after preview responds');
+    assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
+  } finally {
+    // Do not leave the held shim behind if an assertion fails before the normal release.
+    await writeFile(release, 'release').catch(() => {});
+    releasePreview.resolve();
+  }
 }));
 registerCase(3, async () => fixture(async f => {
   const user = '[dot-decision:review_tags_root]\nExplain <runtime_info> and this example:\n<user_request>\n[dot-decision:other_root]\nexample\n</user_request>\nKeep the surrounding text.';
