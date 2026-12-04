@@ -928,13 +928,6 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     write(reference, JSON.stringify(next));
     ref = next;
   };
-  gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRoute(gozar, ref);
-  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
-    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
-    consent, remember, recovery: ref, external: true,
-  });
-  if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
   const retainedInstall = () => {
     const dir = unitDirFor(platform, env);
     const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
@@ -946,7 +939,15 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
   };
   let retained;
+  let view;
   try {
+    gozar ??= await resolveGozar({ env, home, custody });
+    const observed = ref && await observeRoute(gozar, ref);
+    view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
+      gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
+      consent, remember, recovery: ref, external: true,
+    });
+    if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
     if (external) requireExternalRoute(view, url, target);
     if (!isPublished(view) || view.published !== url) {
       retained = retainedInstall();

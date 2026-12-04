@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publishWorkerRoute } from './worker-bridge-setup.mjs';
@@ -46,6 +46,31 @@ try {
   await mkdir(unitDir, { recursive: true });
   await writeFile(unit, 'synthetic service unit');
   await verifyFailure('linux', { homeRetained: true, serviceRetained: true });
+  const sentinel = 'unchanged resource URL';
+  await writeFile(urlFile, sentinel);
+  const refusal = new Error('synthetic retained-route inspection refusal');
+  const writes = [];
+  await assert.rejects(publishWorkerRoute({
+    o: { home, worker: 'fixture', port: 8901 }, platform: 'linux', env, gozar,
+    url: 'https://worker.example.invalid', secret: 'synthetic',
+    urlFile, configDir, log() {},
+    readReference: () => retained,
+    observeRoute: async (_gozar, reference) => {
+      assert.equal(reference, retained);
+      throw refusal;
+    },
+    write: (file, text) => writes.push([file, text]),
+    consent: () => assert.fail('refused inspection must not start publication'),
+  }), error => {
+    assert.equal(error, refusal);
+    assert.deepEqual(error.partialSetup, {
+      phase: 'public_verification', homeRetained: true,
+      serviceRetained: true, resourceUrlRewritten: false,
+    });
+    return true;
+  });
+  assert.deepEqual(writes, []);
+  assert.equal(await readFile(urlFile, 'utf8'), sentinel);
   await verifyFailure('freebsd', { homeRetained: true, serviceRetained: false });
   await verifyFailure('linux', { homeRetained: false, serviceRetained: false }, async () => {
     await rm(home, { recursive: true });
