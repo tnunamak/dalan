@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship, parseRepoPattern } from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
@@ -214,6 +214,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
           !scope_paths?.length||scope_paths.includes('.'))
         throw new RegistryError('invalid_tool','scoped input grant requires a pinned read-only assignment with explicit paths');
       assertRepoAllowed(worker,row.assignment);
+      store.assertRelationshipSharing(requestId,input.github_repo);
       return {request_id:requestId,claim_id:claimId,expires_at:new Date(expires).toISOString(),assignment_digest:scopedInputIdentity(row)};
     },
     authorizeGrant(scope,args) {
@@ -236,17 +237,18 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
+        store.assertRelationshipSharing(requestId,assignmentInput(row.assignment).github_repo);
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
-    run({args,context:{worker,subject},grantScope}) {
+    run({args,context:{worker,subject},grantScope,recordOnRead}) {
       const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
       const offset=args.offset??0;
       if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
       try {
-        const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
+        const {a,claim,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
         if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
-        const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
+        const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,a.assignment);
         if(grantScope && manifest.files.some(file=>!a.assignment.scope_paths.includes(file.path)))
           throw new Error('assignment grant requires exact scoped files');
         if(!manifest.files.length) throw new Error('no approved scoped input files');
@@ -264,6 +266,11 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         const end=Math.min(offset+scopedSourceChunk,bytes.length);
         const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
+        const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
+        recordOnRead(()=>store.recordScopedInputChunk(requestId,{
+          epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
+          chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+        }));
         return result;
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
@@ -1812,6 +1819,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
       Object.assign(got,repositoryReadScope(got.assignment));
+      const manifests=store.scopedInputManifests(requestId);
+      if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
         if(snapshot) got.admission=snapshot;
@@ -1937,6 +1946,13 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
       return json(res,200,{relationship:store.setPublishGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
+    }
+    if(url.pathname==='/relationships/share'&&req.method==='POST') {
+      adminOperator(req);
+      const grant=body.grant===null?[]:body.grant;
+      if(!Array.isArray(grant)||grant.length>64) throw new Error('invalid share grant: expected up to 64 exact OWNER/REPO entries or null to revoke');
+      const repos=[...new Set(grant.map(repo=>parseRepoPattern(repo).toLowerCase()))];
+      return json(res,200,{relationship:store.setShareGrant(str(body.relationship_id,'relationship_id',128),repos)});
     }
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
