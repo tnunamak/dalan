@@ -199,8 +199,21 @@ try {
     // Passive owner archive discovery, before the first consuming result lookup:
     // a supported peek and an authorized artifact download must leave the
     // persisted consumption evidence (the 'consumed' lifecycle event) unchanged.
-    const consumption=()=>{const s=new Store(join(data,'bridge.db'));try{return s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'").get(httpId).n;}finally{s.db.close();}};
+    const countConsumption=id=>{const s=new Store(join(data,'bridge.db'));try{return s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'").get(id).n;}finally{s.db.close();}};
+    const consumption=()=>countConsumption(httpId);
     const passiveOracle=project=>assert.equal(project(),0,'passive discovery consumed the result');
+    // Deliberately consume a distinct completed assignment before its first
+    // passive read. This exercises the same persisted oracle, not a fake count.
+    const earlyId='owner-report-http-early-control';
+    const earlyStore=new Store(join(data,'bridge.db'));
+    try { earlyStore.submit({...httpAssignment,request_id:earlyId},{mode:'none'},null,httpOwner,false); }
+    finally { earlyStore.db.close(); }
+    const earlyClaim=await call('claim',{request_id:earlyId,claimant:'research-worker-control'});
+    await call('finish',{request_id:earlyId,claim_id:earlyClaim.claim_id,outcome:'completed',summary:'Control summary',result:'Control result'});
+    assert.equal(countConsumption(earlyId),0,'control begins unconsumed');
+    assert.equal((await admin(`/get?id=${earlyId}`,httpOwner)).status,200);
+    assert.throws(()=>passiveOracle(()=>countConsumption(earlyId)),/passive discovery consumed the result/);
+    assert.equal(countConsumption(earlyId),1,'the intentional active control consumed once');
     assert.equal(consumption(),0,'no consumption before passive discovery');
     const peekResponse=await admin(`/get?id=${httpId}&peek=1`,httpOwner);
     assert.equal(peekResponse.status,200,'owner peek failed');
@@ -212,11 +225,18 @@ try {
     const passiveDownload=await admin(`/artifact?id=${peekRef.id}`,httpOwner);
     assert.equal(passiveDownload.status,200,'authorized archive download failed');
     passiveOracle(consumption);
-    // Seeded control: a passive-consumed projection must make the oracle fail.
-    assert.throws(()=>passiveOracle(()=>1),assert.AssertionError,'seeded passive-consumed projection must fail the oracle');
+    const repeatedPeek=await admin(`/get?id=${httpId}&peek=1`,httpOwner);
+    assert.equal(repeatedPeek.status,200);
+    const repeatedRef=JSON.parse(repeatedPeek.bytes.toString()).artifacts.find(item=>item.kind==='owner-report');
+    assert.equal(repeatedRef?.id,peekRef.id);
+    const repeatedDownload=await admin(`/artifact?id=${peekRef.id}`,httpOwner);
+    assert.equal(repeatedDownload.status,200);
+    assert.deepEqual(repeatedDownload.bytes,passiveDownload.bytes);
+    passiveOracle(consumption);
     const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
+    assert.equal(archiveRef.id,peekRef.id,'owner consumes the same durable result that was discovered');
     assert.equal(consumption(),1,'consuming owner GET advances consumption exactly once');
     const download=(token=httpOwner)=>admin(`/artifact?id=${archiveRef.id}`,token);
     const denied=await download('wrong-owner');assert.notEqual(denied.status,200);
