@@ -150,7 +150,20 @@ function startTry(args, { cwd = runCwd, env = {} } = {}) {
   };
   run.stop = async () => { child.kill('SIGINT'); return run.exit; };
   // Resolves with the exit, or fails if the command is still running after `ms`: used to prove it stops by itself.
-  run.exitsWithin = (ms, why) => Promise.race([run.exit, new Promise((_, reject) => setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`)); }, ms))]);
+  run.exitsWithin = async (ms, why) => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`));
+      }, ms);
+    });
+    try {
+      return await Promise.race([run.exit, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   return run;
 }
 
