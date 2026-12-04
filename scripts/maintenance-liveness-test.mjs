@@ -100,7 +100,9 @@ async function deliveryDoesNotBlockMaintenance() {
   const fixture=seed(home,{expireQueued:false,expireLease:false,webhookUrl:`http://127.0.0.1:${receiver.address().port}/event`});
   const service=await start(home);
   try {
-    await Promise.race([requestSeen,sleep(5000).then(()=>{throw new Error('webhook did not start');})]);
+    let timer;
+    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('webhook did not start')),5000);});
+    await Promise.race([requestSeen,deadline]).finally(()=>clearTimeout(timer));
     const db=new DatabaseSync(fixture.dbPath);
     try {
       db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()-1000).toISOString(),'queued_expiry');
