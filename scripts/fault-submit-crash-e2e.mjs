@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { cp, mkdir, mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, writeFile, rm, stat, link } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,19 @@ let attempt = 0;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const summary = { kills: 0, acknowledged: 0, committedLostResponses: 0, absentLostResponses: 0 };
 const observedKills = [];
-const roundHomes = new Set();
+const setupFileIds = new Set();
+const setupFiles = ['.config/dot-bridge/limits.json', 'bin/t3code'];
+async function assertCopiedSetup(template, copy, seen) {
+  for (const relative of setupFiles) {
+    const source = join(template, relative), target = join(copy, relative);
+    const [original, current] = await Promise.all([stat(source), stat(target)]);
+    const identity = `${current.dev}:${current.ino}`;
+    assert.notEqual(identity, `${original.dev}:${original.ino}`, 'setup file shares its template identity');
+    assert(!seen.has(identity), 'crash rounds share one copied setup file');
+    assert.deepEqual(await readFile(target), await readFile(source), 'copied setup bytes changed');
+    seen.add(identity);
+  }
+}
 process.once('exit', () => { service?.kill('SIGKILL'); });
 async function stop(signal = 'SIGTERM') {
   if (!startup) return;
@@ -128,12 +140,14 @@ try {
   await mkdir(join(template, '.config/dot-bridge'), { recursive: true });
     await writeFile(join(template, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
     await writeFile(join(template, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
+  const sharedControl = join(root, 'shared-setup-control');
+  await mkdir(join(sharedControl, '.config/dot-bridge'), { recursive: true });
+  await link(join(template, setupFiles[0]), join(sharedControl, setupFiles[0]));
+  await assert.rejects(assertCopiedSetup(template, sharedControl, new Set()), /shares its template identity/);
   for (const { round, delay, burst } of schedule) {
     home = join(root, String(round));
     await cp(template, home, { recursive: true, force: false, errorOnExist: true });
-    const {dev,ino}=await stat(home);
-    assert(!roundHomes.has(`${dev}:${ino}`), 'a crash round reused its mutable home');
-    roundHomes.add(`${dev}:${ino}`);
+    await assertCopiedSetup(template, home, setupFileIds);
     env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0',
       DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ENABLE_WORKSPACE: '0',
       DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
