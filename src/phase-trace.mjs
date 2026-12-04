@@ -37,13 +37,14 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
     // Only a locally finished response carrying an acquisition recommendation starts this clock.
     offered({worker,subject,callId,readyIds}) {
       if(!readyIds.length) { endOffer(worker,'no_eligible_offer'); return; }
-      const previous=offers.get(worker);
+      const previous=offers.get(worker), at=now();
       if(previous?.subject===subject&&readyIds.some(id=>previous.readyIds.includes(id))) {
+        previous.seenSince=new Map(readyIds.map(id=>[id,previous.seenSince.get(id)??at]));
         previous.readyIds=readyIds;
         return;
       }
       endOffer(worker,'offer_changed');
-      remember(offers,worker,{subject,callId,readyIds,since:now(),alerted:false});
+      remember(offers,worker,{subject,callId,readyIds,since:at,seenSince:new Map(readyIds.map(id=>[id,at])),alerted:false});
     },
     claimAttempt(worker) { endOffer(worker,'claim_attempt'); },
     dueOfferStalls(stillOffered) {
@@ -55,7 +56,10 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
         if(ready!==true||offer.alertPending||offer.alerted||
            at-(lastOfferAlert.get(worker)??-Infinity)<OFFER_ALERT_INTERVAL_MS) continue;
         offer.alertPending=true;
-        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at)});
+        const same=offer.readyIds.filter(id=>stillOffered(worker,offer.subject,[id])===true);
+        const earliest=same.length?Math.min(...same.map(id=>offer.seenSince.get(id))):null;
+        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at),
+          aggregate_offer_ms:gap(offer.since,at),oldest_continuous_observed_offer_ms:gap(earliest,at)});
       }
       return due;
     },
@@ -97,7 +101,19 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
         wake_to_listed_ms:wakeToListed,listed_to_claim_ms:gap(seen,at),submit_to_claim_ms:gap(created,at)});
     },
     handoffBackingOff(worker) { return now()<(handoffBackoff.get(worker)??0); },
+    // Proven successful bridge operations are not the same as activity on this connection.
+    acceptedWork({requestId,claimId,subject,tool}) {
+      const claim=active.get(requestId);
+      if(!claim||claim.claimId!==claimId||claim.subject!==subject||claim.workAt!==undefined) return;
+      const at=now();
+      claim.workAt=at;
+      log({kind:'claim_first_substantive_bridge_work',request_id:requestId,claim_id:claimId,tool,
+        claim_to_work_ms:gap(claim.claimedAt,at)});
+    },
     expired(requestId) {
+      const tracked=active.get(requestId);
+      if(tracked&&tracked.workAt===undefined) log({kind:'claim_expired_without_observed_bridge_work',
+        request_id:requestId,claim_id:tracked.claimId,rpc_touches:tracked.calls,claim_age_ms:gap(tracked.claimedAt,now())});
       const claim=fresh.get(requestId);
       if(claim) {
         fresh.delete(requestId);

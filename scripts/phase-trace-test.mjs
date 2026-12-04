@@ -108,7 +108,7 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   now++;
   assert.deepEqual(trace.dueOfferStalls(()=>null),[],'temporary ineligibility defers the original offer');
   const [stall]=trace.dueOfferStalls(()=>true);
-  assert.deepEqual(stall,{worker:'dot',call_id:'first',stall_ms:OFFER_STALL_MS});
+  assert.deepEqual(stall,{worker:'dot',call_id:'first',stall_ms:OFFER_STALL_MS,aggregate_offer_ms:OFFER_STALL_MS,oldest_continuous_observed_offer_ms:OFFER_STALL_MS});
   assert.deepEqual(trace.dueOfferStalls(()=>true),[],'only one in-flight alert per episode');
   trace.offerAlertResult(stall,false);
   const [retry]=trace.dueOfferStalls(()=>true);
@@ -124,6 +124,20 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   trace.claimAttempt('dot'); offer('dot');
   now += 31*60_000;
   assert.equal(trace.dueOfferStalls(()=>true).length,1,'fresh episode alerts after cooldown');
+}
+
+// Overlapping offer sets keep the aggregate clock, not every job's clock.
+{
+  const { OFFER_STALL_MS } = await import('../src/phase-trace.mjs');
+  let tick=0;
+  const trace=createPhaseTrace({log:()=>{},now:()=>tick});
+  const offer=readyIds=>trace.offered({worker:'dot',subject:'holder',callId:'fixture',readyIds});
+  offer(['a','b']);
+  tick+=200000;offer(['b','c']);
+  tick+=100000;offer(['c']);
+  const [stall]=trace.dueOfferStalls(()=>true);
+  assert.equal(stall.aggregate_offer_ms,OFFER_STALL_MS);
+  assert.equal(stall.oldest_continuous_observed_offer_ms,100000);
 }
 
 // A claim replay cannot make an automatically handed, unstarted job look busy.
@@ -143,7 +157,14 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   trace.claimed({requestId:'started',claimId:'next',worker:'dot',subject:'holder',handoff:true});
   trace.action({requestId:'started',tool:'get',subject:'holder'});
   trace.expired('started');
-  assert.equal(trace.handoffBackingOff('dot'),false,'a worked lease does not suppress future handoffs');
+  assert.equal(trace.handoffBackingOff('dot'),false,'a touched lease does not suppress future handoffs');
+  assert.equal(events.find(x=>x.kind==='claim_expired_without_observed_bridge_work'&&x.request_id==='started')?.rpc_touches,1);
+  trace.claimed({requestId:'worked',claimId:'work',worker:'dot',subject:'holder',handoff:true});
+  trace.action({requestId:'worked',tool:'read_file',subject:'holder'});
+  trace.acceptedWork({requestId:'worked',claimId:'work',subject:'holder',tool:'read_file'});
+  trace.expired('worked');
+  assert(events.some(x=>x.kind==='claim_first_substantive_bridge_work'&&x.request_id==='worked'));
+  assert(!events.some(x=>x.kind==='claim_expired_without_observed_bridge_work'&&x.request_id==='worked'));
 }
 
 // 1. The trace itself, with a fake clock and log.

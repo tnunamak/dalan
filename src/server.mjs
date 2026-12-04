@@ -1487,7 +1487,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         cleanupFinishedWorkspace(requestId);
         return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal}); }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
-    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    case 'read_file': {
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      await workspace.makeRoom(requestId);workspaceFence();
+      const value=await workspace.read(requestId,claimId,subject,a.path,a.start_line??1,a.max_lines??200,worker);
+      if(value&&!value.error&&!value.error_code&&value.ok!==false) phaseTrace.acceptedWork({requestId,claimId,subject,tool:name});
+      return value;
+    }
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       await workspace.makeRoom(requestId);
@@ -1507,9 +1513,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.recordPatchAttempt(requestId,claimId,rejected?'rejected':'applied',
           rejected?String(patchResult.error||'patch refused'):null,subject,worker,connectionId);
       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+      if(!rejected) phaseTrace.acceptedWork({requestId,claimId,subject,tool:name});
       return patchResult;
     }
-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
+    case 'run_check': {
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      await workspace.makeRoom(requestId);workspaceFence();
+      const value=await workspace.check(requestId,claimId,subject,a.check_id,worker);
+      if(value?.check_run_id&&!value.error_code) phaseTrace.acceptedWork({requestId,claimId,subject,tool:name});
+      return value;
+    }
     case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
   }
@@ -2304,7 +2317,9 @@ setInterval(()=>{
     });
     for(const stall of due) {
       const {worker,call_id,stall_ms}=stall;
-      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} received an offer and sent no claim for ${Math.floor(stall_ms/60000)} minutes. Check the worker conversation.`,log,
+      const same=stall.oldest_continuous_observed_offer_ms;
+      const detail=same===null?'No single eligible job could be verified.':`Longest continuously observed job: ${Math.floor(same/60000)} minutes.`;
+      void publishAlert('Dalan attention',`claim_offer_stalled: the bridge kept offering ${worker} work for ${Math.floor(stall_ms/60000)} minutes without recording a claim attempt. ${detail}`,log,
         {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
         .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
           phaseTrace.offerAlertResult(stall,false);
