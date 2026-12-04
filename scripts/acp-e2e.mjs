@@ -459,7 +459,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // while it is queued, the same brief from another session re-attaches although the stored brief carries the note
   const sg2 = (await ig.newSession(work)).sessionId;
   const reDirty = ig.prompt(sg2, '[dot-decision:dec_dirty_1]\nreview my local edit');
-  await sleep(1500); assert.equal(rows('dec_dirty%').length, 1, 're-attach, not a second submit');
+  const dirtyState = join(home, '.local/state/dot-bridge/acp', `${sg2}.json`);
+  await waitFor(() => existsSync(dirtyState), 'second session recorded its attached work');
+  assert.equal(JSON.parse(await readFile(dirtyState, 'utf8')).pending.rid, 'dec_dirty_1');
+  assert.equal(rows('dec_dirty%').length, 1, 're-attach, not a second submit');
   ig.cancel(sg2, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
   ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
   await reDirty; assert.equal((await pd).result.stopReason, 'cancelled');
@@ -551,20 +554,37 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }
   console.log('PASS [dot-build] refuses a dirty checkout, submits implementation scope with task_kind build, returns verdict commands; dalan accept works on an ACP row');
 
-  // ---- 8b. a cancel that lands while acquire is still submitting (slow git) is answered in time and still cancels the job
+  // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-  await writeFile(join(shim, 'git'), `#!/bin/sh\nsleep 1\nexec ${realGit} "$@"\n`, { mode: 0o755 });
-  const slow = adapter({ PATH: `${shim}:${process.env.PATH}` }); await slow.init();
+  const gitEntered = join(shim, 'entered'), gitReleased = join(shim, 'released');
+  await writeFile(join(shim, 'git'), `#!/bin/sh
+if [ ! -e "$FIXTURE_GIT_ENTERED" ]; then
+  : > "$FIXTURE_GIT_ENTERED"
+  until [ -e "$FIXTURE_GIT_RELEASED" ]; do sleep 0.02; done
+fi
+exec "$FIXTURE_REAL_GIT" "$@"
+`, { mode: 0o755 });
+  const cancelBudgetMs = 8000;
+  const slow = adapter({ PATH: `${shim}:${process.env.PATH}`, DOT_ACP_CANCEL_BUDGET_MS: String(cancelBudgetMs),
+    FIXTURE_REAL_GIT: realGit, FIXTURE_GIT_ENTERED: gitEntered, FIXTURE_GIT_RELEASED: gitReleased });
+  await slow.init();
   const sr = (await slow.newSession(work)).sessionId;
-  const t0 = Date.now();
   const racing = slow.prompt(sr, '[dot-decision:dec_race_1]\ncancel me while I am being submitted');
-  await sleep(300); slow.cancel(sr);
+  let cancelSentAt;
+  try {
+    await waitFor(() => existsSync(gitEntered), 'repository preparation entered the Git barrier');
+    cancelSentAt = performance.now();
+    slow.cancel(sr);
+    // Wait for the same ACP transport to process a request sent after the cancellation.
+    assert.ok((await slow.newSession(noGit)).sessionId);
+  } finally {
+    await writeFile(gitReleased, '');
+  }
   const raced = await racing;
-  assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced)); assert.ok(Date.now() - t0 < 9000, `cancel answered in ${Date.now() - t0} ms`);
-  // The cancel landed while acquire was still preparing (slow git), so acquire stops before /submit:
-  // no job may appear for this turn. A local interruption does not withdraw work whose ID was not yet received.
-  await sleep(4000);
+  assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced));
+  const cancelElapsed = performance.now() - cancelSentAt;
+  assert.ok(cancelElapsed < cancelBudgetMs, `preparation must settle before the cancellation fallback; answered in ${cancelElapsed} ms`);
   assert.equal(status('dec_race_1'), undefined, 'a turn cancelled before its submit leaves no job');
   console.log('PASS a cancel during a slow submit answers in time and no job is submitted after it');
 

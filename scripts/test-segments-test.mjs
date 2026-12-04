@@ -1,6 +1,6 @@
 // Exercise the real runner in an isolated package, including child-process cleanup.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -57,6 +57,81 @@ async function check(name, fn) {
 }
 
 try {
+  await check('qualification executes exact original ordinals across isolated lanes and serial fallback', async () => {
+    const {runTestQualification, runQualificationLane, validateQualificationReceipts} = await import('./test-segments.mjs?qualification-fixture');
+    const {createHash} = await import('node:crypto');
+    const repeat = node + " -e 'console.log(process.cwd())'";
+    const manifestFor = async (label, serialExit) => {
+      const segments = [repeat,repeat,repeat,`${node} -e 'process.exit(77)'`,`${node} -e 'process.exit(${serialExit})'`];
+      const manifest = JSON.stringify(segments);
+      const manifestHash = createHash('sha256').update(manifest).digest('hex');
+      const roots = ['source','copy-a','copy-b','copy-c'].map(name=>path.join(root,label,name));
+      const [sourceRoot,...copies] = roots;
+      const git = (...args) => execFileSync('git',args,{encoding:'utf8',env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();
+      await fs.mkdir(path.join(sourceRoot,'scripts'),{recursive:true});
+      await fs.writeFile(path.join(sourceRoot,'scripts/test-segments.json'),manifest);
+      await fs.writeFile(path.join(sourceRoot,'scripts/test-segments.mjs'),source);
+      await fs.writeFile(path.join(sourceRoot,'package.json'),JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
+      git('-C',sourceRoot,'init','-q');
+      git('-C',sourceRoot,'add','.');
+      git('-C',sourceRoot,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+        '-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','-qm','fixture');
+      const commit = git('-C',sourceRoot,'rev-parse','HEAD');
+      for (const checkout of copies) git('clone','-q','--',sourceRoot,checkout);
+      const governor = {cgroup:'/fixture',cpu_max:'200000 100000',memory_max:'10240000',pids_max:'32'};
+      const plan = {commit,manifest_sha256:manifestHash,baseline_sha256:'a'.repeat(64),
+        expected:[[0,0],[0,0],[0,0],[77,0],[0,0]],governor,output_dir:path.join(root,label,'out'),
+        lanes:[{root:copies[0],network:'loopback',ordinals:[1]},
+          {root:copies[1],network:'loopback',ordinals:[2,4]},
+          {root:copies[2],network:'host',ordinals:[3]}]};
+      return {plan,options:{manifest,segments,sourceRoot:roots[0],observeGovernor:async()=>governor,
+        runLane:spec=>runQualificationLane({...spec,network:'host'})},manifestHash};
+    };
+    const pass = await manifestFor('qualification-pass',0);
+    const result = await runTestQualification(pass.plan,pass.options);
+    assert.equal(result.ok,true,JSON.stringify(result.failures));
+    assert.deepEqual(result.records.map(r=>[r.segment,r.exit_code]),[[1,0],[2,0],[3,0],[4,77],[5,0]]);
+    assert.equal(result.records[0].command_sha256,result.records[1].command_sha256);
+    assert.notEqual(result.records[0].run_id,result.records[1].run_id);
+    assert.deepEqual(result.serial_ordinals,[5]);
+    const combined = (await fs.readFile(path.join(pass.plan.output_dir,'segments.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(validateQualificationReceipts(combined,[1,2,3,4,5],pass.options.segments,pass.manifestHash),result.run_id);
+    assert.deepEqual(combined.map(r=>r.lane_run_id),result.records.map(r=>r.run_id));
+    assert.equal(new Set(combined.map(r=>r.lane_run_id)).size,4);
+    assert.throws(()=>validateQualificationReceipts([{...combined[0],wall_ms:-1}],[1],
+      pass.options.segments,pass.manifestHash),/invalid timing/);
+    assert((await fs.readFile(path.join(pass.plan.output_dir,'lane-1.log'),'utf8')).includes(pass.plan.lanes[0].root));
+    assert((await fs.readFile(path.join(pass.plan.output_dir,'lane-2.log'),'utf8')).includes(pass.plan.lanes[1].root));
+    assert.throws(()=>validateQualificationReceipts([],[1],pass.options.segments,pass.manifestHash),/missing or extra/);
+    assert.throws(()=>validateQualificationReceipts(result.records.slice(0,2),[1],pass.options.segments,pass.manifestHash),/missing or extra/);
+    assert.throws(()=>validateQualificationReceipts([result.records[1]],[1],pass.options.segments,pass.manifestHash),/unexpected or duplicate ordinal/);
+    await assert.rejects(runTestQualification({...pass.plan,governor:{...pass.plan.governor,pids_max:'33'}},pass.options),/governor differs/);
+    await assert.rejects(runTestQualification({...pass.plan,manifest_sha256:'0'.repeat(64)},pass.options),/manifest mismatch/);
+    const sharedNetwork = pass.plan.lanes.map(lane=>({...lane,network:'host'}));
+    await assert.rejects(runTestQualification({...pass.plan,lanes:sharedNetwork},pass.options),/one shared-network lane/);
+    const mismatched = {...pass.plan,output_dir:path.join(root,'changed-skip'),
+      expected:pass.plan.expected.map((row,i)=>i===3?[0,0]:row)};
+    const differentResult = await runTestQualification(mismatched,pass.options);
+    assert.equal(differentResult.ok,false);
+    assert(differentResult.failures.includes('outcome differs from serial baseline at ordinal 4'));
+    await assert.rejects(fs.access(path.join(mismatched.output_dir,'segments.jsonl')), {code:'ENOENT'});
+    const dirtyCheckout = pass.plan.lanes[2].root;
+    const dependency = path.join(dirtyCheckout,'node_modules');
+    const alternate = path.join(root,'alternate-deps');
+    await fs.mkdir(alternate);
+    await fs.symlink(alternate,dependency);
+    await assert.rejects(runTestQualification(pass.plan,pass.options),/dependencies differ/);
+    await fs.unlink(dependency);
+    await fs.appendFile(path.join(dirtyCheckout,'package.json'),' ');
+    await assert.rejects(runTestQualification(pass.plan,pass.options),/checkout is dirty/);
+    await assert.rejects(runTestQualification({...pass.plan,commit:'0'.repeat(40)},pass.options),/approved commit/);
+    const failed = await manifestFor('qualification-fail',7);
+    const failedResult = await runTestQualification(failed.plan,failed.options);
+    assert.equal(failedResult.ok,false);
+    assert.equal(failedResult.records.at(-1).exit_code,7);
+    assert(failedResult.failures.includes('serial: lane failed'));
+  });
+
   await check('an unreadable skip report fails only its segment and redacts the read error', async () => {
     const preload = path.join(root, 'unreadable-skip.cjs');
     await fs.writeFile(preload, `const f=require('node:fs'),p=f.promises,read=p.readFile.bind(p);let rejected=false;

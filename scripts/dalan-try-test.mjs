@@ -150,7 +150,20 @@ function startTry(args, { cwd = runCwd, env = {} } = {}) {
   };
   run.stop = async () => { child.kill('SIGINT'); return run.exit; };
   // Resolves with the exit, or fails if the command is still running after `ms`: used to prove it stops by itself.
-  run.exitsWithin = (ms, why) => Promise.race([run.exit, new Promise((_, reject) => setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`)); }, ms))]);
+  run.exitsWithin = async (ms, why) => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`));
+      }, ms);
+    });
+    try {
+      return await Promise.race([run.exit, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   return run;
 }
 
@@ -778,7 +791,12 @@ const waitPoints = [
   ['acceptance', async run => { run.input.write('y\n'); }],
   ['the bridge stays up', async run => { run.input.write('y\n'); }],
 ];
-const settleWithin = (promise, ms) => Promise.race([promise, sleepMs(ms).then(() => 'hung')]);
+async function settleWithin(promise, ms) {
+  let timer;
+  const deadline = new Promise(resolve => { timer = setTimeout(resolve, ms, 'hung'); });
+  try { return await Promise.race([promise, deadline]); }
+  finally { clearTimeout(timer); }
+}
 for (const [name, advance] of waitPoints) {
   test(`the bridge dying while try waits at ${name} ends in recovery, not a hang`, { timeout: 120_000, skip: process.platform !== 'linux' && 'finds the bridge process through /proc' }, async () => {
     const cli = path.resolve(dalanBin);
