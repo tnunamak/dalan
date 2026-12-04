@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -102,6 +102,33 @@ test('fixture performance checks name each violated decision', () => {
   assert.match(violations.join('\n'), /fixed fixture waits/);
   assert.match(violations.join('\n'), /one persisted trial home/);
   assert.match(violations.join('\n'), /in-memory admission databases/);
+});
+
+test('each optimized fixture rejects a regression to its former setup', () => {
+  const cases = [
+    ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],
+    ['claim-binding-followups-e2e', 'workspaceBridge??=fixture', 'workspaceBridge=fixture', /one native bridge/],
+    ['backup-recipe-test', 'if (sharedSuccessfulBackup) return sharedSuccessfulBackup;', '', /one successful backup/],
+    ['finish-handoff-test', 'await bridge?.stop();', '', /one live bridge/],
+    ['drained-slot-test', 'await first.exit', 'await sleep(2500)', /wait for process exit/],
+    ['acp-e2e', 'existsSync(gitEntered)', 'Date.now() > 0', /observe repository preparation/],
+    ['acp-review-test', 'await bounded(previewSent.promise);', '', /preview and Git barriers/],
+    ['dalan-try-hosted-test', '    expire();', '    await sleepMs(6000);', /observe hosted trial output/],
+    ['dalan-try-hosted-test', 'reservedPort({ attempts: 3, start:', 'reservedPort({ attempts: 1, start:', /trial bind/],
+    ['mcp-sse-idle-test', 'reservedPort({ start:', 'reservedPort({ unused:', /streaming fixture ports/],
+    ['webhook-deadline-test', "server.listen(0,'127.0.0.1'", "server.listen(18001,'127.0.0.1'", /kernel-assigned ports/],
+    ['submission-policy-e2e', 'hasStoredAssignment.get(a.request_id)', 'new Store(file).hasAssignment(a.request_id)', /read-only admission query/],
+    ['destination-revision-admission-test', 'durable?file:', 'true?file:', /in-memory admission databases/],
+    ['tool-registry-admission-test', "function fixture(t, file = ':memory:')", 'function fixture(t, file = dbPath)', /in-memory registry admission/],
+    ['tool-registry-test', "new Store(':memory:')", 'new Store(dbPath)', /in-memory registry databases/],
+  ];
+  for (const [fixture, good, bad, expected] of cases) {
+    const file = fixture + '.mjs';
+    const source = readFileSync(new URL('./' + file, import.meta.url), 'utf8');
+    assert.ok(source.includes(good), `stale mutation for ${fixture}: ${good}`);
+    const errors = checkFixturePerformance({['scripts/' + file]:source.replace(good, bad)});
+    assert.match(errors.join('\n'), expected);
+  }
 });
 
 test('the checkout enforces the performance decisions', () => {

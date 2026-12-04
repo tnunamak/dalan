@@ -488,7 +488,7 @@ async function main() {
   const pkg = JSON.parse(await readFile(packageFile, 'utf8'));
   assert(Array.isArray(segments) && segments.length > 0, 'test segment list must be a non-empty array');
   assert(segments.every(command => typeof command === 'string' && command.trim()), 'test segments must contain non-empty command strings');
-  assert.equal(pkg.scripts.test?.split(' && ').at(-1), 'node scripts/test-segments.mjs', 'npm test must use the segment runner');
+  assert.equal(pkg.scripts.test?.split(' && ').at(-1), 'node scripts/test-segments.mjs', 'npm test must use the sequential runner');
 
   const args = process.argv.slice(2);
   if (args.length === 2 && args[0] === '--qualification-plan') {
