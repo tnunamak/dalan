@@ -103,10 +103,11 @@ test('a mistyped drain option fails instead of running the default drain',()=>{
 
 // The gate must not stay closed after an aborted drain (a closed gate starves every worker with no signal), so a kill or a failure
 // during the poll reopens it. After a successful poll the gate stays closed for the restart.
-const killMidPoll=async(signal,code)=>{
+const killMidPoll=async(signal,code,inherited=false)=>{
   const root=scratch();
   try {
     fake(root,[{...idle,admitted_in_flight:1}]);
+    if (inherited) fs.writeFileSync(path.join(root,'gate'),'true');
     const drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe']});
     let err='';drain.stderr.on('data',b=>err+=b);
     const done=new Promise(resolve=>drain.once('exit',(c,s)=>resolve({code:c,signal:s})));
@@ -116,10 +117,17 @@ const killMidPoll=async(signal,code)=>{
     drain.kill(signal);
     const result=await done;
     assert.equal(result.code,code,err);
-    assert.equal(calls(root).at(-1),'quiesce off','the last call must reopen the gate');
-    assert.match(err,/drain aborted .*gate reopened/);
+    if (inherited) {
+      assert.ok(!calls(root).some(call=>call==='quiesce on'||call==='quiesce off'),calls(root).join('|'));
+      assert.equal(fs.readFileSync(path.join(root,'gate'),'utf8'),'true','inherited gate stays closed');
+      assert.doesNotMatch(err,/gate reopened/);
+    } else {
+      assert.equal(calls(root).at(-1),'quiesce off','the last call must reopen the gate');
+      assert.match(err,/drain aborted .*gate reopened/);
+    }
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 };
+test('SIGTERM during a busy inherited gate never writes the gate',()=>killMidPoll('SIGTERM',143,true));
 test('until-quiescent reopens the gate when killed by SIGTERM mid-poll',()=>killMidPoll('SIGTERM',143));
 test('until-quiescent reopens the gate when killed by SIGINT mid-poll',()=>killMidPoll('SIGINT',130));
 
