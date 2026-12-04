@@ -50,6 +50,40 @@ function verifyReservationContention() {
       store.subscribe(subscriptionId(worker),'http://127.0.0.1:1/hook','fixture-signing-value',
         new Date(now+60_000).toISOString(),principal.subject,worker,principal);
     }
+    const activeId='finish_frees_admission_lane';
+    const reservedId='next_caller_reserves_freed_lane';
+    const competingId='competing_caller_cannot_consume_hold';
+    const principal=identity('dot').subject;
+    submit(activeId,'dot');
+    const active=claim(activeId,'dot');
+    assert.equal(store.laneState(principal,'dot').free_lanes,0);
+    const ended=store.finish(activeId,active.claim_id,'completed','fixture done','fixture done',principal,null,'dot');
+    assert.ok(ended.receipt_id);
+    assert.equal(store.laneState(principal,'dot').free_lanes,1);
+    submit(reservedId,'dot');
+    submit(competingId,'dot');
+    const reserved=store.admissionReservation('dot');
+    const assertReserved=(row)=>{
+      assert.equal(row?.request_id,reservedId);
+      assert.equal(row?.subscription_id,subscriptionId('dot'));
+      const published=answer(reservedId);
+      assert.equal(published.start,'now');
+      assert.equal(row.expires_at,published.reserved_until);
+      assert.ok(Date.parse(row.expires_at)>now);
+    };
+    assertReserved(reserved);
+    assert.throws(()=>assertReserved({...reserved,request_id:competingId}),{code:'ERR_ASSERTION'});
+    assert.throws(()=>claim(competingId,'dot'),/capacity_full/);
+    const held=claim(reservedId,'dot');
+    assert.equal(held.request_id,reservedId);
+    assert.equal(store.admissionReservation('dot'),null);
+    assert.equal(store.laneState(principal,'dot').free_lanes,0);
+    assert.throws(()=>claim(competingId,'dot'),/capacity_full/);
+    const terminal=store.finish(reservedId,held.claim_id,'completed','fixture done','fixture done',principal,null,'dot');
+    assert.ok(terminal.receipt_id);
+    assert.equal(store.laneState(principal,'dot').free_lanes,1);
+    store.cancel(competingId);
+
     const first='reservation_first',waiting='reservation_waiting',other='reservation_other';
     submit(first,'dot');
     submit(waiting,'dot');
