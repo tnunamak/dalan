@@ -479,11 +479,52 @@ test('RACE: many processes take over one stale lock at once; never two owners', 
 });
 
 test('RACE: concurrent fresh acquire (no lock file) admits exactly one', async () => {
-  const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
-  const startAt = Date.now() + 300;
-  const codes = await Promise.all(Array.from({ length: 8 }, () => run([file, log, String(startAt), '350'])));
-  assert.equal(codes.filter(c => c === 0).length, 1, `codes ${codes}`);
-  fs.rmSync(dir, { recursive: true });
+  const dir = tmp(), file = path.join(dir, 's.lock');
+  const lockModule = new URL('../src/lock.mjs', import.meta.url).href;
+  const source = `
+    import { acquireLock, LockBusyError } from ${JSON.stringify(lockModule)};
+    let held;
+    process.on('message', async command => {
+      if (command === 'attempt') {
+        try { held = await acquireLock(process.argv[1]); process.send('won'); }
+        catch (error) { process.send(error instanceof LockBusyError ? 'busy' : 'error'); }
+      } else if (command === 'release') {
+        held?.release();
+        process.disconnect();
+      }
+    });
+    process.send('ready');
+  `;
+  const check = outcomes => {
+    assert.equal(outcomes.filter(value => value === 'won').length, 1, 'one fresh lock winner');
+    assert.equal(outcomes.filter(value => value === 'busy').length, 7, 'all losing contenders attempted');
+  };
+  assert.throws(() => check(['won','won',...Array(6).fill('busy')]), /one fresh lock winner/);
+  const children = Array.from({length:8}, () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source, file],
+      {stdio:['ignore','ignore','inherit','ipc']});
+    const ready = new Promise(resolve => child.on('message', value => { if (value === 'ready') resolve(); }));
+    const outcome = new Promise(resolve => child.on('message', value => { if (['won','busy','error'].includes(value)) resolve(value); }));
+    const closed = new Promise(resolve => child.once('close', resolve));
+    return {child, ready, outcome, closed};
+  });
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('fresh lock fixture timed out')), 10_000);
+  });
+  try {
+    await Promise.race([Promise.all(children.map(item => item.ready)), timeout]);
+    for (const {child} of children) child.send('attempt', () => {});
+    check(await Promise.race([Promise.all(children.map(item => item.outcome)), timeout]));
+    for (const {child} of children) child.send('release', () => {});
+    assert.deepEqual(await Promise.race([Promise.all(children.map(item => item.closed)), timeout]), Array(8).fill(0));
+    assert.equal(fs.existsSync(file), false);
+  } finally {
+    clearTimeout(timer);
+    for (const {child} of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.all(children.map(item => item.closed));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('SIGKILL of the owner leaves a lock that the next acquirer takes over', async () => {
