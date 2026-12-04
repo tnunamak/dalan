@@ -65,6 +65,15 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     let parsed;try{parsed=JSON.parse(result);}catch{fail('invalid_result_json');}
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
+    // The native replay above is immutable. Check only a fresh command's note watermark.
+    const unread=store.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence')
+      .all(id,claim.last_seen_note_seq??0);
+    if(unread.length) {
+      if(store.protocolRevision(id)!==ctx.revision)fail('revision_conflict');
+      store.assertQuestionsResolved(id,claimId,outcome);
+      return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unread,
+        guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
+    }
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
         const refs=ids.map(selected=>nativeArtifact(store,id,claimId,claim.epoch,selected));
