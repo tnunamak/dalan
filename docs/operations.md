@@ -249,6 +249,23 @@ The service checks subscription lapse, missing active subscriptions, repeated ca
 
 Optional self-check timers are deployment-specific, so review their endpoint, issuer, TLS and repository assumptions before enabling them. For token and subscription lifetime guidance, see [connection longevity](connection-longevity.md).
 
+## Scoped-file grants for one assignment
+
+Use the operator-authenticated local admin endpoint `POST /tools/grant` with
+`name: "fetch_scoped_input"`, the exact `worker`, and a `scope` containing
+`request_id`, `claim_id`, and ISO `expires_at`. Choose an expiration at or before
+the current claim deadline. The assignment must already be claimed, read-only,
+and pinned to a GitHub revision with explicitly approved files. Directory
+expansion is refused for assignment grants.
+
+Each chunk still requires the original live claim, its authenticated worker
+and connection, and the current repository and file policy. The grant ends
+at its own expiry even if the claim is renewed. A new claim or a changed
+assignment requires a fresh grant. Use the existing operator revoke operation
+to remove the grant earlier. A grant for a single assignment supersedes a
+worker-wide grant on this tool. Revoke it before deliberately adding a
+worker-wide grant. Older versions cannot use the assignment grant.
+
 ## Upgrade and rollback
 
 The package version is `0.6.0`; the bridge database schema is version 66. Stop the service and every other writer before making a backup or replacing files; keep them stopped until the complete backup set is captured. Keep each backup set consistent: include `<home>/.local/share/dalan/bridge.db`, `delivery-acks.db`, `notify-sent.db`, `<config>/dalan/as.sqlite` when built-in authorization is used, the private `<config>/dalan` files, owner receipts in `<home>/.local/share/dalan/receipts`, and artifact ownership entries in `<home>/.local/share/dalan/artifact-index`. Preserve file permissions. Do not copy either `bridge.db.secrets/owner.sqlite` or `as-owner.sqlite` lock database; recreate them locally after restoring with the service stopped, as described above. If external OAuth is used, its issuer database is managed separately and is not part of this bridge backup.

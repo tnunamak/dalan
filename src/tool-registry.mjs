@@ -37,6 +37,10 @@ export const schemaHash = ({ name, description, input_schema, class: toolClass, 
 const leaseMs = impl => (impl?.timeoutMs ?? HANDLER_TIMEOUT_MS) + LEASE_MARGIN_MS;
 const iso = ms => new Date(ms).toISOString();
 const workerName = worker => typeof worker === 'string' ? worker : worker?.name;
+// Older dispatchers ignore scope on ordinary grants. The reserved key never matches an authenticated worker.
+const scopedGrantWorker = worker => '@' + worker;
+const publicGrantWorker = worker => worker.startsWith('@') ? worker.slice(1) : worker;
+const grantScope = row => row.scope === null ? null : JSON.parse(row.scope);
 const configStrings = (value, out = []) => {
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(v => configStrings(v, out));
@@ -64,10 +68,22 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // so a changed description, schema, class, handler kind or config (target thread, argv template) or grant set moves it.
   // A handler kind that declares an effect class (impl.effectClass) fixes the class of every tool that uses it. A stored row
   // whose class disagrees (written by an older build, or by hand) is served and enforced as the declared class.
-  const toolClass = row => handlers[JSON.parse(row.handler).kind]?.effectClass ?? row.class;
+  const handlerFor = row => handlers[JSON.parse(row.handler).kind];
+  const toolClass = row => handlerFor(row)?.effectClass ?? row.class;
+  const readGrant = (tool, worker) => db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
+  const currentGrant = (row, worker) => {
+    if (typeof worker !== 'string' || !WORKER.test(worker)) return null;
+    const grant = db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
+      .get(row.name, worker, scopedGrantWorker(worker));
+    if (!grant || grant.worker === worker) return grant;
+    if (!handlerFor(row)?.authorizeGrant || toolClass(row) !== 'read') return null;
+    const scope = grantScope(grant);
+    return scope && Date.parse(scope.expires_at) > now() ? grant : null;
+  };
   const callerHash = (row, worker) => sha256(canonical({
     name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema), class: toolClass(row), handler: JSON.parse(row.handler),
-    caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker=? ORDER BY tool').all(worker),
+    caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker IN (?,?) ORDER BY tool,worker')
+      .all(worker,scopedGrantWorker(worker)),
   }));
   // Owner views retain the registration/audit definition hash; only worker views pin caller grants.
   // Never bind an absent owner caller to the worker-specific SQLite query.
@@ -142,12 +158,30 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
-    if(scope !== undefined && scope !== null && (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) || scope.threads.some(id=>typeof id!=='string'||!id||id.length>128))) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
-    if(scope!==undefined && scope!==null && JSON.parse(row.handler).kind!=='t3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
+    const impl = handlerFor(row);
+    const restricted = scope != null && typeof impl?.prepareGrant === 'function' && toolClass(row) === 'read';
+    if (scope != null && !restricted) {
+      if (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) ||
+          scope.threads.some(id=>typeof id!=='string'||!id||id.length>128)) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
+      if (JSON.parse(row.handler).kind !== 't3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
+    }
     atomically(() => {
-      if (kind === 'grant' && scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
-      else if (kind === 'grant') db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
-      else { db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?').run(name, worker); dropQueued(name, worker); }
+      const reserved = scopedGrantWorker(worker);
+      const remove = db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?');
+      if (kind === 'revoke') {
+        remove.run(name, worker);
+        remove.run(name, reserved);
+        dropQueued(name, worker);
+      } else if (restricted) {
+        const bound = impl.prepareGrant({ worker, scope });
+        remove.run(name, worker);
+        db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at')
+          .run(name, reserved, iso(now()), JSON.stringify(bound));
+      } else {
+        if (readGrant(name, reserved)) refuse('invalid_tool', 'revoke the assignment grant before adding a worker-wide grant');
+        if (scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
+        else db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
+      }
       bump();
       record({ kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash });
     });
@@ -158,14 +192,29 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   function list() {
     return db.prepare('SELECT * FROM registered_tools ORDER BY name').all().map(row => ({
       ...view(row), handler: JSON.parse(row.handler), enabled: row.enabled === 1, created_at: row.created_at,
-      workers: db.prepare('SELECT worker FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => g.worker),
+      workers: db.prepare('SELECT worker FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => publicGrantWorker(g.worker)),
       uncertain: db.prepare('SELECT count(*) n FROM tool_outbox WHERE tool=? AND sent_at IS NULL AND uncertain_at IS NOT NULL').get(row.name).n,
     }));
   }
+  function availableWorkerTools(name) {
+    if (typeof name !== 'string' || !WORKER.test(name)) return [];
+    return db.prepare("SELECT t.* FROM registered_tools t WHERE t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' AND EXISTS (SELECT 1 FROM tool_grants g WHERE g.tool=t.name AND g.worker IN (?,?)) ORDER BY t.name")
+      .all(name, scopedGrantWorker(name)).filter(row => currentGrant(row, name));
+  }
   function listTools(worker) {
     const name = workerName(worker);
-    const tools = typeof name !== 'string' ? [] : db.prepare("SELECT t.* FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' ORDER BY t.name").all(name).map(row => view(row, name));
-    return { registry_version: registryVersion(), tools };
+    return { registry_version: registryVersion(), tools: availableWorkerTools(name).map(row => view(row, name)) };
+  }
+  function hasWorkerTools(worker, definitions, handler) {
+    const available=new Map(availableWorkerTools(workerName(worker)).map(row=>[row.name,row]));
+    return definitions.every(definition=>{
+      const row=available.get(definition.name);
+      if(!row||toolClass(row)!=='write'||canonical(JSON.parse(row.handler))!==canonical(handler)) return false;
+      const actual=JSON.parse(row.input_schema), expected=compileSchema(definition.inputSchema);
+      // An older registration can retain optional protocol fields after a catalog switch.
+      return canonical([...(actual.required??[])].sort())===canonical([...(expected.required??[])].sort())
+        &&Object.entries(expected.properties).every(([key,schema])=>canonical(actual.properties?.[key])===canonical(schema));
+    });
   }
   function lastChange() {
     const row = db.prepare("SELECT at,kind,tool,worker,schema_hash FROM tool_registry_log WHERE kind IN ('register','remove','grant','revoke','enable','disable') ORDER BY id DESC LIMIT 1").get();
@@ -234,13 +283,16 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const stale = () => ({ outcome: 'stale_registry', error: new RegistryError('stale_registry', 'call list_tools again') });
     const authorize = (current, previousHash) => {
       if (!current || JSON.parse(current.handler).kind === 't3_control') return unavailable('unknown_tool');
-      if (typeof name !== 'string' || !db.prepare('SELECT 1 FROM tool_grants WHERE tool=? AND worker=?').get(current.name, name)) return unavailable('not_granted');
+      const grant = currentGrant(current, name);
+      if (!grant) return unavailable('not_granted');
+      const scope = grant.worker === scopedGrantWorker(name) ? grantScope(grant) : null;
+      if (scope && !handlerFor(current).authorizeGrant(scope, args)) return unavailable('not_granted');
       if (current.enabled !== 1) return unavailable('disabled');
       const cls = toolClass(current);
       if (callClass !== cls) return { outcome: 'wrong_class', error: new RegistryError('wrong_class', 'wrong class for this tool; see list_tools') };
       const hash = callerHash(current, name);
       if ((pinnedHash === undefined ? cls === 'write' : pinnedHash !== hash) || (previousHash !== undefined && previousHash !== hash)) return stale();
-      return { hash };
+      return { hash, scope };
     };
     const deny = ({ outcome, error }) => { if (error) done(outcome, error); };
     const initial = authorize(row);
@@ -251,7 +303,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const impl = handlers[config.kind];
     if (impl?.requireCurrentRead && key !== undefined)
       done('invalid_arguments', new RegistryError('invalid_arguments', 'omit idempotency_key for live reads'));
-    const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context };
+    const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context, grantScope: initial.scope };
     const assertArguments = () => {
       const errors = validateValue(JSON.parse(row.input_schema), args);
       if (errors.length) done('invalid_arguments', new RegistryError('invalid_arguments', errors.slice(0, 5).join('; ')));
@@ -441,7 +493,14 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     }
     return threads;
   }
-  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  function listGrants() {
+    return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+      .all().map(row => {
+        const scope = grantScope(row);
+        return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
+      });
+  }
+  return { register, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

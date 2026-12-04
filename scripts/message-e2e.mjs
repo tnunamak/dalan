@@ -7,6 +7,7 @@ import os from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { completeJsonLines } from './jsonl.mjs';
+import { startAdapter } from './acp-client.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -59,6 +60,8 @@ async function setupHome() {
   await rm(home, { recursive: true, force: true });
   await mkdir(join(home, '.config/dot-bridge'), { recursive: true }); // Existing-home compatibility fixture.
   await mkdir(join(home, 'bin'), { recursive: true });
+  await writeFile(join(home, '.config/dot-bridge/limits.json'),
+    JSON.stringify({ max_claimed_outer_assignments: 2, worker_lane_capacity: 2 }), { mode: 0o600 });
   await writeFile(join(home, 'bin', 't3code'), `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');
 const args=process.argv.slice(2),thread=args[args.indexOf('--thread')+1];
@@ -201,12 +204,96 @@ async function main() {
   const got = await callTool(secret, 'get', { request_id: queued.message_id });
   assert(got.kind === 'message' && got.message.text === 'stand by for a tiny check', 'get did not return message text');
   assert(got.message.text_sha256 === queued.text_sha256, 'message digest changed');
+  assert(!Object.hasOwn(got.message,'bound_request_id')&&!Object.hasOwn(item,'stale'),'unbound message shape changed');
 
   const ack = await callTool(secret, 'ack_message', { message_id: queued.message_id });
   assert(ack.message.status === 'acknowledged' && ack.message.acknowledged_at, 'ack_message did not acknowledge');
 
   const afterAck = await callTool(secret, 'list_pending', {});
   assert(!afterAck.assignments.some(entry => entry.message_id === queued.message_id), 'acknowledged message still pending');
+
+  // Real bridge and two real requester sessions sharing a worker.
+  const workIds = ['req_bound_ack', 'req_peer_ack'];
+  const worker = 'dot';
+  const bridgeSocket = adminSocketPath(join(home, '.local/share/dot-bridge'));
+  const clients = workIds.map((requestId, i) => startAdapter({
+    ...env, DOT_ACP_SOCKET: bridgeSocket, DOT_ACP_STATE_DIR: join(home, 'acp-state-' + i),
+    DOT_ACP_WORKER: worker, DOT_ACP_TEXT_ONLY: '1', DOT_ACP_HEARTBEAT_MS: '1000',
+  }));
+  try {
+    const turns = await Promise.all(clients.map(async (client, i) => {
+      assert(await client.init(), 'requester initialization failed');
+      const { sessionId } = await client.newSession(repo);
+      const pending = client.prompt(sessionId, `[dot-decision:${workIds[i]}]\nWait for a small work message.`);
+      await waitFor(() => client.rawText('agent_message_chunk').includes('Work ' + workIds[i]), 'native work admission');
+      return { pending };
+    }));
+    const claim = await callTool(secret, 'claim', { request_id: workIds[0], claimant: 'ack-fixture' });
+    const peerClaim = await callTool(secret, 'claim', { request_id: workIds[1], claimant: 'ack-peer' });
+    const unauthorized = await new Promise((resolve, reject) => {
+      const request = http.request({ socketPath: bridgeSocket, path: '/tell', method: 'POST',
+        headers: { 'content-type': 'application/json' } }, response => {
+        response.resume();
+        response.on('end', () => resolve(response.statusCode));
+      });
+      request.on('error', reject);
+      request.end(JSON.stringify({ text: 'unauthorized', request_id: workIds[0] }));
+    });
+    assert(unauthorized === 400, 'work message must require the original owner');
+    const bound = await cli('tell', '--work', workIds[0], 'Read this work message');
+    assert(bound.code === 0, 'owned work message should be accepted: ' + bound.stderr);
+    const receipt = JSON.parse(bound.stdout);
+    const late = await cli('tell', '--work', workIds[0], 'Acknowledge this message after work ends');
+    assert(late.code === 0, late.stderr);
+    const lateId = JSON.parse(late.stdout).message_id;
+    const peer = await cli('tell', '--work', workIds[1], 'This note is for the other work');
+    assert(peer.code === 0, peer.stderr);
+    const peerId = JSON.parse(peer.stdout).message_id;
+    const inbox = await callTool(secret, 'list_pending', {});
+    for (const [messageId, boundId] of [[receipt.message_id,workIds[0]],[peerId,workIds[1]]]) {
+      const listed = inbox.assignments.find(entry=>entry.message_id===messageId);
+      assert(listed?.request_id===messageId && listed.bound_request_id===boundId && listed.stale===false,
+        'worker inbox must distinguish the message ID from its bound open assignment');
+      const exact = await callTool(secret, 'get', {request_id:messageId});
+      assert(exact.message?.message_id===messageId && exact.message.bound_request_id===boundId && exact.message.stale===false,
+        'exact worker read must show the same binding as the inbox');
+    }
+    const marker = `Worker inbox ${worker} acknowledged message ${receipt.message_id}.`;
+    await callTool(secret, 'ack_message', { message_id: receipt.message_id });
+    await callTool(secret, 'ack_message', { message_id: receipt.message_id });
+    await callTool(secret, 'progress', { request_id: workIds[1], claim_id: peerClaim.claim_id, note: 'peer still streaming' });
+    await waitFor(() => clients[1].rawText('agent_message_chunk').includes('peer still streaming'), 'same-worker child progress');
+
+    const stored = await cli('get', workIds[0]);
+    assert(stored.code === 0, stored.stderr);
+    const row = JSON.parse(stored.stdout);
+    const acks = row.progress.filter(event => event.kind === 'ack_message');
+    assert(acks.length === 1, 'one durable typed acknowledgment');
+    await waitFor(() => clients[0].rawText('agent_message_chunk').includes(marker), 'native acknowledgment relay');
+    await callTool(secret, 'finish', { request_id: workIds[0], claim_id: claim.claim_id, outcome: 'completed', result: 'done' });
+    const stale = await callTool(secret, 'get', {request_id:lateId});
+    const staleList = (await callTool(secret, 'list_pending', {})).assignments.find(entry=>entry.message_id===lateId);
+    assert(stale.message?.bound_request_id===workIds[0] && stale.message.stale===true &&
+      staleList?.request_id===lateId && staleList.bound_request_id===workIds[0] && staleList.stale===true,
+      'a closed-work note remains clearable but is marked stale in both worker reads');
+    const lateAck = await callTool(secret, 'ack_message', { message_id: lateId });
+    assert(lateAck.message.status === 'acknowledged', 'closed work still permits clearing the inbox message');
+    const terminal = await cli('get', workIds[0]);
+    assert(terminal.code === 0, terminal.stderr);
+    assert(!JSON.parse(terminal.stdout).progress.some(event => event.message_id === lateId),
+      'inbox acknowledgment must not add progress after completion');
+    assert(acks[0].acknowledged_by_worker === worker && acks[0].note === marker,
+      'receipt identifies the worker inbox');
+    await callTool(secret, 'finish', { request_id: workIds[1], claim_id: peerClaim.claim_id, outcome: 'completed', result: 'done' });
+    await Promise.all(turns.map(({ pending }) => pending));
+    assert(!clients[1].rawText('agent_message_chunk').includes(marker), 'another work received this acknowledgment');
+    assert(!(await sent()).some(item => item.input.includes(receipt.message_id) || item.input.includes(lateId)), 'acknowledgment woke a parent thread');
+    assert(clients[0].rawText('agent_message_chunk').split(marker).length === 2, 'native transcript did not relay acknowledgment exactly once');
+  } finally {
+    for (const client of clients) client.kill('SIGTERM');
+    await Promise.all(clients.map(client => client.exited));
+  }
+  console.log('PASS work acknowledgment persists once and reaches only its original native child without a parent wake');
 
   const {Store}=await import('../src/store.mjs'),batch=new Store(join(home,'batch.db'));
   for(let i=0;i<51;i++) batch.tell(`offline message ${i}`);

@@ -37,7 +37,7 @@ export function paths(env = process.env) {
 export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
 }
-export const transient = e => e.kind === 'transport' || e.http_status >= 500;
+export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
 
 const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function validAdminVerdict(value) {
@@ -48,7 +48,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs, maxResponseBytes } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -62,13 +62,43 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
     let timer;
     const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}) };
+    // A response intrinsically over the cap will be over it on every retry, so it is a
+    // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
+    // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
+    // An interrupted response (error/aborted/deadline) remains transport and retryable.
+    const capBytes = positive(maxResponseBytes ?? process.env.DOT_ACP_ADMIN_RESPONSE_CAP_BYTES, 16 * 1024 * 1024);
+    const tooLarge = status => Object.assign(
+      new BridgeError(`admin response too large: ${method} ${url.pathname} exceeds the ${capBytes}-byte response cap (HTTP ${status}); not retrying`, 'local', status),
+      { code: 'admin_response_too_large', retryable: false, cap_bytes: capBytes });
     const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
-      let out = '';
-      res.on('data', b => { out += b; });
-      res.on('error', fail);
-      res.on('aborted', () => fail(new Error('admin response aborted')));
+      const chunks = [];
+      let received = 0, capped = false;
+      const declared = Number(res.headers['content-length']);
+      if (Number.isFinite(declared) && declared > capBytes) {
+        capped = true;
+        res.destroy();
+        req.destroy();
+        return fail(tooLarge(res.statusCode));
+      }
+      res.on('data', b => {
+        if (capped) return;
+        received += b.length;
+        if (received > capBytes) {
+          capped = true;
+          chunks.length = 0;
+          res.destroy();
+          req.destroy();
+          fail(tooLarge(res.statusCode));
+          return;
+        }
+        chunks.push(b);
+      });
+      res.on('error', error => { if (!capped) fail(error); });
+      res.on('aborted', () => { if (!capped) fail(new Error('admin response aborted')); });
       res.on('end', () => {
+        if (capped) return;
         clearTimeout(timer);
+        const out = Buffer.concat(chunks).toString('utf8');
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
         const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
@@ -101,7 +131,7 @@ export async function adminRequestThroughRestart(socket, route, options = {}) {
     catch (e) {
       const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
       const quiescing = /bridge_quiescing/.test(e.message ?? '');
-      const retry = unsent || quiescing || (read && e.kind === 'transport');
+      const retry = e.retryable !== false && e.code !== 'admin_response_too_large' && (unsent || quiescing || (read && e.kind === 'transport'));
       if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
       await new Promise(resolve => setTimeout(resolve, stepMs));
     }
@@ -143,7 +173,10 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
 export function parsePrompt(prompt, { worker = null } = {}) {
-  const { id: root, text, brief } = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+  const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+  const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')
+    ? parseIdentity(prompt, { prefix: 'muse-decision', idPattern })
+    : legacy;
   // Without a token the identity is the text after the T3 preamble, so a resend with or without a role maps to one request.
   const lines = brief.split('\n');
   let priority = 'normal', requirements = [];

@@ -16,7 +16,7 @@ export function formatGetSummary(job, { id, cli }) {
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
-  const next = correctionAction(job, cli) ?? (state === 'finished' ? `${cli} decide ${id} accepted`
+  const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
     : state === 'cancelled' ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
@@ -25,11 +25,12 @@ export function formatGetSummary(job, { id, cli }) {
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
+const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.outcome);
 
 // Piped human output retains the full JSON record and adds only this stderr guidance.
 export function formatGetEndNote(job, { id, cli, decideWords }) {
   const correction = correctionAction(job, cli);
-  return correction ? `Next: ${correction}` : job?.status === 'finished' ? `decide: ${cli} decide ${id} ${decideWords}` : null;
+  return correction ? `Next: ${correction}` : job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.

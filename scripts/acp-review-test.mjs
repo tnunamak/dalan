@@ -1596,6 +1596,58 @@ function scopedAdmissionRecovery(restart) {
 registerCase(105, () => scopedAdmissionRecovery(false));
 registerCase(106, () => scopedAdmissionRecovery(true));
 
+// Normal caller-waiting requests keep their selected worker, pinned file and requirements;
+// case 90 separately controls explicit background positioning.
+registerCase(107, async () => fixture(async f => {
+  const repo='example-owner/example-project', base='a'.repeat(40), scope=['README.md'];
+  const producer=join(f.home,'producer.json'), submitted=new Map();
+  await writeFile(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}),{mode:0o600});
+  f.hook(async ({url,body,rid,res,json})=>{
+    if(url.pathname!=='/submit') return false;
+    submitted.set(rid,body);
+    f.rows.set(rid,{assignment:body.assignment,status:'queued',target_worker:body.worker});
+    json(res,{status:'queued',repository_scope:{github_repo:repo,base_sha:base,scope_paths:body.assignment.scope_paths}});
+    return true;
+  });
+  const verify=(body,worker)=>{
+    assert.equal(body.worker,worker);
+    assert.equal(body.caller_waiting,true,'normal callers must retain their waiting class');
+    assert.equal(body.background??false,false,'normal is not background');
+    assert.deepEqual(body.required_capabilities,['identified_questions']);
+    assert.equal(body.assignment.execution_scope,'read-only');
+    assert.deepEqual(body.assignment.read_paths,scope);
+    assert.deepEqual(body.assignment.scope_paths,scope);
+    assert.deepEqual(body.assignment.inputs,[{github_repo:repo,base_sha:base,head_sha:base}]);
+  };
+  const turns=await Promise.all(['dot','muse'].map(async worker=>{
+    const child=await f.adapter({DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner',DOT_ACP_WORKER:worker});
+    const session=(await child.newSession(f.cwd)).sessionId;
+    const rid=`review_d1_normal_${worker}`;
+    const decisionTag=worker==='muse'?'muse-decision':'dot-decision';
+    const prompt=`[${decisionTag}:${rid}]\npriority: normal\nrequires: identified_questions\n[dalan-read] ${repo}@${base} README.md\nRead README.md and report its heading.`;
+    const parsed=parsePrompt(prompt,{worker});
+    assert.equal(parsed.requestRoot,rid,'the selected worker must keep its routed decision identity');
+    assert.ok(parsed.brief.startsWith('[dalan-read] '));
+    const running=child.prompt(session,prompt);
+    void running.catch(()=>{});
+    return {child,session,rid,worker,running};
+  }));
+  await waitFor(()=>submitted.size===2,'paired pinned normal submissions');
+  assert.notEqual(turns[0].rid,turns[1].rid);
+  const [first]=turns;
+  assert.throws(()=>verify({...submitted.get(first.rid),background:true},first.worker),/normal is not background/);
+  for(const {child,session,rid,worker} of turns) {
+    verify(submitted.get(rid),worker);
+    await waitFor(()=>child.rawText('agent_message_chunk').startsWith(`Work ${rid}`),'durable first work message');
+    assert.equal((await f.state(session)).pending.work_id,rid);
+    f.finish(rid,`Result only for ${worker}`);
+  }
+  for(const {child,worker,running} of turns) {
+    assert.equal((await bounded(running)).result.stopReason,'end_turn');
+    assert.equal(child.text('agent_message_chunk'),`Result only for ${worker}`);
+  }
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

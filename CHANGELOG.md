@@ -4,6 +4,17 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.2
+
+- An operator can limit private scoped-file reads to one held read-only assignment and set them to expire within its claim lease. The worker needs a separate grant for other assignments.
+
+- Muse can accept a delegated review of specific files at a pushed commit and return its work ID.
+- The requester reports an oversized bridge reply and stops retrying it, including when the bridge reports a server error.
+- Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.
+- If a worker cannot verify a required capability, Dalan points to a supported adapter.
+- A caller can require identified questions on a worker configured for them. The worker must have both question tools enabled and granted.
+- Use `dalan tell --work ID` to attach a lightweight message to your open work. While work is open, a worker-inbox acknowledgment appears in that child's transcript without waking the parent.
+
 ## 0.9.0
 
 - **Before upgrading, keep a verified backup and the previous installation.** The bridge still uses schema 75 and adds records for native withdrawal, lane reservations and worker-scoped breaks. Before rolling back, verify the old package can use the retained state. Keep newer reports, receipts, artifacts and delivery acknowledgments.

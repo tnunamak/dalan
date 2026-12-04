@@ -1143,6 +1143,11 @@ export class Store {
         end_source TEXT, last_probe_at TEXT
       ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open
         ON scoped_worker_breaks(worker) WHERE until IS NULL;`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS work_messages(
+        message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        progress_id INTEGER UNIQUE REFERENCES progress(id) ON DELETE SET NULL
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS admission_reservations(
         worker TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE,
         subscription_id TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -1336,7 +1341,8 @@ export class Store {
   // Use persisted worker progress for the start proxy. A reclaim resets the
   // first workspace call on the single current claim row, so mixing that time
   // in would make a job's measured first start change as it is reclaimed. Notes the bridge writes itself (the resume note)
-  // start with `[bridge] ` and are not a start. A finished job with no worker note did start, at an unobserved time.
+  // start with `[bridge] `. Inbox acknowledgments also don't attest to work starting.
+  // A finished job without observed progress started at an unobserved time.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1354,6 +1360,7 @@ export class Store {
         (SELECT p.created_at FROM progress p INDEXED BY progress_request WHERE p.request_id=a.request_id
           AND (p.worker IS NULL OR p.worker=a.target_worker)
           AND p.note NOT LIKE '[bridge] %'
+          AND NOT EXISTS (SELECT 1 FROM work_messages m WHERE m.progress_id=p.id)
           ORDER BY p.id LIMIT 1) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
       LEFT JOIN claims c ON c.request_id=a.request_id`).all(since,worker,kind);
@@ -2686,7 +2693,10 @@ export class Store {
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
-    const progress=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id);
+    const progress=this.db.prepare(`SELECT p.note,p.created_at,p.worker,m.message_id
+      FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
+      WHERE p.request_id=? ORDER BY p.id`).all(id).map(({worker,message_id,...event})=>
+        message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker});
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
@@ -2852,12 +2862,21 @@ export class Store {
     try { validateOwnerNote(text,this.ownerNotes(priorId)); } catch { return; }
     this.noteInTransaction(priorId,text);
   }
-  tell(text,worker='dot') { return this.transaction(() => {
+  tell(text,worker=null,work=null) { return this.transaction(() => {
+    if(work) {
+      this.owner(work.requestId,work.capability);
+      const row=this.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(work.requestId);
+      if(!row||!['queued','claimed'].includes(row.status)) throw new Error('work message requires an open assignment');
+      if(worker!==null&&worker!==row.target_worker) throw new Error('work message worker must match the assignment');
+      worker=row.target_worker;
+    }
+    worker??='dot';
     if(worker==='pool') throw new Error('worker \"pool\" is not supported');
     const messageId=`msg_${randomUUID()}`, preview=text.slice(0,200), createdAt=this.stamp();
     this.db.prepare('INSERT INTO messages(message_id,text,text_sha256,preview,created_at,target_worker) VALUES(?,?,?,?,?,?)').run(messageId,text,hash(text),preview,createdAt,worker);
+    if(work) this.db.prepare('INSERT INTO work_messages(message_id,request_id) VALUES(?,?)').run(messageId,work.requestId);
     for(const sub of this.activeSubscriptions()) this.queueMessageEvent(messageId,preview,sub);
-    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview};
+    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview,...(work?{request_id:work.requestId}:{})};
   }); }
   queueMessageEvent(messageId,title,sub) {
     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
@@ -2876,19 +2895,40 @@ export class Store {
     }
     return this.getMessage(id);
   }); }
-  listMessages(worker='dot') { return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all().filter(r=>this.mayAct(worker,r.message_id)).slice(0,50); }
+  messageBindingForWorker(id,worker) {
+    const binding=this.db.prepare(`SELECT m.request_id,a.status FROM work_messages m
+      JOIN assignments a ON a.request_id=m.request_id WHERE m.message_id=?`).get(id);
+    if(!binding||!this.mayAct(worker,binding.request_id)) return {};
+    return {bound_request_id:binding.request_id,stale:!['queued','claimed'].includes(binding.status)};
+  }
+  listMessages(worker='dot') {
+    return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all()
+      .filter(r=>this.mayAct(worker,r.message_id)).slice(0,50)
+      .map(r=>({...r,...this.messageBindingForWorker(r.message_id,worker)}));
+  }
   getMessage(id,worker=null) {
     if(worker!==null&&!this.mayAct(worker,id)) throw new Error('message not found');
     const row=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at FROM messages WHERE message_id=?').get(id);
     if(!row) throw new Error('message not found');
-    return row;
+    return worker===null?row:{...row,...this.messageBindingForWorker(id,worker)};
   }
   ackMessage(id,worker='dot') { return this.transaction(() => {
     if(!this.mayAct(worker,id)) throw new Error('message not found');
     const row=this.db.prepare('SELECT status FROM messages WHERE message_id=?').get(id);
     if(!row) throw new Error('message not found');
     if(row.status==='withdrawn') throw new Error('message withdrawn');
-    if(row.status!=='acknowledged') this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(this.stamp(),id);
+    if(row.status!=='acknowledged') {
+      const at=this.stamp();
+      this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(at,id);
+      const binding=this.db.prepare(`SELECT m.request_id FROM work_messages m JOIN assignments a ON a.request_id=m.request_id
+        WHERE m.message_id=? AND a.status IN ('queued','claimed')`).get(id);
+      if(binding) {
+        // This receipt records worker-inbox acknowledgment while work is open. It does not wake the parent.
+        const event=this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+          .run(binding.request_id,`Worker inbox ${worker} acknowledged message ${id}.`,at,worker);
+        this.db.prepare('UPDATE work_messages SET progress_id=? WHERE message_id=?').run(event.lastInsertRowid,id);
+      }
+    }
     return this.getMessage(id);
   }); }
   // Resume wake. DALAN_RESUME_IDLE_MS (default 120000; 0 disables everything below). A claim is idle when its holder made no
@@ -3049,7 +3089,7 @@ export class Store {
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
-    const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));

@@ -8,6 +8,7 @@ process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
 const {validateSubmission,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
+const {admitAdapterCapabilities}=await import('../src/execution.mjs');
 const {parseWorkers}=await import('../src/workers.mjs');
 const {dropEmptyPost54FixtureState}=await import('../src/test-support/pre-worker-fixture.mjs');
 const {observeTransition}=await import('../src/failure-type.mjs');
@@ -59,6 +60,17 @@ try {
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);
   order=await compile(assignment(),{}, {state:()=>state({paused:true,pause_reason:'owner pause'})}); assert.equal(order.verdict,'defer'); assert.equal(order.reasons[0].code,'worker_paused');
   order=await compile(assignment(),{}, {admitExecution:()=>{throw new Error('capability_not_available: run_check (missing executor)');}}); assert.equal(order.verdict,'defer'); assert.equal(order.blocking,true);
+  const required={jobExecution:'none',requiredCapabilities:['identified_questions']};
+  for (const [adapter, profile] of [[undefined,'batch-claim-v1'],['protocol-v0','batch-claim-v1']]) {
+    order=await compile(assignment(),required,{admitExecution:(p,r)=>admitAdapterCapabilities(adapter,r.requiredCapabilities,profile)});
+    assert.equal(order.verdict,'reject','an unqualified adapter requires choosing a supported route');
+    assert.equal(order.reasons[0].code,'capability_unsupported');
+    assert.equal(order.reasons[0].field,'required_capabilities');
+    assert.match(order.reasons[0].fix,/adapter.*catalog profile/);
+    assert.doesNotMatch(formatVerdict(order),/install the executor|--execution worker|Retry in/);
+  }
+  order=await compile(assignment(),required,{admitExecution:(p,r)=>admitAdapterCapabilities('protocol-v0',r.requiredCapabilities,'protocol-v0')});
+  assert.equal(order.verdict,'admissible','the qualified profile still admits the same requirement');
   order=await compile(assignment({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}]}),{}, {admitExecution:()=>{throw new Error('head_sha_unsupported: implementation scope cannot check a moving head');}}); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'head_sha_unsupported');
   order=await compile(assignment({scope_paths:['.env']}),{}, {state:()=>state({paused:true})}); assert.equal(order.verdict,'reject','scope rejection outranks defer');
   order=await compile(assignment({brief:'x'.repeat(submissionLimits.brief+41)})); assert.equal(order.bytes.over_by.brief,41); assert.equal(order.bytes.after_expansion,null);
@@ -172,6 +184,42 @@ try {
       assert.equal(cut().censored.claimed_not_started,3);
     } finally { hist.db.close(); }
     log('admission evidence: claim vs durable progress, sparse history, separately censored work');
+  }
+
+  {
+    let clock=Date.parse('2026-10-21T00:00:00Z');
+    const history=new Store(':memory:',{now:()=>clock,capacity:50});
+    const owner='admission-fixture-owner';
+    try {
+      for(const [suffix,inboxAt,workAt] of [
+        ['before',1000,3000], ['only',2000,null], ['after',2000,8000],
+        ['ordinary_1',null,4000], ['ordinary_2',null,5000], ['ordinary_3',null,6000],
+      ]) {
+        const submittedAt=clock, requestId='admission_inbox_'+suffix;
+        const order=assignment({request_id:requestId});
+        history.submit(order,{mode:'none'},'',owner,false,null,'normal',{task_kind:'review'},order);
+        const acknowledge=()=>{
+          clock=submittedAt+inboxAt;
+          const {message_id}=history.tell('Fixture inbox message',null,{requestId,capability:owner});
+          history.ackMessage(message_id);
+          assert.ok(history.get(requestId).progress.some(event=>event.kind==='ack_message'&&event.message_id===message_id));
+        };
+        if(inboxAt===1000) acknowledge();
+        clock=submittedAt+1500;
+        const {claim_id}=history.claim(requestId,'fixture','local-principal',50);
+        if(inboxAt===2000) acknowledge();
+        if(workAt!==null) {
+          clock=submittedAt+workAt;
+          history.progress(requestId,claim_id,'Started fixture work');
+        }
+        history.finish(requestId,claim_id,'completed','done','done');
+      }
+      const observed=history.admissionEvidence('dot','review');
+      assert.deepEqual(observed.started,{n:5,p50_ms:5000,p90_ms:8000,insufficient_history:false},
+        'inbox acknowledgments must not replace the first actual progress');
+      assert.equal(observed.censored.finished_unobserved_start,1,'acknowledgment alone is not an observed start');
+    } finally { history.db.close(); }
+    log('admission evidence: inbox acknowledgments are displayed without counting as work starts');
   }
 
   // Equal timestamps do not mean equal queue rank. A retry describes the existing row, not a new hypothetical one.
