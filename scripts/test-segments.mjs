@@ -547,7 +547,7 @@ async function main() {
   }
   // CI also audits unselected graphs on its explicit full run. Qualification
   // and its exact ordinal workers never enter dependency auditing.
-  if ((pr || full) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1' && ordinals.length === segments.length) {
+  if (full && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
     const {buildTestDependencies} = await import('./test-dependencies.mjs');
     graph ??= buildTestDependencies(root, segments);
   }

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { installService } from '../src/service.mjs';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
 import { probeService, probeCandidate } from '../src/service-update-runtime.mjs';
@@ -77,8 +78,10 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
   function packageFixture(version, changed) {
     const candidate = path.join(home, 'versions', version, 'node_modules/@tnunamak/dalan');
     fs.mkdirSync(candidate, { recursive: true });
-    for (const dir of ['src', 'packages/job-core', 'scripts/lib', 'scripts/live-trial', 'integrations/t3/acp-kit/src', 'docs']) {
-      fs.cpSync(path.join(repo, dir), path.join(candidate, dir), { recursive: true, filter: source => !source.includes('/node_modules') && !source.includes('/__pycache__') });
+    for (const relative of ['../src/', '../packages/job-core/', '../scripts/lib/', '../scripts/live-trial/', '../integrations/t3/acp-kit/src/', '../docs/']) {
+      const source = fileURLToPath(new URL(relative, import.meta.url));
+      const destination = path.join(candidate, path.relative(repo, source));
+      fs.cpSync(source, destination, { recursive: true, filter: file => !file.includes('/node_modules') && !file.includes('/__pycache__') });
     }
     fs.symlinkSync(path.join(repo, 'node_modules'), path.join(candidate, 'node_modules'));
     fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version, type: 'module' }));

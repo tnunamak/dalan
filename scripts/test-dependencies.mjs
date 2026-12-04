@@ -12,7 +12,7 @@ export function isTestSource(file) {
     parts.every(part => /^[\w.-]+$/.test(part) && !['.', '..', 'node_modules'].includes(part));
 }
 
-const sourceDirectory = /^(?:\.\.\/|\.\/)*(?:bin|src|scripts|packages|integrations)\/$/;
+const directoryLiteral = /^(?:\.\.?\/)+(?:[\w.-]+\/)+$/;
 const reference = /(?<![\w.-])(?:[\w.-]+\/)*[\w.-]+\.(?:[cm]?js|py|sh)(?![\w.-])/g;
 
 // Accept the manifest's literal Node commands, including the timeout/nice
@@ -79,6 +79,7 @@ function dependencies(file, root, files, names) {
   };
   const addDirectory = directory => {
     const prefix = path.posix.normalize(path.posix.join(path.posix.dirname(file), directory));
+    if (!roots.includes(prefix.split('/')[0])) return;
     for (const candidate of files) if (candidate.startsWith(prefix)) directoryReads.add(candidate);
   };
   if (!/\.[cm]?js$/.test(file)) {
@@ -110,7 +111,7 @@ function dependencies(file, root, files, names) {
       }
       if (node.type === 'Literal' && typeof node.value === 'string') {
         addLiterals(node.value);
-        if (sourceDirectory.test(node.value)) addDirectory(node.value);
+        if (directoryLiteral.test(node.value)) addDirectory(node.value);
       }
       if (node.type === 'TemplateElement') addLiterals(node.value.cooked ?? node.value.raw);
     });
@@ -158,7 +159,7 @@ export function buildTestDependencies(root, segments) {
       byFile.get(file).push(ordinal);
     }
   }
-  return {files, byFile, bySegment, unresolved};
+  return {byFile, bySegment, unresolved};
 }
 
 // -y prints the resolved path beside each opened fd. The original open may

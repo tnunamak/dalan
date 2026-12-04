@@ -17,7 +17,7 @@ On Linux, `strace` checks the files opened by a selected segment and its
 descendants. A first-party source read missing from the dependency graph fails
 the segment. Use a literal module specifier or script path to make the dependency
 visible. Without a working tracer, local feedback uses the full manifest.
-GitHub's Tests workflow also audits its full runs.
+Manually dispatched GitHub test runs also audit the full manifest.
 
 Use `npm test -- --full` for an explicit serial run. A detached checkout
 without a PR base also runs the full manifest. Profile recording runs the

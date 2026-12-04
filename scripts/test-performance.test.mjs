@@ -51,7 +51,7 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   assert.match(affected, /A ran with local change/);
   assert.doesNotMatch(affected, /B ran/);
   write(a, `import {readFileSync} from 'node:fs';
-    readFileSync('scripts/' + ['hid', 'den'].join('') + '.mjs');`);
+    readFileSync(['scr', 'ipts/hid', 'den', '.mjs'].join(''));`);
   assert.throws(() => run(), error => {
     assert.equal(error.status, 1);
     assert.match(error.stdout, /source read outside the test dependency graph: scripts\/hidden\.mjs/);
