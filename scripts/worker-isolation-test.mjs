@@ -1195,22 +1195,50 @@ await check('legacy HTTP: with no workers.json, capacity stays per subject (a se
   } finally { await legacy.stop(); }
 });
 
-await check('a worker removed from workers.json keeps no webhook after a restart (HTTP)', async () => {
+await check('a worker removed from workers.json has its already-pending wake suppressed after restart (HTTP)', async () => {
   const { parseWorkers } = await workersModule();
   const gone = JSON.parse(JSON.stringify(profileJson).replaceAll(ISS, issuer));
   const dotOnly = { workers: { dot: gone.workers.dot } };
+  const removedId = rid('removed'), keptId = rid('kept');
+  const pending = new Map();
+  const assertSuppressed = row => {
+    assert.equal(row.id, pending.get('lark'));
+    assert.equal(row.state, 'suppressed', 'the removed pending wake must reach terminal suppression');
+    assert.equal(row.attempts, 0, 'the removed wake must never be attempted');
+  };
   const removed = await startServer('removed', dotOnly, { prepare: home => {
     const dir = path.join(home, '.local/share/dot-bridge'); fs.mkdirSync(dir, { recursive: true });
     const before = new Store(path.join(dir, 'bridge.db'), { workers: parseWorkers(gone) });
-    before.subscribe('sub_removed', `http://127.0.0.1:${hookServer.address().port}/removed`, `whsec_${randomBytes(32).toString('base64')}`, new Date(Date.now() + hours(48)).toISOString(), 'owner', 'lark');
-    before.submit(assignment(rid('m')), { mode: 'none' }, null, 'owner-token', false, null, 'normal', null, undefined, null, 'lark');
-    before.db.close();
+    try {
+      for (const [worker, id, subscription] of [['lark', removedId, 'sub_removed'], ['dot', keptId, 'sub_kept']]) {
+        const connection = gone.workers[worker].connections[0];
+        const url = 'http://127.0.0.1:' + hookServer.address().port + '/' + subscription;
+        const secret = 'whsec_' + randomBytes(32).toString('base64');
+        before.subscribe(subscription, url, secret, new Date(Date.now() + hours(48)).toISOString(), 'owner', worker, connection);
+        const payload = assignment(id);
+        before.submit(payload, { mode: 'none' }, null, 'owner-token', false, null, 'normal', null, payload, null, worker);
+        const rows = before.db.prepare("SELECT id,state,attempts FROM notifications WHERE kind='event' AND request_id=? AND subscription_id=?").all(id, subscription);
+        assert.equal(rows.length, 1, 'seed exactly one real eligible wake before switching profiles');
+        assert.equal(rows[0].state, 'pending');
+        assert.equal(rows[0].attempts, 0);
+        pending.set(worker, rows[0].id);
+        if (worker === 'lark') {
+          assert.throws(() => assertSuppressed(rows[0]), /must reach terminal suppression/);
+        }
+      }
+    } finally { before.db.close(); }
   } });
   try {
     assert.notEqual(removed.port, null, removed.stderr);
-    await sleep(2500);
-    assert.deepEqual(hooks.filter(h => h.sub === 'sub_removed'), [], 'a removed worker\'s webhook was called');
+    assert.equal(await waitForDelivery(removed, 'sub_kept', keptId), true, 'the retained worker must get its seeded wake');
     assert.equal(dbRead(removed, "SELECT state FROM subscriptions WHERE id='sub_removed'")[0].state, 'revoked');
+    const [terminal] = dbRead(removed, 'SELECT id,state,attempts FROM notifications WHERE id=?', pending.get('lark'));
+    assert.ok(terminal, 'the original removed wake must still have a terminal receipt');
+    assertSuppressed(terminal);
+    const [delivered] = dbRead(removed, 'SELECT state,attempts FROM notifications WHERE id=?', pending.get('dot'));
+    assert.deepEqual({...delivered}, {state:'delivered', attempts:1});
+    assert.equal(hooks.filter(h => h.sub === 'sub_kept' && h.request_id === keptId).length, 1);
+    assert.deepEqual(hooks.filter(h => h.sub === 'sub_removed'), [], 'a removed worker callback was attempted');
   } finally { await removed.stop(); }
 });
 
