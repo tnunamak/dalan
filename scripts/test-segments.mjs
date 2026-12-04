@@ -559,5 +559,5 @@ if (invoked) try {
   process.exitCode = 1;
 } finally {
   await finalizeSuite();
-  if (interrupted) process.exitCode = signalStatus(interrupted);
+  if (interrupted && !process.exitCode) process.exitCode = signalStatus(interrupted);
 }

@@ -2,6 +2,41 @@
 
 The ordered commands in `scripts/test-segments.json` are the audit boundary. The suite owns mutable state below private, randomly allocated roots. Tests may allocate more private children. Code, installed dependencies, system binaries, and kernel metadata remain shared read-only inputs. Real systemd checks share the user manager but use a distinct unit name per suite.
 
+## Parallel qualification
+
+The Linux checkout can run the full manifest under one CPU, memory, and process
+governor. Stage each lane in a separate clean checkout at the same commit.
+Point each lane at the same lockfile-matched dependencies. Stage the checkouts
+and keep their short private HOME and scratch roots on disk. Run these commands
+inside the existing qualification governor from the source checkout.
+
+```sh
+node scripts/test-qualification-plan.mjs \
+  "$serial_profile" scripts/test-qualification-policy.json "$output" "$@" > "$plan"
+node scripts/test-segments.mjs --qualification-plan "$plan"
+```
+
+Pass one staged checkout root per lane as positional arguments. The measured
+plan uses twelve roots. The serial profile must cover the exact command
+manifest in one passing run. The plan records each expected exit and recorded
+skip count by original ordinal. A changed capability or skip needs a new
+serial reference under that host configuration.
+
+The policy leaves newly added or unreviewed commands in the serial phase.
+The loopback lanes have separate network and PID namespaces. Tests that inspect
+the original filesystem owners, use normal DNS behavior, or exercise the native
+trial tools share the host network with independent checkout and fixture roots.
+The host executor, nested sandbox and outbound capability tests share one
+lane. Run the existing host-only release proof as usual.
+
+On success, `qualification.json` records the commit, governor, serial baseline
+digest and original lane receipts. `segments.jsonl` contains one record per
+manifest ordinal with the qualification and lane run identities. Compare
+`qualification.json` and the runner exit before using the combined profile.
+Individual lane logs remain available on failure. The `npm test` entry point
+continues to run the manifest serially.
+
+
 ## Confirmed failures
 
 | Failure | Shared resource or race | Correction and evidence |
