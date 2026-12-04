@@ -678,18 +678,21 @@ async function handleQuestions(s, ctl, say, client, notice) {
         continue;
       }
       if (ctl.cancelled) return;
-      (ctl.askedQuestions ??= new Set()).add(q.question_id);
-      if (response.action !== 'accept') {
+      if (response?.action !== 'accept') {
+        (ctl.askedQuestions ??= new Set()).add(q.question_id);
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
       }
+      const accepted = response.content?.answer;
+      if (typeof accepted !== 'string' || !accepted.trim()) continue;
+      (ctl.askedQuestions ??= new Set()).add(q.question_id);
       const stillOpen = await live(q.question_id);
       if (ctl.cancelled) return;
       if (!stillOpen) {
         await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} was answered or closed while you decided, so your answer was not sent.\n\n`);
         continue;
       }
-      text = response.content?.answer;
+      text = accepted;
     }
     await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
