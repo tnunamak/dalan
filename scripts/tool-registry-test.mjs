@@ -81,6 +81,39 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
   }
 });
 
+test('an assignment grant replaces worker-wide access and revokes both registry views', async () => {
+  const { store, registry, time, calls } = fixture({ handlers: { echo: {
+    prepareGrant({ scope }) { return scope; },
+    authorizeGrant(scope, args) { return scope.work === args.text; },
+    async run({ args }) { calls.push(args.text); return { ok: true }; },
+  } } });
+  const tool = 'echo_tool', worker = 'dot';
+  const since = registry.registryVersion();
+  const request = text => registry.callTool({ worker, tool, class: 'read', args: { text } });
+  // The legacy view looks up only the ordinary worker row.
+  const oldLookup = () => store.db.prepare('SELECT 1 FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
+  registry.register(spec());
+  registry.grant(tool, worker);
+  assert.ok(oldLookup());
+  assert.equal((await request('any fixture')).ok, true);
+
+  const scope = { work: 'bound fixture', expires_at: new Date(time.ms + 1000).toISOString() };
+  registry.grant(tool, worker, scope);
+  assert.equal(oldLookup(), undefined);
+  assert.deepEqual(registry.list().find(row => row.name === tool).workers, [worker]);
+  assert.equal(registry.listTools(worker).tools.filter(row => row.name === tool).length, 1);
+  assert.equal(await code(request('different fixture')), 'tool_unavailable');
+  assert.equal((await request('bound fixture')).ok, true);
+  assert.equal(codeSync(() => registry.grant(tool, worker)), 'invalid_tool');
+
+  registry.revoke(tool, worker);
+  assert.equal(oldLookup(), undefined);
+  assert.deepEqual(registry.list().find(row => row.name === tool).workers, []);
+  assert.equal(await code(request('bound fixture')), 'tool_unavailable');
+  assert.deepEqual(calls, ['any fixture', 'bound fixture']);
+  assert.equal(registry.registryVersion(), since + 4);
+});
+
 test('class must match in both directions', async () => {
   const { registry } = fixture();
   registry.register(spec({ name: 'reader' })); registry.register(spec({ name: 'writer', class: 'write' }));
