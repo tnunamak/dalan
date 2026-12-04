@@ -488,21 +488,38 @@ async function main() {
   const pkg = JSON.parse(await readFile(packageFile, 'utf8'));
   assert(Array.isArray(segments) && segments.length > 0, 'test segment list must be a non-empty array');
   assert(segments.every(command => typeof command === 'string' && command.trim()), 'test segments must contain non-empty command strings');
-  assert.equal(pkg.scripts.test, 'node scripts/test-segments.mjs', 'npm test must use the sequential runner');
+  assert.equal(pkg.scripts.test?.split(' && ').at(-1), 'node scripts/test-segments.mjs', 'npm test must use the sequential runner');
 
   const args = process.argv.slice(2);
   if (args.length === 2 && args[0] === '--qualification-plan') {
+    const { assertTestPerformance } = await import('./check-test-performance.mjs');
+    assertTestPerformance();
     const result = await runTestQualification(JSON.parse(await readFile(args[1],'utf8')), {manifest,segments});
     console.log(JSON.stringify({ok:result.ok, receipt_count:result.records.length, failures:result.failures}));
     if (!result.ok) process.exitCode = 1;
     return;
   }
   let ordinals = segments.map((_,i)=>i+1);
-  if (args.length) {
+  const full = args.length === 1 && args[0] === '--full';
+  const pr = args.length === 2 && args[0] === '--pr-base';
+  if (!full && !pr && args.length) {
     assert(args.length === 4 && args[0] === '--ordinals' && args[2] === '--manifest-sha256' &&
-      /^[1-9]\d*(?:,[1-9]\d*)*$/.test(args[1]), 'use --ordinals N,N --manifest-sha256 SHA or --qualification-plan FILE');
+      /^[1-9]\d*(?:,[1-9]\d*)*$/.test(args[1]),
+    'use --full, --pr-base SHA, --ordinals N,N --manifest-sha256 SHA or --qualification-plan FILE');
     assert.equal(args[3],digest(manifest),'ordinal manifest mismatch');
     ordinals = selectedOrdinals(args[1].split(',').map(Number),segments.length);
+  } else if (!full && !profilePath) {
+    if (existsSync(path.join(root, '.git')) && existsSync(path.join(root, 'scripts/test-affected.mjs'))) {
+      const { planAffectedOrdinals, readTestChanges } = await import('./test-affected.mjs');
+      const changes = readTestChanges(root, pr ? args[1] : undefined);
+      const reviewedFixtures = JSON.parse(await readFile(path.join(root,'scripts/test-affected.json'),'utf8'));
+      const {manifest_sha256: manifestSha256} = JSON.parse(await readFile(path.join(root,'scripts/test-qualification-policy.json'),'utf8'));
+      const plan = planAffectedOrdinals({manifest, manifestSha256, changes, reviewedFixtures});
+      ordinals = plan.ordinals;
+      console.log(`TEST SELECTION: ${plan.selection} (${plan.reason}), ${ordinals.length}/${segments.length} segments`);
+    } else {
+      console.log(`TEST SELECTION: full (no-verifiable-checkout), ${segments.length}/${segments.length} segments`);
+    }
   }
   const results = [];
   const profile = profilePath ? { runId: randomUUID(), manifest: digest(manifest) } : null;

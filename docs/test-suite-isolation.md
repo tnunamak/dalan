@@ -2,6 +2,28 @@
 
 The ordered commands in `scripts/test-segments.json` are the audit boundary. The suite owns mutable state below private, randomly allocated roots. Tests may allocate more private children. Code, installed dependencies, system binaries, and kernel metadata remain shared read-only inputs. Real systemd checks share the user manager but use a distinct unit name per suite.
 
+## Pull request feedback
+
+`npm test` runs affected segments when every changed path is a modified
+standalone test in `scripts/test-affected.json`. The list records tests whose
+only suite entry points are direct manifest commands. Commands and receipts
+keep their original manifest ordinals. The runner uses committed, staged,
+unstaged and untracked paths. An unreviewed path, an ambiguous command or
+missing Git evidence selects the full manifest. Hosted PR checks compare the
+tested merge commit to its recorded base.
+
+Use `npm test -- --full` for an explicit serial run. A detached checkout
+without a PR base also runs the full manifest. Profile recording runs the
+full manifest by default so it can serve as a serial baseline. The local merge gate uses that
+mode and inherits the `npm test` performance check.
+
+The performance check runs before `npm test` and qualification, and in the
+**Performance policy** PR job. It checks fixture reuse, event-driven waits,
+fixture database costs and the manifest and lane policy. The wait budgets
+record existing timer-based polling and time-based controls by file. New
+fixtures should wait for readiness or completion, or use an injected clock
+for time-dependent behavior.
+
 ## Parallel qualification
 
 The Linux checkout can run the full manifest under one CPU, memory, and process
@@ -34,8 +56,7 @@ On success, `qualification.json` records the commit, governor, serial baseline
 digest and original lane receipts. `segments.jsonl` contains one record per
 manifest ordinal with the qualification and lane run identities. Compare
 `qualification.json` and the runner exit before using the combined profile.
-Individual lane logs remain available on failure. The `npm test` entry point
-continues to run the manifest serially.
+Individual lane logs remain available on failure.
 
 
 ## Confirmed failures
