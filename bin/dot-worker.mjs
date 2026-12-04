@@ -125,7 +125,14 @@ function download(id,output,ownerHeaders) {
     const socketPathError=adminSocketPathError(socket);
     if(socketPathError) return reject(socketPathError);
     if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
+    // Settle once: a response error, abort, stall or late end after any of those must neither
+    // write a file nor settle again. The socket timeout bounds a stalled stream, as in request().
+    let settled=false;
     const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+      const fail=error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); };
+      const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
+      res.on('error',error=>{ fail(error); req.destroy(); });
+      res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -136,21 +143,23 @@ function download(id,output,ownerHeaders) {
         res.on('end',()=>{
           let error;
           try { error=JSON.parse(body)?.error; } catch { /* status fallback */ }
-          reject(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
+          fail(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
         });
         return;
       }
       const bytes=[];
       res.on('data',b=>bytes.push(b));
       res.on('end',()=>{
+        if(settled) return;
         const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
-        if(digest!==res.headers['x-artifact-sha256']) return reject(new Error('artifact digest mismatch'));
+        if(digest!==res.headers['x-artifact-sha256']) return fail(new Error('artifact digest mismatch'));
         try { fs.writeFileSync(output,data,{flag:'wx',mode:0o600}); }
-        catch (error) { return reject(error); }
-        resolve({artifact_id:id,output,bytes:data.length,sha256:digest});
+        catch (error) { return fail(error); }
+        done({artifact_id:id,output,bytes:data.length,sha256:digest});
       });
     });
-    req.on('error',reject);
+    req.setTimeout(30000,()=>{ const error=Object.assign(new Error('artifact download timed out after 30000 ms'),{code:'ETIMEDOUT',kind:'transport'}); if(!settled){ settled=true; req.setTimeout(0); reject(error); } req.destroy(); });
+    req.on('error',error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); });
     req.end();
   });
 }

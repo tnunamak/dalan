@@ -25,13 +25,17 @@ function fakeSocket(writeFileSync=()=>{}) {
     receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
-  return {...helpers, writes:()=>writes, timer:()=>timer, reply(body,{status=200,raw=false,headers={}}={}) {
+  return {...helpers, writes:()=>writes, timer:()=>timer, req, start(body,{status=200,raw=false,headers={}}={}) {
     const res=new EventEmitter();
     res.statusCode=status;
     res.headers=headers;
     respond(res);
     if(!raw||body)res.emit('data',raw?body:JSON.stringify(body));
+    return res;
+  }, reply(body,options={}) {
+    const res=this.start(body,options);
     res.emit('end');
+    return res;
   }};
 }
 
@@ -108,4 +112,59 @@ test('download rejects an exclusive output collision without throwing from respo
   assert.equal(written[1].toString(),'fixture bytes');
   assert.equal(written[2].flag,'wx');
   assert.equal(written[2].mode,0o600);
+});
+
+// A download that never settles is a hang, not a pass: bound every wait below.
+const settleWithin=(pending,ms=200)=>Promise.race([pending,new Promise((_,reject)=>setTimeout(()=>reject(new Error('download did not settle')),ms))]);
+const settlements=pending=>{let count=0;pending.then(()=>{count+=1;},()=>{count+=1;});return ()=>count;};
+
+test('download response error or abort rejects once without output, 200 and non-200',async()=>{
+  for(const status of [200,502]) for(const event of ['error','aborted']){
+    const fake=fakeSocket();
+    const pending=fake.download('art_fixture_123','unused',{});
+    const settled=settlements(pending);
+    const failure=Object.assign(new Error('synthetic stream failure'),{code:'ECONNRESET'});
+    const res=fake.start(Buffer.from('partial'),{status,raw:true});
+    assert.doesNotThrow(()=>res.emit(event,event==='error'?failure:undefined));
+    await assert.rejects(settleWithin(pending),event==='error'?{code:'ECONNRESET'}:/aborted/);
+    assert.doesNotThrow(()=>res.emit('end'));
+    await Promise.resolve();
+    assert.equal(settled(),1);
+    assert.equal(fake.writes(),0);
+    assert.equal(fake.timer()?.ms,0,'timeout cleared after settlement');
+  }
+});
+
+test('stalled download stream times out once without output, 200 and non-200',async()=>{
+  for(const status of [200,502]){
+    const fake=fakeSocket();
+    const pending=fake.download('art_fixture_123','unused',{});
+    const settled=settlements(pending);
+    const res=fake.start(Buffer.from('partial'),{status,raw:true});
+    assert.equal(fake.timer()?.ms,30000);
+    fake.timer().expire();
+    await assert.rejects(settleWithin(pending),{code:'ETIMEDOUT'});
+    assert.doesNotThrow(()=>res.emit('end'));
+    await Promise.resolve();
+    assert.equal(settled(),1);
+    assert.equal(fake.writes(),0);
+    assert.equal(fake.timer()?.ms,0,'timeout cleared after settlement');
+  }
+});
+
+test('successful download clears its timeout and ignores a later response error',async()=>{
+  const fake=fakeSocket();
+  const bytes=Buffer.from('fixture bytes');
+  const pending=fake.download('art_fixture_123','out',{});
+  const settled=settlements(pending);
+  const headers={'x-artifact-sha256':createHash('sha256').update(bytes).digest('hex')};
+  const res=fake.reply(bytes,{raw:true,headers});
+  const result=await settleWithin(pending);
+  assert.equal(result.bytes,bytes.length);
+  assert.equal(fake.writes(),1);
+  assert.equal(fake.timer()?.ms,0,'timeout cleared after success');
+  assert.doesNotThrow(()=>res.emit('error',new Error('late synthetic failure')));
+  await Promise.resolve();
+  assert.equal(settled(),1);
+  assert.equal(fake.writes(),1);
 });
