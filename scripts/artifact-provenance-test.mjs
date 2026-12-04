@@ -28,6 +28,22 @@ try {
   assert.deepEqual([a.origin_claim_id,a.origin_epoch,a.inherited],[one.claim_id,1,true],'after takeover the upload is inherited from epoch 1');
   assert.equal(s.db.prepare('SELECT claim_id FROM artifacts WHERE id=?').get(s.db.prepare('SELECT id FROM artifacts').get().id).claim_id,two.claim_id,'rebind still moves claim_id');
   s.assertSealedArtifacts('req_prov',two.claim_id,['art_provenance01']); // who may cite what is unchanged
+  // A late receipt is evidence only; it may never become the authoritative result.
+  const assertOriginRejected=receipt=>assert.notEqual(receipt?.result_authority,true,'the originating claim cannot authoritatively finish after takeover');
+  assert.throws(()=>assertOriginRejected({result_authority:true}),{name:'AssertionError'});
+  let originReceipt;
+  try {
+    originReceipt=s.finish('req_prov',one.claim_id,'completed','late','cites A','sub-a',
+      {artifacts:s.sealedUploads('req_prov')},'dot');
+  } catch(error) {
+    assert.match(String(error),/claim|lease|epoch|stale/i,'the stale claim must be refused');
+  }
+  assertOriginRejected(originReceipt);
+  const afterStale=s.get('req_prov');
+  assert.equal(afterStale.report,null,'the stale finish must not install the report');
+  const [carried]=s.sealedUploads('req_prov',{clientIds:true});
+  assert.deepEqual([carried.origin_claim_id,carried.origin_epoch,carried.inherited],[one.claim_id,1,true]);
+  s.assertSealedArtifacts('req_prov',two.claim_id,['art_provenance01']);
   const fin=s.finish('req_prov',two.claim_id,'completed','done','cites A','sub-b',{artifacts:s.sealedUploads('req_prov')},'dot');
   assert.equal(fin.result_authority,true);
   const got=s.get('req_prov').report.workspace_evidence.artifacts[0];
