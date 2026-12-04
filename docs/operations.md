@@ -505,6 +505,12 @@ Four line kinds split the time from submit to claim. `wake_delivery` is written 
 
 MCP arrivals and response outcomes are logged without request contents or secrets. `mcp_inbound`, `mcp_outcome` and an answered `signal` line carry `worker`, the configured worker name, so a gap in one worker's calls (for example after a deploy) can be measured from the log. A failed tool call's `mcp_outcome` line also carries `tool_error_message`: the bridge's error text, redacted like alert notes and cut to 300 characters (null for a successful call).
 
+### A ready offer without a claim
+
+When an authenticated batch listing returns ready work and the worker sends no claim for five minutes, the bridge checks that eligible work and capacity are still available. It logs `claim_offer_stalled` with elapsed milliseconds and publishes through the configured operator alert channel. Open the worker conversation to nudge it if needed. A claim attempt ends this episode, even if the claim is refused. Ordinary webhook wakes continue.
+
+If an automatic finish handoff expires before the worker starts it, the bridge records `claim_expired_before_first_action`. On the batch-claim profile it defers new automatic handoffs to that worker for five minutes. The worker can still claim work explicitly and recover an existing live handoff.
+
 ### Usage breaks and usage estimates
 
 The bridge records usage breaks and slows the worker only on evidence: an owner-confirmed break or a pause. Rate limits are estimates that it reports and never enforces. See [usage](usage.md#usage-breaks-and-usage-estimates) for the commands.

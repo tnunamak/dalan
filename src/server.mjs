@@ -794,6 +794,7 @@ function sweepSkipped() {
 function sweepStaleLeases() {
   const ids=store.sweepStaleLeases();
   if(ids.length) log({kind:'claims_lease_expired',count:ids.length,request_ids:ids.slice(0,20)});
+  for(const id of ids) phaseTrace.expired(id);
   return ids;
 }
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
@@ -889,7 +890,13 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchCapacityReply(name,reply,principal,callId) {
+function batchRoom(subject,worker) {
+  const {free_lanes,ready,available,reservedId}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const hint=store.claimHint(worker);
+  const hintFree=hint===null?Infinity:Math.max(Number(!!reservedId),hint-store.recentClaimCount(worker));
+  return {free_lanes,ready,available,hintFree,next:Math.min(available,ready.length,8,hintFree)};
+}
+function batchCapacityReply(name,reply,principal,callId,onOffer) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
   const recordListing=name==='list_pending'&&!!callId;
   if(!batchClaimProfile) {
@@ -897,11 +904,8 @@ function batchCapacityReply(name,reply,principal,callId) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,reservedId}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,available,hintFree,next}=batchRoom(subject,worker);
   const ready_queued=ready.length;
-  const hint=store.claimHint(worker);
-  const hintFree=hint===null?Infinity:Math.max(Number(!!reservedId),hint-store.recentClaimCount(worker));
-  const next=Math.min(available,ready_queued,8,hintFree);
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
@@ -912,8 +916,9 @@ function batchCapacityReply(name,reply,principal,callId) {
   const response={next_action,free_lanes,ready_queued,...rest};
   if(recordListing) {
     const recommended=reason==='ready'?next:0;
-    logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,
-      ready_head_ids:ready.slice(0,recommended).map(item=>item.request_id)});
+    const readyIds=ready.slice(0,recommended).map(item=>item.request_id);
+    logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,ready_head_ids:readyIds});
+    if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
   }
   return response;
 }
@@ -985,7 +990,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
     const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
     for(;;) {
-      if(signal?.aborted||store.paused()) return jobs.length?{jobs}:{};
+      if(signal?.aborted||store.paused()||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
       const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])) {
@@ -1004,6 +1009,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
             fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
             continue;
           }
+          if(batchClaimProfile&&phaseTrace.handoffBackingOff(worker)) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot);
           if(job) { jobs.push(job); if(jobs.length>=maxJobs) return {jobs}; }
@@ -1241,7 +1247,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const t3=await import('./t3.mjs');
         const authorize=()=>{
           const threads=toolRegistry.t3Threads(name,principal);
-          if(name!=='t3_thread_list' && !threads.has(a.threadId)) throw new RegistryError('tool_unavailable','tool unavailable');
+          if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
+            log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
+            throw new RegistryError('tool_unavailable','tool unavailable');
+          }
           return threads;
         };
         // Linearization point: this synchronous live-grant read follows the last await before
@@ -1353,7 +1362,17 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // A fresh claim, a claim after abandon and an expired-lease takeover are each a new admission. The Store
       // still validates claimant, subject, lease, cancellation and capacity atomically.
       const admission=!store.paused()&&(row.status==='queued'||row.status==='claimed'&&held&&!(held.claimant===claimant&&held.subject===subject)&&store.leaseExpired(held));
-      const preflight=admission?await preflightPR(row.assignment):null;
+      let preflight=null;
+      if(admission) {
+        try {
+          preflight=await preflightPR(row.assignment);
+          if(preflight) store.clearPrClaimMismatch(requestId,preflight);
+        }
+        catch(error) {
+          if(error.prHeadMismatch) store.recordPrClaimMismatch(requestId,error.prHeadMismatch);
+          throw error;
+        }
+      }
       if(!retry) {
         assertRepoAllowed(worker,row.assignment);
         // Resolve an optional workspace grant after remote preflight but before claim acquisition. A broken
@@ -1526,7 +1545,7 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal,callId) {
+async function dispatch(message,principal,signal,callId,onOffer) {
   const p=message.params??{};
   switch(message.method) {
     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
@@ -1535,7 +1554,7 @@ async function dispatch(message,principal,signal,callId) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1577,11 +1596,12 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Metadata only: bodies can carry webhook secrets and worker results.
     log({kind:'mcp_inbound',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,worker:principal.worker,ua:uaToken(req)});
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
+    if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
     outcome.state.phase='dispatch';
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id)}},eventStream); }
+    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)))}},eventStream); }
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
@@ -2272,6 +2292,27 @@ const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_
 const sweepStale=()=>{try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
 sweepStale(); setInterval(sweepStale,3600000).unref();
 setInterval(()=>checkAlerts(store,log).catch(e=>log({kind:'alert_error',reason:e.message})),60000).unref();
+setInterval(()=>{
+  try {
+    const due=phaseTrace.dueOfferStalls((worker,subject,ids)=>{
+      const queued=store.db.prepare(`SELECT 1 FROM assignments WHERE status='queued'
+        AND request_id IN (${ids.map(()=>'?').join(',')}) LIMIT 1`).get(...ids);
+      if(!queued) return false;
+      if(store.paused()||quiescing||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
+      const {ready,next}=batchRoom(subject,worker);
+      return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
+    });
+    for(const stall of due) {
+      const {worker,call_id,stall_ms}=stall;
+      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} received an offer and sent no claim for ${Math.floor(stall_ms/60000)} minutes. Check the worker conversation.`,log,
+        {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
+        .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
+          phaseTrace.offerAlertResult(stall,false);
+          log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)});
+        });
+    }
+  } catch(error) { log({kind:'claim_offer_alert_error',reason:redactNote(error.message)}); }
+},60000).unref();
 }
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
 startWhenWindowCloses();

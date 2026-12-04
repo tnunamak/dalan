@@ -31,7 +31,7 @@ test_H0338();
 // BEGIN capacity hint wording fixture
 {
   const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const start=source.indexOf('function batchCapacityReply(');
+  const start=source.indexOf('function batchRoom(');
   const end=source.indexOf('// Result guidance only',start);
   assert.ok(start>=0&&end>start);
   const capacity=(free,hint,recent,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{

@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.3
+
+- Pull request review jobs whose pinned revision has changed stop appearing ready. If an explicit claim confirms the original revision is back, the stale status clears even when all worker lanes are busy.
+- Dalan alerts the operator when a worker keeps receiving eligible work without claiming it. Temporary pauses and failed alert delivery preserve the outstanding alert.
+- Blank clarification responses leave the question open and prompt once more. A trial update retains its settings and scratch files if shutdown cannot be confirmed.
+- Recovery after an interrupted apply shows the original result and preserves its patch when publication cannot be verified.
+
 ## 0.9.2
 
 - An operator can limit private scoped-file reads to one held read-only assignment and set them to expire within its claim lease. The worker needs a separate grant for other assignments.

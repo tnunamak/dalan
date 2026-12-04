@@ -324,7 +324,7 @@ function publishPending(s, ctl) {
 function storedRepositoryContext(assignment, preparedContext) {
   const input = assignment?.inputs?.[0];
   if (!input) return preparedContext ?? 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see only local changes explicitly included in the brief. Other local work is unseen.`;
   const fileCount = assignment.paged_read_scope === true ? assignment.scope_paths.length : undefined;
   return withReadScope(context, assignment.read_paths, fileCount);
 }
@@ -678,18 +678,29 @@ async function handleQuestions(s, ctl, say, client, notice) {
         continue;
       }
       if (ctl.cancelled) return;
-      (ctl.askedQuestions ??= new Set()).add(q.question_id);
-      if (response.action !== 'accept') {
+      if (response?.action !== 'accept') {
+        (ctl.askedQuestions ??= new Set()).add(q.question_id);
         await say('agent_message_chunk', `Work ${rid}: you declined to answer question ${q.question_id}. The question is still open and the job waits for an answer (child turn held).\n\n`);
         continue;
       }
+      const accepted = response.content?.answer;
+      if (typeof accepted !== 'string' || !accepted.trim()) {
+        if (ctl.blankAnswerNotices?.has(q.question_id)) {
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        } else {
+          (ctl.blankAnswerNotices ??= new Set()).add(q.question_id);
+          await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} received no answer. The question is still open. I will ask once more. To answer manually: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
+        }
+        continue;
+      }
+      (ctl.askedQuestions ??= new Set()).add(q.question_id);
       const stillOpen = await live(q.question_id);
       if (ctl.cancelled) return;
       if (!stillOpen) {
         await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} was answered or closed while you decided, so your answer was not sent.\n\n`);
         continue;
       }
-      text = response.content?.answer;
+      text = accepted;
     }
     await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,

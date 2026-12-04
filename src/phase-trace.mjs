@@ -6,12 +6,15 @@
 // Fresh claims and finish handoffs are told apart by `handoff`: a handoff claim has no wake and no listing of its own.
 // Remembered state is in memory and bounded; a restart forgets it, and the lines then carry nulls, never wrong numbers.
 export const SILENCE_MS=120000;
+export const OFFER_STALL_MS=5*60_000;
+const OFFER_ALERT_INTERVAL_MS=30*60_000;
+const HANDOFF_BACKOFF_MS=5*60_000;
 const iso=ms=>new Date(ms).toISOString();
 const gap=(from,to)=>from==null||to==null?null:Math.round(to-from);
 export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
   // Telemetry only: a failing log write (full disk, missing directory) must never change a tool result or a wake delivery.
   const log=entry=>{try{write(entry);}catch{}};
-  const listed=new Map(),woke=new Map(),fresh=new Map(),active=new Map();
+  const listed=new Map(),woke=new Map(),fresh=new Map(),active=new Map(),offers=new Map(),lastOfferAlert=new Map(),handoffBackoff=new Map();
   const remember=(map,key,value)=>{map.set(key,value);while(map.size>max)map.delete(map.keys().next().value);};
   // Measurement only: how long a claim goes quiet between the holder's calls. A claim that ends by cancel or lease expiry
   // makes no call, so its last silence is read offline from the last mcp_outcome line against claim_phase.
@@ -24,7 +27,49 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
     if(final) active.delete(requestId);
     else { claim.last=at;claim.calls++; }
   };
+  function endOffer(worker,reason) {
+    const offer=offers.get(worker);
+    if(!offer)return;
+    offers.delete(worker);
+    if(offer.alerted) log({kind:'claim_offer_ended',worker,call_id:offer.callId,reason,stall_ms:gap(offer.since,now())});
+  }
   return {
+    // Only a locally finished response carrying an acquisition recommendation starts this clock.
+    offered({worker,subject,callId,readyIds}) {
+      if(!readyIds.length) { endOffer(worker,'no_eligible_offer'); return; }
+      const previous=offers.get(worker);
+      if(previous?.subject===subject&&readyIds.some(id=>previous.readyIds.includes(id))) {
+        previous.readyIds=readyIds;
+        return;
+      }
+      endOffer(worker,'offer_changed');
+      remember(offers,worker,{subject,callId,readyIds,since:now(),alerted:false});
+    },
+    claimAttempt(worker) { endOffer(worker,'claim_attempt'); },
+    dueOfferStalls(stillOffered) {
+      const at=now(), due=[];
+      for(const [worker,offer] of offers) {
+        if(at-offer.since<OFFER_STALL_MS) continue;
+        const ready=stillOffered(worker,offer.subject,offer.readyIds);
+        if(ready===false) endOffer(worker,'no_eligible_offer');
+        if(ready!==true||offer.alertPending||offer.alerted||
+           at-(lastOfferAlert.get(worker)??-Infinity)<OFFER_ALERT_INTERVAL_MS) continue;
+        offer.alertPending=true;
+        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at)});
+      }
+      return due;
+    },
+    offerAlertResult(stall,delivered) {
+      const offer=offers.get(stall.worker);
+      if(offer?.callId===stall.call_id) {
+        offer.alertPending=false;
+        if(delivered) offer.alerted=true;
+      }
+      if(delivered) {
+        remember(lastOfferAlert,stall.worker,now());
+        log({kind:'claim_offer_stalled',...stall});
+      }
+    },
     // A list_pending call showed these rows: keep the first time each one was seen.
     listed(requestIds) {
       const at=now();
@@ -44,12 +89,23 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
       listed.delete(requestId);woke.delete(requestId);
       // Send, answer and listing are separate stamps. A row listed before the answer came back (or before the send) has no known order: null, never a negative gap.
       const wakeToListed=wake&&wake.ackAt!=null&&seen!=null&&seen>=wake.ackAt?gap(wake.ackAt,seen):null;
-      remember(fresh,requestId,{claimId,subject,at,handoff});
+      remember(fresh,requestId,{claimId,subject,worker,at,handoff});
       remember(active,requestId,{claimId,subject,claimedAt:at,last:at,calls:0});
       log({kind:'claim_phase',request_id:requestId,worker,claim_id:claimId,handoff,created_at:createdAt,
         wake_attempt_at:wake?iso(wake.attemptAt):null,first_listed_at:seen==null?null:iso(seen),claimed_at:iso(at),
         submit_to_wake_ms:gap(created,wake?.attemptAt),wake_ack_ms:wake&&wake.ackAt!=null?Math.round(wake.ackAt-wake.attemptAt):null,
         wake_to_listed_ms:wakeToListed,listed_to_claim_ms:gap(seen,at),submit_to_claim_ms:gap(created,at)});
+    },
+    handoffBackingOff(worker) { return now()<(handoffBackoff.get(worker)??0); },
+    expired(requestId) {
+      const claim=fresh.get(requestId);
+      if(claim) {
+        fresh.delete(requestId);
+        if(claim.handoff) remember(handoffBackoff,claim.worker,now()+HANDOFF_BACKOFF_MS);
+        log({kind:'claim_expired_before_first_action',request_id:requestId,claim_id:claim.claimId,
+          worker:claim.worker,handoff:claim.handoff,claim_age_ms:gap(claim.at,now())});
+      }
+      active.delete(requestId);
     },
     // The server provides a snapshot taken before the successful progress write.
     progress({requestId,claimId,claimedAt,first,note}) {
@@ -63,6 +119,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
     },
     // Any worker call that names a request. The first one by the claimant after a fresh claim is the first action.
     action({requestId,tool,subject}) {
+      if(tool==='claim') return; // Replaying the grant is not starting the job.
       silence({requestId,tool,subject});
       const claim=fresh.get(requestId);
       if(!claim||claim.subject!==subject) return;

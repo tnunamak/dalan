@@ -398,7 +398,10 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
     const trialOver = () => expired || (trialEndsAt !== null && clock.now() >= trialEndsAt);
     if (trialMs !== null) {
-      const expiry = new Promise(resolve => { expireTimer = setTimeout(() => { expired = true; resolve(); }, Math.max(0, trialEndsAt - clock.now())); expireTimer.unref?.(); });
+      const expiry = new Promise(resolve => {
+        expireTimer = (clock.setTimeout ?? setTimeout)(() => { expired = true; resolve(); }, Math.max(0, trialEndsAt - clock.now()));
+        expireTimer?.unref?.();
+      });
       routeGone = Promise.race([routeGone, expiry]);
     }
     const trialLeft = () => trialEndsAt === null ? '' : ` Local shutdown limit: ${timeLeft(trialEndsAt - clock.now())}. The temporary link can stop earlier.`;
@@ -530,7 +533,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       }
     };
     lines.close();
-    clearTimeout(expireTimer);
+    if (expireTimer !== null) (clock.clearTimeout ?? clearTimeout)(expireTimer);
     await cleanup('identity watcher cleanup', () => identityWatcher?.stop());
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
     let ignoredHandoffCleanup = false;
