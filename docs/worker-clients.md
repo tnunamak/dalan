@@ -25,6 +25,12 @@ Install your client and sign in to it first: [Claude Code](https://code.claude.c
 
 The MCP URL contains a secret path, so give it only to the client that you connect.
 
+## Claiming ordinary work
+
+For ordinary queued work, prefer the opt-in `claim({ next: 1, claimant, acquisition_id })` when the bridge and the client advertise `next`, and let the bridge choose the assignment from its current queue; see [Pull workers](pull-workers.md) for the full loop. Use a stable `claimant` and a fresh random `acquisition_id` for each new acquisition. If a claim's outcome is uncertain, for example a transport failure after the bridge may have committed it, retry the exact same call with the same ID and arguments: the retry recovers the same grant and never acquires additional work. If the reply grants nothing, call `list_pending` again promptly, and use a fresh `acquisition_id` for any new acquisition from that fresh listing; a finished acquisition cycle cannot acquire newly queued work when replayed.
+
+Keep the named route where it belongs: use `request_id` for a named job (as in the recipes below), for resume and policy work, and on a client that does not advertise `next`. A live competing named claim returns `claim_busy`.
+
 ## Native CLI worker: Claude Code
 
 **From `dalan try`.** The bridge, the worker `local` and the callback pattern already exist. Register the server, then sign in:
