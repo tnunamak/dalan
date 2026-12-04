@@ -466,6 +466,25 @@ registerCase(15, async () => fixture(async f => {
   a.cancel(sid);await bounded(p);
 }));
 registerCase(16, async () => fixture(async f => {
+  // Owner notes are assignment evidence, not the lightweight message inbox.
+  const store=new Store(join(f.home,'progress-identity.db'));
+  try {
+    const requestId='review_progress_identity';
+    store.submit({schema_version:1,request_id:requestId,brief:'Fixture progress identity',
+      inputs:[],expected_output:'test',execution_scope:'read-only'},{mode:'none'},'','fixture-owner');
+    const note=store.note(requestId,'Scoped assignment note');
+    const message=store.tell('Lightweight fixture message','dot');
+    assert.notEqual(note.id,message.message_id);
+    const noteFields=()=>store.ownerNotes(requestId).map(({id,at,text})=>({id,at,text}));
+    const expected=[{id:note.id,at:note.at,text:note.text}];
+    assert.deepEqual(noteFields(),expected);
+    assert.deepEqual(store.listMessages('dot').map(({message_id})=>message_id),[message.message_id]);
+    assert.throws(()=>store.ackMessage(note.id,'dot'),/message not found/);
+    assert.deepEqual(noteFields(),expected,'rejecting a note ID cannot alter the note');
+    assert.equal(store.getMessage(message.message_id,'dot').status,'pending');
+    assert.equal(store.ackMessage(message.message_id,'dot').status,'acknowledged');
+    assert.deepEqual(noteFields(),expected,'acknowledging a message cannot alter the note');
+  } finally { store.db.close(); }
   let polls=0;
   f.hook(async({url,res,json})=>{
     if(url.pathname !== '/wait')return false;
