@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, prepareAssignmentWithContext, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
@@ -189,11 +189,15 @@ try {
   write('image.bin', Buffer.from([0, 255, 1, 2]));write('untracked.bin', Buffer.from([0, 255, 3]));
   git('add', '.env.production', 'release.key', 'auth-helper.mjs', 'image.bin');
   fs.symlinkSync('/outside/requester', join(work, 'link.txt'));
-  const safe = await pack();
+  const {assignment: safe, repositoryContext: visibility} = await prepareAssignmentWithContext(request, options);
   for (const file of ['.env.production', 'release.key', 'safe.txt', 'signing/release.sh']) assert.ok(safe.brief.includes(`omitted: ${file} (sensitive)`), file);
   // a code file named for what it handles is not sensitive by name: it is packed
   assert.ok(!safe.brief.includes('omitted: auth-helper.mjs') && safe.brief.includes('AUTH_HELPER_CODE'), 'auth-helper.mjs omitted');
   assert.match(safe.brief, /omitted: image.bin \(binary\)/);assert.match(safe.brief, /omitted: untracked.bin \(binary\)/);assert.match(safe.brief, /omitted: link.txt \(symlink\)/);
+  assert.match(visibility, /3 uncommitted files: "\.env\.production", "image\.bin", "release\.key"/);
+  assert.match(visibility, /4 untracked files: "link\.txt", "safe\.txt", "signing\/release\.sh", "untracked\.bin"/);
+  assert.match(visibility, /1 unpushed commit touching 1 path: "a\.txt"/);
+  assert.doesNotMatch(visibility, /new\.txt|auth-helper\.mjs|final worktree|ghp_X/);
   assert.doesNotMatch(safe.brief, /DO_NOT_INLINE|ghp_X|outside\/requester/);assert.match(safe.brief, /\+final worktree/);admitted(safe);
   await assert.rejects(pack({ brief: 'Read .env.production for this review.' }), /hard sensitive path/);
   assert.throws(() => admitted({ ...safe, brief: safe.brief + '\nRead .env.production.' }), /hard sensitive path/);

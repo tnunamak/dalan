@@ -482,7 +482,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // Shared facts keep the directory exclusion policy and the explicit path refusal aligned.
   const hardSensitive=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
-  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':policyEntry(file)?'listed in the submission policy sensitive_paths':'name matches the credential, auth or signing lint';
+  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':policyEntry(file)?'listed in the submission policy sensitive_paths':'refused: soft sensitive name';
   const sensitiveRefusal=file=>{
     const entry=policyEntry(file), base=file.split('/').at(-1);
     const rule=entry?'owner sensitive_paths entry '+entry:'soft sensitive name: '+(/auth/i.test(base)?'auth':/secret/i.test(base)?'secret':/credential/i.test(base)?'credential':/(?:^|[_.-])sign(?:ing|ature)?(?=[_.-]|$)/i.test(base)?'signing':'credential-style token name');
@@ -720,10 +720,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
       if(priorOmittedPaths.has(file)) continue;
       if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
+        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }
       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
-        dropped.push({path:file,reason:'soft sensitive name (dropped, not refused)'});continue;
+        dropped.push({path:file,reason:'refused: soft sensitive name'});continue;
       }
       try { inspectPath(file); }
       catch(error) {
@@ -744,6 +744,8 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       }
     }
     if(dropped.length) {
+      const refused=dropped.filter(({reason})=>reason.startsWith('refused:'));
+      if(refused.length) warn(`Sharing refused for ${refused.slice(0,5).map(({path,reason})=>`${path} (${reason.slice('refused: '.length)})`).join(', ')}${refused.length>5?', and '+(refused.length-5)+' more':''}`);
       try {
         narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
       } catch(error) {

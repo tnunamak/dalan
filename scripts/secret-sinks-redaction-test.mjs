@@ -622,7 +622,7 @@ test('sink coverage: every output path in the stdio MCP server, git and the rela
   assert.equal(mcp.match(/content: \[/g).length,asResultBody.match(/content: \[/g).length,'tool results are built only in asResult');
   assert.match(mcp,/content: \[\{ type: 'text', text: redactSinkText\(message\) \}\]/);
   assert.match(mcp,/const \{ text, structured \} = capped\(value\);/,'every tool value is redacted');
-  assert.match(mcp,/error: \{ code, message: redactSinkText\(message\) \}/,'JSON-RPC errors are redacted');
+  assert.match(mcp,/error: \{ code, message: redactSinkText\(message\),/,'JSON-RPC errors are redacted');
   for(const write of mcp.match(/process\.stderr\.write\([^;]*\);/g)) assert.match(write,/safeDiagnostic\(/,write);
   for(const thrown of src('integrator.mjs').match(/throw new Error\(`git [^;]*;/g)) assert.match(thrown,/safeDiagnostic\(/,thrown);
   assert.match(src('try.mjs'),/createLineMasker\(text => fs\.appendFileSync\(logFile, text\)\)/);

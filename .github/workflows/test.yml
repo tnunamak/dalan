@@ -1,18 +1,28 @@
 name: Tests
 
-# The full suite runs locally before every merge (see CONTRIBUTING.md).
-# This hosted run starts by hand until it is confirmed green on a hosted runner;
-# then pull_request and push triggers return.
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  performance-policy:
+    name: Performance policy
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/check-test-performance.mjs
+      - run: node --test scripts/test-performance.test.mjs
+
+  test:
+    needs: performance-policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,11 +30,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install Zsh
+      - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y zsh
+          sudo apt-get install -y zsh bubblewrap lsof
       - run: npm ci
-      - run: npm test
+      - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_BASE" ]; then
+            npm test -- --pr-base "$PR_BASE"
+          else
+            npm test -- --full
+          fi

@@ -121,6 +121,22 @@ try {
   await nothing(makeRow('pubgrant_none_2', { publication_authority: { ...grantedAuthority, publish_grant: null } }), 'no_work_grant', 'relationship without a publish grant');
   await nothing(makeRow('pubgrant_wrong_1', { publication_authority: { ...grantedAuthority, publish_grant: ['org:someone-else', 'repo:example-owner/other-repo'] } }), 'no_work_grant', 'grant for other repos');
   await nothing(makeRow('pubgrant_ended_1', { publication_authority: { ...grantedAuthority, ended: true } }), 'relationship_ended', 'ended relationship');
+  const standingGrant = fs.readFileSync(installFile);
+  const installRevoked = makeRow('pubgrant_install_revoked');
+  const beforeRevoke = [pushes(), drafts()];
+  await assert.rejects(publish(installRevoked, async () => {
+    fs.unlinkSync(installFile);
+    return installRevoked;
+  }), /authority changed before publication \(no_standing_grant\); nothing pushed/);
+  assert.deepEqual([pushes(), drafts()], beforeRevoke);
+  assert.deepEqual(installRevoked.publication_authority, grantedAuthority);
+  fs.writeFileSync(installFile, standingGrant, {mode:0o600});
+  // Sharing is independent of publication, so a publication grant needs no input sharing grant.
+  await nothing(makeRow('pubgrant_share_only', {
+    publication_authority: { ...grantedAuthority, publish_grant: null },
+    share_grant: ['example-owner/example-repo'],
+  }), 'no_work_grant', 'sharing consent gives no publication authority');
+
   // A per_pr owner who approves still needs the work grant.
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
   const refused = await publish(makeRow('pubgrant_perpr_1', { publication_authority: null }), undefined, { approve: true });

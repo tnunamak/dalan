@@ -522,7 +522,7 @@ export function pinnedScopedSource(mirror,assignment) {
   const tree=readGit(['ls-tree','-rlz','--full-tree',pin],16*1024*1024);
   if(tree.error||tree.status!==0) throw new Error('pinned source tree unavailable');
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  const entries=[],spellings=new Map();
+  const entries=[],spellings=new Map(),refusedPaths=[];
   let total=0,offset=0;
   while(offset<tree.stdout.length) {
     const end=tree.stdout.indexOf(0,offset);
@@ -536,7 +536,11 @@ export function pinnedScopedSource(mirror,assignment) {
     let file;
     try { file=relative(decoder.decode(entry.subarray(tab+1))); } catch { continue; }
     if(file.split('/').some(part=>/[:]|[. ]$/.test(part))||canonicalPath(file).split('/').some(part=>part==='.git'||part==='.gitmodules')||!inScope(file,scope)||
-      withheldRepoPath(file,policy.paths)||secretContent.test(file)) continue;
+      secretContent.test(file)) continue;
+    if(withheldRepoPath(file,policy.paths)) {
+      if(scope?.paths?.includes(file)) refusedPaths.push({path:file,reason:'refused by scoped input file policy'});
+      continue;
+    }
     const parts=file.split('/');
     for(let i=1;i<=parts.length;i++) {
       const spelling=parts.slice(0,i).join('/'),key=canonicalPath(spelling);
@@ -550,7 +554,7 @@ export function pinnedScopedSource(mirror,assignment) {
   }
   const files=[],blobs=new Map();
   const manifest={schema_version:1,pin,scope_complete:false,files};
-  if(!entries.length) return {manifest,blobs};
+  if(!entries.length) return {manifest,blobs,refusedPaths};
   const batch=readGit(['cat-file','--batch'],total+entries.length*96,entries.map(entry=>entry.oid).join('\n')+'\n');
   if(batch.error||batch.status!==0) throw new Error('pinned source blob unavailable');
   let cursor=0;
@@ -572,7 +576,7 @@ export function pinnedScopedSource(mirror,assignment) {
   // Claim completeness only for an exact file list. Directory scopes always
   // describe the approved subset without disclosing whether paths were withheld.
   manifest.scope_complete=Boolean(scope?.paths?.length&&!scope.excluded.size&&scope.paths.every(file=>blobs.has(file)));
-  return {manifest,blobs};
+  return {manifest,blobs,refusedPaths};
 }
 
 // A list shown in the receipt: the first `shown` names, the true total, and a flag when the preview is shorter than the total.

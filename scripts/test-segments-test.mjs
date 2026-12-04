@@ -248,12 +248,26 @@ require('node:module').syncBuiltinESMExports();`);
   });
 
   await check('segment lines carry wall-clock seconds and the slowest list is ordered slowest first', async () => {
-    const f = await fixture('timing', [`${node} -e 'setTimeout(()=>{},300)'`, `${node} -e 'setTimeout(()=>{},50)'`, `${node} -e 'setTimeout(()=>{},150)'`]);
+    const preload = path.join(root, 'segment-clock.cjs');
+    await fs.writeFile(preload, `
+const childProcess = require('node:child_process');
+const spawn = childProcess.spawn;
+let now = 0;
+Object.defineProperty(globalThis, 'performance', { value: { now: () => now } });
+childProcess.spawn = (file, args, options) => {
+  const child = spawn(file, args, options);
+  const ticks = Number(args.at(-1).match(/^: (\\d+)$/)?.[1]);
+  child.once('close', () => { now += ticks; });
+  return child;
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    const f = await fixture('timing', [': 300', ': 50', ': 150'], { NODE_OPTIONS: `--require=${preload}` });
     const result = await f.ended;
     assert.equal(result.code, 0, result.output);
-    assert.match(result.output, /=== SEGMENT 1\/3: PASS === \d+\.\d+s/);
-    assert.match(result.output, /=== SEGMENT 2\/3: PASS === \d+\.\d+s/);
-    assert.match(result.output, /=== SEGMENT 3\/3: PASS === \d+\.\d+s/);
+    assert.match(result.output, /=== SEGMENT 1\/3: PASS === 0\.300s/);
+    assert.match(result.output, /=== SEGMENT 2\/3: PASS === 0\.050s/);
+    assert.match(result.output, /=== SEGMENT 3\/3: PASS === 0\.150s/);
     assert.match(result.output, /SLOWEST SEGMENTS:/);
     const slowest = result.output.slice(result.output.indexOf('SLOWEST SEGMENTS:'));
     assert.ok(slowest.indexOf('#1/3') < slowest.indexOf('#3/3') && slowest.indexOf('#3/3') < slowest.indexOf('#2/3'), slowest);

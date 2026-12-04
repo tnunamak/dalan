@@ -239,14 +239,14 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
-    run({args,context:{worker,subject},grantScope}) {
+    run({args,context:{worker,subject},grantScope,recordOnRead}) {
       const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
       const offset=args.offset??0;
       if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
       try {
-        const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
+        const {a,claim,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
         if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
-        const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
+        const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,a.assignment);
         if(grantScope && manifest.files.some(file=>!a.assignment.scope_paths.includes(file.path)))
           throw new Error('assignment grant requires exact scoped files');
         if(!manifest.files.length) throw new Error('no approved scoped input files');
@@ -264,6 +264,11 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         const end=Math.min(offset+scopedSourceChunk,bytes.length);
         const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
+        const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
+        recordOnRead(()=>store.recordScopedInputChunk(requestId,{
+          epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
+          chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+        }));
         return result;
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
@@ -1812,6 +1817,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
       Object.assign(got,repositoryReadScope(got.assignment));
+      const manifests=store.scopedInputManifests(requestId);
+      if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
         if(snapshot) got.admission=snapshot;
