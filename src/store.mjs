@@ -2895,12 +2895,22 @@ export class Store {
     }
     return this.getMessage(id);
   }); }
-  listMessages(worker='dot') { return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all().filter(r=>this.mayAct(worker,r.message_id)).slice(0,50); }
+  messageBindingForWorker(id,worker) {
+    const binding=this.db.prepare(`SELECT m.request_id,a.status FROM work_messages m
+      JOIN assignments a ON a.request_id=m.request_id WHERE m.message_id=?`).get(id);
+    if(!binding||!this.mayAct(worker,binding.request_id)) return {};
+    return {bound_request_id:binding.request_id,stale:!['queued','claimed'].includes(binding.status)};
+  }
+  listMessages(worker='dot') {
+    return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all()
+      .filter(r=>this.mayAct(worker,r.message_id)).slice(0,50)
+      .map(r=>({...r,...this.messageBindingForWorker(r.message_id,worker)}));
+  }
   getMessage(id,worker=null) {
     if(worker!==null&&!this.mayAct(worker,id)) throw new Error('message not found');
     const row=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at FROM messages WHERE message_id=?').get(id);
     if(!row) throw new Error('message not found');
-    return row;
+    return worker===null?row:{...row,...this.messageBindingForWorker(id,worker)};
   }
   ackMessage(id,worker='dot') { return this.transaction(() => {
     if(!this.mayAct(worker,id)) throw new Error('message not found');
@@ -3079,7 +3089,7 @@ export class Store {
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return assignments;
-    const messages=this.listMessages(worker).map(m=>({kind:'message',request_id:m.message_id,message_id:m.message_id,title:m.preview,created_at:m.created_at})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));

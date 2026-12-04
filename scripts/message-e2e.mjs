@@ -204,6 +204,7 @@ async function main() {
   const got = await callTool(secret, 'get', { request_id: queued.message_id });
   assert(got.kind === 'message' && got.message.text === 'stand by for a tiny check', 'get did not return message text');
   assert(got.message.text_sha256 === queued.text_sha256, 'message digest changed');
+  assert(!Object.hasOwn(got.message,'bound_request_id')&&!Object.hasOwn(item,'stale'),'unbound message shape changed');
 
   const ack = await callTool(secret, 'ack_message', { message_id: queued.message_id });
   assert(ack.message.status === 'acknowledged' && ack.message.acknowledged_at, 'ack_message did not acknowledge');
@@ -245,6 +246,18 @@ async function main() {
     const late = await cli('tell', '--work', workIds[0], 'Acknowledge this message after work ends');
     assert(late.code === 0, late.stderr);
     const lateId = JSON.parse(late.stdout).message_id;
+    const peer = await cli('tell', '--work', workIds[1], 'This note is for the other work');
+    assert(peer.code === 0, peer.stderr);
+    const peerId = JSON.parse(peer.stdout).message_id;
+    const inbox = await callTool(secret, 'list_pending', {});
+    for (const [messageId, boundId] of [[receipt.message_id,workIds[0]],[peerId,workIds[1]]]) {
+      const listed = inbox.assignments.find(entry=>entry.message_id===messageId);
+      assert(listed?.request_id===messageId && listed.bound_request_id===boundId && listed.stale===false,
+        'worker inbox must distinguish the message ID from its bound open assignment');
+      const exact = await callTool(secret, 'get', {request_id:messageId});
+      assert(exact.message?.message_id===messageId && exact.message.bound_request_id===boundId && exact.message.stale===false,
+        'exact worker read must show the same binding as the inbox');
+    }
     const marker = `Worker inbox ${worker} acknowledged message ${receipt.message_id}.`;
     await callTool(secret, 'ack_message', { message_id: receipt.message_id });
     await callTool(secret, 'ack_message', { message_id: receipt.message_id });
@@ -258,6 +271,11 @@ async function main() {
     assert(acks.length === 1, 'one durable typed acknowledgment');
     await waitFor(() => clients[0].rawText('agent_message_chunk').includes(marker), 'native acknowledgment relay');
     await callTool(secret, 'finish', { request_id: workIds[0], claim_id: claim.claim_id, outcome: 'completed', result: 'done' });
+    const stale = await callTool(secret, 'get', {request_id:lateId});
+    const staleList = (await callTool(secret, 'list_pending', {})).assignments.find(entry=>entry.message_id===lateId);
+    assert(stale.message?.bound_request_id===workIds[0] && stale.message.stale===true &&
+      staleList?.request_id===lateId && staleList.bound_request_id===workIds[0] && staleList.stale===true,
+      'a closed-work note remains clearable but is marked stale in both worker reads');
     const lateAck = await callTool(secret, 'ack_message', { message_id: lateId });
     assert(lateAck.message.status === 'acknowledged', 'closed work still permits clearing the inbox message');
     const terminal = await cli('get', workIds[0]);
