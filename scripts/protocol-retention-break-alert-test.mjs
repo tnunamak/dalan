@@ -18,11 +18,28 @@ try {
   now+=100;
   const breakState=store.setBreak('long usage break',new Date(now-31*60_000).toISOString());
   store.observeBreakAlert(breakState.id,new Date(now-31*60_000).toISOString());
-  const logs=[];
-  await checkAlerts(store,event=>logs.push(event));
-  assert.equal(logs.some(event=>event.message?.startsWith('dot_break:')),false,
+  const isStart=event=>event.message?.startsWith('worker_break:');
+  const expiredLogs=[];
+  await checkAlerts(store,event=>expiredLogs.push(event));
+  assert.equal(expiredLogs.filter(isStart).length,0,
     'an expired-only protocol queue does not trigger the break alert');
   assert.equal(store.status().counts.some(row=>row.status==='queued'),false,'expired work is absent from queue totals');
+
+  // Observe a fresh eligible queue in its own logical time window. Use the
+  // same matcher, so a broad negative cannot pass just because it is wrong.
+  now+=60_000;
+  const live={...payload,request_id:'live_protocol_break_alert',brief:'live protocol work',
+    protocol:{...payload.protocol,source:'fresh_source',retain_until_ms:now+60_000}};
+  store.submit(live,{mode:'none'},null,'owner',false,null,'normal',null,live,null,'dot','worker');
+  store.observeBreakAlert(breakState.id,new Date(now-31*60_000).toISOString());
+  assert.equal(store.hasQueuedFor(['dot']),true,'the positive fixture queues fresh Dot work');
+  const liveLogs=[];
+  await checkAlerts(store,event=>liveLogs.push(event));
+  assert.equal(liveLogs.filter(event=>event.message?.startsWith('dot_break:')).length,0,
+    'red control: the previous matcher misses the real start alert');
+  assert.equal(liveLogs.filter(isStart).length,1,'fresh queued work emits precisely one real start alert');
+  await checkAlerts(store,event=>liveLogs.push(event));
+  assert.equal(liveLogs.filter(isStart).length,1,'checking again does not emit another start alert');
 } finally {
   if(oldAlerts===undefined)delete process.env.DALAN_ALERTS_FILE;else process.env.DALAN_ALERTS_FILE=oldAlerts;
   store.db.close();rmSync(dir,{recursive:true,force:true});
