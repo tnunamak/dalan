@@ -23,7 +23,7 @@ Each run checks the worker's MCP connector. The bridge stores the job, progress 
 
 Messages that the owner sends with `dalan tell` show up in `list_pending`; read them, then call `ack_message`.
 
-Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered.
+Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered. If a direct T3 send is unavailable, put the update in `progress` on its original job. Use an operator-registered relay only if discovery shows that grant. A cancelled relay with no delivery attempts did not dispatch a message.
 
 Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response.
 

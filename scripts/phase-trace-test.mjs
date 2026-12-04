@@ -93,6 +93,52 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   assert.equal(silent().length, 3, 'a forgotten claim logs nothing');
 }
 
+// A repeated listing preserves the first unresolved offer. A fresh attempt
+// ends the interval regardless of admission, and ineligible work cannot alert.
+{
+  const { OFFER_STALL_MS } = await import('../src/phase-trace.mjs');
+  let now = 10;
+  const events = [];
+  const trace = createPhaseTrace({log: event => events.push(event), now: () => now});
+  const offer = (worker, readyIds=['fixture'], callId='first') => trace.offered({worker,subject:'holder',callId,readyIds});
+  offer('dot');
+  now += OFFER_STALL_MS-1;
+  offer('dot',['fixture','next'],'again');
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[]);
+  now++;
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[{worker:'dot',call_id:'first',stall_ms:OFFER_STALL_MS}]);
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[],'one alert per episode');
+  now += 1000;
+  trace.claimAttempt('dot');
+  assert.deepEqual(events.at(-1),{kind:'claim_offer_ended',worker:'dot',call_id:'first',reason:'claim_attempt',stall_ms:OFFER_STALL_MS+1000});
+  offer('dot'); offer('muse'); offer('other'); offer('other',[]);
+  now += OFFER_STALL_MS;
+  assert.deepEqual(trace.dueOfferStalls(worker=>worker==='dot'),[],'no alert under cooldown or when work is no longer eligible');
+  trace.claimAttempt('dot'); offer('dot');
+  now += 31*60_000;
+  assert.equal(trace.dueOfferStalls(()=>true).length,1,'fresh episode alerts after cooldown');
+}
+
+// A claim replay cannot make an automatically handed, unstarted job look busy.
+{
+  let now=1000;
+  const events=[];
+  const trace=createPhaseTrace({log: event=>events.push(event),now:()=>now});
+  trace.claimed({requestId:'idle',claimId:'owned',worker:'dot',subject:'holder',handoff:true});
+  trace.action({requestId:'idle',tool:'claim',subject:'holder'});
+  now+=30000; trace.expired('idle');
+  assert.equal(events.at(-1).kind,'claim_expired_before_first_action');
+  assert.equal(events.at(-1).claim_age_ms,30000);
+  assert.equal(trace.handoffBackingOff('dot'),true);
+  assert.equal(trace.handoffBackingOff('muse'),false);
+  now+=5*60000;
+  assert.equal(trace.handoffBackingOff('dot'),false);
+  trace.claimed({requestId:'started',claimId:'next',worker:'dot',subject:'holder',handoff:true});
+  trace.action({requestId:'started',tool:'get',subject:'holder'});
+  trace.expired('started');
+  assert.equal(trace.handoffBackingOff('dot'),false,'a worked lease does not suppress future handoffs');
+}
+
 // 1. The trace itself, with a fake clock and log.
 {
   let t = Date.parse('2026-11-24T10:00:00.000Z');
