@@ -25,6 +25,14 @@ const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:tru
 const root=fs.mkdtempSync(path.join(scratch,'claim-fence-await-'));
 after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const REPO='acme/project';
+// Only the inert Git object graph is shared; each racer gets independent
+// checkout objects, home, service, auth database and barrier files.
+const goldenRepository=path.join(root,'immutable-repository');
+fs.mkdirSync(goldenRepository);
+const goldenGit=args=>execFileSync('git',args,{encoding:'utf8',cwd:goldenRepository}).trim();
+goldenGit(['init','-q']);goldenGit(['config','user.name','Fixture']);goldenGit(['config','user.email','fixture@example.invalid']);
+fs.writeFileSync(path.join(goldenRepository,'README.md'),'fixture');goldenGit(['add','README.md']);goldenGit(['commit','-qm','fixture']);
+const goldenSha=goldenGit(['rev-parse','HEAD']);
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 const declaration={operator:'Fixture',provider:'Fixture',data_categories:['assignment','results'],retention:'30 days',training:'none',terms:'v1'};
 const assignment=(id,{native,sha})=>({schema_version:1,request_id:id,brief:'fence await fixture',
@@ -46,11 +54,10 @@ async function fixture(t,{native=false}={}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
   const socket=adminSocketPath(data);
   let port;
-  const repository=path.join(home,'repository');fs.mkdirSync(repository);
-  const git=args=>execFileSync('git',args,{encoding:'utf8',cwd:repository}).trim();
-  git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);
-  fs.writeFileSync(path.join(repository,'README.md'),'fixture');git(['add','README.md']);git(['commit','-qm','fixture']);
-  const sha=git(['rev-parse','HEAD']),hold=path.join(home,'makeroom-hold');
+  const repository=path.join(home,'repository');
+  execFileSync('git',['clone','--quiet','--no-local',goldenRepository,repository]);
+  const sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8',cwd:repository}).trim(),hold=path.join(home,'makeroom-hold');
+  assert.equal(sha,goldenSha,'case checkout must start at the immutable fixture pin');
   const preload=path.join(home,'preload.mjs');
   fs.writeFileSync(preload,`import childProcess from 'node:child_process';
 import fs from 'node:fs';
@@ -124,10 +131,11 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
   // Pause the next makeRoom call at its await. `fire` starts the call and returns its pending result. `change` runs while the
   // call is paused; the snapshot is taken at that moment, after the dispatch-time activity touch, before `change`.
   async function held(fire,change,id) {
-    fs.writeFileSync(hold,'');
+    fs.writeFileSync(hold,id);
     const pending=fire();pending.catch(()=>{});
     for(let i=0;i<800&&!fs.existsSync(hold+'.entered');i++)await delay(10);
     assert.equal(fs.existsSync(hold+'.entered'),true,'the call never reached makeRoom');
+    assert.equal(fs.readFileSync(hold+'.entered','utf8'),id,'awaited race entered a different case barrier');
     const before=snapshot(id);
     change();
     fs.writeFileSync(hold+'.release','');
