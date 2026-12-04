@@ -8,7 +8,14 @@ import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
+const MODERN_VERSION = '2026-07-28';
+const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
+const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge.';
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
 export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
@@ -86,6 +93,16 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { title: 'Bridge status', readOnlyHint: true, openWorldHint: false } }
 ];
+const submitTool = TOOLS[0];
+const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
+const delegateTool = {
+  ...submitTool,
+  name: 'dalan_delegate',
+  title: 'Delegate a job',
+  description: 'Delegate a bounded job to a Dalan worker and get the report when it finishes. Requires the MCP Tasks extension. Pass a unique assignment.request_id and keep it to recover a job after a disconnect. Resubmitting the same assignment is safe.',
+  inputSchema: { ...submitTool.inputSchema, properties: delegateProperties },
+  annotations: { ...submitTool.annotations, title: 'Delegate a job' },
+};
 
 // A SafeError carries a message written by Dalan; any other thrown value is a crash whose text never reaches the client.
 class SafeError extends Error {}
@@ -208,10 +225,10 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return asResult({ value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) });
+  if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast ? 'forecast' : 'submit');
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
-  return asResult(error);
+  return error;
 }
 
 async function ownerTransition(command, id, flag, text) {
@@ -221,10 +238,19 @@ async function ownerTransition(command, id, flag, text) {
   return value !== undefined ? asResult({ value }) : asResult(cliError(run, command));
 }
 
+async function readCli(command, id, flags = []) {
+  const run = await runCli([command, id, ...flags]);
+  const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+  return value !== undefined ? { value } : cliError(run, command);
+}
+const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
+const readQuestions = id => readCli('questions', id);
+const submitJob = (args, flags = []) => submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : [])]);
+
 const handlers = {
-  dalan_submit: args => submit(args, args.follows ? ['--follows', args.follows] : []),
-  dalan_forecast: args => submit(args, [], {forecast: true}),
-  dalan_correct: args => submit(args, ['--revises', args.revises]),
+  async dalan_submit(args) { return asResult(await submitJob(args)); },
+  async dalan_forecast(args) { return asResult(await submit(args, [], { forecast: true })); },
+  async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
   async dalan_wait(args) {
@@ -234,16 +260,8 @@ const handlers = {
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
   },
-  async dalan_result(args) {
-    const run = await runCli(['get', args.request_id]);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'get'));
-  },
-  async dalan_questions(args) {
-    const run = await runCli(['questions', args.id]);
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'questions'));
-  },
+  async dalan_result(args) { return asResult(await readJob(args.request_id)); },
+  async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
@@ -261,22 +279,31 @@ const handlers = {
   }
 };
 
-export async function callTool(name, rawArgs) {
-  const tool = TOOLS.find(t => t.name === name);
-  if (!tool) return null;
-  try { return await handlers[name](validate(tool, rawArgs)); }
+const tasks = createTaskRoute({
+  submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
+  answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
+});
+
+async function invokeTool(tool, rawArgs, call) {
+  try { return await call(validate(tool, rawArgs)); }
   catch (error) {
+    if (error instanceof TaskError) throw error;
     if (error instanceof SafeError) return asResult({ message: error.message });
     // Python MCP SDK pattern: the client gets the tool name and an error id; the redacted detail goes to the local log.
     const id = randomUUID().slice(0, 8);
-    process.stderr.write(`dalan mcp: ${name}: error ${id}: ${safeDiagnostic(error.stack ?? error, 4000)}\n`);
-    return asResult({ message: `Error executing tool ${name} (error id ${id}; details are in the dalan mcp log)` });
+    process.stderr.write(`dalan mcp: ${tool.name}: error ${id}: ${safeDiagnostic(error.stack ?? error, 4000)}\n`);
+    return asResult({ message: `Error executing tool ${tool.name} (error id ${id}; details are in the dalan mcp log)` });
   }
 }
+export async function callTool(name, rawArgs) {
+  const tool = TOOLS.find(t => t.name === name);
+  return tool ? invokeTool(tool, rawArgs, handlers[name]) : null;
+}
 
-const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message: redactSinkText(message) } });
+const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { code, message: redactSinkText(message), ...(data ? { data: redactOutput(data) } : {}) } });
+const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
-// One JSON-RPC message in, zero or one frame out. Never throws.
+// One JSON-RPC message in, zero or one frame out.
 export async function handleFrame(message) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
@@ -284,19 +311,46 @@ export async function handleFrame(message) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return rpcError(message?.id ?? null, -32600, 'invalid request');
   const { id, method, params } = message;
   if (id === undefined) return null; // notification
-  const ok = result => ({ jsonrpc: '2.0', id, result });
-  switch (method) {
-    case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-      capabilities: { tools: {} }, serverInfo: { name: 'dalan-mcp', version: '1' },
-      instructions: 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge.' });
-    case 'ping': return ok({});
-    case 'tools/list': return ok({ tools: TOOLS });
-    case 'tools/call': {
-      if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
-      const result = await callTool(params.name, params.arguments);
-      return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
+  const meta = params?._meta;
+  const modern = method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES)));
+  const capabilities = meta?.[CLIENT_CAPABILITIES];
+  if (modern) {
+    const version = meta?.[VERSION_META];
+    if (typeof version !== 'string' || !isRecord(capabilities)) return rpcError(id, -32602, 'Missing MCP protocol version or client capabilities');
+    if (version !== MODERN_VERSION) {
+      return rpcError(id, -32022, 'Unsupported protocol version', { supported: [MODERN_VERSION, ...PROTOCOL_VERSIONS], requested: version });
     }
-    default: return rpcError(id, -32601, `method not found: ${method}`);
+  }
+  const ok = result => ({ jsonrpc: '2.0', id, result: modern
+    ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
+  const hasTasks = modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
+    && isRecord(capabilities.extensions[TASKS_EXTENSION]);
+  const missingTasks = () => rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension',
+    { requiredCapabilities: TASKS_CAPABILITIES });
+  try {
+    if (taskMethods.has(method) && modern) {
+      return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
+    }
+    switch (method) {
+      case 'server/discover': return ok({ supportedVersions: [MODERN_VERSION], capabilities: { tools: {}, ...TASKS_CAPABILITIES },
+        instructions: `${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` });
+      case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+      case 'ping': return ok({});
+      case 'tools/list': return ok({ tools: modern ? [...TOOLS, delegateTool] : TOOLS });
+      case 'tools/call': {
+        if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
+        if (params.name === delegateTool.name) {
+          return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
+        }
+        const result = await callTool(params.name, params.arguments);
+        return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
+      }
+      default: return rpcError(id, -32601, `method not found: ${method}`);
+    }
+  } catch (error) {
+    if (error instanceof TaskError) return rpcError(id, error.code, error.message);
+    throw error;
   }
 }
 

@@ -1,3 +1,4 @@
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,9 +28,9 @@ try {
     return { ok: true };
   };
   const handler = compileFunction(src.slice(start, end) + '\nreturn handleQuestions;',
-    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp'])(
+    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
-    { methods: { client: { elicitation: { create: 'fixture-ask' } } } });
+    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions);
   const responses = [{ action: 'accept', content: { answer: '   ' } }, { action: 'accept', content: { answer: 'valid' } }];
   const client = { request: async () => responses.shift() };
   const ctl = { pending: { rid } };

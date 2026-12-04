@@ -161,13 +161,13 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
   const warnings=[];
   const selected=validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft]),warnings});
   assert.deepEqual(selected.scope_paths,[safe]);
-  assert.deepEqual(selected.scope_excluded,[{path:soft,reason:'soft sensitive name (dropped, not refused)'}]);
-  assert.ok(warnings.some(note=>note.includes(soft)));
+  assert.deepEqual(selected.scope_excluded,[{path:soft,reason:'refused: soft sensitive name'}]);
+  assert.ok(warnings.some(note=>note.includes(soft)&&note.includes('refused')));
   assert.throws(()=>validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft,hard])}),/hard sensitive path exclusion/);
   assert.throws(()=>validateSubmission(task([soft]),{scanInput:scanDocs([safe,soft])}),/sensitive scope path: docs\/signature\.txt; soft sensitive name: signing/);
   const impl=validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])});
   assert.deepEqual(impl.scope_paths,['docs']);
-  assert.deepEqual(impl.scope_excluded,[{path:soft,reason:'name matches the credential, auth or signing lint'}]);
+  assert.deepEqual(impl.scope_excluded,[{path:soft,reason:'refused: soft sensitive name'}]);
 }
 
 // Without the option a hard name still refuses a directory scope.

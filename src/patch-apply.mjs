@@ -50,14 +50,15 @@ export function materializeDecision(grant, repo, requestId, authority) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
   }
   const [org] = repo.toLowerCase().split('/');
-  const installed = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
-  // The install file may only narrow what the work's own grant allows; it cannot stand in for it.
-  const workProblem = installed ? workGrantProblem(authority, repo) : null;
-  const eligible = installed && !workProblem;
+  const ownerPolicyCoversRepo = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  // Both the owner's publication policy and the work's publication grant must cover the repository.
+  const workProblem = workGrantProblem(authority, repo);
+  const eligible = ownerPolicyCoversRepo && !workProblem;
   const push = eligible && grant.mode === 'standing';
   const needs_approval = eligible && grant.mode === 'per_pr';
-  return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId,
-    reason: push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : workProblem ?? 'no_standing_grant' };
+  const refusal = ownerPolicyCoversRepo ? workProblem : 'no_standing_grant';
+  const reason = push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : refusal;
+  return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId, reason };
 }
 
 

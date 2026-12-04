@@ -266,6 +266,10 @@ to remove the grant earlier. A grant for a single assignment supersedes a
 worker-wide grant on this tool. Revoke it before deliberately adding a
 worker-wide grant. Older versions cannot use the assignment grant.
 
+The download is a JSON bundle. Its `pin` is the anchor commit. Each file includes its path, length, SHA-256 and base64-encoded bytes. After decoding the chunks, verify the bundle SHA-256 and then each file hash. The requester can see the matching manifests in `dalan get ID --json`, under `scoped_input_manifests`. Each receipt names the worker and claim epoch. `all_chunks_served` records whether the bridge authorized and prepared every chunk for its reply. The worker verifies receipt by hashing the assembled bytes. The requester receipt contains file metadata without file contents.
+
+Scoped-file grants authorize reads only. The owner's standing policy in `materialize.json` and the relationship's current publication grant must both cover a result before Dalan can publish it. Use `dalan relationships publish RELATIONSHIP_ID --revoke` to withdraw publication permission separately from the scoped-file grant.
+
 ## Upgrade and rollback
 
 The package version is `0.6.0`; the bridge database schema is version 66. Stop the service and every other writer before making a backup or replacing files; keep them stopped until the complete backup set is captured. Keep each backup set consistent: include `<home>/.local/share/dalan/bridge.db`, `delivery-acks.db`, `notify-sent.db`, `<config>/dalan/as.sqlite` when built-in authorization is used, the private `<config>/dalan` files, owner receipts in `<home>/.local/share/dalan/receipts`, and artifact ownership entries in `<home>/.local/share/dalan/artifact-index`. Preserve file permissions. Do not copy either `bridge.db.secrets/owner.sqlite` or `as-owner.sqlite` lock database; recreate them locally after restoring with the service stopped, as described above. If external OAuth is used, its issuer database is managed separately and is not part of this bridge backup.

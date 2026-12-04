@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.4
+
+- Delegate in the background from Claude Code through MCP Tasks or from Codex through a custom agent. Supported host versions can bring the result back when the calling conversation is idle.
+- When you delegate from a local checkout, Dalan lists the changed files that the worker will miss. A queued job keeps its requester attached until the job starts, ends, or the requester leaves.
+- Pinned private file bundles include each file's path, content hash and commit. Requesters can inspect the manifest in the work record. Scoped reads and publication have separate permissions.
+- Edits to reviewed standalone tests run their affected checks by default. Release qualification retains every test segment, and the performance check catches added fixture waits and redundant setup.
+
 ## 0.9.3
 
 - Pull request review jobs whose pinned revision has changed stop appearing ready. If an explicit claim confirms the original revision is back, the stale status clears even when all worker lanes are busy.

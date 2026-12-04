@@ -1670,6 +1670,44 @@ registerCase(107, async () => fixture(async f => {
   }
 }));
 
+registerCase(116, async () => fixture(async f => {
+  const repo = 'example-owner/example-project', rid = 'review_local_changes';
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], {encoding:'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', `https://github.com/${repo}.git`);
+  await writeFile(join(f.cwd, 'README.md'), 'base\n');
+  git('add', 'README.md');
+  git('commit', '-qm', 'base');
+  const sha = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', sha);
+  await writeFile(join(f.cwd, 'committed.txt'), 'unpublished commit content\n');
+  git('add', 'committed.txt');
+  git('commit', '-qm', 'local commit');
+  await writeFile(join(f.cwd, 'README.md'), 'unpublished worktree content\n');
+  await mkdir(join(f.cwd, 'scratch'));
+  for (let i = 0; i < 12; i++) await writeFile(join(f.cwd, 'scratch', `note-${String(i).padStart(2,'0')}.txt`), 'untracked content\n');
+
+  const config = join(f.home, 'producer.json');
+  await writeFile(config, JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+  const child = await f.adapter({DALAN_ACP_REPO_CONFIG:config,DOT_ACP_BUILD_OWNERS:'example-owner'});
+  const sid = (await child.newSession(f.cwd)).sessionId;
+  const pending = child.prompt(sid, `[dot-decision:${rid}]\n[dalan-read] ${repo}@${sha} README.md\nReview its heading.`);
+  await waitFor(() => child.rawText('agent_message_chunk').includes('Admission:'), 'admission with local changes');
+  const message = child.rawText('agent_message_chunk');
+  assert.ok(message.includes(sha));
+  assert.match(message, /1 uncommitted file: "README\.md"/);
+  assert.match(message, /12 untracked files: "scratch\/note-00\.txt".*2 more/);
+  assert.doesNotMatch(message, /note-10\.txt|note-11\.txt|unpublished worktree content/);
+  assert.match(message, /1 unpushed commit touching 1 path: "committed\.txt"/);
+  assert.doesNotMatch(f.rows.get(rid).assignment.brief, /unpublished|committed\.txt|scratch/);
+  f.finish(rid, 'PINNED RESULT');
+  assert.equal((await bounded(pending)).result.stopReason, 'end_turn');
+}));
+
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
