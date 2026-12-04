@@ -324,7 +324,7 @@ function publishPending(s, ctl) {
 function storedRepositoryContext(assignment, preparedContext) {
   const input = assignment?.inputs?.[0];
   if (!input) return preparedContext ?? 'No repository input was submitted. The worker sees only the local material included in the brief.';
-  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see local changes included in the brief. Other local work is unseen.`;
+  const context = preparedContext ?? `Repository input: ${input.github_repo} at pinned commit ${input.head_sha ?? input.base_sha}. The worker can see only local changes explicitly included in the brief. Other local work is unseen.`;
   const fileCount = assignment.paged_read_scope === true ? assignment.scope_paths.length : undefined;
   return withReadScope(context, assignment.read_paths, fileCount);
 }
