@@ -91,6 +91,14 @@ try {
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
 
+  // Treat a misspelled first-line build directive as an error, not as a read job.
+  await assert.rejects(pack({ brief: '[muse-build] a.txt\n\nUpdate the fixture.' }), /unsupported.*muse-build.*dot-build/i);
+  const discussion = await pack({ brief: 'Explain why [muse-build] is not a build directive.' });
+  assert.equal(discussion.execution_scope, 'read-only');
+  assert.equal(discussion.brief, 'Explain why [muse-build] is not a build directive.');
+  assert.equal((await pack({ brief: 'Review the fixture only.' })).execution_scope, 'read-only');
+  pass('unsupported first-line build marker cannot silently select read-only');
+
   // Scoped review must use the pinned source, never the dirty checkout fallback.
   {
     const pin = `acme/packer@${base}`;

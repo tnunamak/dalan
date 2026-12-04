@@ -376,6 +376,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     if (hostPath) throw new Refusal(`text-only worker: the brief names a local path (${hostPath[0].slice(0, 80)}) that the worker cannot read; paste the needed content into the brief instead`);
   }
   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
+  // Keep the shared build directive explicit instead of silently sending this as a review.
+  if (/^\s*\[muse-build\](?:[ \t]|$)/i.test(request.brief.split(/\r?\n/, 1)[0])) {
+    throw new Refusal('Unsupported [muse-build] directive. Use [dot-build] for builds on any worker.');
+  }
   const build = isBuild(request.brief);
   const explicitRead = explicitReadIntent(request.brief);
   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
