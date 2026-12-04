@@ -83,6 +83,23 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
       runs.map(run=>({...run,source:'worker_reported'})));
     assert.equal(got.worker_run_limit,'public clone worked; no registry mirror');
     assert.equal(got.worker_runs.some(run=>run.source==='bridge_observed'),false,'a worker statement is never labelled bridge_observed');
+    const otherId='ideal_c_same_command';
+    assert.equal((await submit(otherId)).status,200);
+    const otherClaim=receipt(await tool('claim',{request_id:otherId,claimant:'fixture'}));
+    const otherRun={...runs[1],exit_code:0,output_tail:'other synthetic receipt'};
+    receipt(await tool('finish',{request_id:otherId,claim_id:otherClaim.claim_id,outcome:'completed',result:'other work',runs:[otherRun]}));
+    const expectOwnedRuns=(view,id,expected)=>{
+      assert.equal(view.request_id,id);
+      assert.deepEqual(view.worker_runs.map(({command,exit_code,output_tail,source})=>({command,exit_code,output_tail,source})),
+        expected.map(run=>({...run,source:'worker_reported'})));
+      assert.deepEqual(view.checks,[]);
+    };
+    const other=(await admin(`/get?id=${otherId}&peek=1`)).value;
+    expectOwnedRuns((await admin(`/get?id=${request_id}&peek=1`)).value,request_id,runs);
+    expectOwnedRuns(other,otherId,[otherRun]);
+    assert.throws(()=>expectOwnedRuns({...other,worker_runs:[{...other.worker_runs[0],source:'bridge_observed'}]},otherId,[otherRun]),{code:'ERR_ASSERTION'});
+    assert.throws(()=>expectOwnedRuns({...other,worker_runs:got.worker_runs},otherId,[otherRun]),{code:'ERR_ASSERTION'});
+
     // A job whose worker has no shell says so instead of showing an empty list as a pass.
     const bare='ideal_c_noshell';
     assert.equal((await submit(bare)).status,200);
