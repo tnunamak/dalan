@@ -312,7 +312,7 @@ export async function stopChild(child, { termTimeoutMs = 3000, killTimeoutMs = 5
   return await killWait || child.exitCode !== null || child.signalCode !== null || child.spawned === false;
 }
 
-async function requireCatalogGuard(repo, env, receipt, options) {
+async function requireCatalogGuard(repo, env, receipt, options, stopProbe) {
   const child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   let spawnError = null, closed = false;
@@ -331,7 +331,7 @@ async function requireCatalogGuard(repo, env, receipt, options) {
     if (!closed) fail('candidate did not enforce the service catalog pin before timeout');
     if (/MCP listening|admin socket/.test(stdout)) fail('candidate announced a listener before enforcing the service catalog pin');
     if (child.exitCode === 0 || !stderr.includes('service catalog guard mismatch')) fail('candidate did not reject the mismatched service catalog pin');
-  } finally { await stopChild(child); }
+  } finally { await stopProbe(child); }
 }
 
 // Only fixed diagnostics authored by this module; never propagate socket or filesystem data.
@@ -347,11 +347,15 @@ const SAFE_CANDIDATE_PROBE_FAILURES = new Set([
 ]);
 
 export async function probeCandidate(home, receipt, repo, options = {}) {
-  const scratchBase = path.join(os.homedir(), '.tmp');
+  const scratchBase = options.scratchBase ?? path.join(os.homedir(), '.tmp');
   fs.mkdirSync(scratchBase, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(scratchBase, 'dalan-candidate-'));
   fs.chmodSync(scratch, 0o700);
   let child;
+  let settled = true, succeeded = false;
+  const stopProbe = async candidate => {
+    if (!(await stopChild(candidate, options.stopBounds))) settled = false;
+  };
   try {
     prepareProbeConfig(home, scratch);
     const serviceEnv = await (options.serviceEnvironment?.(receipt) ?? effectiveServiceEnvironment(receipt, options));
@@ -366,7 +370,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     const pinFile = path.join(configDir, 'service-catalog.json');
     const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
     fs.writeFileSync(pinFile, JSON.stringify({ version, catalogs: {} }), { mode: 0o600, flag: 'wx' });
-    try { await requireCatalogGuard(repo, env, receipt, options); }
+    try { await requireCatalogGuard(repo, env, receipt, options, stopProbe); }
     finally { fs.rmSync(pinFile, { force: true }); }
     child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'ignore', 'ignore'] });
     let spawnError = null, closed = false;
@@ -388,10 +392,17 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     if (!result) fail(lastSafeProbeFailure
       ? `candidate service did not pass its self-check: ${lastSafeProbeFailure}`
       : 'candidate service did not pass its self-check before timeout');
+    succeeded = true;
     return result;
   } finally {
-    await stopChild(child);
-    fs.rmSync(scratch, { recursive: true, force: true });
+    await stopProbe(child);
+    if (settled) fs.rmSync(scratch, { recursive: true, force: true });
+    else {
+      const warning = 'Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.';
+      if (succeeded) fail(warning);
+      // Preserve the original typed failure and do not print a private path.
+      console.warn(warning);
+    }
   }
 }
 
