@@ -198,7 +198,8 @@ try {
     const emptyFirst = await empty.claimNew('req_profile_empty_first');
     const emptyReply = await empty.finish(emptyFirst);
     assert.equal(emptyReply.next_job, undefined, JSON.stringify(emptyReply));
-    pass('empty queue returns no next_job');
+    assert.equal(emptyReply.queue_empty, true, JSON.stringify(emptyReply));
+    pass('empty queue returns no next_job and queue_empty');
   }
 
   const b = await start('on', { finish_handoff: { wait_ms: WAIT_MS } });

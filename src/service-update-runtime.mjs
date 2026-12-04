@@ -320,6 +320,7 @@ async function requireCatalogGuard(repo, env, receipt, options) {
   child.once('close', () => { closed = true; });
   child.stdout?.on('data', chunk => { if (stdout.length < 8192) stdout += chunk.toString().slice(0, 8192 - stdout.length); });
   child.stderr?.on('data', chunk => { if (stderr.length < 8192) stderr += chunk.toString().slice(0, 8192 - stderr.length); });
+  let guardError;
   try {
     const deadline = performance.now() + (options.guardTimeoutMs ?? 10_000);
     while (performance.now() < deadline) {
@@ -331,7 +332,16 @@ async function requireCatalogGuard(repo, env, receipt, options) {
     if (!closed) fail('candidate did not enforce the service catalog pin before timeout');
     if (/MCP listening|admin socket/.test(stdout)) fail('candidate announced a listener before enforcing the service catalog pin');
     if (child.exitCode === 0 || !stderr.includes('service catalog guard mismatch')) fail('candidate did not reject the mismatched service catalog pin');
-  } finally { await stopChild(child); }
+  } catch (error) { guardError = error; }
+  // A guard child that will not stop is reported, not ignored: the bounded
+  // stop already ran, so a live child is a cleanup failure, never a pass.
+  const stopped = await stopChild(child, options.stopChildTimeouts ?? {});
+  if (!stopped && child.pid !== undefined) {
+    const cleanupFailure = { code: 'probe_child_not_stopped', pid: child.pid };
+    if (guardError) { guardError.cleanupFailure = cleanupFailure; throw guardError; }
+    throw Object.assign(new Error('catalog guard probe child did not stop'), { cleanupFailure });
+  }
+  if (guardError) throw guardError;
 }
 
 // Only fixed diagnostics authored by this module; never propagate socket or filesystem data.
@@ -352,6 +362,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
   const scratch = fs.mkdtempSync(path.join(scratchBase, 'dalan-candidate-'));
   fs.chmodSync(scratch, 0o700);
   let child;
+  let result, failure;
   try {
     prepareProbeConfig(home, scratch);
     const serviceEnv = await (options.serviceEnvironment?.(receipt) ?? effectiveServiceEnvironment(receipt, options));
@@ -373,7 +384,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     child.on('error', error => { spawnError = error; });
     child.once('close', () => { closed = true; });
     const deadline = performance.now() + (options.startupTimeoutMs ?? 20_000);
-    let result, lastSafeProbeFailure;
+    let lastSafeProbeFailure;
     const probe = options.probeService ?? probeService;
     while (performance.now() < deadline) {
       if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
@@ -385,14 +396,23 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
         await new Promise(resolve => setTimeout(resolve, 150));
       }
     }
-    if (!result) fail(lastSafeProbeFailure
+    if (!result) failure = new Error(lastSafeProbeFailure
       ? `candidate service did not pass its self-check: ${lastSafeProbeFailure}`
       : 'candidate service did not pass its self-check before timeout');
-    return result;
-  } finally {
-    await stopChild(child);
-    fs.rmSync(scratch, { recursive: true, force: true });
+  } catch (error) { failure = error; }
+  // The candidate child is stopped after the probe either way. A child that
+  // will not stop is a typed cleanup failure on the result: the probe result
+  // stands, but the caller can see the child is still alive. A failed probe
+  // keeps its original error as the primary reason, with the cleanup failure
+  // attached, so a failed probe never becomes a pass.
+  const stopped = await stopChild(child, options.stopChildTimeouts ?? {});
+  const cleanupFailure = !stopped && child?.pid !== undefined ? { code: 'probe_child_not_stopped', pid: child.pid } : undefined;
+  fs.rmSync(scratch, { recursive: true, force: true });
+  if (failure) {
+    if (cleanupFailure) failure.cleanupFailure = cleanupFailure;
+    throw failure;
   }
+  return cleanupFailure ? { ...result, cleanupFailure } : result;
 }
 
 export async function controlService(receipt, action, options = {}) {

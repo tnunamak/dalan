@@ -10,32 +10,74 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 
-const unresponsiveChild = new EventEmitter();
-Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
-unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
-let stopRaceTimer;
-const stopStarted = Date.now();
-const stopOutcome = await Promise.race([
-  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
-  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
-]);
-clearTimeout(stopRaceTimer);
-assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
-assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
-assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
-assert.ok(Date.now() - stopStarted < 100);
-
-const termResponsiveChild = new EventEmitter();
-Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
-termResponsiveChild.kill = signal => {
-  termResponsiveChild.signals.push(signal);
-  termResponsiveChild.signalCode = 'SIGTERM';
-  termResponsiveChild.emit('close', null, 'SIGTERM');
-  return true;
+// stopChild's two shutdown phases are driven by a fake clock, never by real elapsed time: a slow runner used to
+// let the 100 ms race timer win. The clock replaces the global timers only for this section and is restored after it.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+let fakeNow = 0;
+let nextTimerId = 1;
+const fakeTimers = new Map();
+globalThis.setTimeout = (callback, ms = 0, ...args) => {
+  const id = nextTimerId++;
+  fakeTimers.set(id, { due: fakeNow + Math.max(0, ms), run: () => callback(...args) });
+  return id;
 };
-assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
-assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
-assert.equal(termResponsiveChild.listenerCount('close'), 0);
+globalThis.clearTimeout = id => { fakeTimers.delete(id); };
+const advanceFakeClock = ms => {
+  const target = fakeNow + ms;
+  for (;;) {
+    let earliest = null;
+    for (const [id, timer] of fakeTimers) if (timer.due <= target && (earliest === null || timer.due < earliest[1].due)) earliest = [id, timer];
+    if (!earliest) break;
+    fakeNow = earliest[1].due;
+    fakeTimers.delete(earliest[0]);
+    earliest[1].run();
+  }
+  fakeNow = target;
+};
+// Drive a stopChild promise to settlement on the fake clock: each step fires the next due timer, then yields so the
+// promise continuations that arm the next phase run before the clock moves again.
+const driveStopChild = async promise => {
+  let settled = false;
+  let outcome;
+  let failure;
+  promise.then(value => { settled = true; outcome = value; }, error => { settled = true; failure = error; });
+  for (let steps = 0; !settled && steps < 10; steps++) {
+    let nextDue = Infinity;
+    for (const timer of fakeTimers.values()) nextDue = Math.min(nextDue, timer.due);
+    if (nextDue !== Infinity) advanceFakeClock(nextDue - fakeNow);
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  assert.ok(settled, 'stopChild must settle on the fake clock without real time passing');
+  if (failure) throw failure;
+  return outcome;
+};
+try {
+  const unresponsiveChild = new EventEmitter();
+  Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
+  unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
+  const stopOutcome = await driveStopChild(stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }));
+  assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+  assert.equal(fakeNow, 20, 'both shutdown phases ran on the fake clock: 10 ms TERM wait + 10 ms KILL wait');
+
+  const termResponsiveChild = new EventEmitter();
+  Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
+  termResponsiveChild.kill = signal => {
+    termResponsiveChild.signals.push(signal);
+    termResponsiveChild.signalCode = 'SIGTERM';
+    termResponsiveChild.emit('close', null, 'SIGTERM');
+    return true;
+  };
+  assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
+  assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
+  assert.equal(termResponsiveChild.listenerCount('close'), 0);
+} finally {
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+}
 
 // BEGIN isolated registry redirect check
 {
@@ -202,6 +244,94 @@ try {
       spawn: fakeCandidateSpawn(), startupTimeoutMs: 100,
       probeService: async () => { throw new Error(message); },
     }), { message: expected });
+  }
+
+  // A probe child that will not stop is reported, not ignored: the updater's
+  // result carries the typed cleanup failure instead of a clean pass.
+  const fakeProbeChild = ({ pid, closesOnTerm = false } = {}) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    child.pid = pid; child.exitCode = null; child.signalCode = null; child.spawned = true;
+    child.signals = [];
+    child.kill = signal => {
+      child.signals.push(signal);
+      if (closesOnTerm && signal === 'SIGTERM') {
+        child.signalCode = 'SIGTERM';
+        child.emit('close', null, 'SIGTERM');
+      }
+      return true;
+    };
+    return child;
+  };
+  const fakeProbeSpawn = ({ candidatePid = 456, candidateClosesOnTerm = false, guardCloses = true } = {}) => {
+    let calls = 0;
+    const children = [];
+    const spawnFn = () => {
+      calls += 1;
+      if (calls === 1) {
+        const child = fakeProbeChild({ pid: 455 });
+        if (guardCloses) queueMicrotask(() => {
+          child.stderr.emit('data', Buffer.from('service catalog guard mismatch'));
+          child.exitCode = 1;
+          child.emit('close');
+        });
+        else queueMicrotask(() => { child.stderr.emit('data', Buffer.from('service catalog guard mismatch')); });
+        children.push(child);
+        return child;
+      }
+      const child = fakeProbeChild({ pid: candidatePid, closesOnTerm: candidateClosesOnTerm });
+      children.push(child);
+      return child;
+    };
+    spawnFn.children = children;
+    return spawnFn;
+  };
+  const validProbe = { version: '0.6.0', update_protocol: 1, port: 65535, self_check: true, catalogs: { codex: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' } }] } };
+  const stopTimeouts = { stopChildTimeouts: { termTimeoutMs: 10, killTimeoutMs: 10 } };
+
+  {
+    const spawnFn = fakeProbeSpawn();
+    const result = await probeCandidate(home, receipt, candidate, {
+      spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
+      probeService: async () => validProbe,
+    });
+    assert.equal(result.self_check, true);
+    assert.deepEqual(result.cleanupFailure, { code: 'probe_child_not_stopped', pid: 456 });
+    assert.deepEqual(spawnFn.children[1].signals, ['SIGTERM', 'SIGKILL']);
+  }
+  {
+    const spawnFn = fakeProbeSpawn();
+    let caught;
+    try {
+      await probeCandidate(home, receipt, candidate, {
+        spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
+        probeService: async () => { throw new Error('service self-check version does not match selected package'); },
+      });
+    } catch (error) { caught = error; }
+    assert.match(caught.message, /candidate service did not pass its self-check: service self-check version does not match selected package/);
+    assert.deepEqual(caught.cleanupFailure, { code: 'probe_child_not_stopped', pid: 456 });
+  }
+  {
+    const spawnFn = fakeProbeSpawn({ candidateClosesOnTerm: true });
+    const result = await probeCandidate(home, receipt, candidate, {
+      spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
+      probeService: async () => validProbe,
+    });
+    assert.equal(result.self_check, true);
+    assert.equal(result.cleanupFailure, undefined);
+    assert.deepEqual(spawnFn.children[1].signals, ['SIGTERM']);
+  }
+  {
+    const spawnFn = fakeProbeSpawn({ guardCloses: false });
+    let caught;
+    try {
+      await probeCandidate(home, receipt, candidate, {
+        spawn: spawnFn, startupTimeoutMs: 100, guardTimeoutMs: 100, ...stopTimeouts,
+        probeService: async () => validProbe,
+      });
+    } catch (error) { caught = error; }
+    assert.match(caught.message, /candidate did not enforce the service catalog pin before timeout/);
+    assert.deepEqual(caught.cleanupFailure, { code: 'probe_child_not_stopped', pid: 455 });
   }
 
   const socketDir = path.join(home, '.local', 'share', 'dot-bridge'); fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
