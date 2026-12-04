@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync, sign, createHash } from 'node:crypto';
+import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
 import { FIXTURE_PROFILE_VERSION } from './profile-version.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import {protocolServiceCapability} from '../../src/protocol-services.mjs';
@@ -94,6 +94,16 @@ export class DotBridgeAdapter {
     this.jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'conf', use: 'sig', alg: 'RS256' };
     this.jwksServer = null; this.jwksPort = null; this.home = null; this.child = null;
     this.waits = new Map(); this.trace = []; this.logs = [];
+    this.phaseFile = process.env.DALAN_CONFORMANCE_PHASE_FILE;
+    this.fixtureId = this.phaseFile ? randomUUID() : undefined;
+    this.notePhase('fixture');
+  }
+  notePhase(phase) {
+    if (!this.phaseFile) return;
+    // Only opaque grouping IDs, never keys, paths, logs or fixture data.
+    fs.appendFileSync(this.phaseFile, JSON.stringify({
+      phase, fixture: this.fixtureId, home: this.home ? sha256(this.home) : null,
+    }) + '\n', { mode: 0o600 });
   }
   async init() {
     this.jwksServer = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ keys: [this.jwk] })); });
@@ -108,6 +118,7 @@ export class DotBridgeAdapter {
     await this.killServer(); this.abortWaits(); this.cleanupHome();
     fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
     this.home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'cf-'));
+    this.notePhase('reset');
     const cfg = path.join(this.home, '.config/dot-bridge');
     fs.mkdirSync(cfg, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(cfg, 'oauth.env'), `OAUTH_ISSUER=http://127.0.0.1:${this.jwksPort}/realms/fake\nOAUTH_AUDIENCE=${AUDIENCE}\nOAUTH_JWKS_URI=http://127.0.0.1:${this.jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=W1,W2,W3\n`, { mode: 0o600 });
@@ -150,6 +161,7 @@ export class DotBridgeAdapter {
     fs.mkdirSync(env.TMPDIR, { recursive: true });
     const child = spawn(process.execPath, ['--import', PRELOAD, 'scripts/conformance/service-bootstrap.mjs'], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.child = child; this.serverLog = '';
+    child.once('spawn', () => this.notePhase('process_start'));
     let ready = 0; let port = null;
     child.stdout.on('data', b => { const s = String(b); this.serverLog += s; if (s.includes('admin socket')) ready |= 1; const m = /MCP listening on [^:]+:(\d+)/.exec(s); if (m) { port = Number(m[1]); ready |= 2; } });
     child.stderr.on('data', b => { this.serverLog += String(b); });
