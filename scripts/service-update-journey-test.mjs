@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -9,6 +10,7 @@ import { installService } from '../src/service.mjs';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
 import { probeService, probeCandidate } from '../src/service-update-runtime.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = path.join(os.homedir(), '.tmp');
@@ -162,6 +164,27 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(fs.realpathSync(path.join(home, 'current')), candidate);
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
+    // Use the fixture's own admin socket and a literal invalid capability:
+    // never read or print the actual stored owner capability.
+    const denied = await new Promise((resolve, reject) => {
+      const request = http.get({
+        socketPath: adminSocketPath(defaultPath(home, '.local/share/dot-bridge')),
+        path: '/get?' + new URLSearchParams({ id: requestId }),
+        headers: { 'x-owner-capability': 'wrong-owner-fixture-control' },
+      }, response => {
+        const parts = [];
+        response.on('data', part => parts.push(part));
+        response.on('error', reject);
+        response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(parts).toString('utf8') }));
+      });
+      request.on('error', reject);
+      request.setTimeout(3000, () => request.destroy(new Error('fixture admin refusal timed out')));
+    });
+    assert.equal(denied.status, 400);
+    const deniedData = JSON.parse(denied.body);
+    assert.match(deniedData.error, /invalid owner capability/i);
+    assert.deepEqual(Object.keys(deniedData), ['error'], 'refusal must not include assignment fields');
+    assert(!denied.body.includes(requestId), 'refusal must not include the retained request');
     assertOwnedJob(observeOwnedJob());
     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
     fs.mkdirSync(obstructedResult);
