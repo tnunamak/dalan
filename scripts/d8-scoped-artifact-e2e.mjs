@@ -191,7 +191,24 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(digest(bytes), first.sha256);
     assert.equal(bytes.length, first.size);
     const bundle = JSON.parse(bytes);
-    assert.equal(bundle.pin, base);
+    const omittedFixtureValues = [
+      fixtureSecret, 'src/.env', 'src/café-auth.dev/settings.json',
+      'src/dir-link', 'src/file-link', 'src/neighbor-auth/signature.txt',
+    ];
+    const assertWorkerArtifact = (manifest, parts) => {
+      assert.equal(manifest.pin, base, 'a worker artifact must name the requested immutable pin');
+      const decoded = Buffer.concat(parts.map(part => Buffer.from(part.data_base64, 'base64')));
+      for (const value of omittedFixtureValues) {
+        assert(!JSON.stringify(manifest).includes(value), 'worker artifact text exposed fixture-only omitted material');
+        for (const {data_base64, ...metadata} of parts) {
+          assert(!JSON.stringify(metadata).includes(value), 'worker chunk metadata exposed omitted fixture material');
+        }
+        assert(!decoded.includes(value), 'decoded worker artifact exposed omitted fixture material');
+      }
+    };
+    assertWorkerArtifact(bundle, [first,later]);
+    assert.throws(() => assertWorkerArtifact({...bundle, pin:'fixture-wrong-pin'}, [first,later]), /requested immutable pin/);
+    assert.throws(() => assertWorkerArtifact(bundle, [first,{...later, fixture_metadata:'src/file-link'}]), /chunk metadata/);
     assert.equal(bundle.schema_version, 1);
     assert.equal(bundle.scope_complete, false, 'a directory scope must never imply an exhaustive inventory');
     assert.deepEqual(bundle.files.map(file => file.path).sort(), [...expected.keys()].sort());
@@ -252,6 +269,15 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const scannedManifest = JSON.parse(scannedBytes);
     assert.deepEqual(scannedManifest.files.map(file=>file.path).sort(),[...expected.keys()].sort());
     assert.equal(scannedManifest.scope_complete, false);
+    for (const file of scannedManifest.files) {
+      const contents = Buffer.from(file.data_base64, 'base64');
+      assert.deepEqual(contents, expected.get(file.path));
+      assert.equal(file.sha256, digest(contents));
+    }
+    for (const {data_base64, ...metadata} of [scanned, scannedTail]) {
+      assert(!JSON.stringify(metadata).includes(secretFile), 'scan chunk metadata exposed the withheld fixture name');
+      assert(!JSON.stringify(metadata).includes(fixtureSecret), 'scan chunk metadata exposed the withheld fixture value');
+    }
     assert.deepEqual(Object.keys(scannedManifest).sort(), ['files', 'pin', 'schema_version', 'scope_complete']);
     assert(!scannedBytes.includes(secretFile));
     assert(!scannedBytes.includes(fixtureSecret));
@@ -283,6 +309,10 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(left.truncated,true);
     const right=ok(await call('list_files',{...pagedBinding,path:'large',cursor:left.next_cursor,limit:200}));
     assert.deepEqual([...left.files,...right.files],pagedFiles);
+    for (const page of [left,right]) {
+      assert(!JSON.stringify(page).includes('.env'), 'worker page metadata exposed an omitted environment filename');
+      assert(!JSON.stringify(page).includes(fixtureSecret), 'worker page metadata exposed the omitted fixture value');
+    }
     assert.equal(ok(await call('read_file',{...pagedBinding,path:pagedFiles[0]})).text,'approved page text\n');
     writePolicy(exceptions,[pagedFiles[0]]);
     denied(await call('read_file',{...pagedBinding,path:pagedFiles[0]}),/outside scope_paths/);
