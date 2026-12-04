@@ -31,16 +31,25 @@ export function planTestShards(entries, laneCount = 4) {
 }
 
 export function assertPlanCoverage(entries, plan) {
-  const expected = new Map(entries.map(({ordinal,command}) => [ordinal,command]));
+  const expected = new Map(entries.map(entry => [entry.ordinal, entry]));
   assert.equal(expected.size, entries.length, 'duplicate manifest ordinal');
   const seen = new Set();
-  for (const entry of [...plan.lanes.flatMap(lane => lane.entries), ...plan.exclusive]) {
+  const check = (entry, exclusive) => {
     assert(expected.has(entry.ordinal), 'unexpected planned ordinal');
     assert(!seen.has(entry.ordinal), 'duplicate planned ordinal');
-    assert.equal(entry.command, expected.get(entry.ordinal), 'command does not match manifest ordinal');
+    const canonical = expected.get(entry.ordinal);
+    assert.equal(entry.command, canonical.command, 'command does not match manifest ordinal');
+    assert.equal(exclusive, canonical.serial === true || canonical.measuredMs === undefined, 'phase does not match manifest ordinal');
+    assert.equal(entry.measuredMs, canonical.measuredMs ?? null, 'duration does not match manifest ordinal');
     seen.add(entry.ordinal);
-  }
+  };
+  for (const lane of plan.lanes) for (const entry of lane.entries) check(entry, false);
+  for (const entry of plan.exclusive) check(entry, true);
   assert.equal(seen.size, expected.size, 'missing planned ordinal');
+  for (const lane of plan.lanes) {
+    const expectedMs = lane.entries.reduce((sum, entry) => sum + entry.measuredMs, 0);
+    assert.equal(lane.estimatedMs, expectedMs, 'lane estimate does not match entry durations');
+  }
 }
 
 // This is qualification planning, not permission to skip any release test.

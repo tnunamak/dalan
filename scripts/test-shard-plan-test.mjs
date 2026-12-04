@@ -80,3 +80,29 @@ test('affected plan preserves original ordinals, including repeated standalone c
     manifestSha256:createHash('sha256').update(ambiguous).digest('hex'), changes:[a]}),
   {selection:'full',reason:'unregistered-or-ambiguous-command',ordinals:[1,2]});
 });
+
+test('shard coverage rejects stale phase and duration without changing ordinal coverage', async () => {
+  const {planTestShards, assertPlanCoverage} = await loadPlanner();
+  for (const ordinal of [4, 6]) {
+    const inWorker = planTestShards(cases, 2);
+    const at = inWorker.exclusive.findIndex(entry => entry.ordinal === ordinal);
+    const [entry] = inWorker.exclusive.splice(at, 1);
+    inWorker.lanes[0].entries.push(entry);
+    inWorker.lanes[0].estimatedMs += entry.measuredMs ?? 0;
+    assert.throws(() => assertPlanCoverage(cases, inWorker), /phase does not match/);
+  }
+  const inExclusive = planTestShards(cases, 2);
+  const entry = inExclusive.lanes[0].entries.pop();
+  inExclusive.lanes[0].estimatedMs -= entry.measuredMs;
+  inExclusive.exclusive.push(entry);
+  assert.throws(() => assertPlanCoverage(cases, inExclusive), /phase does not match/);
+
+  const duration = planTestShards(cases, 2);
+  duration.lanes[0].entries[0].measuredMs += 1;
+  duration.lanes[0].estimatedMs += 1;
+  assert.throws(() => assertPlanCoverage(cases, duration), /duration does not match/);
+
+  const laneSum = planTestShards(cases, 2);
+  laneSum.lanes[0].estimatedMs += 1;
+  assert.throws(() => assertPlanCoverage(cases, laneSum), /lane estimate does not match/);
+});
