@@ -211,20 +211,24 @@ require('node:module').syncBuiltinESMExports();`);
     const run = `const fs=require('node:fs'), marker=${JSON.stringify(marker)};if(fs.existsSync(marker))process.exit(7);fs.writeFileSync(marker,'first');`;
     const command = `${node} -e ${quote(run)}`;
     const profile = path.join(root, 'identical-command-profile.jsonl');
-    const f = await fixture('profile-identical-command', [command, command], {DALAN_TEST_PROFILE_JSONL:profile});
+    const uniqueSuccess = node + " -e 'process.exit(0)'";
+    const f = await fixture('profile-identical-command', [command, command, uniqueSuccess], {DALAN_TEST_PROFILE_JSONL:profile});
     const result = await f.ended;
     assert.equal(result.code, 1, result.output);
-    assert.match(result.output, /^FAIL #2\/2 exit=7:/m);
+    assert.match(result.output, /^FAIL #2\/3 exit=7:/m);
+    assert.match(result.output, /3 total, 2 passed, 1 failed, 0 skipped/);
     const rows = (await fs.readFile(profile, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
     const assertOrdinals = receipts => assert.deepEqual(
       receipts.map(row => [row.segment, row.total, row.exit_code]),
-      [[1, 2, 0], [2, 2, 7]],
+      [[1, 3, 0], [2, 3, 7], [3, 3, 0]],
       'the two receipt ordinals must remain distinct and ordered',
     );
     assertOrdinals(rows);
     assert.equal(rows[0].run_id, rows[1].run_id);
     assert.equal(rows[0].manifest_sha256, rows[1].manifest_sha256);
     assert.equal(rows[0].command_sha256, rows[1].command_sha256);
+    assert.notEqual(rows[2].command_sha256, rows[0].command_sha256);
+    assert.throws(() => assertOrdinals([rows[0], rows[0], rows[2]]), /receipt ordinals/);
     const deduplicated = [...new Map(rows.map(row => [row.command_sha256, row])).values()];
     assert.throws(() => assertOrdinals(deduplicated), /receipt ordinals/);
   });
