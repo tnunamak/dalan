@@ -173,7 +173,10 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
 export function parsePrompt(prompt, { worker = null } = {}) {
-  const { id: root, text, brief } = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+  const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+  const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')
+    ? parseIdentity(prompt, { prefix: 'muse-decision', idPattern })
+    : legacy;
   // Without a token the identity is the text after the T3 preamble, so a resend with or without a role maps to one request.
   const lines = brief.split('\n');
   let priority = 'normal', requirements = [];

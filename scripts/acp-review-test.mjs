@@ -1623,7 +1623,12 @@ registerCase(107, async () => fixture(async f => {
     const child=await f.adapter({DALAN_ACP_REPO_CONFIG:producer,DOT_ACP_BUILD_OWNERS:'example-owner',DOT_ACP_WORKER:worker});
     const session=(await child.newSession(f.cwd)).sessionId;
     const rid=`review_d1_normal_${worker}`;
-    const running=child.prompt(session,`[dot-decision:${rid}]\npriority: normal\nrequires: identified_questions\n[dalan-read] ${repo}@${base} README.md\nRead README.md and report its heading.`);
+    const decisionTag=worker==='muse'?'muse-decision':'dot-decision';
+    const prompt=`[${decisionTag}:${rid}]\npriority: normal\nrequires: identified_questions\n[dalan-read] ${repo}@${base} README.md\nRead README.md and report its heading.`;
+    const parsed=parsePrompt(prompt,{worker});
+    assert.equal(parsed.requestRoot,rid,'the selected worker must keep its routed decision identity');
+    assert.ok(parsed.brief.startsWith('[dalan-read] '));
+    const running=child.prompt(session,prompt);
     void running.catch(()=>{});
     return {child,session,rid,worker,running};
   }));
