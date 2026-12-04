@@ -564,7 +564,7 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'timeout') {
-      const timeoutAt = Date.now();
+      const timeoutAt = performance.now();
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
       const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
@@ -579,7 +579,7 @@ async function waitLoop(s, ctl, say, client) {
       if (breakActive || row.status !== 'queued') queuedSince = null;
       else {
         queuedSince ??= timeoutAt;
-        if (Date.now() - queuedSince >= QUEUE_WAIT_MS) {
+        if (performance.now() - queuedSince >= QUEUE_WAIT_MS) {
           return { resumable: true, text: `The worker has not picked up this request yet. Request ${ctl.pending.rid} stays queued. Continue this conversation to check again.` };
         }
       }
