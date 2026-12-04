@@ -492,6 +492,27 @@ test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_
   assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
 });
 
+test('a trial retry forgets the saved port when it discards partial setup', async () => {
+  const home = path.join(tmp, 'partial-config-bind-error');
+  const configDir = path.join(home, '.config/dalan');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  const port = await reservedPort();
+  fs.writeFileSync(path.join(configDir, 'as.json'), JSON.stringify({ version: 1, callbacks: [], public_url: `http://127.0.0.1:${port}` }), { mode: 0o600 });
+  const retryReached = new Error('retry reached');
+  const picks = [];
+  await assert.rejects(runTry({
+    argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
+    pickPort: async ({ stored, skip }) => {
+      picks.push({ stored, skip: [...skip] });
+      if (picks.length === 2) throw retryReached;
+      return port;
+    },
+    spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('Error: listen EADDRINUSE'); process.exitCode = 1;"], options),
+  }), error => error === retryReached);
+  assert.deepEqual(picks, [{ stored: port, skip: [] }, { stored: null, skip: [port] }]);
+});
+
 test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
   const [lost, free] = [await reservedPort(), await reservedPort()];
   const blocker = await listenOn(lost);
