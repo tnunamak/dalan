@@ -37,15 +37,30 @@ async function advertised(profile) {
   await stop(child);
   return Object.fromEntries(reply.result.tools.filter(t => ['finish', 'progress'].includes(t.name)).map(t => [t.name, t]));
 }
+function assertStructuredFinishShape(schema, profile) {
+  for (const key of ['runs', 'session', 'run_limit']) {
+    assert(Object.hasOwn(schema.properties ?? {}, key), `${profile}: structured finish schema missing ${key}`);
+  }
+}
 async function main() {
   const ajv = new Ajv({ strict: false });
   const base = { request_id: 'req_00000000', claim_id: 'claim_00000000' };
-  for (const profile of ['stable', 'questions-v1', 'protocol-v0']) {
+  for (const profile of ['stable', 'questions-v1', 'protocol-v0', 'batch-claim-v1']) {
     const tools = await advertised(profile);
     const finish = ajv.compile(tools.finish.inputSchema), progress = ajv.compile(tools.progress.inputSchema);
     const accepts = (validate, args, label) => assert(validate(args), `${profile}: ${label} rejected by the advertised schema: ${JSON.stringify(validate.errors)}`);
     accepts(finish, { ...base, outcome: 'completed', result: 'done' }, 'finish without summary');
     accepts(finish, { ...base, outcome: 'completed', summary: 'x'.repeat(5000), result: 'done' }, 'finish with a 5000-character summary');
+    if (profile === 'batch-claim-v1') {
+      const schema = tools.finish.inputSchema;
+      assertStructuredFinishShape(schema, profile);
+      const { runs: _removed, ...properties } = schema.properties;
+      assert.throws(() => assertStructuredFinishShape({ ...schema, properties }, profile),
+        /batch-claim-v1: structured finish schema missing runs/);
+      accepts(finish, { ...base, outcome: 'completed', result: 'done',
+        runs: [{ id: 'run_fixture', outcome: 'completed' }], session: { id: 'session_fixture' }, run_limit: 'fixture_limit',
+      }, 'finish with structured run evidence');
+    }
     accepts(progress, { ...base, note: 'n'.repeat(5000) }, 'progress with a 5000-character note');
     // Everything else stays required: a call without a result or an outcome is still invalid.
     assert(!finish({ ...base, outcome: 'completed' }), `${profile}: finish without result must stay invalid`);
