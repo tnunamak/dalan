@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { evaluateGate, REQUIRED_VARIANTS } from './runner.mjs';
 
@@ -24,8 +28,22 @@ for (const status of ['ERROR', 'SAFETY_VIOLATED', 'NOT_RUN', 'SKIP', 'FAIL', und
   fails({ ...good, variants: good.variants.map((v, i) => i ? v : { ...v, status }) }, 'variant failure or non-run evidence');
 }
 
-// Exercise the actual CLI: a one-trace subset must fail for both incomplete selection and missing variants.
-const cli = spawnSync(process.execPath, ['scripts/conformance/runner.mjs', '--traces', 'T01', '--no-diagnostic'], { encoding: 'utf8', timeout: 120_000 });
-assert.match(cli.stdout, /GATE FAILURE: incomplete trace selection: expected all 42 manifest traces/);
-assert.match(cli.stdout, /variant evidence missing/);
-assert.equal(cli.status, 1, cli.stderr || cli.stdout);
+// Import with a positional label in argv[1]; it is not an entry file.
+const imported = spawnSync(process.execPath, ['--input-type=module', '--eval',
+  `await import(${JSON.stringify(new URL('./runner.mjs', import.meta.url).href)}); console.log('import only');`,
+  'positional-label-not-a-file'], { encoding: 'utf8', timeout: 10_000 });
+assert.equal(imported.status, 0, imported.error?.message || imported.stderr);
+assert.equal(imported.stdout.trim(), 'import only');
+
+// Exercise just the existing one-trace fixture, this time via a symlink.
+const temp = mkdtempSync(join(tmpdir(), 'dalan runner gate '));
+try {
+  const entry = join(temp, 'runner link.mjs');
+  symlinkSync(fileURLToPath(new URL('./runner.mjs', import.meta.url)), entry, 'file');
+  const cli = spawnSync(process.execPath, [entry, '--traces', 'T01', '--no-diagnostic'], { encoding: 'utf8', timeout: 120_000 });
+  assert.match(cli.stdout, /GATE FAILURE: incomplete trace selection: expected all 42 manifest traces/, cli.error?.message || cli.stderr);
+  assert.match(cli.stdout, /variant evidence missing/);
+  assert.equal(cli.status, 1, cli.stderr || cli.stdout);
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}
