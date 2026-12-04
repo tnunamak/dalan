@@ -105,14 +105,14 @@ import { explicitReadIntent } from '../src/acp-bridge.mjs';
 // diagnostic through the restart wrapper; an interrupted GET remains retryable.
 {
   const { createServer } = await import('node:http');
-  const { adminRequestThroughRestart } = await import('../src/acp-bridge.mjs');
+  const { adminRequestThroughRestart, transient } = await import('../src/acp-bridge.mjs');
   const dir = await mkdtemp(join(tmpdir(), 'dalan-acp-cap-'));
   const sock = join(dir, 'admin.sock');
   let attempts = 0, mode = 'oversized';
   const server = createServer((req, res) => {
     attempts += 1;
     if (mode === 'oversized') {
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(req.method === 'POST' ? 503 : 200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ blob: 'x'.repeat(4096) }));
     } else if (attempts === 1) {
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
@@ -134,7 +134,14 @@ import { explicitReadIntent } from '../src/acp-bridge.mjs';
     attempts = 0;
     await assert.rejects(
       adminRequestThroughRestart(sock, '/status', { method: 'POST', payload: { synthetic: true }, maxResponseBytes: 1024 }),
-      err => err.code === 'admin_response_too_large' && err.retryable === false && /POST \/status/.test(err.message));
+      err => {
+        assert.equal(err.code, 'admin_response_too_large');
+        assert.equal(err.http_status, 503);
+        assert.equal(err.retryable, false);
+        assert.match(err.message, /POST \/status/);
+        assert.equal(transient(err), false, 'the requester must not retry an oversized 503');
+        return true;
+      });
     assert.equal(attempts, 1, 'oversized POST is attempted exactly once');
     mode = 'interrupted'; attempts = 0;
     assert.deepEqual(await adminRequestThroughRestart(sock, '/status', { maxResponseBytes: 1024 }), { ok: true });

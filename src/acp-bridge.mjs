@@ -37,7 +37,7 @@ export function paths(env = process.env) {
 export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
 }
-export const transient = e => e.kind === 'transport' || e.http_status >= 500;
+export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
 
 const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function validAdminVerdict(value) {
