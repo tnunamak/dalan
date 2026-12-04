@@ -7,6 +7,8 @@ import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
@@ -140,10 +142,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const select = 'fetch_scoped_input';
     assert(!ok(await call('list_tools')).tools.some(tool => tool.name === select), 'requires an explicit registry grant');
     denied(await call('call_tool_read', {tool:select,arguments:{request_id:'req_no_raw_grant',claim_id:'claim_no_raw_grant'}}), /tool unavailable/);
-    const grant = await admin('/tools/grant', { name: select, worker: 'dot' }, operator);
-    assert.equal(grant.status, 200, JSON.stringify(grant.body));
-    const definition = ok(await call('list_tools')).tools.find(tool => tool.name === select);
-    assert.equal(definition.class, 'read');
+    let definition;
     const fetchArtifact = (args, options = {}) => call('call_tool_read', {
       tool: select, schema_hash: definition.schema_hash, arguments: args,
       ...(options.key ? { idempotency_key: options.key } : {}),
@@ -157,6 +156,67 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       },
       delivery: 'none', sensitive_scope_override: 'approved-signature',
     });
+    const scopedId = 'req_assignment_scope_granted';
+    const sameScopeId = 'req_assignment_scope_peer';
+    const exactScope = {execution_scope:'read-only',scope_paths:[unicodeFile,'src/safe.txt']};
+    for (const workId of [scopedId,sameScopeId]) {
+      const admitted = await submit(workId,exactScope);
+      assert.equal(admitted.status,200,JSON.stringify(admitted.body));
+    }
+    const scopedClaim = ok(await call('claim',{request_id:scopedId,claimant:'scoped-worker'}));
+    const peerClaim = ok(await call('claim',{request_id:sameScopeId,claimant:'scoped-worker'}));
+    assert.deepEqual(scopedClaim.assignment.inputs,peerClaim.assignment.inputs);
+    assert.deepEqual(scopedClaim.assignment.scope_paths,peerClaim.assignment.scope_paths);
+    const scopedBinding = {request_id:scopedId,claim_id:scopedClaim.claim_id};
+    const grantBody = {name:select,worker:'dot'};
+    const restrict = (binding,expiresAt,key=operator) => admin('/tools/grant',{
+      ...grantBody,scope:{...binding,expires_at:new Date(expiresAt).toISOString()},
+    },key);
+    for (const [binding,expiresAt] of [
+      [scopedBinding,Date.now()-1],
+      [scopedBinding,Date.now()+24*3600_000],
+      [{...scopedBinding,claim_id:peerClaim.claim_id},Date.now()+20_000],
+    ]) assert.equal((await restrict(binding,expiresAt)).status,400);
+    assert.equal((await restrict(scopedBinding,Date.now()+20_000,null)).status,400);
+    const issued = await restrict(scopedBinding,Date.now()+20_000);
+    assert.equal(issued.status,200,JSON.stringify(issued.body));
+    const legacy = new DatabaseSync(join(data,'bridge.db'),{readOnly:true});
+    try {
+      // The prior release's dispatch query must not turn this scope into worker-wide access.
+      assert.equal(legacy.prepare('SELECT 1 FROM tool_grants WHERE tool=? AND worker=?').get(select,'dot'),undefined);
+    } finally { legacy.close(); }
+    assert.equal((await admin('/tools/grant',grantBody,operator)).status,400,'an unscoped grant cannot silently widen a scoped grant');
+
+    definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
+    assert.equal(definition?.class,'read');
+    const restrictedFirst = ok(await fetchArtifact(scopedBinding));
+    const restrictedTail = ok(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}));
+    const restrictedBytes = Buffer.concat([restrictedFirst,restrictedTail].map(chunk=>Buffer.from(chunk.data_base64,'base64')));
+    assert.equal(digest(restrictedBytes),restrictedFirst.sha256);
+    const restrictedManifest = JSON.parse(restrictedBytes);
+    assert.deepEqual(restrictedManifest.files.map(file=>file.path).sort(),[unicodeFile,'src/safe.txt'].sort());
+    assert.equal(restrictedManifest.scope_complete,true);
+    denied(await fetchArtifact({request_id:sameScopeId,claim_id:peerClaim.claim_id}),/tool unavailable/);
+    denied(await fetchArtifact({...scopedBinding,claim_id:'wrong-claim'}),/tool unavailable/);
+    denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden/i);
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+    denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
+    const expiresAt = Date.now()+900;
+    assert.equal((await restrict(scopedBinding,expiresAt)).status,200);
+    definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
+    assert.equal(definition?.class,'read');
+    await delay(Math.max(0,expiresAt-Date.now())+100);
+    assert(!ok(await call('list_tools')).tools.some(tool=>tool.name===select));
+    denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+    for (const id of [scopedId,sameScopeId]) assert.equal((await admin('/cancel',{id})).status,200);
+
+    const grant = await admin('/tools/grant',grantBody,operator);
+    assert.equal(grant.status,200,JSON.stringify(grant.body));
+    definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
+    assert.equal(definition.class,'read');
+    console.log('PASS assignment-bound scoped file grant, same-worker peer denial, expiry, revocation and legacy dispatch denial');
+
     const patchText = 'diff --git a/src/safe.txt b/src/safe.txt\n--- a/src/safe.txt\n+++ b/src/safe.txt\n@@ -1 +1 @@\n-initial\r\n+patched\r\n';
     const id = 'req_scope_bundle_ok';
     const submitted = await submit(id, { inputs: [{ github_repo: repoName, base_sha: base, input_patch: patchText }] });

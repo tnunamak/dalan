@@ -6,6 +6,8 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.2
 
+- An operator can limit private scoped-file reads to one held read-only assignment and set them to expire within its claim lease. The worker needs a separate grant for other assignments.
+
 - Muse can accept a delegated review of specific files at a pushed commit and return its work ID.
 - The requester reports an oversized bridge reply and stops retrying it, including when the bridge reports a server error.
 - Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.

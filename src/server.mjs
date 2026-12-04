@@ -182,6 +182,9 @@ const scopedSourceChunk=18*1024;
 const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
+// The job owns repository, pin and path policy. A grant pins those stored values without copying them.
+const scopedInputIdentity = row => createHash('sha256')
+  .update(JSON.stringify([row.assignment, row.claim.epoch])).digest('hex');
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   t3_post:t3PostHandler,
@@ -190,6 +193,35 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
     requireCurrentRead:true,
     validateConfig(_config,{name}) {
       if(name!==scopedInputRegistration.name) throw new RegistryError('invalid_tool','unknown scoped input tool');
+    },
+    prepareGrant({worker,scope}) {
+      const keys = Object.keys(scope).sort().join();
+      if (keys !== 'claim_id,expires_at,request_id')
+        throw new RegistryError('invalid_tool','scoped input grant requires request_id, claim_id and expires_at');
+      const requestId=id(scope.request_id),claimId=id(scope.claim_id,'claim_id');
+      const row=store.get(requestId);
+      const expires=typeof scope.expires_at==='string' ? Date.parse(scope.expires_at) : NaN;
+      if (row.status!=='claimed'||row.cancelled_at||!row.claim)
+        throw new RegistryError('invalid_tool','scoped input grant requires a live assignment claim');
+      const claim=store.assertClaim(requestId,claimId,row.claim.subject,worker);
+      store.assertMutationConnection(requestId,claim,claim.connection_id??null);
+      if (!Number.isFinite(expires)||expires<=store.nowMs()||expires>store.leaseDeadlineClockMs(claim))
+        throw new RegistryError('invalid_tool','scoped input grant expiry must be within the current claim lease');
+      const {inputs,scope_paths,execution_scope,paged_read_scope}=row.assignment;
+      const input=inputs?.[0];
+      if (execution_scope!=='read-only'||paged_read_scope||inputs?.length!==1||!input?.github_repo||
+          !/^[a-f0-9]{40}$/.test(input.base_sha??'')||(input.head_sha&&input.head_sha!==input.base_sha)||
+          !scope_paths?.length||scope_paths.includes('.'))
+        throw new RegistryError('invalid_tool','scoped input grant requires a pinned read-only assignment with explicit paths');
+      assertRepoAllowed(worker,row.assignment);
+      return {request_id:requestId,claim_id:claimId,expires_at:new Date(expires).toISOString(),assignment_digest:scopedInputIdentity(row)};
+    },
+    authorizeGrant(scope,args) {
+      if (scope.request_id!==args?.request_id||scope.claim_id!==args?.claim_id) return false;
+      try {
+        const row=store.get(scope.request_id);
+        return scope.assignment_digest===scopedInputIdentity(row);
+      } catch { return false; }
     },
     authorizeReplay({args,context}) {
       const {worker,subject,builtin,connection_id}=context,connection=builtin?(connection_id??''):null;
@@ -207,7 +239,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
-    run({args,context:{worker,subject}}) {
+    run({args,context:{worker,subject},grantScope}) {
       const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
       const offset=args.offset??0;
       if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
@@ -215,6 +247,8 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         const {a,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
         if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
         const {manifest,blobs}=pinnedScopedSource(mirror,a.assignment);
+        if(grantScope && manifest.files.some(file=>!a.assignment.scope_paths.includes(file.path)))
+          throw new Error('assignment grant requires exact scoped files');
         if(!manifest.files.length) throw new Error('no approved scoped input files');
         const files=manifest.files.map(file=>{
           const bytes=blobs.get(file.path);
@@ -1896,7 +1930,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const currentWorkers=loadEffectiveOwnerWorkers(workersFile);
       const grants=[
         ...store.db.prepare("SELECT c.*,a.relationship_id FROM claims c JOIN assignments a USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
-        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1').all().map(row=>({...row,scope:row.scope===null?null:JSON.parse(row.scope),enforcer:'tool_registry',expires_at:null})),
+        ...toolRegistry.listGrants().map(row=>({...row,enforcer:'tool_registry'})),
         ...store.db.prepare('SELECT d.request_id,d.revision,d.approved_at,a.relationship_id FROM destination_approvals d JOIN assignments a USING(request_id)').all().map(row=>({...row,enforcer:'destination_approval',expires_at:null})),
         ...store.activeSubscriptions().map(({id,principal,worker,expires_at})=>({id,principal,worker,expires_at,enforcer:'subscription'})),
         ...store.db.prepare('SELECT request_id,relationship_id FROM assignments WHERE owner_hash IS NOT NULL').all().filter(row=>store.protocolListingLive(row.request_id)).map(row=>({...row,enforcer:'owner_capability',expires_at:store.getProtocol(row.request_id)?new Date(store.getProtocol(row.request_id).retain_until_ms).toISOString():null})),
