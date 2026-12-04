@@ -196,9 +196,28 @@ try {
     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker archive exclusion after finish');
+    // Passive owner archive discovery, before the first consuming result lookup:
+    // a supported peek and an authorized artifact download must leave the
+    // persisted consumption evidence (the 'consumed' lifecycle event) unchanged.
+    const consumption=()=>{const s=new Store(join(data,'bridge.db'));try{return s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'").get(httpId).n;}finally{s.db.close();}};
+    const passiveOracle=project=>assert.equal(project(),0,'passive discovery consumed the result');
+    assert.equal(consumption(),0,'no consumption before passive discovery');
+    const peekResponse=await admin(`/get?id=${httpId}&peek=1`,httpOwner);
+    assert.equal(peekResponse.status,200,'owner peek failed');
+    const peeked=JSON.parse(peekResponse.bytes.toString());
+    const peekRef=peeked.artifacts.find(item=>item.kind==='owner-report');
+    assert(peekRef,'owner peek omitted archive');
+    assert.equal(peeked.artifacts.filter(item=>item.kind==='owner-report').length,1);
+    passiveOracle(consumption);
+    const passiveDownload=await admin(`/artifact?id=${peekRef.id}`,httpOwner);
+    assert.equal(passiveDownload.status,200,'authorized archive download failed');
+    passiveOracle(consumption);
+    // Seeded control: a passive-consumed projection must make the oracle fail.
+    assert.throws(()=>passiveOracle(()=>1),assert.AssertionError,'seeded passive-consumed projection must fail the oracle');
     const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
+    assert.equal(consumption(),1,'consuming owner GET advances consumption exactly once');
     const download=(token=httpOwner)=>admin(`/artifact?id=${archiveRef.id}`,token);
     const denied=await download('wrong-owner');assert.notEqual(denied.status,200);
     const fetched=await download();assert.equal(fetched.status,200);const bytes=fetched.bytes,document=JSON.parse(bytes.toString());
@@ -209,6 +228,7 @@ try {
     await stop();await start();
     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
     assert.equal(replay.receipt_id,done.receipt_id);const afterRestart=await ownerGet();
+    assert.equal(consumption(),1,'restart replay and repeated consuming GET do not advance consumption again');
     assert.equal(afterRestart.artifacts.filter(item=>item.kind==='owner-report').length,1);
     const check=new Store(join(data,'bridge.db'));
     assert.equal(check.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='owner-report'").get(httpId).n,1);
