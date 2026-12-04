@@ -318,12 +318,14 @@ const transient=e=>e.kind==='transport'||e.http_status>=500;
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
 async function ownerStates(items,legacy) {
   if(!legacy.on) try {
-    let out=null;
+    let out=null, positiveHold=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
       const part=await request('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
+      const held=part.refill?.held;
+      if(held==='paused'||(held==='worker_break'&&positiveHold!=='paused')) positiveHold=held;
       out=out?{...part,states:[...out.states,...part.states]}:part;
     }
-    return out;
+    return positiveHold?{...out,refill:{...out.refill,held:positiveHold}}:out;
   }
   catch(e) { if(e.http_status!==404) throw e; legacy.on=true; }
   const states=items.map(x=>({request_id:x.id,error:'unreadable'}));

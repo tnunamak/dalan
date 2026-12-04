@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
@@ -30,6 +31,57 @@ async function readyWaiter(launch) {
   await waitFor(()=>polls()>=before+2,'waiter initial snapshot');
   return waiter;
 }
+async function verifyPagedOwnerHolds() {
+  const fixtureHome=await mkdtemp(join(tmpdir(),'dd-'));
+  const root=join(fixtureHome,'.local/share/dot-bridge');
+  const mockEnv={HOME:fixtureHome,DALAN_HOME:fixtureHome,DOT_DRAINED_INTERVAL_MS:'15'};
+  const socket=join(root,'admin.sock'), mockProducer='fixture-paged-owner';
+  const records=Array.from({length:501},(_,i)=>({request_id:`fixture_paged_${String(i).padStart(3,'0')}`,token:'fixture-capability',producer:mockProducer}));
+  let pageHolds, pageLengths;
+  const server=createServer(async (request,response)=>{
+    response.setHeader('content-type','application/json');
+    try {
+      assert.equal(request.method,'POST');
+      assert.equal(request.url,'/owner-states');
+      const pieces=[];
+      for await(const piece of request) pieces.push(piece);
+      const {items}=JSON.parse(Buffer.concat(pieces).toString('utf8'));
+      assert.ok(Array.isArray(items));
+      const held=pageHolds[pageLengths.length]??null;
+      pageLengths.push(items.length);
+      response.end(JSON.stringify({ states:items.map(({id})=>({request_id:id,status:'finished',blocker_count:0,last_blocker:null})),
+        refill:{held} }));
+    } catch(error) {
+      response.statusCode=500;
+      response.end(JSON.stringify({error:error.message}));
+    }
+  });
+  try {
+    await mkdir(join(root,'receipts'),{recursive:true});
+    await Promise.all(records.map((record,index)=>writeFile(join(root,'receipts',`fixture-${index}.json`),JSON.stringify(record),{mode:0o600})));
+    await new Promise((resolve,reject)=>{
+      server.once('error',reject);
+      server.listen(socket,resolve);
+    });
+    for(const [pages,wanted] of [[[ 'worker_break',null ],'worker_break'],[[ null,'worker_break' ],'worker_break'],
+      [[ 'paused','worker_break' ],'paused'],[[ 'worker_break','paused' ],'paused']]) {
+      pageHolds=pages; pageLengths=[];
+      const {done}=start([process.execPath,'bin/dot-worker.mjs','wait','--drained','--producer-thread',mockProducer,'--timeout','5'],mockEnv);
+      const result=await done;
+      assert.equal(result.code,0,result.stderr);
+      const observed=JSON.parse(result.stdout);
+      assert.equal(observed.status,'drained');
+      assert.equal(observed.held_until_now,wanted,JSON.stringify(pages));
+      assert.deepEqual(pageLengths,[500,1,0],'only the first complete poll is held');
+    }
+  } finally {
+    if(server.listening) await new Promise(resolve=>server.close(resolve));
+    await rm(fixtureHome,{recursive:true,force:true});
+  }
+}
+
+await verifyPagedOwnerHolds();
+
 await mkdir(join(home,'.config','dot-bridge'),{recursive:true}); await mkdir(join(home,'bin'),{recursive:true});
 await writeFile(join(home,'.config','dot-bridge','limits.json'),JSON.stringify({max_claimed_outer_assignments:10}),{mode:0o600});
 await writeFile(join(home,'bin','t3code'),`#!/usr/bin/env node
