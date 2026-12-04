@@ -706,7 +706,7 @@ const askArgs=(id,claim,native,tag)=>({request_id:id,claim_id:claim.claim_id,que
 for(const native of [true]) {
   const mode=native?'native':'legacy';
   test('control: held ask_question then consume_answer by the live holder succeed ('+mode+')',{timeout:60000},async t=>{
-    const f=await fixture(t,{workers:noDestination(),native}),a=f.connect('held-a'),id='req_qa_control_'+mode;
+    const f=await heldAuthFixture(t,native),a=f.connect('held-a'),id='req_qa_control_'+mode;
     await f.submit(id);const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
     const asked=await (await f.heldRpc(a,'ask_question',askArgs(id,claim,native,'c')))();
     assert.equal(asked.body.result?.isError,false,JSON.stringify(asked));
@@ -719,14 +719,14 @@ for(const native of [true]) {
   });
   for(const change of ['revoke','replace']) {
     test('held ask_question refuses '+change+' and records nothing ('+mode+')',{timeout:60000},async t=>{
-      const f=await fixture(t,{workers:noDestination(),native}),a=f.connect('held-a'),id='req_ask_'+change+'_'+mode;
+      const f=await heldAuthFixture(t,native),a=f.connect('held-a'),id='req_ask_'+change+'_'+mode;
       await f.submit(id);const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
       const attempt=await heldChange(f,a,change,'ask_question',askArgs(id,claim,native,'h'),id);
       assertRefused(attempt,'ask_question');
       assert.deepEqual(attempt.after.tables.job_questions,[]);
     });
     test('held consume_answer refuses '+change+', consumes nothing and does not leak the answer ('+mode+')',{timeout:60000},async t=>{
-      const f=await fixture(t,{workers:noDestination(),native}),a=f.connect('held-a'),id='req_consume_'+change+'_'+mode;
+      const f=await heldAuthFixture(t,native),a=f.connect('held-a'),id='req_consume_'+change+'_'+mode;
       await f.submit(id);const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
       assert.ok((await f.rpc(a,'ask_question',askArgs(id,claim,native,'h'))).recorded);
       const answered=await f.ownerPost('/answer',{id,question_id:'Q_h',text:'SECRET_ANSWER_TEXT',...(native?{command_key:'answer-h',expected_revision:f.revision(id)}:{})});
