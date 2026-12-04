@@ -8,6 +8,7 @@
 // leaves the row), and finish_handoff still hands the same worker its next job with its own workspace.
 import fs from 'node:fs';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -20,6 +21,54 @@ const scratch = path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 const assert = (v, m) => { if (!v) throw new Error(m); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function observedClose(child) {
+  return new Promise(resolve => child.once('close', resolve));
+}
+
+async function waitForClose(closed, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      closed.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopBeforeCleanup(child, closed, termMs = 5000, killMs = 5000) {
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+  if (await waitForClose(closed, termMs)) return true;
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  return waitForClose(closed, killMs);
+}
+
+// Named stub control: escalation is not the close event.
+{
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  const requested = [];
+  let markKill;
+  const killRequested = new Promise(resolve => { markKill = resolve; });
+  child.kill = signal => {
+    requested.push(signal);
+    if (signal === 'SIGKILL') markKill();
+  };
+  const closed = observedClose(child);
+  let eligibleForRemoval = false;
+  const stopped = stopBeforeCleanup(child, closed, 0).then(ok => { eligibleForRemoval = ok; });
+  await killRequested;
+  await Promise.resolve();
+  assert(!eligibleForRemoval, 'scratch must stay while close is pending after KILL');
+  assert(requested.join(',') === 'SIGTERM,SIGKILL', 'the stub must exercise both signals');
+  child.emit('close');
+  await stopped;
+  assert(eligibleForRemoval, 'observed close must allow scratch cleanup');
+  console.log('PASS fixture escalates but keeps scratch until child close');
+}
 
 // A local repository the bridge can mirror and check out.
 const home = fs.mkdtempSync(path.join(scratch, 'dfc-'));
@@ -47,6 +96,7 @@ fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { 
 const env = { ...process.env, HOME: home, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
   DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repoDir };
 const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+const serverClosed = observedClose(server);
 let port = null, serverStderr = '';
 server.stdout.on('data', b => { port = portFromListeningBanner(String(b)) ?? port; });
 server.stderr.on('data', b => { serverStderr += b; process.stderr.write(b); });
@@ -296,14 +346,18 @@ try {
     console.log('PASS an active check defers removal to the sweep; a failed removal leaves the row and the sweep retries it');
   }
 } finally {
-  if (server.exitCode === null && server.signalCode === null) {
-    const stopped = new Promise(r => server.once('exit', r));
-    server.kill('SIGTERM');
-    await Promise.race([stopped, sleep(5000).then(() => server.kill('SIGKILL'))]);
-  }
+  const stopped = await stopBeforeCleanup(server, serverClosed);
   await new Promise(r => jwks.close(r));
   if (db) try { db.close(); } catch {}
-  for (const dir of [workRoot, home]) { try { spawnSync('chmod', ['-R', 'u+w', dir]); } catch {} }
-  fs.rmSync(home, { recursive: true, force: true });
+  if (stopped) {
+    for (const dir of [workRoot, home]) { try { spawnSync('chmod', ['-R', 'u+w', dir]); } catch {} }
+    fs.rmSync(home, { recursive: true, force: true });
+  } else {
+    console.error('FAIL bridge child close was not observed; retaining isolated scratch');
+    process.exitCode = 1;
+    server.unref();
+    server.stdout.destroy();
+    server.stderr.destroy();
+  }
 }
-console.log('PASS finish-workspace-cleanup');
+if (!process.exitCode) console.log('PASS finish-workspace-cleanup');
