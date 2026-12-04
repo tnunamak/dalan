@@ -165,11 +165,28 @@ try {
   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'foreign-pr'));
+  const assertSealedPatch = (reply, row) => {
+    const { artifact_id, size, sha256 } = row.report.workspace_evidence.patch_artifact;
+    assert.ok(reply.split('\n').includes(`patch: ${size} bytes, sha256 ${sha256}, artifact ${artifact_id}`), 'sealed patch reference is missing');
+    const fence = String.fromCharCode(96).repeat(3);
+    const start = reply.indexOf(fence + 'diff\n');
+    if (start !== -1) {
+      const body = start + fence.length + 'diff\n'.length;
+      const end = reply.indexOf(fence, body);
+      assert.notEqual(end, -1, 'patch preview has no closing fence');
+      assert.deepEqual(Buffer.from(reply.slice(body, end), 'utf8'), Buffer.from(patch), 'preview must equal the sealed patch bytes');
+    }
+  };
   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
     const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>row});
     assert.match(reply,/Publication unverified:.*draft identity or state changed/);
+    assertSealedPatch(reply, row);
+    if (mutation === 'head-ref') {
+      const dropped = reply.split('\n').filter(line => !line.startsWith('patch: ')).join('\n');
+      assert.throws(() => assertSealedPatch(dropped, row), /sealed patch reference is missing/);
+    }
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
     assert.doesNotMatch(reply,/Verified head SHA:/);
