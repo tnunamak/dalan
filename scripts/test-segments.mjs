@@ -532,9 +532,12 @@ async function main() {
       const { planAffectedOrdinals, readTestChanges } = await import('./test-affected.mjs');
       const changes = readTestChanges(root, pr ? args[1] : undefined);
       const {manifest_sha256: manifestSha256} = JSON.parse(await readFile(path.join(root,'scripts/test-qualification-policy.json'),'utf8'));
+      const reviewedFixtures = JSON.parse(await readFile(path.join(root,'scripts/test-affected.json'),'utf8'));
       const canTrace = process.platform === 'linux' && !shellOverride &&
         spawnSync('strace', ['-f', '-qq', '-e', 'trace=none', '--', '/bin/true'], {stdio:'ignore'}).status === 0;
-      const plan = planAffectedOrdinals({manifest, manifestSha256, changes: canTrace ? changes : null, root});
+      const plan = planAffectedOrdinals({
+        manifest, manifestSha256, changes, reviewedFixtures, root: canTrace ? root : undefined,
+      });
       if (canTrace) graph = plan.graph;
       ordinals = plan.ordinals;
       console.log(`TEST SELECTION: ${plan.selection} (${plan.reason}), ${ordinals.length}/${segments.length} segments`);
@@ -544,7 +547,7 @@ async function main() {
   }
   // CI also audits unselected graphs on its explicit full run. Qualification
   // and its exact ordinal workers never enter dependency auditing.
-  if ((pr || full) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
+  if ((pr || full) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1' && ordinals.length === segments.length) {
     const {buildTestDependencies} = await import('./test-dependencies.mjs');
     graph ??= buildTestDependencies(root, segments);
   }

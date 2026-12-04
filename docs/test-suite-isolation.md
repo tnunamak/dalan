@@ -6,7 +6,9 @@ The ordered commands in `scripts/test-segments.json` are the audit boundary. The
 
 `npm test` reads committed, staged, unstaged and untracked changes. It follows
 first-party imports and script paths from each manifest command to select
-affected segments. Commands and receipts keep their original manifest ordinals.
+affected segments. An edit limited to the reviewed standalone tests in
+`scripts/test-affected.json` can use their verified direct commands.
+Commands and receipts keep their original manifest ordinals.
 Segments with unresolved dynamic imports run on source edits. Global inputs,
 unknown files or commands, and missing Git evidence select the full manifest.
 Hosted PR checks compare the tested merge commit to its recorded base.

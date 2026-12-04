@@ -4,15 +4,40 @@ import { buildTestDependencies, isTestSource } from './test-dependencies.mjs';
 
 const selectionPolicy = /^scripts\/(?:test-(?:affected|dependencies|performance|segments|qualification|wait-budgets)|check-test-performance)/;
 
-export function planAffectedOrdinals({manifest, manifestSha256, changes, root}) {
+const directTest = /^node[ \t]+(?:--test[ \t]+)?(scripts\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.mjs)$/;
+
+function commandMayRun(command, file) {
+  if (command.includes(file)) return true;
+  // A wildcard in the same directory could also run this fixture. Commands
+  // using implicit Node test discovery may run it from any directory.
+  const dir = file.slice(0, file.lastIndexOf('/') + 1);
+  return command.split(/\s+/).some(word => word.replace(/^['"]?(?:\.\/)?/, '').startsWith(dir) &&
+    /[*?\[\]{}]/.test(word)) || /\bnode\s+--test\s*$/.test(command);
+}
+
+export function planAffectedOrdinals({manifest, manifestSha256, changes, root, reviewedFixtures = []}) {
   const segments = JSON.parse(manifest);
   const full = reason => ({selection:'full', reason, ordinals:segments.map((_, i) => i + 1)});
   if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) return full('manifest-mismatch');
   if (!changes?.length) return full('no-verified-changes');
+  if (changes.every(({status, path}) => status === 'modified' && reviewedFixtures.includes(path))) {
+    const ordinals = new Set();
+    for (const {path} of changes) {
+      const matches = [];
+      for (const [i, command] of segments.entries()) {
+        if (directTest.exec(command.trim())?.[1] === path) matches.push(i + 1);
+        else if (commandMayRun(command, path)) return full('unregistered-or-ambiguous-command');
+      }
+      if (matches.length === 0) return full('unregistered-or-ambiguous-command');
+      for (const ordinal of matches) ordinals.add(ordinal);
+    }
+    return {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[...ordinals].sort((a,b) => a - b)};
+  }
   if (changes.some(({status, path}) =>
     !['modified', 'A', '?'].includes(status) || !isTestSource(path) || selectionPolicy.test(path))) {
     return full('global-or-unknown-input');
   }
+  if (!root) return full('dependency-audit-unavailable');
   let graph;
   try { graph = buildTestDependencies(root, segments); }
   catch { return full('unverifiable-dependency-graph'); }

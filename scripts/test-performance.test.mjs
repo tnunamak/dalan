@@ -27,6 +27,7 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   write('scripts/hidden.mjs', 'export const hidden = true');
   write('package.json', JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
   write('scripts/test-segments.json', manifest);
+  write('scripts/test-affected.json', '[]');
   write('scripts/test-qualification-policy.json', JSON.stringify({manifest_sha256:hash(manifest)}));
   for (const file of ['test-segments.mjs', 'test-affected.mjs', 'test-dependencies.mjs']) {
     copyFileSync(new URL('./' + file, import.meta.url), path.join(dir, 'scripts', file));
