@@ -110,6 +110,34 @@ try {
   await nothing(makeRow('pubgrant_none_2', { publication_authority: { ...grantedAuthority, publish_grant: null } }), 'no_work_grant', 'relationship without a publish grant');
   await nothing(makeRow('pubgrant_wrong_1', { publication_authority: { ...grantedAuthority, publish_grant: ['org:someone-else', 'repo:example-owner/other-repo'] } }), 'no_work_grant', 'grant for other repos');
   await nothing(makeRow('pubgrant_ended_1', { publication_authority: { ...grantedAuthority, ended: true } }), 'relationship_ended', 'ended relationship');
+
+  // Both workers use the same ACP result materializer. Keep the local patch
+  // when a valid build falls outside this synthetic relationship's grant.
+  const assertKeptWithoutPublication = (text, row) => {
+    const sealed = row.report.workspace_evidence.patch_artifact;
+    assert.ok(text.includes(`patch: ${sealed.size} bytes, sha256 ${sealed.sha256}, artifact ${sealed.artifact_id}`));
+    assert.ok(text.includes(patch.toString('utf8')));
+    assert.match(text, /Not published: no_work_grant/);
+    assert.doesNotMatch(text, /Published and verified by Dalan|^Branch:|^Draft PR:|^Verified head SHA:/m);
+  };
+  for (const worker of ['dot', 'muse']) {
+    const id = `pubgrant_${worker}_outside_1`;
+    const row = makeRow(id, {
+      worker,
+      target_worker: worker,
+      publication_authority: { ...grantedAuthority, publish_grant: ['repo:example-owner/another-repo'] },
+    });
+    const refsBefore = git(root, 'ls-remote', bare, 'refs/heads/*');
+    const operationsBefore = [pushes(), drafts()];
+    const text = await materializeBuildResult(row, 'Changed a.txt', patch, null, {
+      cwd: work, getCurrent: async () => row,
+    });
+    assertKeptWithoutPublication(text, row);
+    assert.throws(() => assertKeptWithoutPublication(`${text}\nPublished and verified by Dalan.`, row),
+      { name: 'AssertionError' }, `${worker}: the assertion detects a false publication claim`);
+    assert.deepEqual([pushes(), drafts()], operationsBefore, `${worker}: no push or draft requested`);
+    assert.equal(git(root, 'ls-remote', bare, 'refs/heads/*'), refsBefore, `${worker}: remote refs unchanged`);
+  }
   // A per_pr owner who approves still needs the work grant.
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
   const refused = await publish(makeRow('pubgrant_perpr_1', { publication_authority: null }), undefined, { approve: true });
