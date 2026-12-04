@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.1
+
+- Muse can accept a delegated review of specific files at a published revision and return its work ID.
+- Oversized bridge replies stop the request without retrying it, including when the bridge reports a server error.
+- Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.
+- If a worker cannot verify a required capability, Dalan explains how to select an adapter that supports it.
+
 ## 0.9.0
 
 - **Before upgrading, keep a verified backup and the previous installation.** The bridge still uses schema 75 and adds records for native withdrawal, lane reservations and worker-scoped breaks. Before rolling back, verify the old package can use the retained state. Keep newer reports, receipts, artifacts and delivery acknowledgments.
