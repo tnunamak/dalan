@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
+import {performance} from 'node:perf_hooks';
 
 // Contract: `scripts/upgrade-drain.mjs --until-quiescent` is the restart-without-drain mode. It closes the admission gate
 // (`dalan quiesce on`), waits only until no admitted RPC, delivery or unverified host check remains, and does NOT wait for live
@@ -291,6 +292,54 @@ test('a gate that was already closed is left closed when the drain aborts',withR
   assert.match(result.stdout,/already quiesced/);
   assert.ok(!calls(root).includes('quiesce off'),calls(root).join('|'));
 }));
+
+test('SIGTERM while busy preserves an operator-owned quiesce gate', {timeout:15_000}, async()=>{
+  const root=scratch();
+  let drain, done, settled=false, out='', err='';
+  try {
+    service(root,{quiesce:'busy'});
+    const gate=path.join(root,'gate');
+    fs.writeFileSync(gate,'true');
+    drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{
+      cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe'],
+    });
+    drain.stdout.on('data',b=>out+=b);
+    drain.stderr.on('data',b=>err+=b);
+    done=new Promise(resolve=>{
+      drain.once('error',error=>{settled=true;resolve({error});});
+      drain.once('close',(code,signal)=>{settled=true;resolve({code,signal});});
+    });
+    const inheritedBusy=()=>out.includes('already quiesced') &&
+      fs.existsSync(path.join(root,'calls.log')) &&
+      calls(root).filter(call=>call==='quiesce status').length>=3;
+    // The first status saw the existing gate. A third invocation proves the
+    // second (busy) response already returned and the child continued polling.
+    const deadline=performance.now()+8_000;
+    while(!settled&&!inheritedBusy()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,20));
+    assert.ok(!settled&&inheritedBusy(),'no inherited gate plus completed busy poll: '+out+err);
+    assert.equal(drain.kill('SIGTERM'),true);
+    let timeout;
+    const signalDeadline=new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(new Error('drain did not exit after SIGTERM')),3_000);
+    });
+    let result;
+    try { result=await Promise.race([done,signalDeadline]); }
+    finally { clearTimeout(timeout); }
+    assert.deepEqual(result,{code:143,signal:null},err);
+    const assertPreserved=(state, trace)=>{
+      assert.equal(state,'true','operator gate must stay closed');
+      assert.ok(!trace.includes('quiesce off'),'drain must not reopen the operator gate');
+    };
+    const trace=calls(root);
+    assertPreserved(fs.readFileSync(gate,'utf8'),trace);
+    assert.throws(()=>assertPreserved('true',[...trace,'quiesce off']),/must not reopen/);
+    assert.throws(()=>assertPreserved('false',trace),/must stay closed/);
+  } finally {
+    if(drain&&!settled)drain.kill('SIGKILL');
+    if(done)await done;
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
 
 test('a lease end that is not an ISO timestamp counts as a live lease',withRoot(root=>{
   service(root,{quiesce:'http404',claims:'odd'});
