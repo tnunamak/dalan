@@ -1184,6 +1184,14 @@ export class Store {
             UNIQUE(worker,subject,started_at));`);
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
       }
+      // Sharing pinned input and publishing a result have independent revocation paths.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='share_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN share_grant TEXT');
+      this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_input_receipts(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        epoch INTEGER NOT NULL, sha256 TEXT NOT NULL, worker TEXT NOT NULL, metadata TEXT NOT NULL,
+        served_chunks INTEGER NOT NULL, all_chunks INTEGER NOT NULL,
+        PRIMARY KEY(request_id,epoch,sha256)
+      ) WITHOUT ROWID;`);
       // Which spelling of the fix-loop source this database stores. Schemas created before the rename list the earlier
       // spelling in the CHECK constraint on assignments.source; newer schemas list only the neutral one.
       this.legacyFixNames=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments' AND instr(sql,?)>0").get(`'${legacyFixLoopName}'`);
@@ -2738,6 +2746,31 @@ export class Store {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
     if(!changed.changes) throw new Error('relationship_not_found');
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
+  }
+  assertRelationshipSharing(id, repo) {
+    const row=this.db.prepare('SELECT r.ended_at,r.share_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
+    if(!row) return;
+    if(row.ended_at!==null) throw new Error('relationship sharing ended');
+    if(row.share_grant!==null&&!JSON.parse(row.share_grant).includes(repo.toLowerCase())) {
+      throw new Error('relationship sharing grant does not cover the repository');
+    }
+  }
+  setShareGrant(relationshipId, repos) {
+    const changed=this.db.prepare('UPDATE relationships SET share_grant=? WHERE relationship_id=?').run(JSON.stringify(repos),relationshipId);
+    if(!changed.changes) throw new Error('relationship_not_found');
+    return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
+  }
+  recordScopedInputChunk(id, {epoch,worker,sha256,metadata,chunk,chunkCount}) {
+    // At most 29 chunks fit the scoped source limit. An OR makes repeat and out-of-order reads idempotent.
+    this.db.prepare(`INSERT INTO scoped_input_receipts(request_id,epoch,sha256,worker,metadata,served_chunks,all_chunks)
+      VALUES(?,?,?,?,?,?,?) ON CONFLICT(request_id,epoch,sha256) DO UPDATE SET served_chunks=served_chunks | excluded.served_chunks
+      WHERE (served_chunks & excluded.served_chunks)=0`)
+      .run(id,epoch,sha256,worker,JSON.stringify(metadata),1<<chunk,(1<<chunkCount)-1);
+  }
+  scopedInputManifests(id) {
+    return this.db.prepare(`SELECT epoch,worker,sha256,metadata,served_chunks=all_chunks AS complete
+      FROM scoped_input_receipts WHERE request_id=? ORDER BY epoch,sha256`).all(id)
+      .map(({epoch,worker,sha256,metadata,complete})=>({...JSON.parse(metadata),epoch,worker,sha256,all_chunks_served:!!complete}));
   }
   recordPrClaimMismatch(id,{pinned,observed}) {
     this.db.prepare(`INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at)

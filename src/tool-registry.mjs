@@ -401,9 +401,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         inProgress(current);
       }
     }
-    let result;
+    let result, recordRead;
     try {
-      result = await impl.run(call);
+      result = await impl.run({ ...call, recordOnRead: fn => { recordRead = fn; } });
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
@@ -417,6 +417,13 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     // Replies containing current private data may not outlive the grant that permitted the read.
     if (impl?.requireCurrentRead) deny(latestAuthority());
     const capped = capResult(result);
+    // Record delivery evidence only after the final authority check and with the exact reply intact.
+    if (impl?.requireCurrentRead && recordRead) {
+      if (JSON.stringify(capped) !== JSON.stringify(result)) {
+        done('handler_failed', new RegistryError('handler_failed', 'live read reply was altered'));
+      }
+      recordRead();
+    }
     settle({ ok: true, result: capped });
     done('ok');
     return { ok: true, result: capped };

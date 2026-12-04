@@ -156,6 +156,20 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       },
       delivery: 'none', sensitive_scope_override: 'approved-signature',
     });
+    const relationshipId = 'rel_scoped_input_fixture';
+    const db = new DatabaseSync(join(data, 'bridge.db'));
+    try {
+      db.exec('PRAGMA busy_timeout=5000');
+      db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,'dot','outbound_only','unknown','none',?)")
+        .run(relationshipId, '["requester"]', new Date().toISOString());
+    } finally { db.close(); }
+    const share = grant => admin('/relationships/share', {relationship_id:relationshipId,grant}, operator);
+    const publishGrant = grant => admin('/relationships/publish', {relationship_id:relationshipId,grant}, operator);
+    const ownerGet = async id => {
+      const response = await admin('/get?id='+id+'&peek=1', {});
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return response.body;
+    };
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';
     const exactScope = {execution_scope:'read-only',scope_paths:[unicodeFile,'src/safe.txt']};
@@ -189,6 +203,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
 
     definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
     assert.equal(definition?.class,'read');
+    assert.equal((await share([repoName])).status, 200);
+    assert.equal((await publishGrant(['repo:'+repoName])).status, 200);
     const restrictedFirst = ok(await fetchArtifact(scopedBinding));
     const restrictedTail = ok(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}));
     const restrictedBytes = Buffer.concat([restrictedFirst,restrictedTail].map(chunk=>Buffer.from(chunk.data_base64,'base64')));
@@ -196,6 +212,18 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const restrictedManifest = JSON.parse(restrictedBytes);
     assert.deepEqual(restrictedManifest.files.map(file=>file.path).sort(),[unicodeFile,'src/safe.txt'].sort());
     assert.equal(restrictedManifest.scope_complete,true);
+    const installGrantFile = join(config, 'materialize.json');
+    const installGrant = JSON.stringify({mode:'standing',grant:['repo:'+repoName]});
+    fs.writeFileSync(installGrantFile,installGrant,{mode:0o600});
+    assert.equal((await share(null)).status, 200);
+    denied(await fetchArtifact(scopedBinding), /relationship.*sharing/i);
+    denied(await call('read_file',{...scopedBinding,path:'src/safe.txt'}), /relationship.*sharing/i);
+    assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);
+    assert.deepEqual((await ownerGet(scopedId)).publication_authority.publish_grant, ['repo:'+repoName]);
+    assert.equal((await share([repoName])).status, 200);
+    assert.equal((await publishGrant(null)).status, 200);
+    fs.unlinkSync(installGrantFile);
+    assert.equal(ok(await fetchArtifact(scopedBinding)).sha256, restrictedFirst.sha256);
     denied(await fetchArtifact({request_id:sameScopeId,claim_id:peerClaim.claim_id}),/tool unavailable/);
     denied(await fetchArtifact({...scopedBinding,claim_id:'wrong-claim'}),/tool unavailable/);
     denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden/i);
@@ -224,6 +252,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(submitted.body.scope_excluded.map(entry => entry.path).sort(), [
       'src/.env', 'src/café-auth.dev/settings.json', 'src/dir-link', 'src/file-link', 'src/neighbor-auth/signature.txt',
     ]);
+    const soft = submitted.body.scope_excluded.find(entry => entry.path === 'src/café-auth.dev/settings.json');
+    assert.match(soft.reason, /refused.*sensitive ancestor/);
     const explicit = await submit('req_scope_bundle_named', { scope_paths: ['src/.env'] });
     assert.notEqual(explicit.status, 200);
     assert.match(JSON.stringify(explicit.body), /hard sensitive path exclusion/);
@@ -240,8 +270,10 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     denied(await fetchArtifact(binding, { subject:'wrong-subject' }), /assignment_refused|unauthorized|forbidden/i);
     denied(await fetchArtifact(binding, { key:'unsafe-replay' }), /omit idempotency_key/);
 
+    assert.deepEqual((await ownerGet(id)).scoped_input_manifests ?? [], []);
     const first = ok(await fetchArtifact(binding));
     assert(first.next_offset);
+    assert.equal((await ownerGet(id)).scoped_input_manifests?.[0]?.all_chunks_served, false);
     denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:'0'.repeat(64) }), /scoped input changed/);
     const later = ok(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }));
     assert.equal(later.offset, first.next_offset);
@@ -277,6 +309,14 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert.equal(file.sha256, digest(expected.get(file.path)));
       assert.equal(file.length, expected.get(file.path).length);
     }
+    const {files, ...manifest} = bundle;
+    const ownerManifest = {
+      ...manifest, files:files.map(({data_base64,...file})=>file),
+      sha256:first.sha256, size:first.size, worker:'dot', epoch:1, all_chunks_served:true,
+      refused_paths:[{path:'src/signature.txt',reason:'refused by scoped input file policy'}],
+    };
+    assert.deepEqual((await ownerGet(id)).scoped_input_manifests, [ownerManifest]);
+    assert.equal(Object.hasOwn(ok(await call('get', {request_id:id})), 'scoped_input_manifests'), false);
     // Adding a path to the owner denies list between ranges invalidates the prior digest.
     writePolicy(exceptions,['src/safe.txt']);
     denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }), /scoped input changed/);
@@ -284,6 +324,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const cancel = await admin('/cancel', { id });
     assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
     denied(await fetchArtifact(binding), /assignment_refused/);
+    assert.deepEqual((await ownerGet(id)).scoped_input_manifests, [ownerManifest]);
 
     const exactId = 'req_scope_bundle_exact';
     const exact = await submit(exactId, { scope_paths: ['src/safe.txt'] });

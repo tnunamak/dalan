@@ -57,7 +57,7 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
     let release,entered;
     const gathering=new Promise(resolve=>{entered=resolve;});
     const resume=new Promise(resolve=>{release=resolve;});
-    let claimLive=true;
+    let claimLive=true, receipts=0;
     const {registry,time}=fixture({handlers:{echo:{requireCurrentRead:true,
       prepareGrant({scope}) { return scope; },
       authorizeGrant(scope,args) { return scope.work===args.text; },
@@ -65,7 +65,12 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
         if(!claimLive) throw new RegistryError('assignment_refused','claim is no longer live');
         return ['fixture-claim',1];
       },
-      async run() { entered(); await resume; return {text:'private fixture data'}; },
+      async run({recordOnRead}) {
+        entered();
+        await resume;
+        recordOnRead(()=>{ receipts++; });
+        return {text:'private fixture data'};
+      },
     }}});
     registry.register(spec());
     const expiresAt=time.ms+1000;
@@ -80,6 +85,7 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
     else registry.revoke('echo_tool','dot');
     release();
     assert.equal(await result,transition==='end claim'?'assignment_refused':'tool_unavailable',transition);
+    assert.equal(receipts,0,'a revoked read leaves no delivery receipt');
   }
 });
 
