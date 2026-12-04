@@ -84,6 +84,17 @@ try {
   const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
 
+  const beforeIdentity = [pushes(), drafts()];
+  let identityDownloads = 0;
+  const identityDownload = async () => { identityDownloads++; return patch; };
+  const requested = makeRow('pubgrant_identity');
+  const other = { ...requested, request_id: 'pubgrant_other_fixture' };
+  await assert.rejects(publish(other, undefined, {id:requested.request_id, download:identityDownload}), /requested work/);
+  assert.equal(identityDownloads, 0, 'wrong receipt must stop before a download');
+  await assert.rejects(publish(requested, async () => other, {download:identityDownload}), /result changed before publication; nothing pushed/);
+  assert.equal(identityDownloads, 1, 'matching entry receipt may download its sealed patch');
+  assert.deepEqual([pushes(), drafts()], beforeIdentity, 'identity checks cause no fake publication effects');
+
   // Current work grant + install file + in-scope patch: branch and draft PR, no prompt.
   const ok = await publish(makeRow('pubgrant_ok_1'));
   assert.equal(ok.published, true); assert.equal(ok.branch, 'dalan/pubgrant_ok_1'); assert.match(ok.pr_url, /\/pull\/1$/);
