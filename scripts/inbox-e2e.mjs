@@ -13,6 +13,7 @@ import { readdirSync } from 'node:fs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startAdapter } from './acp-client.mjs';
+import { CONTINUE_PROMPT } from '../src/acp-bridge.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(homedir(),'.tmp/dalan-bridge-inbox-'));
 let port=null;
@@ -250,6 +251,48 @@ Native recovery fixture`);
       const denied=await nativeInbox('--producer',impostor);
       assert.equal(denied.code,0,denied.stderr);
       assert.deepEqual(json(denied).items,[],'the bridge must reject a derived capability for ordinary work');
+
+      const requestCount=()=>writeDb(db=>db.prepare('SELECT count(*) n FROM assignments').get().n);
+      const nativeReadCount=()=>writeDb(db=>db.prepare(
+        "SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'",
+      ).get(nativeId).n);
+      const originalCount=requestCount();
+      const recovered=startAdapter(nativeEnv,nativeHome);
+      try {
+        assert.ok(await recovered.init());
+        const load=await recovered.loadSession(session,nativeHome);
+        assert.ok(!load.error,JSON.stringify(load));
+        assert.equal(consumed(),before,'loading a saved session is not consumption');
+        const resumed=await recovered.prompt(session,CONTINUE_PROMPT);
+        assert.equal(resumed.result?.stopReason,'end_turn',JSON.stringify(resumed));
+        assert.equal(recovered.text('agent_message_chunk').trim(),'done');
+        assert.equal(requestCount(),originalCount,'resume must not submit replacement work');
+        assert.equal(consumed(),before,'native result notification is not an owner read');
+
+        const ownerRead=await boundary('get',nativeId,'--json');
+        assert.equal(ownerRead.code,0,ownerRead.stderr);
+        const row=json(ownerRead);
+        const saved=JSON.parse(await readFile(join(stateDir,session+'.json'),'utf8'));
+        assert.equal(saved.pending,null);
+        assert.equal(saved.completed.length,1);
+        const [work]=saved.completed;
+        const expected={id:nativeId,status:'finished',reads:1};
+        const assertCustody=(observed)=>assert.deepEqual(observed,expected,'recovery must consume the original result once');
+        const observed={id:row.request_id,status:row.status,reads:nativeReadCount()};
+        assertCustody(observed);
+        assert.equal(work.rid,nativeId);
+        assert.equal(row.report.result,'done');
+        assert.ok(row.report.receipt_id);
+        assert.equal(work.terminal.report_receipt_id,row.report.receipt_id);
+        assert.throws(()=>assertCustody({...observed,id:foreign.request_id}),{name:'AssertionError'});
+        assert.throws(()=>assertCustody({...observed,reads:2}),{name:'AssertionError'});
+        const again=await boundary('get',nativeId,'--json');
+        assert.equal(again.code,0,again.stderr);
+        assert.equal(nativeReadCount(),1,'repeated supported read must not add consumption');
+      } finally {
+        if(recovered.child.exitCode===null&&recovered.child.signalCode===null) recovered.kill('SIGKILL');
+        await recovered.exited;
+      }
 
       const decided=await boundary('decide',nativeId,'useful_no_change');
       assert.equal(decided.code,0,decided.stderr);
