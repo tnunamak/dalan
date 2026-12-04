@@ -110,7 +110,7 @@ export const COMMANDS = [
   { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID TEXT [--json]' },
   { name: 'questions', summary: 'List a job\'s open worker questions', usage: 'dalan questions ID [--json]' },
   { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--json]' },
-  { name: 'tell', summary: 'Send a message to workers', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
+  { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
   { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
   { name: 'claims', summary: 'List active worker claims', usage: 'dalan claims [--json]' },

@@ -2691,10 +2691,10 @@ export class Store {
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
-    const progress=this.db.prepare(`SELECT p.note,p.created_at,m.message_id
+    const progress=this.db.prepare(`SELECT p.note,p.created_at,p.worker,m.message_id
       FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
-      WHERE p.request_id=? ORDER BY p.id`).all(id).map(({message_id,...event})=>
-        message_id===null?event:{...event,kind:'ack_message',message_id});
+      WHERE p.request_id=? ORDER BY p.id`).all(id).map(({worker,message_id,...event})=>
+        message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker});
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
@@ -2908,11 +2908,12 @@ export class Store {
     if(row.status!=='acknowledged') {
       const at=this.stamp();
       this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(at,id);
-      const binding=this.db.prepare('SELECT request_id FROM work_messages WHERE message_id=?').get(id);
+      const binding=this.db.prepare(`SELECT m.request_id FROM work_messages m JOIN assignments a ON a.request_id=m.request_id
+        WHERE m.message_id=? AND a.status IN ('queued','claimed')`).get(id);
       if(binding) {
-        // This durable child transcript entry does not create an owner attention or completion wake.
+        // This receipt records worker-inbox acknowledgment while work is open. It does not wake the parent.
         const event=this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-          .run(binding.request_id,`Message ${id} acknowledged.`,at,worker);
+          .run(binding.request_id,`Worker inbox ${worker} acknowledged message ${id}.`,at,worker);
         this.db.prepare('UPDATE work_messages SET progress_id=? WHERE message_id=?').run(event.lastInsertRowid,id);
       }
     }

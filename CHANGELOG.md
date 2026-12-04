@@ -11,7 +11,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 - Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.
 - If a worker cannot verify a required capability, Dalan points to a supported adapter.
 - A caller can require identified questions on a worker configured for them. The worker must have both question tools enabled and granted.
-- Use `dalan tell --work ID` to attach a lightweight message to your open work. The acknowledgment appears in that child's transcript without waking the parent.
+- Use `dalan tell --work ID` to attach a lightweight message to your open work. While work is open, a worker-inbox acknowledgment appears in that child's transcript without waking the parent.
 
 ## 0.9.0
 
