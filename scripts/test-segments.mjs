@@ -2,7 +2,7 @@
 // Run the package's ordered test segments to completion and report every exit.
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const invoked = !new URL(import.meta.url).search && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const invoked = !new URL(import.meta.url).search && process.argv[1] && existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+const qualificationRequested = process.argv.length === 4 && process.argv[2] === '--qualification-plan';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const segmentFile = path.join(root, 'scripts/test-segments.json');
 const packageFile = path.join(root, 'package.json');
@@ -208,16 +210,16 @@ const signalStatus = signal => 128 + (os.constants.signals[signal] ?? 1);
 // skipCheck records a skipped group once, with the number of checks in it.
 const countSkipped = checks => checks.reduce((sum, check) => sum + (check.count ?? 1), 0);
 
-function failureSummary(results) {
+function failureSummary(results, total = results.length) {
   const failures = results.filter(result => result.exitCode !== 0 && result.exitCode !== 77);
   const skipped = results.filter(result => result.exitCode === 77);
   const skippedChecks = results.flatMap(result => (result.skippedChecks ?? []).map(check => ({ ...check, index: result.index })));
   const skippedCount = countSkipped(skippedChecks);
   return [
     `TEST SEGMENTS: ${results.length} total, ${results.length - failures.length - skipped.length} passed, ${failures.length} failed, ${skipped.length} skipped${skippedCount ? `, ${skippedCount} checks skipped` : ''}`,
-    ...failures.map(result => `FAIL #${result.index}/${results.length} exit=${result.exitCode}: ${result.command}${result.error ? ` (${result.error.message})` : ''}`),
-    ...skipped.map(result => `SKIP #${result.index}/${results.length}: ${result.command}`),
-    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${results.length} count=${check.count ?? 1}: ${check.name} — ${check.reason}`)
+    ...failures.map(result => `FAIL #${result.index}/${total} exit=${result.exitCode}: ${result.command}${result.error ? ` (${result.error.message})` : ''}`),
+    ...skipped.map(result => `SKIP #${result.index}/${total}: ${result.command}`),
+    ...skippedChecks.map(check => `SKIPPED CHECK #${check.index}/${total} count=${check.count ?? 1}: ${check.name} — ${check.reason}`)
   ].join('\n');
 }
 
@@ -351,7 +353,8 @@ export const runQualificationLane = async ({ name, checkout, network, ordinals, 
     // Run nested sandbox and external-network fixtures in the host lane instead.
     const loopback = network === 'loopback';
     const executable = loopback ? '/usr/bin/bwrap' : process.execPath;
-    const argv = loopback ? ['--dev-bind','/','/','--unshare-net','--die-with-parent','--',process.execPath,...args] : args;
+    const argv = loopback ? ['--dev-bind','/','/','--unshare-net','--unshare-pid','--proc','/proc',
+      '--die-with-parent','--',process.execPath,...args] : args;
     const child = spawn(executable,argv,{
       cwd:checkout,env:{...process.env,DALAN_TEST_PROFILE_JSONL:profile},stdio:['ignore',file.fd,file.fd],
     });
@@ -386,9 +389,14 @@ async function verifyCheckout(checkout, commit, manifestHash) {
 // only through this module API for disposable fixtures; it is not a CLI knob.
 export async function runTestQualification(plan, {manifest,segments, sourceRoot=root,
   observeGovernor=observeQualificationGovernor, runLane=runQualificationLane} ) {
-  assert(plan && Object.keys(plan).sort().join(',') === 'commit,governor,lanes,manifest_sha256,output_dir',
+  assert(plan && Object.keys(plan).sort().join(',') === 'baseline_sha256,commit,expected,governor,lanes,manifest_sha256,output_dir',
     'invalid qualification plan fields');
   assert(typeof plan.commit === 'string' && /^[0-9a-f]{40}$/.test(plan.commit),'exact qualification commit required');
+  assert(typeof plan.baseline_sha256 === 'string' && /^[0-9a-f]{64}$/.test(plan.baseline_sha256),
+    'serial baseline identity required');
+  assert(Array.isArray(plan.expected) && plan.expected.length===segments.length &&
+    plan.expected.every(row=>Array.isArray(row) && row.length===2 && [0,77].includes(row[0]) &&
+      Number.isSafeInteger(row[1]) && row[1]>=0), 'invalid expected segment outcomes');
   const manifestHash = digest(manifest);
   assert.equal(plan.manifest_sha256,manifestHash,'qualification manifest mismatch');
   assert(Array.isArray(plan.lanes) && plan.lanes.length >= 2 && plan.lanes.length <= 12,
@@ -401,7 +409,7 @@ export async function runTestQualification(plan, {manifest,segments, sourceRoot=
   const selected = new Set(), roots = [source], lanes = [];
   for (const [i,lane] of plan.lanes.entries()) {
     assert(lane && Object.keys(lane).sort().join(',') === 'network,ordinals,root','invalid reviewed lane');
-    assert(['loopback','host'].includes(lane.network),'invalid lane network');
+    assert(['loopback','local','host'].includes(lane.network),'invalid lane network');
     assert(lane.network !== 'host' || !lanes.some(other=>other.network==='host'),
       'qualification permits one shared-network lane');
     assert(typeof lane.root === 'string' && path.isAbsolute(lane.root),'absolute staged worktree required');
@@ -439,7 +447,6 @@ export async function runTestQualification(plan, {manifest,segments, sourceRoot=
   // Do not run unreviewed commands alongside another lane.
   if (!interrupted && exclusive.length > 0) await run({name:'serial',checkout:source,ordinals:exclusive});
   if (records.length !== segments.length) failures.push('combined coverage incomplete');
-  if (interrupted) failures.push('qualification interrupted');
   try { assert.deepEqual(await observeGovernor(),governor,'governor changed during qualification'); }
   catch(error) { failures.push(error.message); }
   for (const checkout of roots) {
@@ -449,10 +456,16 @@ export async function runTestQualification(plan, {manifest,segments, sourceRoot=
     } catch(error) { failures.push(error.message); }
   }
   records.sort((a,b)=>a.segment-b.segment);
+  for (const row of records) {
+    const [exit, skipped] = plan.expected[row.segment-1];
+    if (row.exit_code!==exit || row.skipped_checks!==skipped) failures.push('outcome differs from serial baseline at ordinal '+row.segment);
+  }
+  if (interrupted) failures.push('qualification interrupted');
   const runId = randomUUID();
-  const result = {ok:failures.length===0,commit:plan.commit,run_id:runId,manifest_sha256:manifestHash,governor,
+  const result = {ok:failures.length===0,commit:plan.commit,run_id:runId,manifest_sha256:manifestHash,
+    baseline_sha256:plan.baseline_sha256,governor,
     parallel_lanes:lanes.map(({network,ordinals})=>({network,ordinals})),serial_ordinals:exclusive,records,failures};
-  if (records.length === segments.length) {
+  if (result.ok) {
     const rows = records.map(row=>JSON.stringify({...row,lane_run_id:row.run_id,run_id:runId}));
     await writeFile(path.join(outputDir,'segments.jsonl'),rows.join('\n')+'\n',{flag:'wx',mode:0o600});
   }
@@ -518,7 +531,7 @@ async function main() {
     if (interrupted) break;
   }
 
-  const report = failureSummary(results);
+  const report = failureSummary(results,segments.length);
   console.log(`\n${report}`);
   const slowest = results
     .filter(result => typeof result.seconds === 'number')
@@ -536,7 +549,9 @@ async function main() {
 
 // Register the finalizer and signal handlers before allocating any suite state.
 if (invoked) try {
-  await initializeSuite();
+  // The qualification parent only coordinates. Allocate a private HOME and
+  // short socket paths once in each lane, as in the original serial run.
+  if (!qualificationRequested) await initializeSuite();
   if (interrupted) process.exitCode = signalStatus(interrupted);
   else await main();
 } catch (error) {
@@ -544,4 +559,5 @@ if (invoked) try {
   process.exitCode = 1;
 } finally {
   await finalizeSuite();
+  if (interrupted) process.exitCode = signalStatus(interrupted);
 }

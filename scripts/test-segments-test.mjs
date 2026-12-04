@@ -79,7 +79,8 @@ try {
       const commit = git('-C',sourceRoot,'rev-parse','HEAD');
       for (const checkout of copies) git('clone','-q','--',sourceRoot,checkout);
       const governor = {cgroup:'/fixture',cpu_max:'200000 100000',memory_max:'10240000',pids_max:'32'};
-      const plan = {commit,manifest_sha256:manifestHash,governor,output_dir:path.join(root,label,'out'),
+      const plan = {commit,manifest_sha256:manifestHash,baseline_sha256:'a'.repeat(64),
+        expected:[[0,0],[0,0],[0,0],[77,0],[0,0]],governor,output_dir:path.join(root,label,'out'),
         lanes:[{root:copies[0],network:'loopback',ordinals:[1]},
           {root:copies[1],network:'loopback',ordinals:[2,4]},
           {root:copies[2],network:'host',ordinals:[3]}]};
@@ -108,6 +109,12 @@ try {
     await assert.rejects(runTestQualification({...pass.plan,manifest_sha256:'0'.repeat(64)},pass.options),/manifest mismatch/);
     const sharedNetwork = pass.plan.lanes.map(lane=>({...lane,network:'host'}));
     await assert.rejects(runTestQualification({...pass.plan,lanes:sharedNetwork},pass.options),/one shared-network lane/);
+    const mismatched = {...pass.plan,output_dir:path.join(root,'changed-skip'),
+      expected:pass.plan.expected.map((row,i)=>i===3?[0,0]:row)};
+    const differentResult = await runTestQualification(mismatched,pass.options);
+    assert.equal(differentResult.ok,false);
+    assert(differentResult.failures.includes('outcome differs from serial baseline at ordinal 4'));
+    await assert.rejects(fs.access(path.join(mismatched.output_dir,'segments.jsonl')), {code:'ENOENT'});
     const dirtyCheckout = pass.plan.lanes[2].root;
     const dependency = path.join(dirtyCheckout,'node_modules');
     const alternate = path.join(root,'alternate-deps');

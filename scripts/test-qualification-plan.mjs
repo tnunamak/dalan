@@ -13,10 +13,12 @@ assert(baselineFile && policyFile && outputDir && roots.length >= 2 && roots.len
 const manifest = await readFile(new URL('./test-segments.json',import.meta.url),'utf8');
 const segments = JSON.parse(manifest);
 const manifestHash = createHash('sha256').update(manifest).digest('hex');
-const baseline = (await readFile(baselineFile,'utf8')).trim().split('\n').map(JSON.parse);
+const baselineText = await readFile(baselineFile,'utf8');
+const baseline = baselineText.trim().split('\n').map(JSON.parse);
 const ordinals = segments.map((_,i)=>i+1);
 validateQualificationReceipts(baseline,ordinals,segments,manifestHash);
-assert(baseline.every(row=>row.exit_code===0 || row.exit_code===77),'baseline contains failed segments');
+assert(baseline.every(row=>(row.exit_code===0 || row.exit_code===77) && !Object.hasOwn(row,'lane_run_id')),
+  'baseline must come from a passing serial run');
 
 const policy = JSON.parse(await readFile(policyFile,'utf8'));
 assert.equal(policy.manifest_sha256,manifestHash,'isolation policy does not match manifest');
@@ -33,20 +35,31 @@ const group = (network, selected) => {
 };
 
 const host = group('host',policy.host);
+const local = group('local',policy.local);
 const loopback = group('loopback',policy.loopback);
-const isolatedCount = roots.length - Number(host.ordinals.length > 0);
-assert(loopback.ordinals.length >= isolatedCount,'not enough reviewed tests for requested isolated lanes');
-const balanced = Array.from({length:isolatedCount},()=>({network:'loopback',ordinals:[],wallMs:0}));
+const localCount = policy.local_lanes;
+const loopbackCount = roots.length - localCount - Number(host.ordinals.length > 0);
+assert(Number.isSafeInteger(localCount) && localCount>=0 && localCount<=roots.length &&
+  (localCount>0)===(local.ordinals.length>0) && loopbackCount>0,'invalid local/loopback lane split');
 const byOrdinal = new Map(baseline.map(row=>[row.segment,row]));
-loopback.ordinals.sort((a,b)=>byOrdinal.get(b).wall_ms-byOrdinal.get(a).wall_ms || a-b);
-for (const ordinal of loopback.ordinals) {
-  const lane = balanced.reduce((a,b)=>a.wallMs<=b.wallMs?a:b);
-  lane.ordinals.push(ordinal);
-  lane.wallMs += byOrdinal.get(ordinal).wall_ms;
+function balance(group, count) {
+  assert(group.ordinals.length>=count,'not enough reviewed tests for requested lanes');
+  const lanes = Array.from({length:count},()=>({network:group.network,ordinals:[],wallMs:0}));
+  group.ordinals.sort((a,b)=>byOrdinal.get(b).wall_ms-byOrdinal.get(a).wall_ms || a-b);
+  for (const ordinal of group.ordinals) {
+    const lane = lanes.reduce((a,b)=>a.wallMs<=b.wallMs?a:b);
+    lane.ordinals.push(ordinal);
+    lane.wallMs += byOrdinal.get(ordinal).wall_ms;
+  }
+  return lanes;
 }
+const balanced = [...balance(loopback,loopbackCount),...balance(local,localCount)];
 if (host.ordinals.length) balanced.push(host);
 const commit = execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
 const governor = await observeQualificationGovernor();
 const canonicalRoots = await Promise.all(roots.map(root=>realpath(root)));
 const lanes = balanced.map(({network,ordinals},i)=>({root:canonicalRoots[i],network,ordinals}));
-console.log(JSON.stringify({commit,manifest_sha256:manifestHash,output_dir:path.resolve(outputDir),governor,lanes},null,2));
+const expected = ordinals.map(i=>[byOrdinal.get(i).exit_code,byOrdinal.get(i).skipped_checks]);
+const baselineHash = createHash('sha256').update(baselineText).digest('hex');
+console.log(JSON.stringify({commit,manifest_sha256:manifestHash,baseline_sha256:baselineHash,expected,
+  output_dir:path.resolve(outputDir),governor,lanes},null,2));
