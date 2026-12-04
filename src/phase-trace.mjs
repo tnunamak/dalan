@@ -50,18 +50,25 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
       const at=now(), due=[];
       for(const [worker,offer] of offers) {
         if(at-offer.since<OFFER_STALL_MS) continue;
-        if(!stillOffered(worker,offer.subject,offer.readyIds)) {
-          endOffer(worker,'no_eligible_offer');
-          continue;
-        }
-        if(offer.alerted||at-(lastOfferAlert.get(worker)??-Infinity)<OFFER_ALERT_INTERVAL_MS) continue;
-        offer.alerted=true;
-        remember(lastOfferAlert,worker,at);
-        const stall={worker,call_id:offer.callId,stall_ms:gap(offer.since,at)};
-        log({kind:'claim_offer_stalled',...stall});
-        due.push(stall);
+        const ready=stillOffered(worker,offer.subject,offer.readyIds);
+        if(ready===false) endOffer(worker,'no_eligible_offer');
+        if(ready!==true||offer.alertPending||offer.alerted||
+           at-(lastOfferAlert.get(worker)??-Infinity)<OFFER_ALERT_INTERVAL_MS) continue;
+        offer.alertPending=true;
+        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at)});
       }
       return due;
+    },
+    offerAlertResult(stall,delivered) {
+      const offer=offers.get(stall.worker);
+      if(offer?.callId===stall.call_id) {
+        offer.alertPending=false;
+        if(delivered) offer.alerted=true;
+      }
+      if(delivered) {
+        remember(lastOfferAlert,stall.worker,now());
+        log({kind:'claim_offer_stalled',...stall});
+      }
     },
     // A list_pending call showed these rows: keep the first time each one was seen.
     listed(requestIds) {

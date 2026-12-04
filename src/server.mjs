@@ -918,7 +918,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer) {
     const recommended=reason==='ready'?next:0;
     const readyIds=ready.slice(0,recommended).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,ready_head_ids:readyIds});
-    onOffer?.({worker,subject,callId,readyIds});
+    if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
   }
   return response;
 }
@@ -1364,7 +1364,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const admission=!store.paused()&&(row.status==='queued'||row.status==='claimed'&&held&&!(held.claimant===claimant&&held.subject===subject)&&store.leaseExpired(held));
       let preflight=null;
       if(admission) {
-        try { preflight=await preflightPR(row.assignment); }
+        try {
+          preflight=await preflightPR(row.assignment);
+          if(preflight) store.clearPrClaimMismatch(requestId,preflight);
+        }
         catch(error) {
           if(error.prHeadMismatch) store.recordPrClaimMismatch(requestId,error.prHeadMismatch);
           throw error;
@@ -2292,13 +2295,21 @@ setInterval(()=>checkAlerts(store,log).catch(e=>log({kind:'alert_error',reason:e
 setInterval(()=>{
   try {
     const due=phaseTrace.dueOfferStalls((worker,subject,ids)=>{
-      if(store.paused()||quiescing||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return false;
-      const {ready,available,next}=batchRoom(subject,worker);
-      return available>0&&next>0&&ready.slice(0,next).some(item=>ids.includes(item.request_id));
+      const queued=store.db.prepare(`SELECT 1 FROM assignments WHERE status='queued'
+        AND request_id IN (${ids.map(()=>'?').join(',')}) LIMIT 1`).get(...ids);
+      if(!queued) return false;
+      if(store.paused()||quiescing||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
+      const {ready,next}=batchRoom(subject,worker);
+      return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
     });
-    for(const {worker,stall_ms} of due) {
-      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} received an offer and sent no claim for ${Math.floor(stall_ms/60000)} minutes. Check the worker conversation.`,log)
-        .catch(error=>log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)}));
+    for(const stall of due) {
+      const {worker,call_id,stall_ms}=stall;
+      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} received an offer and sent no claim for ${Math.floor(stall_ms/60000)} minutes. Check the worker conversation.`,log,
+        {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
+        .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
+          phaseTrace.offerAlertResult(stall,false);
+          log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)});
+        });
     }
   } catch(error) { log({kind:'claim_offer_alert_error',reason:redactNote(error.message)}); }
 },60000).unref();

@@ -28,6 +28,7 @@ let service;
 try {
   fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true});
   fs.writeFileSync(path.join(home,'.config/dalan/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:['test/fixture']}}}),{mode:0o600});
+  fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify({max_claimed_outer_assignments:1}),{mode:0o600});
   fs.mkdirSync(path.join(home,'bin'),{recursive:true});
   fs.writeFileSync(path.join(home,'bin','gh'),`#!/usr/bin/env node
 const fs=require('fs');const args=process.argv.slice(2);
@@ -78,6 +79,12 @@ process.stdout.write(JSON.stringify(observation));
   assert(!afterMismatch.next_queued?.some(item=>item.request_id===moved.request_id),'known stale revision advertised as claimable');
   assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
   observe(open);
+  const occupying=assignment();assert.equal((await submit(occupying)).code,200);
+  const occupyingClaim=await rpc('claim',{request_id:occupying.request_id,claimant:'pr-test'});
+  assert.ok(occupyingClaim.claim_id,JSON.stringify(occupyingClaim));
+  await rejectClaim(moved,/capacity_full/);
+  assert.equal(countRows('pr_claim_blocks',moved.request_id),0,'matching preflight clears the stale block even at capacity');
+  await rpc('finish',{request_id:occupying.request_id,claim_id:occupyingClaim.claim_id,outcome:'completed',result:'done'});
   const restored=await rpc('claim',{request_id:moved.request_id,claimant:'pr-test'});
   assert.ok(restored.claim_id,'an explicit claim can recheck a restored pin');
   assert.equal(countRows('pr_claim_blocks',moved.request_id),0);

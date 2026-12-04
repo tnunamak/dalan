@@ -684,7 +684,15 @@ async function handleQuestions(s, ctl, say, client, notice) {
         continue;
       }
       const accepted = response.content?.answer;
-      if (typeof accepted !== 'string' || !accepted.trim()) continue;
+      if (typeof accepted !== 'string' || !accepted.trim()) {
+        if (ctl.blankAnswerNotices?.has(q.question_id)) {
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        } else {
+          (ctl.blankAnswerNotices ??= new Set()).add(q.question_id);
+          await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} received no answer. The question is still open. I will ask once more. To answer manually: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
+        }
+        continue;
+      }
       (ctl.askedQuestions ??= new Set()).add(q.question_id);
       const stillOpen = await live(q.question_id);
       if (ctl.cancelled) return;

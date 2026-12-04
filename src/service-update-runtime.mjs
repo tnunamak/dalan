@@ -371,7 +371,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
     fs.writeFileSync(pinFile, JSON.stringify({ version, catalogs: {} }), { mode: 0o600, flag: 'wx' });
     try { await requireCatalogGuard(repo, env, receipt, options, stopProbe); }
-    finally { fs.rmSync(pinFile, { force: true }); }
+    finally { if (settled) fs.rmSync(pinFile, { force: true }); }
     child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'ignore', 'ignore'] });
     let spawnError = null, closed = false;
     child.on('error', error => { spawnError = error; });
