@@ -355,7 +355,9 @@ export const runQualificationLane = async ({ name, checkout, network, ordinals, 
     const executable = loopback ? '/usr/bin/bwrap' : process.execPath;
     const argv = loopback ? ['--dev-bind','/','/','--unshare-net','--unshare-pid','--proc','/proc',
       '--die-with-parent','--',process.execPath,...args] : args;
-    const child = spawn(executable,argv,{
+    // Intentional process failures are covered by their exit and log receipts.
+    // Core dumps are unrelated to the tests and can fill the staged checkout.
+    const child = spawn('/bin/sh',['-c','ulimit -c 0 && exec "$@"','qualification-lane',executable,...argv],{
       cwd:checkout,env:{...process.env,DALAN_TEST_PROFILE_JSONL:profile},stdio:['ignore',file.fd,file.fd],
     });
     qualificationChildren.add(child);

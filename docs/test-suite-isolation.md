@@ -22,7 +22,8 @@ manifest in one passing run. The plan records each expected exit and recorded
 skip count by original ordinal. A changed capability or skip needs a new
 serial reference under that host configuration.
 
-The policy leaves newly added or unreviewed commands in the serial phase.
+Commands absent from the reviewed policy run in the serial phase. Changing the
+manifest requires a new policy digest and a matching serial baseline.
 The loopback lanes have separate network and PID namespaces. Tests that inspect
 the original filesystem owners, use normal DNS behavior, or exercise the native
 trial tools share the host network with independent checkout and fixture roots.
