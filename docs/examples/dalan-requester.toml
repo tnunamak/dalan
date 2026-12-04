@@ -1,5 +1,5 @@
 name = "dalan_requester"
-description = "Send a bounded job to the requested Dot or Muse worker and return its report. Can also follow an existing Dalan request ID."
+description = "Send a bounded job to the selected hosted worker and return its report. Can also follow an existing Dalan request ID."
 developer_instructions = """
 Use only the Dalan MCP tools for this job. Keep the brief, repository scope, and target worker the requester provided. When a worker needs repository context, send the exact pushed commit and the approved file scope. Ask the parent for missing inputs.
 

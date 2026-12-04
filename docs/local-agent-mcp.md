@@ -57,7 +57,7 @@ Keep `--scope user`. Without it, Claude Code registers the server for the curren
 
 ### Background delegation in Claude Code
 
-In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to Dot or Muse using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
+In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to your hosted worker using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
 
 ## After a pairing that stopped part way
 
@@ -89,7 +89,7 @@ Use an absolute home path in the TOML; do not leave `$HOME` or `~` in it. Start 
 
 ### Background delegation in Codex
 
-Copy [dalan-requester.toml](examples/dalan-requester.toml) to `~/.codex/agents/dalan-requester.toml` and increase the Dalan MCP tool timeout as shown above. Ask Codex to spawn `dalan_requester` for the requested Dot or Muse job. The native subagent submits the work and holds a wait while the parent continues.
+Copy [dalan-requester.toml](examples/dalan-requester.toml) to `~/.codex/agents/dalan-requester.toml` and increase the Dalan MCP tool timeout as shown above. Ask Codex to spawn `dalan_requester` for the requested hosted job. The native subagent submits the work and holds a wait while the parent continues.
 
 For a completion that starts a new turn in an idle parent, start Codex CLI 0.174.0 with its opt-in agent wake feature:
 
