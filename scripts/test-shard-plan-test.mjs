@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 
 const cases = [
   {ordinal:1, command:'repeat', measuredMs:10},
@@ -39,4 +40,43 @@ test('shard coverage rejects wrong assignments, duplicate ordinals and missing o
   const missing = planTestShards(cases, 2);
   missing.lanes[0].entries.pop();
   assert.throws(() => assertPlanCoverage(cases, missing), /missing planned ordinal/);
+});
+
+test('affected plan preserves original ordinals, including repeated standalone commands', async () => {
+  const {planAffectedOrdinals} = await loadPlanner();
+  const manifest = JSON.stringify([
+    'node --test scripts/a-test.mjs',
+    'node scripts/b-test.mjs',
+    '  node   --test   scripts/a-test.mjs   ',
+    'node scripts/helper.mjs',
+  ]);
+  const manifestSha256 = createHash('sha256').update(manifest).digest('hex');
+  const base = { manifest, manifestSha256, reviewedFixtures: {
+    'scripts/a-test.mjs': 'standalone-test',
+    'scripts/b-test.mjs': 'standalone-test',
+  }};
+  const a = {status:'modified', path:'scripts/a-test.mjs'};
+  assert.deepEqual(planAffectedOrdinals({...base, changes:[a]}),
+    {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[1,3]});
+  assert.deepEqual(planAffectedOrdinals({...base, changes:[{status:'modified', path:'scripts/b-test.mjs'}, a]}),
+    {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[1,2,3]});
+  for (const change of [
+    {status:'deleted', path:a.path},
+    {status:'renamed', path:a.path, previousPath:'scripts/old-test.mjs'},
+    {status:'modified', path:'scripts/helper.mjs'},
+    {status:'modified', path:'scripts/not-registered-test.mjs'},
+    {status:'modified', path:' scripts/a-test.mjs'},
+    {status:'modified', path:'scripts/../scripts/a-test.mjs'},
+    {status:'modified', path:'scripts/a-test.mjs; true'},
+  ]) {
+    assert.deepEqual(planAffectedOrdinals({...base, changes:[change]}).ordinals,[1,2,3,4]);
+    assert.equal(planAffectedOrdinals({...base, changes:[change]}).selection,'full');
+  }
+  assert.equal(planAffectedOrdinals({...base, changes:[a], manifestSha256:'0'.repeat(64)}).reason,'manifest-mismatch');
+  assert.equal(planAffectedOrdinals({...base, changes:[a], reviewedFixtures:{}}).reason,'unreviewed-or-unsafe-file');
+  assert.equal(planAffectedOrdinals({...base, changes:[]}).reason,'no-verified-changes');
+  const ambiguous = JSON.stringify(['node --test scripts/a-test.mjs','node --test scripts/a-test.mjs scripts/b-test.mjs']);
+  assert.deepEqual(planAffectedOrdinals({...base, manifest:ambiguous,
+    manifestSha256:createHash('sha256').update(ambiguous).digest('hex'), changes:[a]}),
+  {selection:'full',reason:'unregistered-or-ambiguous-command',ordinals:[1,2]});
 });
