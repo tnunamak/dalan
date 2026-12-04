@@ -57,9 +57,20 @@ async function main() {
       const { runs: _removed, ...properties } = schema.properties;
       assert.throws(() => assertStructuredFinishShape({ ...schema, properties }, profile),
         /batch-claim-v1: structured finish schema missing runs/);
+      // Use the same inert receipt shapes as D9 (runs) and D14 (measured sessions)
+      // in ideal-c-test.mjs. This checks advertisement, not storage or provenance.
+      const startedAt = Date.now() - 120 * 60_000;
       accepts(finish, { ...base, outcome: 'completed', result: 'done',
-        runs: [{ id: 'run_fixture', outcome: 'completed' }], session: { id: 'session_fixture' }, run_limit: 'fixture_limit',
-      }, 'finish with structured run evidence');
+        runs: [
+          { command: 'npm ci', exit_code: 0, output_tail: 'added 3 packages' },
+          { command: 'node --test t.mjs', exit_code: 1, output_tail: 'not ok 1 - sample' },
+        ],
+        session: {
+          started_at: new Date(startedAt).toISOString(),
+          ended_at: new Date(startedAt + 7 * 60_000).toISOString(),
+        },
+        run_limit: 'public clone worked; no registry mirror',
+      }, 'finish with a worker-reported run and measured session');
     }
     accepts(progress, { ...base, note: 'n'.repeat(5000) }, 'progress with a 5000-character note');
     if (profile === 'batch-claim-v1') {
