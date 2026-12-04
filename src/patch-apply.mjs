@@ -111,6 +111,7 @@ function publicationBudget(timeoutMs) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
+  if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
@@ -145,7 +146,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
             throw new Error('materialize result changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);

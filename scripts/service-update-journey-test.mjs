@@ -106,7 +106,17 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     fs.writeFileSync(assignment, JSON.stringify({ schema_version: 1, request_id: requestId,
       brief: 'Keep this queued job across an update.', inputs: [], expected_output: 'one report', execution_scope: 'read-only' }));
     cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment]);
-    assert.equal(cli(['get', requestId]).status, 'queued');
+    // cli get uses the original fixture owner's locally recorded receipt; never print it.
+    const observeOwnedJob = () => {
+      const job = cli(['get', requestId]);
+      return { requestId: job.request_id, worker: job.target_worker, status: job.status };
+    };
+    const expectedOwnedJob = { requestId, worker: 'fern', status: 'queued' };
+    const assertOwnedJob = (observed) =>
+      assert.deepEqual(observed, expectedOwnedJob, 'update must preserve the authorized job identity');
+    assert.throws(() => assertOwnedJob({ ...expectedOwnedJob, worker: 'muse' }),
+      /update must preserve the authorized job identity/);
+    assertOwnedJob(observeOwnedJob());
     const candidate = packageFixture(candidateVersion, true);
     const next = packageFixture(nextVersion, true);
     const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
@@ -139,7 +149,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(applied.outcome, 'updated');
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
-    assert.equal(cli(['get', requestId]).status, 'queued', 'the update retains queued work and its owner receipt');
+    assertOwnedJob(observeOwnedJob());
     const sentinel = path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel');
     fs.writeFileSync(sentinel, 'saved'); failRestart = true;
     const obstructedResult = path.join(home, 'update-result.json');
@@ -152,7 +162,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(fs.realpathSync(path.join(home, 'current')), candidate);
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
-    assert.equal(cli(['get', requestId]).status, 'queued', 'rollback retains queued work and its owner receipt');
+    assertOwnedJob(observeOwnedJob());
     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
     fs.mkdirSync(obstructedResult);
     try {

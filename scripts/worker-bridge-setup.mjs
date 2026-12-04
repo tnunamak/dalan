@@ -917,24 +917,6 @@ export function workerRouteReference(home, retained, view, custody) {
 }
 
 export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic, observeRoute = observeRetainedRoute, platform = process.platform }) {
-  const reference = path.join(configDir, 'route-reference.json');
-  let ref = readReference(o.home, reference);
-  const home = ref?.home ?? gozarHomeFor(env);
-  const custody = ref?.custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, home);
-  const target = o.lan ? `${o.lan.address}:${o.lan.port}` : `127.0.0.1:${o.port}`;
-  const external = !ref?.handle || ref.handle.kind === 'external';
-  const remember = value => {
-    const next = { ...value, custody };
-    write(reference, JSON.stringify(next));
-    ref = next;
-  };
-  gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRoute(gozar, ref);
-  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
-    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
-    consent, remember, recovery: ref, external: true,
-  });
-  if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
   const retainedInstall = () => {
     const dir = unitDirFor(platform, env);
     const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
@@ -945,8 +927,28 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     };
     return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
   };
-  let retained;
+  let phase = 'route_preparation';
+  let view, retained;
   try {
+    const reference = path.join(configDir, 'route-reference.json');
+    let ref = readReference(o.home, reference);
+    const home = ref?.home ?? gozarHomeFor(env);
+    const custody = ref?.custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, home);
+    const target = o.lan ? `${o.lan.address}:${o.lan.port}` : `127.0.0.1:${o.port}`;
+    const external = !ref?.handle || ref.handle.kind === 'external';
+    const remember = value => {
+      const next = { ...value, custody };
+      write(reference, JSON.stringify(next));
+      ref = next;
+    };
+    gozar ??= await resolveGozar({ env, home, custody });
+    const observed = ref && await observeRoute(gozar, ref);
+    view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
+      gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
+      consent, remember, recovery: ref, external: true,
+    });
+    if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
+    phase = 'public_verification';
     if (external) requireExternalRoute(view, url, target);
     if (!isPublished(view) || view.published !== url) {
       retained = retainedInstall();
@@ -957,7 +959,7 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
     }
   } catch (error) {
     error.partialSetup = {
-      phase: 'public_verification', ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
+      phase, ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
     };
     throw error;
   }
@@ -1021,7 +1023,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
   try { await run(process.argv.slice(2)); }
   catch (e) {
     console.error(`worker-bridge-setup: ${e.message}`);
-    if (e.partialSetup?.phase === 'public_verification') {
+    if (['route_preparation', 'public_verification'].includes(e.partialSetup?.phase)) {
       const { homeRetained, serviceRetained } = e.partialSetup;
       console.error(`worker-bridge-setup: partial setup: home ${homeRetained ? 'retained' : 'not retained'}; service unit ${serviceRetained ? 'retained' : 'not retained'}; resource URL not rewritten.`);
     }

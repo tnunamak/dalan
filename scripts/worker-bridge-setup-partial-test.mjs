@@ -14,7 +14,7 @@ const unit = join(unitDir, 'dot-bridge-fixture.service');
 const retained = { home: join(scratch, 'routes'), handle: { kind: 'local' }, custody: 'fixture' };
 const gozar = {};
 
-async function verifyFailure(platform, expected, beforeFailure = async () => {}) {
+async function verifyFailure(platform, expected, beforeFailure = async () => {}, phase = 'public_verification') {
   const writes = [];
   let observed = false;
   await assert.rejects(publishWorkerRoute({
@@ -33,7 +33,7 @@ async function verifyFailure(platform, expected, beforeFailure = async () => {})
     consent: () => assert.fail('recorded route should not need provider consent'),
   }), error => {
     assert.deepEqual(error.partialSetup, {
-      phase: 'public_verification', ...expected, resourceUrlRewritten: false,
+      phase, ...expected, resourceUrlRewritten: false,
     });
     return true;
   });
@@ -46,6 +46,9 @@ try {
   await mkdir(unitDir, { recursive: true });
   await writeFile(unit, 'synthetic service unit');
   await verifyFailure('linux', { homeRetained: true, serviceRetained: true });
+  const preparationError = new Error('synthetic route preparation failed');
+  await verifyFailure('linux', { homeRetained: true, serviceRetained: true }, async () => { throw preparationError; }, 'route_preparation');
+  assert.equal(preparationError.message, 'synthetic route preparation failed');
   await verifyFailure('freebsd', { homeRetained: true, serviceRetained: false });
   await verifyFailure('linux', { homeRetained: false, serviceRetained: false }, async () => {
     await rm(home, { recursive: true });
