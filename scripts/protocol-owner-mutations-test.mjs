@@ -78,6 +78,13 @@ try {
   assert.equal(store.questions(cancelId)[0].consumed_at,null);
   assert.equal(store.questions(cancelId)[0].answered_at,null);
   const afterCancel=snapshot(cancelId);
+  const checkOriginalCancellation=r=>assert.deepEqual(r,cancelled);
+  // A false receipt guard must fail even if the job remains cancelled.
+  assert.throws(()=>checkOriginalCancellation({...cancelled,authority_revoked:false}),{code:'ERR_ASSERTION'});
+  unchanged(cancelId,()=>answerProtocolQuestion(store,cancelId,'open-question','yes',token,
+    {...cancelCommand,key:'stale-answer-after-cancel'}),/revision_conflict/);
+  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'different reason',token,cancelCommand),/command_conflict/);
+  checkOriginalCancellation(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand));
   assert.deepEqual(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand),cancelled);
   assert.equal(snapshot(cancelId),afterCancel);
   unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop',token,context(cancelId,'cancel-again')),/TERMINAL/);
