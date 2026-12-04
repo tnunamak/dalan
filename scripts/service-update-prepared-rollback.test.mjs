@@ -43,9 +43,20 @@ test('a prepared update abort preserves the unit edit and original selection', a
       }
     },
   };
+  const resultFile = path.join(home, 'update-result.json');
+  const staleSuccess = { outcome: 'updated', started_at_ms: 1, timestamp: '2000-01-01T00:00:00.000Z' };
+  writeJson(resultFile, staleSuccess);
+  const assertPreparedRollback = result => {
+    assert.equal(result.outcome, 'rolled_back', 'prepared rollback must replace a stale successful result');
+    assert.equal(result.phase, 'switch');
+    assert.ok(Number.isFinite(result.started_at_ms) && result.started_at_ms > staleSuccess.started_at_ms);
+    assert.ok(Number.isFinite(Date.parse(result.timestamp)));
+  };
+  assert.throws(() => assertPreparedRollback(staleSuccess), /prepared rollback must replace/);
   await assert.rejects(updateService({ home }, seams), /configuration changed while stopping/);
   assert.equal(fs.readFileSync(unit, 'utf8'), originalUnit + '# operator edit\n');
   assert.equal(fs.lstatSync(current).ino, currentInode, 'the selection symlink was never replaced');
   assert.equal(fs.realpathSync(current), oldRepo);
   assert.deepEqual(serviceCalls, ['stop', 'stop', 'daemon-reload', 'restart']);
+  assertPreparedRollback(JSON.parse(fs.readFileSync(resultFile, 'utf8')));
 });
