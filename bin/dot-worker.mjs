@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { defaultPath,workspaceRoot,rootWarnings } from '../src/paths.mjs';
+import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
 import net from 'node:net';
@@ -157,7 +157,7 @@ function download(id,output,ownerHeaders) {
 const artifactIdPattern=/^art_[-\w]{8,128}$/;
 function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
 function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
-function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return path.join(receipts,createHash('sha256').update(id).digest('hex')+'.json'); }
+function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return ownerReceiptFile(receipts,id); }
 function receipt(id) {
   let text;
   try { text=fs.readFileSync(receiptPath(id),'utf8'); }
@@ -664,7 +664,7 @@ async function main() {
       if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
-    case 'get': { refuseUnknownOptions('get',{flags:['--json']}); const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+    case 'get': { refuseUnknownOptions('get',{flags:['--json','--peek']}); const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }

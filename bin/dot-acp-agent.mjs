@@ -2,6 +2,7 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -624,12 +625,8 @@ async function handleQuestions(s, ctl, say, client, notice) {
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed
   // again, or get the answer elsewhere. Only an open question of an open job under the current claim is live.
   const live = async questionId => {
-    const q = (await listQuestions()).find(item => item.question_id === questionId), row = await readRowOrThrow(rid);
-    if (!q || ['finished','cancelled'].includes(row.status) || q.answered_at || q.answer != null) return null;
-    const claim = row.claim, expires = Date.parse(claim?.lease_expires_at);
-    if (!claim || claim.state !== 'active' || !Number.isFinite(expires) || expires <= Date.now() ||
-        q.epoch !== claim.epoch || q.claim_id !== claim.claim_id) return null;
-    return q;
+    const questions = await listQuestions(), row = await readRowOrThrow(rid);
+    return liveClaimQuestions(row, questions).find(question => question.question_id === questionId) ?? null;
   };
   const questions = await listQuestions();
   if (ctl.cancelled) return;

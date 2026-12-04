@@ -154,13 +154,33 @@ try {
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(init.protocolVersion, '2025-06-18');
   assert.ok(init.capabilities.tools);
-  assert.equal(init.capabilities.tasks, undefined, 'the server must not claim the optional MCP Tasks extension');
+  assert.equal(init.capabilities.tasks, undefined, 'legacy initialize does not advertise Tasks');
   assert.equal(init.serverInfo.name, 'dalan-mcp');
   const unknown = (await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(unknown.protocolVersion, '2025-11-25');
   const unsupportedTasks = await rpc('tasks/get', { taskId: 'fixture-task' });
-  assert.equal(unsupportedTasks.error?.code, -32601, 'MCP Tasks are explicitly unsupported until negotiated');
+  assert.equal(unsupportedTasks.error?.code, -32601, 'Tasks methods require the modern MCP wire format');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+  const TASKS = 'io.modelcontextprotocol/tasks';
+  const modern = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} }, elicitation: { form: {} } },
+  };
+  const modernRpc = (method, params = {}, meta = modern) => rpc(method, { ...params, _meta: meta });
+  const discovered = await modernRpc('server/discover');
+  assert.equal(discovered.result?.resultType, 'complete', JSON.stringify(discovered));
+  assert.ok(discovered.result.supportedVersions.includes('2026-07-28'));
+  assert.deepEqual(discovered.result.capabilities.extensions, { [TASKS]: {} });
+  assert.equal((await modernRpc('ping', {}, { ...modern, 'io.modelcontextprotocol/protocolVersion': '1999-01-01' })).error?.code, -32022);
+  const secretVersion = 'Bearer fixture-opaque-version-f620ef4e';
+  const unsafeVersion = await modernRpc('ping', {}, { ...modern, 'io.modelcontextprotocol/protocolVersion': secretVersion });
+  assert.equal(unsafeVersion.error?.code, -32022);
+  assert.doesNotMatch(JSON.stringify(unsafeVersion), /fixture-opaque-version-f620ef4e/);
+  assert.equal((await modernRpc('ping', {}, { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' })).error?.code, -32602);
+  const modernList = await modernRpc('tools/list');
+  assert.equal(modernList.result.resultType, 'complete');
+  assert.ok(modernList.result.tools.some(tool => tool.name === 'dalan_delegate'));
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
@@ -386,6 +406,76 @@ try {
   assert.deepEqual(result.structuredContent, textOf(result));
   const accepted = await call('dalan_accept', { request_id: requestId, verdict: 'accept', note: 'fixture accepts' });
   assert.notEqual(accepted.isError, true, JSON.stringify(accepted));
+
+  // The modern Tasks route uses the real bridge as its durable task state.
+  const delegatedId = `req_${randomUUID()}`;
+  const delegated = { name: 'dalan_delegate', arguments: { assignment: { ...assignment, request_id: delegatedId }, execution: 'none' } };
+  const noTasks = { ...modern, 'io.modelcontextprotocol/clientCapabilities': {} };
+  const missingCapability = await modernRpc('tools/call', delegated, noTasks);
+  assert.equal(missingCapability.error?.code, -32021);
+  assert.equal((await call('dalan_result', { request_id: delegatedId })).isError, true);
+  const refusedTask = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, worker: '-bad' } });
+  assert.equal(refusedTask.result?.resultType, 'complete');
+  assert.equal(refusedTask.result?.isError, true);
+  const delegation = await modernRpc('tools/call', delegated);
+  assert.equal(delegation.result?.resultType, 'task', JSON.stringify(delegation));
+  const { taskId: handle, createdAt } = delegation.result;
+  assert.notEqual(handle, delegatedId);
+  assert.ok(Number.isFinite(Date.parse(createdAt)));
+  assert.equal((await modernRpc('tools/call', delegated)).result.taskId, handle);
+  assert.equal((await modernRpc('tasks/get', { taskId: delegatedId })).error?.code, -32602);
+  const forged = handle.slice(0, -1) + (handle.endsWith('a') ? 'b' : 'a');
+  assert.equal((await modernRpc('tasks/cancel', { taskId: forged })).error?.code, -32602);
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
+
+  const { claim_id: delegatedClaim } = await workerCall('claim', { request_id: delegatedId, claimant: 'acme-agent' });
+  await workerCall('ask_question', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question', text: 'Which phrase goes in the task report?' });
+  const input = (await modernRpc('tasks/get', { taskId: handle })).result;
+  assert.equal(input.status, 'input_required');
+  assert.equal(input.inputRequests['task.question'].method, 'elicitation/create');
+  const noForms = { ...modern, 'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} } } };
+  const waitingElsewhere = (await modernRpc('tasks/get', { taskId: handle }, noForms)).result;
+  assert.equal(waitingElsewhere.status, 'working');
+  assert.equal(waitingElsewhere.inputRequests, undefined);
+  const assertAck = ({ result, error }) => {
+    assert.equal(error, undefined);
+    const { _meta, ...ack } = result;
+    assert.deepEqual(ack, { resultType: 'complete' });
+  };
+  const answer = { taskId: handle, inputResponses: {
+    'not-outstanding': { action: 'accept', content: { answer: 'ignore this' } },
+    'task.question': { action: 'accept', content: { answer: 'native task report' } },
+  } };
+  assertAck(await modernRpc('tasks/update', answer));
+  assertAck(await modernRpc('tasks/update', answer));
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
+  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
+  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
+
+  // Read the same task in another stdio process, simulating a host reconnect.
+  const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
+  const afterReconnect = await cli(['mcp'], terminalFrame);
+  assert.equal(afterReconnect.code, 0, afterReconnect.stderr);
+  const taskResult = JSON.parse(afterReconnect.stdout).result;
+  assert.equal(taskResult.resultType, 'complete');
+  assert.equal(taskResult.status, 'completed');
+  assert.equal(taskResult.createdAt, createdAt);
+  assert.equal(taskResult.result.structuredContent.report.result, 'native task report');
+  assertAck(await modernRpc('tasks/cancel', { taskId: handle }));
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'completed');
+
+  const stoppingId = `req_${randomUUID()}`;
+  const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });
+  const stoppingHandle = { taskId: stopping.result.taskId };
+  // A human-only decision never becomes a form that grants permission through this route.
+  const { claim_id: stoppingClaim } = await workerCall('claim', { request_id: stoppingId, claimant: 'acme-agent' });
+  await workerCall('ask_question', { request_id: stoppingId, claim_id: stoppingClaim, question_id: 'human.question', text: 'Approve this decision?', purpose: 'human_decision' });
+  assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
+  assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
+  assert.equal(textOf(await call('dalan_questions', { id: stoppingId })).questions[0].answer, null);
+  assertAck(await modernRpc('tasks/cancel', stoppingHandle));
+  assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.status, 'cancelled');
+  assert.equal(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.
   const cancelId = `req_${randomUUID()}`;

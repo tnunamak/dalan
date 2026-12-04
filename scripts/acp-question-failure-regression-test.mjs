@@ -1,3 +1,4 @@
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,11 +14,11 @@ function questionHandler(deps = {}) {
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
   const fixture = { epoch:1, claim_id:'fixture-claim', question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
-  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal',
+  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal','liveClaimQuestions',
     source.slice(start, end) + '\nreturn handleQuestions;')(
     deps.path ?? {join: () => 'fixture'}, {stateDir:deps.stateDir ?? 'fixture'}, deps.call ?? (async () => ({questions:[fixture]})),
     deps.readRow ?? (async () => ({status:'claimed',claim:{state:'active',epoch:1,claim_id:'fixture-claim',lease_expires_at:new Date(Date.now()+60000).toISOString()}})), deps.readJournal ?? (() => null), deps.journalPath ?? (() => 'fixture'),
-    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal,
+    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal, liveClaimQuestions,
   );
 }
 
