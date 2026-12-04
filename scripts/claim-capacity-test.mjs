@@ -228,13 +228,22 @@ try {
     for (const fence of ['empty','startup','uncertain_owner_observation','workspace_started']) {
       const s=open(`expired-slot-${mode}-${fence}`,{capacity:1,...(workers?{workers}:{})});
       try {
-        submit(s,'empty_or_fenced','next_task');
+        submit(s,'empty_or_fenced','next_task','third_task');
         const old=s.claim('empty_or_fenced','holder','subject_a',1,null,'dot','first');
         if(fence==='workspace_started') {
           s.db.prepare('UPDATE claims SET first_workspace_tool_at=? WHERE request_id=?')
             .run(new Date(now).toISOString(),'empty_or_fenced');
         }
         const before=s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('empty_or_fenced');
+        const subject=mode==='shared'?'subject_b':'subject_a';
+        // The one slot starts unavailable: a double-counted or early-released
+        // slot would let next_task in before the lease ends.
+        const assertSlot=(lanes,want,phase)=>assert.equal(lanes,want,`one freed slot is ${phase}`);
+        assert.throws(()=>assertSlot(2,1,'available'),/one freed slot is available/,
+          'seed: the slot predicate rejects a double-counted slot');
+        assertSlot(s.freeLanes(subject,'dot',1,1),0,'unavailable before expiry');
+        assert.throws(()=>s.claim('next_task','next-holder',subject,1,null,'dot','second'),
+          /capacity_full/,'the held slot is unavailable before expiry');
         now+=LEASE+1;
         if(fence==='startup') s.startedMs=now;
         if(fence==='uncertain_owner_observation') {
@@ -242,14 +251,33 @@ try {
           s.uncertainDeliveries=id=>id==='empty_or_fenced'?1:actual(id);
         }
         assert.equal(s.liveWorkerClaims('dot'),0,'expired authority and held capacity are separate');
-        const subject=mode==='shared'?'subject_b':'subject_a';
-        assert.equal(s.freeLanes(subject,'dot',1,1),fence==='empty'?1:0);
+        assertSlot(s.freeLanes(subject,'dot',1,1),fence==='empty'?1:0,
+          fence==='empty'?'available after expiry':'still held by the fence');
         const claimNext=()=>s.claim('next_task','next-holder',subject,1,null,'dot','second');
-        if(fence==='empty') assert.ok(claimNext().claim_id);
+        let held=null;
+        if(fence==='empty') {
+          held=claimNext();
+          assert.ok(held.claim_id);
+          // Held once: the freed slot is consumed exactly once, so no
+          // second claimant can take the same slot.
+          assertSlot(s.freeLanes(subject,'dot',1,1),0,'held once after the next claim');
+          assert.equal(s.liveWorkerClaims('dot'),1,'exactly one live claim holds the freed slot');
+          assert.throws(()=>s.claim('third_task','third-holder',subject,1,null,'dot','third'),
+            /capacity_full/,'the freed slot cannot be held twice');
+        }
         else assert.throws(claimNext,/capacity_full/);
         assert.deepEqual(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('empty_or_fenced'),before,
           'accounting must not abandon, rotate or extend the earlier grant');
         assert.equal(old.epoch,1);
+        if(held) {
+          // The current authenticated holder can still finish; the durable
+          // terminal row is retained and the slot frees again.
+          const fin=s.finish('next_task',held.claim_id,'completed','done','done',subject);
+          assert.ok(fin.receipt_id,'current authenticated finish is retained');
+          assert.equal(s.db.prepare('SELECT status FROM assignments WHERE request_id=?').get('next_task').status,
+            'finished','the terminal row is durable after the current finish');
+          assertSlot(s.freeLanes(subject,'dot',1,1),1,'available after the current finish');
+        }
       } finally { s.db.close(); }
     }
   }
