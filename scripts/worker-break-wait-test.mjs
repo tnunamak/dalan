@@ -16,11 +16,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // `steps` entries: a status string, {status, after: ms to advance the clock}, or 'hang' (pending until abort).
 // `breakActive` is the owner-confirmed refill.worker_break state, or absent on an older bridge.
-function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
+function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_000,row=()=>({}),cancelOnRelay=false,stalled=null,fixtureSource=source.slice(start,end)} = {}) {
   let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
-  const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
+  let confirmedHold = false;
+  const run = runInNewContext(fixtureSource + '\nwaitLoop', {
     Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, QUEUE_WAIT_MS: queueWaitMs,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
@@ -28,6 +29,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       await say('agent_thought_chunk', 'heartbeat');
       await sleep(confirmMs);
       if (signal.aborted) return null;
+      confirmedHold = breakActive === true;
       if(breakActive && typeof breakActive==='object') return breakActive;
       return breakActive === null ? null : { refill: breakActive === 'absent' ? {} : { worker_break: breakActive } };
     },
@@ -35,7 +37,15 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       const step = steps[index++];
       assert.ok(step, 'unexpected extra wait');
       if (step === 'hang') {
-        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+        await new Promise((_, reject) => {
+          const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          if (signal.aborted) { abort(); return; }
+          signal.addEventListener('abort', abort, { once: true });
+          if (stalled) {
+            now += OUTAGE_MS + 60;
+            stalled({ signal, confirmedHold, now });
+          }
+        });
       }
       const { status, after = 0 } = typeof step === 'string' ? { status: step } : step;
       now += after;
@@ -63,12 +73,29 @@ for (const active of [true, false, 'absent', null]) {
   assert.equal((await s.completion).text,'synthetic result');
 }
 // A stalled wait stays held past the old break deadline, then requester cancel releases it.
+async function assertHeldPastDeadline(fixtureSource) {
+  let stalled;
+  const entered = new Promise(resolve => { stalled = resolve; });
+  const s = scenario(['worker_break','timeout','hang'], true, 0, { stalled, fixtureSource });
+  const observation = await Promise.race([
+    entered,
+    s.completion.then(() => { throw new Error('wait completed before the stalled hold'); }),
+  ]);
+  assert.equal(observation.confirmedHold, true, 'owner-confirmed hold before the hanging wait');
+  assert.ok(observation.now > OUTAGE_MS, 'fixture clock is past the old deadline');
+  assert.equal(observation.signal, s.ctl.abort.signal);
+  assert.equal(observation.signal.aborted, false);
+  s.ctl.cancelled = true;
+  s.ctl.abort.abort();
+  assert.equal((await s.completion).cancelled, true);
+}
 {
-  const s=scenario(['worker_break','hang'],true);
-  let settled=false;s.completion.then(()=>{settled=true;});
-  await sleep(OUTAGE_MS+60);assert.equal(settled,false);
-  s.ctl.cancelled=true;s.ctl.abort.abort();
-  assert.equal((await s.completion).cancelled,true);
+  const original = source.slice(start,end);
+  const held = '        breakActive = confirmedBreak;';
+  assert.ok(original.includes(held));
+  const premature = original.replace(held, `${held}\n        if (breakActive) return { resumable: true };`);
+  await assert.rejects(assertHeldPastDeadline(premature), /wait completed before the stalled hold/);
+  await assertHeldPastDeadline(original);
 }
 // The counterexample: notice, wait past the queue bound, then another notice while the job is open.
 for (const status of ['queued', 'claimed']) {
