@@ -7,6 +7,7 @@ import os from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { completeJsonLines } from './jsonl.mjs';
+import { startAdapter } from './acp-client.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -207,6 +208,58 @@ async function main() {
 
   const afterAck = await callTool(secret, 'list_pending', {});
   assert(!afterAck.assignments.some(entry => entry.message_id === queued.message_id), 'acknowledged message still pending');
+
+  // Real bridge and two real requester sessions sharing a worker.
+  const workIds = ['req_bound_ack', 'req_peer_ack'];
+  const bridgeSocket = adminSocketPath(join(home, '.local/share/dot-bridge'));
+  const clients = workIds.map((requestId, i) => startAdapter({
+    ...env, DOT_ACP_SOCKET: bridgeSocket, DOT_ACP_STATE_DIR: join(home, 'acp-state-' + i),
+    DOT_ACP_WORKER: 'dot', DOT_ACP_TEXT_ONLY: '1', DOT_ACP_HEARTBEAT_MS: '1000',
+  }));
+  try {
+    const turns = await Promise.all(clients.map(async (client, i) => {
+      assert(await client.init(), 'requester initialization failed');
+      const { sessionId } = await client.newSession(repo);
+      const pending = client.prompt(sessionId, `[dot-decision:${workIds[i]}]\nWait for a small work message.`);
+      await waitFor(() => client.rawText('agent_message_chunk').includes('Work ' + workIds[i]), 'native work admission');
+      return { pending };
+    }));
+    const claim = await callTool(secret, 'claim', { request_id: workIds[0], claimant: 'ack-fixture' });
+    const unauthorized = await new Promise((resolve, reject) => {
+      const request = http.request({ socketPath: bridgeSocket, path: '/tell', method: 'POST',
+        headers: { 'content-type': 'application/json' } }, response => {
+        response.resume();
+        response.on('end', () => resolve(response.statusCode));
+      });
+      request.on('error', reject);
+      request.end(JSON.stringify({ text: 'unauthorized', request_id: workIds[0] }));
+    });
+    assert(unauthorized === 400, 'work message must require the original owner');
+    const bound = await cli('tell', '--work', workIds[0], 'Read this work message');
+    assert(bound.code === 0, 'owned work message should be accepted: ' + bound.stderr);
+    const receipt = JSON.parse(bound.stdout);
+    const marker = 'Message ' + receipt.message_id + ' acknowledged.';
+    await callTool(secret, 'ack_message', { message_id: receipt.message_id });
+    await callTool(secret, 'ack_message', { message_id: receipt.message_id });
+    const stored = await cli('get', workIds[0]);
+    assert(stored.code === 0, stored.stderr);
+    const row = JSON.parse(stored.stdout);
+    assert(row.progress.filter(event => event.note === marker && event.kind === 'ack_message').length === 1, 'one durable typed acknowledgment');
+    await waitFor(() => clients[0].rawText('agent_message_chunk').includes(marker), 'native acknowledgment relay');
+    await callTool(secret, 'finish', { request_id: workIds[0], claim_id: claim.claim_id, outcome: 'completed', result: 'done' });
+    const peerClaim = await callTool(secret, 'claim', { request_id: workIds[1], claimant: 'ack-fixture' });
+    await callTool(secret, 'progress', { request_id: workIds[1], claim_id: peerClaim.claim_id, note: 'peer still streaming' });
+    await waitFor(() => clients[1].rawText('agent_message_chunk').includes('peer still streaming'), 'same-worker child progress');
+    assert(!clients[1].rawText('agent_message_chunk').includes(marker), 'another work received this acknowledgment');
+    assert(!(await sent()).some(item => item.input.includes(receipt.message_id)), 'acknowledgment woke a parent thread');
+    await callTool(secret, 'finish', { request_id: workIds[1], claim_id: peerClaim.claim_id, outcome: 'completed', result: 'done' });
+    await Promise.all(turns.map(({ pending }) => pending));
+    assert(clients[0].rawText('agent_message_chunk').split(marker).length === 2, 'native transcript repeated acknowledgment');
+  } finally {
+    for (const client of clients) client.kill('SIGTERM');
+    await Promise.all(clients.map(client => client.exited));
+  }
+  console.log('PASS work acknowledgment persists once and reaches only its original native child without a parent wake');
 
   const {Store}=await import('../src/store.mjs'),batch=new Store(join(home,'batch.db'));
   for(let i=0;i<51;i++) batch.tell(`offline message ${i}`);

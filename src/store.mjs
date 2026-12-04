@@ -1143,6 +1143,11 @@ export class Store {
         end_source TEXT, last_probe_at TEXT
       ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open
         ON scoped_worker_breaks(worker) WHERE until IS NULL;`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS work_messages(
+        message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        progress_id INTEGER UNIQUE REFERENCES progress(id) ON DELETE SET NULL
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS admission_reservations(
         worker TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE,
         subscription_id TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -2686,7 +2691,10 @@ export class Store {
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
-    const progress=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id);
+    const progress=this.db.prepare(`SELECT p.note,p.created_at,m.message_id
+      FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
+      WHERE p.request_id=? ORDER BY p.id`).all(id).map(({message_id,...event})=>
+        message_id===null?event:{...event,kind:'ack_message',message_id});
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
@@ -2852,12 +2860,21 @@ export class Store {
     try { validateOwnerNote(text,this.ownerNotes(priorId)); } catch { return; }
     this.noteInTransaction(priorId,text);
   }
-  tell(text,worker='dot') { return this.transaction(() => {
+  tell(text,worker=null,work=null) { return this.transaction(() => {
+    if(work) {
+      this.owner(work.requestId,work.capability);
+      const row=this.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(work.requestId);
+      if(!row||!['queued','claimed'].includes(row.status)) throw new Error('work message requires an open assignment');
+      if(worker!==null&&worker!==row.target_worker) throw new Error('work message worker must match the assignment');
+      worker=row.target_worker;
+    }
+    worker??='dot';
     if(worker==='pool') throw new Error('worker \"pool\" is not supported');
     const messageId=`msg_${randomUUID()}`, preview=text.slice(0,200), createdAt=this.stamp();
     this.db.prepare('INSERT INTO messages(message_id,text,text_sha256,preview,created_at,target_worker) VALUES(?,?,?,?,?,?)').run(messageId,text,hash(text),preview,createdAt,worker);
+    if(work) this.db.prepare('INSERT INTO work_messages(message_id,request_id) VALUES(?,?)').run(messageId,work.requestId);
     for(const sub of this.activeSubscriptions()) this.queueMessageEvent(messageId,preview,sub);
-    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview};
+    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview,...(work?{request_id:work.requestId}:{})};
   }); }
   queueMessageEvent(messageId,title,sub) {
     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
@@ -2888,7 +2905,17 @@ export class Store {
     const row=this.db.prepare('SELECT status FROM messages WHERE message_id=?').get(id);
     if(!row) throw new Error('message not found');
     if(row.status==='withdrawn') throw new Error('message withdrawn');
-    if(row.status!=='acknowledged') this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(this.stamp(),id);
+    if(row.status!=='acknowledged') {
+      const at=this.stamp();
+      this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(at,id);
+      const binding=this.db.prepare('SELECT request_id FROM work_messages WHERE message_id=?').get(id);
+      if(binding) {
+        // This durable child transcript entry does not create an owner attention or completion wake.
+        const event=this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+          .run(binding.request_id,`Message ${id} acknowledged.`,at,worker);
+        this.db.prepare('UPDATE work_messages SET progress_id=? WHERE message_id=?').run(event.lastInsertRowid,id);
+      }
+    }
     return this.getMessage(id);
   }); }
   // Resume wake. DALAN_RESUME_IDLE_MS (default 120000; 0 disables everything below). A claim is idle when its holder made no

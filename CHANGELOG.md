@@ -6,10 +6,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.1
 
-- Muse can accept a delegated review of specific files at a published revision and return its work ID.
-- Oversized bridge replies stop the request without retrying it, including when the bridge reports a server error.
+- Muse can accept a delegated review of specific files at a pushed commit and return its work ID.
+- The requester reports an oversized bridge reply and stops retrying it, including when the bridge reports a server error.
 - Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.
-- If a worker cannot verify a required capability, Dalan explains how to select an adapter that supports it.
+- If a worker cannot verify a required capability, Dalan points to a supported adapter.
+- A caller can require identified questions on a worker configured for them. The worker must have both question tools enabled and granted.
+- Use `dalan tell --work ID` to attach a lightweight message to your open work. The acknowledgment appears in that child's transcript without waking the parent.
 
 ## 0.9.0
 

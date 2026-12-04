@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import {sign} from 'node:crypto';
 import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
@@ -112,6 +113,64 @@ try {
   const wrongCatalog=await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:'qualification_wrong_catalog',brief:'Question fixture',inputs:[],expected_output:'answer',execution_scope:'read-only'},delivery:'none',owner_token:'qualification-owner',worker:'qualified',execution:'worker',required_capabilities:['identified_questions']});
   assert.match(wrongCatalog.error,/capability_not_available: identified_questions/);
   assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?','qualification_wrong_catalog')[0].n,0);
+  // Work requiring keyed questions must reach the same grants as the worker tools.
+  await adapter.killServer();
+  profile.workers.qualified.adapter='registry-questions-v1';
+  fs.writeFileSync(path.join(adapter.home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
+  const registryRequest=(id,worker='qualified')=>({
+    assignment:{schema_version:1,request_id:id,brief:'Keyed registry question',inputs:[],expected_output:'answer',execution_scope:'read-only'},
+    owner_token:'registry-owner',delivery:'none',worker,execution:'none',required_capabilities:['identified_questions'],
+  });
+  await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'batch-claim-v1'});
+  const id='registry_qualified_answer';
+  const body=registryRequest(id);
+  const preview=await adapter.admin('POST','/submit-preview',body);
+  assert.equal(preview.value?.verdict,'admissible','qualified registry profile with current grants should admit: '+JSON.stringify(preview.value?.reasons??preview.error));
+  assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?',id)[0].n,0);
+  assert((await adapter.admin('POST','/submit',body)).value,'qualified registry submit');
+  assert.deepEqual(JSON.parse(adapter.q('SELECT required_capabilities FROM assignments WHERE request_id=?',id)[0].required_capabilities),['identified_questions']);
+  const listed=(await adapter.mcp('W1','list_tools',{})).value.tools;
+  for (const name of ['ask_question','consume_answer']) assert(listed.some(tool=>tool.name===name&&tool.class==='write'));
+  const grant=(await adapter.mcp('W1','claim',{request_id:id,claimant:'registry-qualified-fixture',acquisition_id:'registry-acquisition'})).value;
+  assert(grant, 'qualified registry assignment can be claimed');
+  const args={request_id:id,claim_id:grant.claim_id,question_id:'registry-q'};
+  const call=async (tool,extra={},key=tool)=>adapter.mcp('W1','call_tool_write',{
+    tool,schema_hash:listed.find(entry=>entry.name===tool).schema_hash,idempotency_key:key,arguments:{...args,...extra},
+  });
+  assert((await call('ask_question',{text:'Which label?'})).value);
+  assert((await adapter.admin('POST','/answer',{id,question_id:args.question_id,text:'Label A'},'registry-owner')).value);
+  const consumed=await call('consume_answer');
+  assert.equal(consumed.value?.answer,'Label A',consumed.error);
+  const answered=adapter.q('SELECT answered_at,consumed_at FROM job_questions WHERE request_id=? AND question_id=?',id,args.question_id);
+  assert.equal(answered.length,1);
+  assert(answered[0].answered_at&&answered[0].consumed_at&&answered[0].answered_at<=answered[0].consumed_at);
+  assert.deepEqual((await call('consume_answer')).value,consumed.value,'exact retry reuses the original keyed answer');
+  assert((await adapter.mcp('W1','finish',{request_id:id,claim_id:grant.claim_id,outcome:'completed',summary:'answered',result:'Label A'})).value);
+  const unqualified=await adapter.admin('POST','/submit',registryRequest('registry_generic_refused','unqualified'));
+  assert.match(unqualified.error,/capability_not_available: identified_questions/);
+  const undeclared=await adapter.admin('POST','/submit',registryRequest('registry_plain_refused','plain'));
+  assert.match(undeclared.error,/capability_not_available: identified_questions/);
+  const operator=fs.readFileSync(path.join(adapter.home,'.config/dot-bridge/operator.key'),'utf8').trim();
+  const registryGrant=(operation,name)=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:adapter.socket,method:'POST',path:'/tools/'+operation,
+      headers:{'x-operator-key':operator,'content-type':'application/json'}},res=>{
+      res.resume();res.on('end',()=>resolve(res.statusCode));
+    });
+    req.on('error',reject);
+    req.end(JSON.stringify({name,worker:'qualified'}));
+  });
+  for(const name of ['ask_question','consume_answer']) {
+    assert.equal(await registryGrant('revoke',name),200);
+    const deniedId='registry_without_'+name;
+    const denied=await adapter.admin('POST','/submit',registryRequest(deniedId));
+    assert.match(denied.error,/capability_not_available: identified_questions/);
+    assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?',deniedId)[0].n,0);
+    assert.equal(await registryGrant('grant',name),200);
+  }
+  await adapter.killServer();
+  await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'stable'});
+  const wrongRegistryCatalog=await adapter.admin('POST','/submit',registryRequest('registry_wrong_catalog'));
+  assert.match(wrongRegistryCatalog.error,/capability_not_available: identified_questions/);
   for(const value of ['',' ',null,{},[],1,'Protocol-v0','../protocol-v0','unknown','toString'])assert.throws(()=>parseWorkers({workers:{w:{adapter:value}}},{builtin:true}),/adapter/);
   assert.throws(()=>parseWorkers({workers:{w:{route:'protocol-v0'}}},{builtin:true}),/expected object/);
   console.log('adapter-qualification-test: PASS (real submit, verified/unqualified/absent adapters, no refusal rows, retry, authenticated question/answer/finish)');

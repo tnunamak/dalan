@@ -162,10 +162,23 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       uncertain: db.prepare('SELECT count(*) n FROM tool_outbox WHERE tool=? AND sent_at IS NULL AND uncertain_at IS NOT NULL').get(row.name).n,
     }));
   }
+  function availableWorkerTools(name) {
+    return typeof name !== 'string' ? [] : db.prepare("SELECT t.* FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' ORDER BY t.name").all(name);
+  }
   function listTools(worker) {
     const name = workerName(worker);
-    const tools = typeof name !== 'string' ? [] : db.prepare("SELECT t.* FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' ORDER BY t.name").all(name).map(row => view(row, name));
-    return { registry_version: registryVersion(), tools };
+    return { registry_version: registryVersion(), tools: availableWorkerTools(name).map(row => view(row, name)) };
+  }
+  function hasWorkerTools(worker, definitions, handler) {
+    const available=new Map(availableWorkerTools(workerName(worker)).map(row=>[row.name,row]));
+    return definitions.every(definition=>{
+      const row=available.get(definition.name);
+      if(!row||toolClass(row)!=='write'||canonical(JSON.parse(row.handler))!==canonical(handler)) return false;
+      const actual=JSON.parse(row.input_schema), expected=compileSchema(definition.inputSchema);
+      // An older registration can retain optional protocol fields after a catalog switch.
+      return canonical([...(actual.required??[])].sort())===canonical([...(expected.required??[])].sort())
+        &&Object.entries(expected.properties).every(([key,schema])=>canonical(actual.properties?.[key])===canonical(schema));
+    });
   }
   function lastChange() {
     const row = db.prepare("SELECT at,kind,tool,worker,schema_hash FROM tool_registry_log WHERE kind IN ('register','remove','grant','revoke','enable','disable') ORDER BY id DESC LIMIT 1").get();
@@ -441,7 +454,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     }
     return threads;
   }
-  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  return { register, remove, grant, revoke, list, listTools, hasWorkerTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

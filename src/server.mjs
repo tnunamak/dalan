@@ -1663,6 +1663,16 @@ const adminServer=http.createServer(async(req,res)=>{
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
+      const assignedWorker=storedTarget??target??'dot';
+      const requiredAdapterCapabilities=jobExecution==='host'
+        ?requiredCapabilities?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name))
+        :requiredCapabilities;
+      const admitWorkerAdapter=()=>{
+        const adapter=workers.workers.get(assignedWorker)?.adapter;
+        const registryQuestions=adapter==='registry-questions-v1'&&requiredAdapterCapabilities?.includes('identified_questions')
+          &&toolRegistry.hasWorkerTools(assignedWorker,questionDefinitions,{kind:'worker_question'});
+        admitAdapterCapabilities(adapter,requiredAdapterCapabilities,catalogProfile,{registryQuestions});
+      };
       let order=null;
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
@@ -1672,8 +1682,7 @@ const adminServer=http.createServer(async(req,res)=>{
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
           admitExecution:(p,r)=>{
-            const adapterRequired=r.jobExecution==='host'?r.requiredCapabilities?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name)):r.requiredCapabilities;
-            admitAdapterCapabilities(workers.workers.get(storedTarget??target??'dot')?.adapter,adapterRequired,catalogProfile);
+            admitWorkerAdapter();
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
@@ -1721,6 +1730,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
         if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
       }
+      // Destination and repository checks can await I/O. A revoked registry grant must not pass the final admission.
+      if(isNew) admitWorkerAdapter();
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
@@ -1857,7 +1868,14 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
     if(url.pathname==='/answer'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId);const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);return json(res,200,store.answerQuestion(requestId,questionId,str(body.text,'text',4096),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'])); }
     if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.questions(requestId)}); }
-    if(url.pathname==='/tell'&&req.method==='POST') return json(res,200,store.tell(str(body.text,'text',4096),body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
+    if(url.pathname==='/tell'&&req.method==='POST') {
+      const text=str(body.text,'text',4096);
+      if(body.request_id!==undefined) {
+        const worker=body.worker===undefined?null:assertTarget(workers,body.worker);
+        return json(res,200,store.tell(text,worker,{requestId:id(body.request_id),capability:req.headers['x-owner-capability']}));
+      }
+      return json(res,200,store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
+    }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
