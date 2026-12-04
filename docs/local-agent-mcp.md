@@ -19,6 +19,14 @@
 
 Each tool runs the matching `dalan` command with `--json`, so receipts, assignment checks and verdicts are the same as on the command line. Failures are tool results with `isError: true` and a message; they never end the server. Only protocol messages go to standard output; logs go to standard error.
 
+## Delegate with MCP Tasks
+
+On MCP revision `2026-07-28`, `dalan_delegate` accepts the same assignment, worker, execution and scope fields as `dalan_submit`. Use `dalan_forecast` for a preview. The client declares `io.modelcontextprotocol/tasks` in the tool call and gets a task handle after Dalan queues the job. Dalan refuses a delegation call without the extension before submitting anything.
+
+The host uses `tasks/get` for status and the finished report, and `tasks/cancel` to request cancellation. Form-capable hosts can show a worker's clarification and return the answer through `tasks/update`. Human-only decisions still go through the bridge operator. A declined form leaves the question open. Use `dalan_questions` and `dalan_answer` if you need to return to it.
+
+Keep the host's task handle and the assignment's `request_id`. The bridge owns the job, so it can finish while the stdio process is offline. A new process in the same bridge home can resolve the task handle while the job and its owner receipt are available. You can also recover the report with `dalan_result` and the request ID.
+
 ## When the worker asks a question
 
 If `dalan_wait` reports a waiting question, call `dalan_questions` with the job's `id`. Show the question to the person and ask for their answer; do not invent one. Send their reply with `dalan_answer`, using that same `id`, the returned `question_id` and their answer as `text`, then call `dalan_wait` again with `request_id`. Keep the same bridge home and request ID; do not submit another job.
@@ -47,6 +55,10 @@ claude mcp add --scope user dalan --env DALAN_HOME="$HOME/.local/share/dalan-tri
 
 Keep `--scope user`. Without it, Claude Code registers the server for the current project only, and a session in another directory does not see it. `dalan mcp` needs Node 24 or newer (`node --version`).
 
+### Background delegation in Claude Code
+
+In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to Dot or Muse using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
+
 ## After a pairing that stopped part way
 
 If a client stopped during pairing (a crash, a closed window), the worker name already has an active connection, and approving the retry fails with "already has an active connection". Approve the new code with `--replace`:
@@ -65,6 +77,7 @@ Add this to `~/.codex/config.toml`:
 [mcp_servers.dalan]
 command = "/path/to/dalan"
 args = ["mcp"]
+tool_timeout_sec = 340
 env = { DALAN_HOME = "/absolute/path/to/the-running-bridge-home" }
 ```
 
@@ -73,3 +86,15 @@ Omit the `env` line for a service made by `dalan service install`.
 Replace `/path/to/dalan` with the output of `command -v dalan`, or with `node /path/to/dalan/bin/dalan.mjs` split into `command = "node"` and `args = ["/path/to/dalan/bin/dalan.mjs", "mcp"]`.
 
 Use an absolute home path in the TOML; do not leave `$HOME` or `~` in it. Start a new client session and ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured home and run `dalan status --json` in a shell that selects the same home. For a complete submit-and-result example, follow [Send one small job and read the result](codex-to-muse.md#4-send-one-small-job-and-read-the-result), using your connected worker's name.
+
+### Background delegation in Codex
+
+Copy [dalan-requester.toml](examples/dalan-requester.toml) to `~/.codex/agents/dalan-requester.toml` and increase the Dalan MCP tool timeout as shown above. Ask Codex to spawn `dalan_requester` for the requested Dot or Muse job. The native subagent submits the work and holds a wait while the parent continues.
+
+For a completion that starts a new turn in an idle parent, start Codex CLI 0.174.0 with its opt-in agent wake feature:
+
+```sh
+codex --enable multi_agent_v2 --enable wake_on_agent_messages
+```
+
+Without the wake feature, ask the parent to use Codex's native `wait_agent` for the child. Either way, the parent gets the result from the subagent without checking Dalan repeatedly. Stopping the subagent ends its wait. To withdraw the job itself, ask Codex to call `dalan_cancel` with its request ID. If you close the Codex session, the job can finish and its result remains available through `dalan_result`. [Codex custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents), [Codex 0.174.0 idle completion test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/tests/suite/scenarios.rs#L1957)

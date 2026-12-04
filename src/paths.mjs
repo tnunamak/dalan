@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {readEnv} from './env.mjs';
@@ -65,3 +66,5 @@ export function rootWarnings(home=os.homedir()) {
     return [{area:['config','data','state'][index],chosen,passed_over:current,missing}];
   });
 }
+
+export const ownerReceiptFile = (directory, requestId) => path.join(directory, createHash('sha256').update(requestId).digest('hex') + '.json');
