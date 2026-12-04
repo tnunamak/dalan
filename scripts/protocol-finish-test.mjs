@@ -49,6 +49,21 @@ try {
     assert.equal(snapshot(id),after);
     assert.equal(store.protocolFacts(id).filter(x=>x.type==='finished').length,1);
   }
+  {
+    const id='finish-with-note',claim=submit(id),first=store.note(id,'Offline owner clarification.');
+    const cmd=context(id,'finish-after-note',claim.epoch), before=snapshot(id);
+    const deferred=finish(id,claim,cmd);
+    assert.equal(deferred.deferred,true);
+    assert.deepEqual(deferred.owner_notes.map(note=>note.id),[first.id]);
+    assert.equal(snapshot(id),before,'deferral must not record a report, receipt, or finished event');
+    store.markNotesSeen(id,subject,'dot');
+    const committed=finish(id,claim,cmd);
+    assert.equal(typeof committed.receipt_id,'string');
+    store.note(id,'Offline follow-up after the stored result.');
+    const after=snapshot(id);
+    assert.deepEqual(finish(id,claim,cmd),committed);
+    assert.equal(snapshot(id),after);
+  }
   const id='finish-case',c=submit(id),ctx=context(id,'finish',c.epoch);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'wrong',policy:'policy'})),/binding_mismatch/);
   unchanged(id,()=>finish(id,c,ctx,JSON.stringify({source:'source',policy:'wrong'})),/binding_mismatch/);
