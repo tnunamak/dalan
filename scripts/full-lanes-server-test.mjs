@@ -66,6 +66,31 @@ try {
     parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'completed',result:'done'}));
   }
   console.log('PASS stale named claim keeps its refusal and a fresh batch acquires only after a re-list');
+  // Lost batch reply: the claim commits but its reply never reaches the
+  // worker, so the worker holds no grant it can use. An exact retry of the
+  // same next:1 acquisition recovers that one grant; it must not acquire
+  // the next ready job as a side effect.
+  assert.equal((await submit('req_lost_reply')).status,200);
+  assert.equal((await submit('req_lost_next')).status,200);
+  assert.equal(parse(await rpc('list_pending')).assignments[0].request_id,'req_lost_reply');
+  const lost={next:1,claimant:'fixture-lost-reply',acquisition_id:'lost-reply-cycle'};
+  const [committed]=parse(await rpc('claim',lost)).claims; // captured only to prove identity; treated as never delivered
+  assert.equal(committed.request_id,'req_lost_reply');
+  const recovered=parse(await rpc('claim',lost)).claims;
+  assert.equal(recovered.length,1,'exact retry returns one grant, not the next job');
+  assert.equal(recovered[0].request_id,'req_lost_reply');
+  assert.equal(recovered[0].claim_id,committed.claim_id);
+  assert.equal(recovered[0].epoch,committed.epoch,'exact retry keeps the epoch unchanged');
+  const stillReady=parse(await rpc('list_pending'));
+  assert.equal(stillReady.ready_queued,1);
+  assert.equal(stillReady.assignments[0].request_id,'req_lost_next','the next job is still ready after recovery');
+  const [nextGrant]=parse(await rpc('claim',{next:1,claimant:'fixture-lost-reply',acquisition_id:'lost-reply-next-cycle'})).claims;
+  assert.equal(nextGrant.request_id,'req_lost_next','a fresh acquisition takes the next job only after the re-list above');
+  for (const grant of [recovered[0],nextGrant]) {
+    parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'completed',result:'done'}));
+  }
+  console.log('PASS lost batch reply recovers the exact grant without acquiring the next job');
+
 
   for(let i=0;i<10;i++) assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment('req_full_'+i)})).status,200);
   const listed=parse(await rpc('list_pending'));
