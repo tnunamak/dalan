@@ -272,10 +272,10 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
 
 const execFileAsync = promisify(execFile);
 // Async so a slow git never blocks the event loop (ACP notifications, the cancel window); each call is killed after the timeout.
-async function git(cwd, args) {
+async function git(cwd, args, { raw = false } = {}) {
   try {
     const r = await execFileAsync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
-    return { ok: true, out: r.stdout.trim(), err: r.stderr.trim() };
+    return { ok: true, out: raw ? r.stdout : r.stdout.trim(), err: r.stderr.trim() };
   } catch (e) { return { ok: false, out: (e.stdout || '').trim(), err: (e.stderr || e.message).trim() }; }
 }
 export function githubRepoOf(url) {
@@ -339,6 +339,59 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   const history = await git(cwd, ['rev-list', '--topo-order', '--boundary', 'HEAD', '--not', '--remotes=origin']);
   const base = onOrigin ? head.out : history.ok && history.out.split('\n').find(line => /^-[a-f0-9]{40}$/.test(line))?.slice(1);
   return base ? { inputs: [{ github_repo: repo, base_sha: base, head_sha: base }], packBase: base } : { inputs: [], note: NO_REPO_NOTE };
+}
+
+// This is requester-side evidence only. Report counts without putting local paths into the assignment.
+async function omittedLocalChanges(cwd, base, packedPaths = new Set()) {
+  const revisionRange = ['HEAD', '--not', base, '--remotes=origin', '--'];
+  const [status, commits] = await Promise.all([
+    git(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { raw: true }),
+    git(cwd, ['rev-list', '--count', ...revisionRange]),
+  ]);
+  const tracked = [], untracked = [], lines = [];
+  const paths = files => {
+    const list = files.slice(0, 10).map(file => JSON.stringify(file.length > 180 ? `${file.slice(0, 179)}…` : file));
+    if (files.length > list.length) list.push(`+${files.length - list.length} more`);
+    return list.length ? `: ${list.join(', ')}` : '';
+  };
+  if (status.ok) {
+    for (const entry of status.out.split('\0').filter(Boolean)) {
+      const file = entry.slice(3);
+      if (!packedPaths.has(file)) (entry.startsWith('?? ') ? untracked : tracked).push(file);
+    }
+    for (const [label, files] of [['uncommitted', tracked], ['untracked', untracked]]) {
+      if (files.length) lines.push(`${files.length} ${label} file${files.length === 1 ? '' : 's'}${paths(files)}`);
+    }
+  } else {
+    lines.push('Uncommitted and untracked files could not be listed.');
+  }
+  if (commits.ok) {
+    const count = Number(commits.out);
+    if (count) {
+      const touched = await git(cwd, ['log', '--format=', '--name-only', '-z', '--no-renames', '--diff-merges=first-parent', ...revisionRange], { raw: true });
+      const files = touched.ok ? [...new Set(touched.out.split('\0').filter(Boolean))].sort() : null;
+      const detail = files ? ` touching ${files.length} path${files.length === 1 ? '' : 's'}${paths(files)}` : ' (changed paths unavailable)';
+      lines.push(`${count} unpushed commit${count === 1 ? '' : 's'}${detail}`);
+    }
+  } else {
+    lines.push('Unpushed commits relative to the pin could not be listed.');
+  }
+  return lines.length ? `\nLocal changes excluded from the worker's checkout and brief (commit history is excluded even when a text diff is included):\n- ${lines.join('\n- ')}` : '';
+}
+
+async function checkoutMatchesInput(cwd, input, repoOf = githubRepoOf) {
+  if (!cwd || !input) return false;
+  const origin = await git(cwd, ['remote', 'get-url', 'origin']);
+  return origin.ok && repoOf(origin.out)?.toLowerCase() === input.github_repo.toLowerCase();
+}
+
+// A correction uses the stored pin but sends a new brief without the previous packed diff.
+export async function correctionRepositoryContext(cwd, assignment) {
+  const input = assignment.inputs?.[0];
+  if (!input) return 'No repository input was submitted. The worker sees only the material in the brief.';
+  const base = input.head_sha ?? input.base_sha;
+  const omitted = await checkoutMatchesInput(cwd, input) ? await omittedLocalChanges(cwd, base) : '';
+  return `Repository input: ${input.github_repo} at pinned commit ${base}. The worker reads this commit and the brief.${omitted}`;
 }
 
 // Async end to end (git runs as child processes with timeouts), so packing never blocks ACP notifications or the cancel window.
@@ -457,19 +510,24 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
   let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
-  if (context.packBase) assignment = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
+  let packedPaths = new Set();
+  if (context.packBase) ({ assignment, packedPaths } = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE));
   else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
   else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
   const input = assignment.inputs[0];
+  const base = input?.head_sha ?? context.packBase;
+  const reportLocalChanges = context.packBase || context.untracked ||
+    (named?.inputs && await checkoutMatchesInput(cwd, input, options?.repoOf));
+  const localChanges = reportLocalChanges ? await omittedLocalChanges(cwd, base, packedPaths) : '';
   if (!input) {
-    const base = context.packBase ? ` The candidate pushed commit was ${context.packBase}.` : '';
-    return { assignment, repositoryContext: `No repository input was submitted.${base} The worker sees only the local material included in the brief.` };
+    const candidate = base ? ` The candidate pushed commit was ${base}.` : '';
+    return { assignment, repositoryContext: `No repository input was submitted.${candidate} The worker sees only the local material included in the brief.${localChanges}` };
   }
   const revision = named?.inputs && !build ? 'pinned' : 'pushed';
   const visibility = context.packBase
     ? 'The brief includes a packed text diff. Local binary, sensitive, symlink, and ignored changes are unseen.'
-    : 'No local diff was included. Untracked and other checkout-only work is unseen.';
-  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${input.head_sha}. ${visibility}` };
+    : 'The worker reads this commit and the brief. No local diff was included.';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${localChanges}` };
 }
 
 // ---------------------------------------------------------------- build tasks

@@ -81,9 +81,9 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     if (listed < changed.length) context += `\n${changed.length - listed} more changed file names exceed the brief limit.`;
     const out = { ...textOnly, brief: `${noRepoNote}\n\n${withContext(assignment.brief, context)}` };
     validateSubmission(out);
-    return out;
+    return { assignment: out, packedPaths: new Set() };
   };
-  const chunks = [], skipped = [];
+  const chunks = [], skipped = [], packedPaths = new Set();
   try {
     for (const file of changed) {
       if (omitted.has(file)) continue;
@@ -106,6 +106,7 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
         if (error.code === 'DOT_BRIDGE_INFRASTRUCTURE') throw error;
         return fallback('submission policy rejected local context');
       }
+      if (diff) packedPaths.add(file);
       chunks.push(diff);
       if (Buffer.byteLength(chunks.join('')) > submissionLimits.brief) return fallback('diff exceeds assignment limits');
     }
@@ -134,5 +135,5 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     return fallback(sizeError(error) ? 'diff exceeds assignment limits' : 'submission policy rejected local context');
   }
   // The bridge owns scope_excluded and will repeat admission itself; never send the locally narrowed result.
-  return out;
+  return { assignment: out, packedPaths };
 }

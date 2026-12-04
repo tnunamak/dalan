@@ -14,7 +14,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
-  prepareAssignmentWithContext, explicitReadIntent, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
+  prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -24,7 +24,6 @@ const VALID_MS = num('DOT_ACP_VALID_MINUTES', 30) * 60_000;
 const OUTAGE_MS = num('DOT_ACP_OUTAGE_MS', 600_000);
 const CANCEL_BUDGET_MS = cancelBudgetMs(process.env.DOT_ACP_CANCEL_BUDGET_MS); // T3 allows 10 s for the prompt to return after session/cancel
 const CANCEL_GRACE_MS = 2000; // T3 uses cancel followed by a prompt for steering.
-const QUEUE_WAIT_MS = num('DALAN_ACP_BREAK_WAIT_MS', 30 * 60_000); // Keep the existing setting for ordinary queued waits.
 // Submit does server-side work that reads never do (it reads the pinned repository to scan the scope, checks pull request
 // state and, for builds, runs the check-readiness probes), so it gets its own deadline; every other call keeps the 5 s
 // DOT_ACP_HTTP_TIMEOUT_MS. A submit that times out is retried by request id, which the bridge treats as the same job.
@@ -196,7 +195,7 @@ async function acquire(s, parsed, ctl) {
       const validUntil = new Date(Date.now() + VALID_MS).toISOString();
       const correction=ctl.correction;
       const {assignment, repositoryContext} = correction
-        ? {assignment:{...correction.row.assignment,request_id:rid,brief:parsed.brief,valid_until:validUntil,acp_brief_hash:briefHash},repositoryContext:correction.prior.repositoryContext}
+        ? {assignment:{...correction.row.assignment,request_id:rid,brief:parsed.brief,valid_until:validUntil,acp_brief_hash:briefHash},repositoryContext:await correctionRepositoryContext(s.cwd, correction.row.assignment)}
         : await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
       const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
       if(correction) {
@@ -515,7 +514,6 @@ async function waitLoop(s, ctl, say, client) {
   const slice = Math.max(1, Math.ceil(HEARTBEAT_MS / 1000));
   let outageSince = null;
   let reportedWaiterConflict = false;
-  let queuedSince = null;
   let breakActive = false;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
@@ -558,13 +556,11 @@ async function waitLoop(s, ctl, say, client) {
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
     if (r.status === 'worker_break') {
       breakActive = true;
-      queuedSince = null;
       await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
       await sleep(HEARTBEAT_MS, signal);
       continue;
     }
     if (r.status === 'timeout') {
-      const timeoutAt = Date.now();
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
       const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
@@ -576,16 +572,9 @@ async function waitLoop(s, ctl, say, client) {
         }
         breakActive = confirmedBreak;
       }
-      if (breakActive || row.status !== 'queued') queuedSince = null;
-      else {
-        queuedSince ??= timeoutAt;
-        if (Date.now() - queuedSince >= QUEUE_WAIT_MS) {
-          return { resumable: true, text: `The worker has not picked up this request yet. Request ${ctl.pending.rid} stays queued. Continue this conversation to check again.` };
-        }
-      }
+      // A poll timeout is only a heartbeat. The bridge owns the job's validity window.
       continue;
     }
-    queuedSince = null;
     if (r.status === 'question' || r.status === 'blocker') {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       try { await handleQuestions(s, ctl, say, client, r); }
@@ -873,12 +862,6 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
         if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested) throw refuse('Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.', {failure_type:'transport_error',failure_type_source:'dot_acp_cancel_pending'});
         return { stopReason: 'cancelled' };
-      }
-      if (outcome.resumable) {
-        // A yielded wait is not a terminal receipt. Keep the request attached for a later prompt.
-        publishPending(s, ctl);
-        await say('agent_message_chunk', outcome.text);
-        return { stopReason: 'end_turn' };
       }
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
       // Record completion before sending: a crash between the two then replays the saved result once on

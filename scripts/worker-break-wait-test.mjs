@@ -15,19 +15,20 @@ const OUTAGE_MS = 150;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // `steps` entries: a status string, {status, after: ms to advance the clock}, or 'hang' (pending until abort).
-// `breakActive` is the owner-confirmed refill.worker_break state, or absent on an older bridge.
-function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
+// `breakActive` is the owner-confirmed state, a full status reply, or a function returning the reply for each poll.
+function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),cancelOnRelay=false} = {}) {
   let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, QUEUE_WAIT_MS: queueWaitMs,
+    Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
-      await say('agent_thought_chunk', 'heartbeat');
+      await say('agent_thought_chunk', `worker ${row(index).status ?? 'unknown'}`);
       await sleep(confirmMs);
       if (signal.aborted) return null;
+      if (typeof breakActive === 'function') return breakActive(index);
       if(breakActive && typeof breakActive==='object') return breakActive;
       return breakActive === null ? null : { refill: breakActive === 'absent' ? {} : { worker_break: breakActive } };
     },
@@ -73,36 +74,37 @@ for (const active of [true, false, 'absent', null]) {
 // The counterexample: notice, wait past the queue bound, then another notice while the job is open.
 for (const status of ['queued', 'claimed']) {
   const s = scenario(['worker_break', {status:'worker_break',after:35}, 'finished'], true, 5,
-    {queueWaitMs:20,row:()=>({status,target_worker:'dot'})});
+    {row:()=>({status,target_worker:'dot'})});
   assert.equal((await s.completion).text, 'synthetic result', `${status} work stays held through the break`);
 }
 // A break notice is an event. Later polls may time out while the owner still reports a break.
 for (const active of [true, 'absent', null]) {
   const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}, 'finished'], active, 5,
-    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+    {row:()=>({status:'queued',target_worker:'dot'})});
   assert.equal((await s.completion).text, 'synthetic result', 'a quiet poll does not clear a known break');
 }
 {
   const s = scenario(['timeout', {status:'timeout',after:35}, 'finished'], true, 5,
-    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
+    {row:()=>({status:'queued',target_worker:'dot'})});
   assert.equal((await s.completion).text, 'synthetic result');
   assert.ok(s.seen.some(([,text])=>text.includes('worker usage break; expected end: unknown')));
 }
 {
-  const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}], false, 5,
-    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
-  assert.equal((await s.completion).resumable, true, 'after a confirmed reset the ordinary queue bound applies');
+  const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}, 'finished'], false, 5,
+    {row:()=>({status:'queued',target_worker:'dot'})});
+  assert.equal((await s.completion).text, 'synthetic result', 'work stays held after a break ends');
 }
-// Crossing the bound while the job is still queued returns an honest resumable result.
+// Poll past the old 30-minute cutoff, then see a claim and finish in the original turn.
 {
-  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{queueWaitMs:20,row:()=>({status:'queued',progress:[]})});
-  const result=await s.completion;
-  assert.equal(result.resumable,true);
-  assert.match(result.text,/Request fixture stays queued/);
+  const oldQueueLimit = 30 * 60_000;
+  const s = scenario(['timeout', {status:'timeout',after:oldQueueLimit+1}, 'timeout', 'finished'], false, 5,
+    {row:n=>({status:n<3?'queued':'claimed'})});
+  assert.equal((await s.completion).text, 'synthetic result');
+  assert.deepEqual(s.seen.map(([,text])=>text), ['worker queued', 'worker queued', 'worker claimed']);
 }
-// Cancel inside the awaited progress relay on the iteration that would otherwise yield.
+// Cancel inside the awaited progress relay on a queued poll.
 {
-  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{queueWaitMs:20,row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
+  const s=scenario(['timeout',{status:'timeout',after:35}],false,5,{row:n=>({status:'queued',progress:n===2?[{note:'last update'}]:[]}),cancelOnRelay:true});
   const result=await s.completion;
   assert.equal(result.cancelled,true);
   assert.equal(result.text,undefined);
@@ -136,17 +138,16 @@ for (const active of [true, 'absent', null]) {
   } finally { store.db.close(); }
 }
 {
-  const staleGlobal={states:[{request_id:'fixture',worker_break:false}],refill:{worker_break:true}};
-  const s=scenario(['worker_break','timeout',{status:'timeout',after:35},'finished'],staleGlobal,5,
-    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'lark'})});
-  const resumed=await s.completion;
-  assert.equal(resumed.resumable,true,'an owned release wins over the sibling legacy refill field');
-  assert.doesNotMatch(resumed.text,/synthetic result/);
+  const status = poll => ({states:[{request_id:'fixture',worker_break:poll===3}],refill:{worker_break:true}});
+  const s = scenario(['worker_break','timeout','timeout','finished'], status, 5,
+    {row:()=>({status:'queued',target_worker:'lark'})});
+  assert.equal((await s.completion).text,'synthetic result');
+  assert.equal(s.seen.filter(([,text])=>text.includes('usage break')).length,2,'an owned break can restart after an owned release, even while a sibling remains on break');
 }
 {
   const isolated={states:[{request_id:'fixture',worker_break:true}],refill:{worker_break:false}};
   const s=scenario(['timeout',{status:'timeout',after:35},'finished'],isolated,5,
-    {queueWaitMs:20,row:()=>({status:'queued',target_worker:'lark'})});
+    {row:()=>({status:'queued',target_worker:'lark'})});
   const settled=await s.completion;
   assert.equal(settled.text,'synthetic result','a sibling legacy release does not end the owned wait');
   assert.ok(s.seen.some(([,text])=>text.includes('usage break')));
