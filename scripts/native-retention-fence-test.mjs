@@ -33,11 +33,19 @@ try{
  // Production must put this guard before native lookup AND submit idempotency, after authenticating caller.
  const lookup=()=>{store.owner(job,token);retention.assertAvailable(who);return store.get(job);};
  const resubmit=()=>{store.owner(job,token);retention.assertAvailable(who);return store.submit(payload,{mode:'none'},null,token,false,null,'normal',null,payload,null,worker,'worker');};
+ // Observer read through the fixture's actual accessor; ready means it returns the request.
+ const observer=()=>lookup();
+ const noReady=read=>assert.throws(read,/TOMBSTONE/,'fenced request became ready again');
  const before=store.get(job),raw=store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(job).payload;
- now+=99;assert.equal(lookup().status,'claimed');
+ now+=99;assert.equal(observer().status,'claimed','before the deadline the request is still ready');
  assert.deepEqual(store.transaction(()=>retention.expire(who)),{deleted:false});
  now++;
- assert.throws(lookup,/TOMBSTONE/);assert.throws(resubmit,/TOMBSTONE/);
+ noReady(observer);assert.throws(resubmit,/TOMBSTONE/);
+ // A repeated observer read must not make the fenced request ready again.
+ noReady(observer);noReady(observer);
+ // Seeded control: a visibility predicate accepting the already fenced request
+ // (raw native read, bypassing the retention guard) must make no-ready fail.
+ assert.throws(()=>noReady(()=>store.get(job)),assert.AssertionError,'seeded visibility predicate must fail the no-ready assertion');
  failFence=true;assert.throws(()=>store.transaction(()=>retention.expire(who)),/injected-fence-failure/);failFence=false;
  assert.equal(store.db.prepare('SELECT count(*) AS n FROM job_retention_tombstones').get().n,0);
  assert.throws(()=>store.transaction(()=>{retention.expire(who);throw Error('outer-rollback');}),/outer-rollback/);
@@ -52,7 +60,8 @@ try{
  assert.throws(()=>retention.assertAvailable({...who,owner:'other-owner-hash'}),/unauthorized/);
  assert.equal(store.db.prepare('SELECT count(*) AS n FROM job_retention_tombstones WHERE owner=?').get(token).n,0);
  store.db.close();store=open();retention=create();
- assert.throws(lookup,/TOMBSTONE/);assert.throws(resubmit,/TOMBSTONE/);
+ noReady(observer);noReady(observer);
+ assert.throws(resubmit,/TOMBSTONE/);
  assert.deepEqual(store.transaction(()=>retention.expire(who)),tomb);
  assert.equal(store.get(job).report,null);
  assert.equal(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(job).payload,raw);
