@@ -33,7 +33,7 @@ await test('pinned source manifest and transfer include only approved immutable 
   fs.writeFileSync(join(root,'safe','allowed.txt'),'approved at pin\n');
   fs.writeFileSync(join(root,'safe','omitted.txt'),'synthetic withheld marker\n');
   fs.mkdirSync(join(root,'clean'));
-  fs.writeFileSync(join(root,'clean','only.txt'),'different scope marker\n');
+  fs.writeFileSync(join(root,'clean','only.txt'),'inside directory only\n');
   fs.writeFileSync(join(root,'outside.txt'),'different scope marker\n');
   fs.writeFileSync(join(root,'safe','unscannable.bin'),Buffer.from([0,255]));
   fs.symlinkSync('allowed.txt',join(root,'safe','alias.txt'));
@@ -54,17 +54,27 @@ await test('pinned source manifest and transfer include only approved immutable 
   assert.deepEqual([...blobs],[['safe/allowed.txt',approved]]);
 
   const outside=Buffer.from('different scope marker\n');
+  const inside=Buffer.from('inside directory only\n');
   const describe=(path,bytes)=>({path,length:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
   const cases=[
     ['clean exact', ['outside.txt','safe/allowed.txt'], [], true, [['outside.txt',outside],['safe/allowed.txt',approved]]],
-    ['mixed exact and directory', ['outside.txt','clean'], [], false, [['clean/only.txt',outside],['outside.txt',outside]]],
+    ['mixed exact and directory', ['outside.txt','clean'], [], false, [['clean/only.txt',inside],['outside.txt',outside]]],
     ['empty result', ['safe/alias.txt'], [], false, []],
     ['unrelated pre-existing exclusion', ['safe/allowed.txt'], [{path:'outside.txt',reason:'fixture exclusion'}], false, [['safe/allowed.txt',approved]]],
   ];
   for(const [label,scope_paths,scope_excluded,scope_complete,expected] of cases) {
     const actual=pinnedScopedSource(root,{...assignment,scope_paths,scope_excluded});
-    assert.deepEqual(actual.manifest,{schema_version:1,pin,scope_complete,files:expected.map(([path,bytes])=>describe(path,bytes))},`${label}: manifest`);
-    assert.deepEqual([...actual.blobs],expected,`${label}: bytes`);
+    const check = ({ manifest, blobs }) => {
+      assert.deepEqual(manifest,{schema_version:1,pin,scope_complete,files:expected.map(([path,bytes])=>describe(path,bytes))},`${label}: manifest`);
+      assert.deepEqual([...blobs],expected,`${label}: bytes`);
+    };
+    check(actual);
+    if (label === 'mixed exact and directory') {
+      const swapped = {...actual, manifest:{...actual.manifest, files:actual.manifest.files.map((entry,index)=>({
+        ...actual.manifest.files[1-index], path:entry.path,
+      }))}};
+      assert.throws(() => check(swapped), {code:'ERR_ASSERTION'});
+    }
   }
 });
 
