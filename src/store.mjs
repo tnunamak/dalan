@@ -1341,7 +1341,8 @@ export class Store {
   // Use persisted worker progress for the start proxy. A reclaim resets the
   // first workspace call on the single current claim row, so mixing that time
   // in would make a job's measured first start change as it is reclaimed. Notes the bridge writes itself (the resume note)
-  // start with `[bridge] ` and are not a start. A finished job with no worker note did start, at an unobserved time.
+  // start with `[bridge] `. Inbox acknowledgments also don't attest to work starting.
+  // A finished job without observed progress started at an unobserved time.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1359,6 +1360,7 @@ export class Store {
         (SELECT p.created_at FROM progress p INDEXED BY progress_request WHERE p.request_id=a.request_id
           AND (p.worker IS NULL OR p.worker=a.target_worker)
           AND p.note NOT LIKE '[bridge] %'
+          AND NOT EXISTS (SELECT 1 FROM work_messages m WHERE m.progress_id=p.id)
           ORDER BY p.id LIMIT 1) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
       LEFT JOIN claims c ON c.request_id=a.request_id`).all(since,worker,kind);

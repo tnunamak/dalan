@@ -186,6 +186,42 @@ try {
     log('admission evidence: claim vs durable progress, sparse history, separately censored work');
   }
 
+  {
+    let clock=Date.parse('2026-10-21T00:00:00Z');
+    const history=new Store(':memory:',{now:()=>clock,capacity:50});
+    const owner='admission-fixture-owner';
+    try {
+      for(const [suffix,inboxAt,workAt] of [
+        ['before',1000,3000], ['only',2000,null], ['after',2000,8000],
+        ['ordinary_1',null,4000], ['ordinary_2',null,5000], ['ordinary_3',null,6000],
+      ]) {
+        const submittedAt=clock, requestId='admission_inbox_'+suffix;
+        const order=assignment({request_id:requestId});
+        history.submit(order,{mode:'none'},'',owner,false,null,'normal',{task_kind:'review'},order);
+        const acknowledge=()=>{
+          clock=submittedAt+inboxAt;
+          const {message_id}=history.tell('Fixture inbox message',null,{requestId,capability:owner});
+          history.ackMessage(message_id);
+          assert.ok(history.get(requestId).progress.some(event=>event.kind==='ack_message'&&event.message_id===message_id));
+        };
+        if(inboxAt===1000) acknowledge();
+        clock=submittedAt+1500;
+        const {claim_id}=history.claim(requestId,'fixture','local-principal',50);
+        if(inboxAt===2000) acknowledge();
+        if(workAt!==null) {
+          clock=submittedAt+workAt;
+          history.progress(requestId,claim_id,'Started fixture work');
+        }
+        history.finish(requestId,claim_id,'completed','done','done');
+      }
+      const observed=history.admissionEvidence('dot','review');
+      assert.deepEqual(observed.started,{n:5,p50_ms:5000,p90_ms:8000,insufficient_history:false},
+        'inbox acknowledgments must not replace the first actual progress');
+      assert.equal(observed.censored.finished_unobserved_start,1,'acknowledgment alone is not an observed start');
+    } finally { history.db.close(); }
+    log('admission evidence: inbox acknowledgments are displayed without counting as work starts');
+  }
+
   // Equal timestamps do not mean equal queue rank. A retry describes the existing row, not a new hypothetical one.
   {
     let at=Date.parse('2026-01-03T00:00:00Z');
