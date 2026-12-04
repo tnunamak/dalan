@@ -2050,7 +2050,12 @@ export class Store {
   // Admission and wakes count shared worker lanes plus this subject's historical lanes, using recorded scope/key.
   // A takeover excludes the claim being replaced; changing or removing the profile cannot hide other active work.
   activeClaims(subject,worker,exceptId=null) {
-    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
+    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId)
+      // A persisted expired row does not itself occupy a slot. Preserve the
+      // restart hold and all possible effects until their normal reconciliation.
+      .filter(claim=>!this.leaseExpired(claim)||this.heldAfterStart(claim)||
+        claim.first_workspace_tool_at!=null||claim.last_progress_at!=null||
+        this.claimHostEffectsUnsettled(claim.request_id)||this.uncertainDeliveries(claim.request_id)>0);
   }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
@@ -2502,11 +2507,14 @@ export class Store {
     const deadline=this.leaseMonotonicDeadline(claim);
     return deadline===null?this.nowMs()>=persistedDeadline:this.monotonicNow()>=deadline;
   }
+  claimHostEffectsUnsettled(id) {
+    return !!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
+  }
   // A revoked grant cannot authorize a successor until its deadline and all
   // host effect channels have stopped. Unknown stop evidence fails closed.
   assertRegrantReady(claim) {
     if(!this.leaseExpired(claim)) throw new Error('claim_busy: prior lease has not expired');
-    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(claim.request_id)) {
+    if(this.claimHostEffectsUnsettled(claim.request_id)) {
       throw new Error('claim_effects_unverified: prior host work has not verifiably stopped');
     }
   }

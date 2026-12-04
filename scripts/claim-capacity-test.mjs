@@ -219,6 +219,41 @@ try {
     }
   }
 
+  // Expired empty claims release their capacity without changing the saved
+  // grant. An unresolved effect is intentionally a different kind of hold.
+  for (const mode of ['legacy', 'shared']) {
+    const workers=mode==='shared'?parseWorkers({workers:{dot:{connections:[
+      {issuer:'https://fixture.invalid',subject:'subject_a',client_id:'fixture'},
+    ]}}}):undefined;
+    for (const fence of ['empty','startup','uncertain_owner_observation','workspace_started']) {
+      const s=open(`expired-slot-${mode}-${fence}`,{capacity:1,...(workers?{workers}:{})});
+      try {
+        submit(s,'empty_or_fenced','next_task');
+        const old=s.claim('empty_or_fenced','holder','subject_a',1,null,'dot','first');
+        if(fence==='workspace_started') {
+          s.db.prepare('UPDATE claims SET first_workspace_tool_at=? WHERE request_id=?')
+            .run(new Date(now).toISOString(),'empty_or_fenced');
+        }
+        const before=s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('empty_or_fenced');
+        now+=LEASE+1;
+        if(fence==='startup') s.startedMs=now;
+        if(fence==='uncertain_owner_observation') {
+          const actual=s.uncertainDeliveries.bind(s);
+          s.uncertainDeliveries=id=>id==='empty_or_fenced'?1:actual(id);
+        }
+        assert.equal(s.liveWorkerClaims('dot'),0,'expired authority and held capacity are separate');
+        const subject=mode==='shared'?'subject_b':'subject_a';
+        assert.equal(s.freeLanes(subject,'dot',1,1),fence==='empty'?1:0);
+        const claimNext=()=>s.claim('next_task','next-holder',subject,1,null,'dot','second');
+        if(fence==='empty') assert.ok(claimNext().claim_id);
+        else assert.throws(claimNext,/capacity_full/);
+        assert.deepEqual(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('empty_or_fenced'),before,
+          'accounting must not abandon, rotate or extend the earlier grant');
+        assert.equal(old.epoch,1);
+      } finally { s.db.close(); }
+    }
+  }
+
   // BEGIN caller reserve fixture
   for (const named of [true,false]) {
     const s=new Store(join(dir,`caller-reserve-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
