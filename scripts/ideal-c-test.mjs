@@ -108,9 +108,22 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(before.session_length.n,0);
     assert.equal(before.session_length.p50_ms,null);
     assert.equal(before.session_length.source,'bridge_observed_acquisition_runs');
+    const assertFirstReportedSession=preview=>{
+      assert.deepEqual(preview.session_length,{source:'worker_reported_sessions',n:1,min_samples:5,window_days:7,p50_ms:null},
+        'one reported session is measured but cannot supply a median');
+      assert.deepEqual(preview.track_record.session_length,preview.session_length);
+      assert.equal(preview.claim_to_report.source,'final_claim_to_report');
+      assert.deepEqual(preview.track_record.claim_to_report,preview.claim_to_report);
+    };
     for(const [i,span] of [7,8,9,10,12].entries()) {
       await finishWithSession('ideal_c_session_'+i,span,120+i*30);
-      if(i<4) assert.equal((await admission()).session_length.p50_ms,null,'fewer than min_samples is insufficient history, not a number');
+      if(i===0) {
+        const first=await admission();
+        assertFirstReportedSession(first);
+        assert.throws(()=>assertFirstReportedSession({ ...first, session_length:{
+          ...first.session_length, source:first.claim_to_report.source,
+        }}), /one reported session is measured/, 'a seeded source swap must fail the first-session witness');
+      } else if(i<4) assert.equal((await admission()).session_length.p50_ms,null,'fewer than min_samples is insufficient history, not a number');
     }
     const answer=await admission();
     assert.deepEqual(answer.session_length,{source:'worker_reported_sessions',n:5,min_samples:5,window_days:7,p50_ms:9*minute});
