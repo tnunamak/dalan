@@ -312,7 +312,7 @@ try {
   await step('a long worker break keeps the original child turn held', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureBreak = true;
-    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_HEARTBEAT_MS: '50' });
+    adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
@@ -340,12 +340,15 @@ try {
   await step('cancelling a paused turn with a busy session withdraws its queued work', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureQueued = true;
-    adapter = startAgent({ DALAN_ACP_BREAK_WAIT_MS: '30' });
+    adapter = startAgent();
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId, rid = 'fixture_worker_break_cancel';
-      const paused = await adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
-      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      const waiting = adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
+      await waitFor(() => adapter.rawText('agent_thought_chunk').includes('worker queued'), 'held queue wait');
+      adapter.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
+      const paused = await waiting;
+      assert.equal(paused.result?.stopReason, 'cancelled', JSON.stringify(paused));
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       const lockFile = `${sessionPath(bridge.paths().stateDir, sid)}.lock`;
       const rival = await acquireLock(lockFile);
@@ -367,15 +370,18 @@ try {
   await step('a cancellation blocked by the session lock survives a fresh adapter', async () => {
     delays.holdRequest = delays.holdReply = 0;
     fixtureQueued = true;
-    const env = { DALAN_ACP_BREAK_WAIT_MS: '30', DOT_ACP_CANCEL_BUDGET_MS: '500' };
+    const env = { DOT_ACP_CANCEL_BUDGET_MS: '500' };
     adapter = startAgent(env);
     const rid = 'fixture_restart_withdrawal';
     let rival;
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
-      const paused = await adapter.prompt(sid, '[dot-decision:fixture_restart_withdrawal]\nwait for the worker');
-      assert.equal(paused.result?.stopReason, 'end_turn', JSON.stringify(paused));
+      const waiting = adapter.prompt(sid, '[dot-decision:fixture_restart_withdrawal]\nwait for the worker');
+      await waitFor(() => adapter.rawText('agent_thought_chunk').includes('worker queued'), 'held queue wait');
+      adapter.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
+      const paused = await waiting;
+      assert.equal(paused.result?.stopReason, 'cancelled', JSON.stringify(paused));
       assert.equal(rows().find(row => row.request_id === rid)?.status, 'queued');
       const submitted = submits;
       rival = await acquireLock(`${sessionPath(bridge.paths().stateDir, sid)}.lock`);
