@@ -182,6 +182,17 @@ if(args.includes('inspect')||args.includes('read')) {
       assert.equal(question(held.id).answer, null);
       if (mode === 't3') assert.ok(adapter.q("SELECT * FROM notifications WHERE request_id=? AND kind='wait' AND state='pending'", held.id).length);
     }, mode === 't3' ? 'R6' : '');
+    const assertUnanswered = row => assert.equal(row.answer, null, 'an answer under another identity must not settle Q');
+    assert.throws(() => assertUnanswered({ ...question(held.id), answer: 'different fixture answer' }), { name: 'AssertionError' });
+    const different = await adapter.admin('POST', '/answer', {
+      id: held.id, question_id: 'unrelated-fixture-question', text: 'different fixture answer',
+      command_key: 'answer:unrelated-fixture-question', expected_revision: revision(held.id),
+    }, owner(held.id));
+    cut(mode, 'another question identity does not settle the held question', () => {
+      assert.ok(different.error, 'the unknown question identity was refused');
+      assertUnanswered(question(held.id));
+      assert.equal(messages(held.id).length, 0);
+    });
     const beforeQuestionResume = messages(held.id).length;
     await resume(3, () => messages(held.id).length);
     // PR R6: resume releases the held question once, under its original identity.
@@ -190,7 +201,12 @@ if(args.includes('inspect')||args.includes('read')) {
     }, mode === 't3' ? 'R6' : '');
     value(await adapter.admin('POST', '/answer', { id: held.id, question_id: 'Q', text: 'JSON', command_key: 'answer:Q', expected_revision: revision(held.id) },
       owner(held.id)));
-    await worker('consume_answer', held, { question_id: 'Q' });
+    const heldAnswer = await worker('consume_answer', held, { question_id: 'Q' });
+    cut(mode, 'the intended question answer is consumed after resume', () => {
+      assert.equal(heldAnswer.answer, 'JSON');
+      assert.ok(question(held.id).consumed_at);
+      assert.equal(adapter.q1("SELECT count(*) n FROM protocol_events WHERE request_id=? AND event_type='answered'", held.id).n, 1);
+    });
     parent('interrupted', 4); await finish(held); await adapter.tick(); await adapter.tick();
     cut(mode, 'result retained while parent stopped', () => {
       assert.equal(adapter.q1('SELECT outcome FROM reports WHERE request_id=?', held.id).outcome, 'completed');
