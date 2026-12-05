@@ -3,7 +3,9 @@ import childProcess from 'node:child_process';
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {handleFrame} from './mcp-stdio.mjs';
+import {createRequesterWorkRoute,handleFrame} from './mcp-stdio.mjs';
+import {createHash} from 'node:crypto';
+import {Store} from './store.mjs';
 
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
@@ -114,4 +116,59 @@ test('terminal owner receipt can return before the long deadline',async t=>{
   child.emit('close',0,null);
   assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
   assert.deepEqual(kills,[]);
+});
+
+test('a different requester instance recovers the exact durable job after the first wait disconnects',async t=>{
+  const store=new Store(':memory:');t.after(()=>store.db.close());
+  const request_id='req_transport_fixture', owner='synthetic-owner-only';
+  const activity=[];
+  const open=()=>createRequesterWorkRoute({
+    credential:()=>owner,
+    async call(url,{method,token,payload}){
+      const route=new URL(url,'http://fixture.invalid');
+      activity.push(method+' '+route.pathname);
+      if(route.pathname==='/subagent')return store.subagentHistory(route.searchParams.get('id'),token);
+      if(route.pathname==='/submit'){
+        const a=payload.assignment;
+        // Real immutable Store row; only the socket/admin transport is inert.
+        return store.submit(a,{mode:'none'},null,token,false,null,'normal',null,a,null,undefined,'none','none',
+          null,null,payload.command_key,null,null,null,null,null,null,null,false,{id:payload.subagent_id});
+      }
+      if(route.pathname==='/get'){
+        const key=route.searchParams.get('id');store.owner(key,token);
+        const link=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(key);
+        return {...store.get(key),...link,owner_report_exact:true};
+      }
+      throw Error('unexpected owner mutation');
+    }
+  });
+  const frame=(seq,name,args,requesterWork)=>handleFrame({jsonrpc:'2.0',id:seq,method:'tools/call',
+    params:{name,arguments:args}},{requesterWork});
+  const a={request_id,schema_version:1,brief:'Read one inert fixture.',inputs:[],expected_output:'One observation.',execution_scope:'read-only'};
+  const first=open();
+  const offered=await frame(1,'dalan_work_offer',{assignment:a,execution:'none'},first);
+  const subagent_id=offered.result.structuredContent.subagent_id;
+  assert.match(subagent_id,/^sg_/);
+  const stop=new AbortController(), wait=startWait(t,{seconds:1800,signal:stop.signal});
+  stop.abort();
+  assert.deepEqual(wait.kills,['SIGTERM']);
+  const interrupted=(await wait.pending).result.structuredContent;
+  assert.equal(interrupted.code,'wait_interrupted');assert.equal(interrupted.cancellation_requested,false);
+  assert.equal(store.get(request_id).status,'queued');
+  assert.equal(store.get(request_id).cancelled_at,null);
+  const next=open();
+  assert.notEqual(next,first);
+  const pending=await frame(2,'dalan_work_recover',{request_id,subagent_id},next);
+  assert.equal(pending.result.structuredContent.status,'queued');
+  const grant=store.claim(request_id,'fixture-worker');
+  const original='Original observation ☕\r\n  end\n';
+  const receipt=store.finish(request_id,grant.claim_id,'completed','finished',original);
+  const recovered=await frame(3,'dalan_work_recover',{request_id,subagent_id},next);
+  const result=recovered.result.structuredContent;
+  assert.equal(result.subagent_id,subagent_id);assert.equal(result.request_id,request_id);
+  assert.equal(result.report.receipt_id,receipt.receipt_id);
+  const digest=x=>createHash('sha256').update(x,'utf8').digest('hex');
+  assert.equal(digest(result.report.result),digest(original));
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,1);
+  assert.deepEqual(activity,['GET /subagent','POST /submit','GET /get','GET /get']);
 });

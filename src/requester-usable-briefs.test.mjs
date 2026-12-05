@@ -62,3 +62,20 @@ test('owner prose cannot grow repository permissions; explicit sensitive scope i
   assert.deepEqual(validated.scope_paths,['docs/scoped.md']);
   assert.throws(()=>validateSubmission({...selected,scope_paths:['.env']},{privateOwnerProse:true,scanInput}),/sensitive/);
 });
+
+test('missing context configuration gives the exact MCP environment action without a submission or local path',async()=>{
+  let io=0;
+  const route=createRequesterWorkRoute({
+    capture:()=>{throw Object.assign(Error('not for display /private/owner/fixture'),{code:'context_root_unavailable'});},
+    credential:()=>{io++;throw Error('credential should not be read');},
+    call:()=>{io++;throw Error('bridge should not be called');}
+  });
+  const r=(await route('dalan_work_offer',{assignment:base,require_local_context:true,local_context_file:'fixture.md'})).structuredContent;
+  assert.equal(r.code,'context_root_unavailable');
+  assert.equal(r.request_certainty,'not_sent');
+  assert.match(r.error,/DALAN_REQUESTER_CONTEXT_ROOT in the Dalan MCP server environment/);
+  assert.match(r.error,/explicitly approved absolute directory/);
+  assert.match(r.error,/No request was submitted/);
+  assert(!JSON.stringify(r).includes('/private/owner/fixture'));
+  assert.equal(io,0);
+});

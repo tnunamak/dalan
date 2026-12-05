@@ -405,6 +405,7 @@ function localWorkLink() {
     },
   };
 }
+const contextRootSetup='Set DALAN_REQUESTER_CONTEXT_ROOT in the Dalan MCP server environment to an explicitly approved absolute directory for selected briefs. Restart the MCP server. No request was submitted.';
 export function createRequesterWorkRoute({call, credential, capture, remember}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
@@ -456,12 +457,13 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
       if(args.local_context_file!==undefined) {
         if(!a||typeof capture!=='function')
-          throw unavailable('context_root_unavailable','This requester does not have a local text root configured.');
+          throw unavailable('context_root_unavailable',contextRootSetup);
         try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
           throw unavailable(code,code==='context_too_large'
             ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
+            : code==='context_root_unavailable'?contextRootSetup
             : 'The selected local text could not be shared. No request was submitted.');
         }
       }
