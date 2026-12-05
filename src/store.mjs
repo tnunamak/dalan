@@ -1,3 +1,4 @@
+import {serializeWorkerWake} from './worker-wake-wire.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
@@ -398,6 +399,7 @@ function refuseDefaultHomeMigration(file, authorized) {
 
 export class Store {
   constructor(file, options={}) {
+    this.workerWakeCloudEvents=options.workerWakeCloudEvents??null;
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.destinationProfile=options.destinationProfile??null;
@@ -2197,7 +2199,11 @@ export class Store {
     const existing=this.db.prepare("SELECT id,state FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND state IN ('pending','sending','failed','delivered') ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id,sub.id);
     if (existing && (!force || existing.state!=='delivered')) return existing.id;
     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
-    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:(title??payload.brief).slice(0,160)},cursor:null});
+    const eventId=`evt_${randomUUID()}`;
+    const event={eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:(title??payload.brief).slice(0,160)},cursor:null};
+    const profile=(wakeKind==='submit'||wakeKind==='rewake')?this.workerWakeCloudEvents:null;
+    const connection=profile?.subscription_id===sub.id&&sub.connection?this.subscriptionConnection(sub):null;
+    const body=serializeWorkerWake(event,{profile,sub,connection});
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
     return eventId;
   }

@@ -1,3 +1,4 @@
+import {workerWakeContentType} from './worker-wake-wire.mjs';
 import { readEnv } from './env.mjs';
 import http from 'node:http';
 import https from 'node:https';
@@ -44,7 +45,28 @@ export function signature(secret, id, timestamp, body) {
 // The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
 export const WEBHOOK_DEADLINE_MS = 15000;
 
-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS } = {}) {
+export function webhookHeaders(secret,id,subId,body,timestamp,contentType='application/json') {
+  return {
+    'content-type': contentType, 'content-length': Buffer.byteLength(body),
+    'webhook-id': id, 'Idempotency-Key': id, 'webhook-timestamp': timestamp,
+    'webhook-signature': signature(secret, id, timestamp, body),
+    'X-MCP-Subscription-Id': subId
+  };
+}
+
+export function dispatchWorkerWake(store,item,send=sendWebhook) {
+  // Same checks as the normal dispatch path, immediately before transport.
+  const lookup=store.db.prepare('SELECT * FROM subscriptions WHERE id=?');
+  const sub=lookup.get(item.subscription_id);
+  const canSend=()=>{
+    const current=lookup.get(item.subscription_id);
+    return !!sub&&store.deliveryAttemptIsCurrent(item.id,item.attempt_id)&&store.subscriptionActive(current)&&
+      current.url===sub.url&&current.connection===sub.connection&&store.mayAct(current.worker,item.request_id??item.message_id);
+  };
+  if(!canSend())throw Error('worker_wake_authority_lost');
+  return send(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body,{contentType:workerWakeContentType(item),canSend});
+}
+export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, contentType, canSend } = {}) {
   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
   const started = Date.now();
   let lookupTimer;
@@ -52,13 +74,9 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
     destination(rawUrl),
     new Promise((_, fail) => { lookupTimer = setTimeout(() => fail(new Error('timeout')), deadlineMs); })
   ]).finally(() => clearTimeout(lookupTimer));
+  if(canSend&&!canSend())throw Error('worker_wake_authority_lost');
   const timestamp = String(Math.floor(Date.now() / 1000));
-  const headers = {
-    'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
-    'webhook-id': id, 'Idempotency-Key': id, 'webhook-timestamp': timestamp,
-    'webhook-signature': signature(secret, id, timestamp, body),
-    'X-MCP-Subscription-Id': subId
-  };
+  const headers=webhookHeaders(secret,id,subId,body,timestamp,contentType);
   return new Promise((resolve, reject) => {
     let deadline;
     const settle = fn => value => { clearTimeout(deadline); fn(value); };

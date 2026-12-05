@@ -32,7 +32,8 @@ import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import { sendWebhook, validSecret } from './webhooks.mjs';
+import { sendWebhook, validSecret, dispatchWorkerWake } from './webhooks.mjs';
+import {parseWorkerWakeCloudEvents} from './worker-wake-wire.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
@@ -167,6 +168,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing,
+  workerWakeCloudEvents:parseWorkerWakeCloudEvents(readEnv('DALAN_WORKER_WAKE_CLOUDEVENTS')),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -2524,7 +2526,7 @@ async function drain() {
             else {
               const sentAt=Date.now(),sentMono=performance.now();
               let response;
-              try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body); }
+              try { response=await dispatchWorkerWake(store,{...item,attempt_id:started.attempt_id}); }
               catch(error) { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:'failed'}); throw error; }
               phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:performance.now()-sentMono,status:response.status,state:response.status>=200&&response.status<300?'delivered':'failed'});
               if(response.status>=200&&response.status<300) { positiveAckObserved=true; ackLedger.record(ack); ackDurablyRecorded=true; }

@@ -189,7 +189,7 @@
   "node --test scripts/scanner-stderr-test.mjs",
   "node scripts/status-evidence-test.mjs",
   "node --test src/worker-push-status.test.mjs",
-  "node --test src/webhooks-reference.test.mjs src/owner-http-contract.test.mjs",
+  "node --test src/webhooks-reference.test.mjs src/worker-wake-wire.test.mjs src/owner-http-contract.test.mjs",
   "node --test scripts/owner-http-v1-e2e.test.mjs",
   "node --test scripts/status-running-version-test.mjs",
   "node scripts/db-read-volume-test.mjs",
