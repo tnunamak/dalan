@@ -199,7 +199,8 @@ try {
     assert.equal(bytes.length,archiveRef.size);assert.equal(createHash('sha256').update(bytes).digest('hex'),archiveRef.sha256);
     assert.equal(document.summary,'Short investigation summary');assert.equal(document.result,'Short final result');
     assert.deepEqual(document.progress.map(note=>note.text),[part1,part2]);
-    assert(!bytes.toString().includes(canaryToken),'secret canary leaked');
+    assert(bytes.toString().includes(canaryToken),'exact owner download lost the synthetic part of the report');
+    assert(!denied.bytes.toString().includes(canaryToken),'alternate owner saw the synthetic report marker');
     await stop();await start();
     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
     assert.equal(replay.receipt_id,done.receipt_id);const afterRestart=await ownerGet();
