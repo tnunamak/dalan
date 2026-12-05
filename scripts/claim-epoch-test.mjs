@@ -258,6 +258,46 @@ try {
   }
   pass('ordinary text-only progress renews the worker lease; empty/replayed/stale notes and silence do not');
 
+  // ---- the original holder's bare read at the exact idle deadline leaves claim authority expired
+  {
+    const s=open('expired-read');
+    s.submit(payload('req_expired_read'),{mode:'none'},null,'owner');
+    const c=s.claim('req_expired_read','dot','subject_a',6);
+    s.note('req_expired_read','inert fixture note');
+    // Live first-holder positive: the same bare read renews inside the lease.
+    now+=10*MIN;
+    assert.equal(s.markNotesSeenByHolder('req_expired_read','subject_a'),true);
+    assert.equal(activity(s,'req_expired_read'),new Date(now).toISOString(),'live first-holder read did not renew');
+    const liveRow=row(s,'req_expired_read');
+    assert.equal(Date.parse(liveRow.lease_deadline_at),now+LEASE,'live read did not persist the renewed deadline');
+    // A second note is unseen when the exact persisted deadline arrives.
+    s.note('req_expired_read','inert fixture note at the deadline');
+    const before=row(s,'req_expired_read');
+    const unseen=s.db.prepare('SELECT max(sequence) n FROM owner_notes WHERE request_id=?').get('req_expired_read').n;
+    assert.ok(before.last_seen_note_seq<unseen,'fixture note must be unseen at the deadline');
+    now=Date.parse(before.lease_deadline_at); // exact persisted deadline
+    assert.equal(s.markNotesSeenByHolder('req_expired_read','subject_a'),true,'expired holder read was refused outright');
+    const after=row(s,'req_expired_read');
+    assert.equal(after.last_seen_note_seq,unseen,'expired read did not mark the note seen');
+    assert.equal(after.lease_deadline_at,before.lease_deadline_at,'expired read advanced the lease deadline');
+    assert.equal(after.last_claim_activity_at,before.last_claim_activity_at,'expired read advanced last claim activity');
+    // Seeded control: a deadline advanced by one minute must be rejected.
+    assert.throws(()=>assert.equal(new Date(Date.parse(after.lease_deadline_at)+MIN).toISOString(),
+      before.lease_deadline_at,'expired read advanced the lease deadline'),
+      /expired read advanced the lease deadline/);
+    // Takeover by a different subject follows; the former holder cannot renew it.
+    const t=s.claim('req_expired_read','rival','subject_b',6);
+    assert.equal(t.epoch,2);assert.notEqual(t.claim_id,c.claim_id);
+    const taken=row(s,'req_expired_read');
+    now+=MIN;
+    assert.equal(s.markNotesSeenByHolder('req_expired_read','subject_a'),false,'former holder read acted after takeover');
+    s.touchClaim('req_expired_read',c.claim_id,'subject_a');
+    assert.equal(row(s,'req_expired_read').lease_deadline_at,taken.lease_deadline_at,'former holder renewed the successor deadline');
+    assert.equal(activity(s,'req_expired_read'),taken.last_claim_activity_at,'former holder advanced successor activity');
+    s.db.close();
+  }
+  pass('original holder bare read at the exact deadline marks the note seen without renewing; takeover fences renewal');
+
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {
     const s=open('takeover',{capacity:1});
