@@ -5,6 +5,7 @@
 // status reports queued_expired_requeued. Written first, before the sweep change; each block asserts the new behaviour.
 // Seeded queue history: five claimed jobs for worker 'dot', kind read-only, with zero wait each, so defaultValidUntil has the
 // 5 samples QUEUE_WINDOW needs and its p90 yields the 15-minute floor window.
+import { deepStrictEqual } from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -304,11 +305,17 @@ try {
     for(const id of ['mg_queued','mg_claimed','mg_finished']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
     const c=s.claim('mg_claimed','dot','local-principal',6),f=s.claim('mg_finished','dot','local-principal',6);
     s.finish('mg_finished',f.claim_id,'completed','done','ok');
-    const snapshot=()=>JSON.stringify([s.db.prepare('SELECT request_id,payload,payload_hash,status,created_at,valid_until FROM assignments ORDER BY request_id').all(),s.db.prepare('SELECT * FROM claims ORDER BY request_id').all().map(({lease_boot_id,lease_deadline_monotonic_ms,...row})=>row),s.db.prepare('SELECT * FROM reports ORDER BY request_id').all()]);
+    // DROP and ADD may reorder SQLite columns without changing the saved data.
+    const snapshot=()=>({
+      assignments:s.db.prepare('SELECT request_id,payload,payload_hash,status,created_at,valid_until FROM assignments ORDER BY request_id').all(),
+      claims:s.db.prepare('SELECT * FROM claims ORDER BY request_id').all().map(({lease_boot_id,lease_deadline_monotonic_ms,...row})=>row),
+      reports:s.db.prepare('SELECT * FROM reports ORDER BY request_id').all(),
+    });
     const before=snapshot();
     s.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===75&&snapshot()===before,'F6 v58 rows changed');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===75,'F6 expected schema 75');
+    deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
     s=new Store(file,{now:()=>now,limits});assert(s.get('mg_queued').expiry_requeues===0&&s.get('mg_finished').report.outcome==='completed','F6 reopen lost data');s.db.close();
