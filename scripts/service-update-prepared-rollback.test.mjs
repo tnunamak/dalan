@@ -20,7 +20,7 @@ test('a prepared update abort preserves the unit edit and original selection', a
   fs.symlinkSync('old', current);
   const currentInode = fs.lstatSync(current).ino;
   const unit = path.join(unitDir, 'dalan-fixture.service');
-  const originalUnit = '[Service]\nExecStart=/fixture/node /fixture/src/server.mjs\n';
+  const originalUnit = `[Service]\nWorkingDirectory=${oldRepo}\nExecStart=/fixture/node ${oldRepo}/src/server.mjs\n`;
   fs.writeFileSync(unit, originalUnit, { mode: 0o600 });
   const receiptFile = path.join(config, 'service-install.json');
   writeJson(receiptFile, {
@@ -82,10 +82,51 @@ test('a prepared update abort preserves the unit edit and original selection', a
   // After that replay, the receipt is byte-for-byte the pre-update receipt
   // and still agrees with the original selection.
   verifyReceiptMatchesSelection(before.receiptBytes, before.selectedVersion);
+  // A prepared abort never selected the candidate, so it must not leave a
+  // failed release marker that would skip this version on a normal attempt.
+  assert.equal(fs.existsSync(path.join(home, 'update-failed.json')), false,
+    'a prepared update left a failed release marker');
+  assert.equal(fs.existsSync(path.join(home, 'update-transaction.json')), false,
+    'the prepared transaction was not cleaned up');
+  assert.equal(fs.existsSync(path.join(home, 'update-backup')), false,
+    'the prepared transaction backup was not cleaned up');
+  assert.deepEqual(JSON.parse(fs.readFileSync(workers, 'utf8')),
+    { workers: { w: { fixtureEdit: true } } }, 'the operator configuration edit was not preserved');
   // Seeded failing control: demanding the candidate version from the same
   // verifier must fail, proving the comparison above is not vacuous. The
   // receipt-bytes assertion passes first; the selected-version assertion is
   // the first one to fail.
   assert.throws(() => verifyReceiptMatchesSelection(before.receiptBytes, '1.0.1'),
     /selected version changed/);
+  // Corrected fixture configuration: control no longer edits the
+  // configuration while stopping, and the probe reports the package the
+  // receipt names. A normal attempt (no retry flag) at the same version
+  // must proceed instead of being skipped as a failed release.
+  const correctedSeams = {
+    ...seams,
+    probeService: async (_home, receipt) => ({ version: receipt.repo === candidate ? '1.0.1' : '1.0.0', catalogs }),
+    controlService: async (receipt, action) => {
+      serviceCalls.push(action);
+      controlReceipts.push({ action, repo: receipt.repo, version: receipt.version });
+    },
+  };
+  assert.deepEqual(await updateService({ home }, correctedSeams),
+    { outcome: 'updated', previous_version: '1.0.0', version: '1.0.1' });
+  assert.deepEqual(serviceCalls,
+    ['stop', 'stop', 'daemon-reload', 'restart', 'stop', 'daemon-reload', 'restart']);
+  assert.equal(fs.realpathSync(current), candidate, 'the candidate was not selected by the normal attempt');
+  const after = readInstallState();
+  assert.equal(after.selectedVersion, '1.0.1');
+  assert.equal(after.receipt.version, after.selectedVersion, 'receipt version disagrees with the selected executable');
+  assert.equal(fs.realpathSync(after.receipt.repo), after.selectedRepo, 'receipt repo disagrees with the selected executable');
+  assert.equal(fs.existsSync(path.join(home, 'update-failed.json')), false,
+    'the normal attempt left a failed release marker');
+  assert.equal(fs.existsSync(path.join(home, 'update-transaction.json')), false,
+    'the completed transaction was not cleaned up');
+  assert.equal(fs.existsSync(path.join(home, 'update-backup')), false,
+    'the completed transaction backup was not cleaned up');
+  assert.ok(fs.readFileSync(unit, 'utf8').includes('# operator edit\n'),
+    'the operator unit edit was not preserved by the normal attempt');
+  assert.deepEqual(JSON.parse(fs.readFileSync(workers, 'utf8')),
+    { workers: { w: { fixtureEdit: true } } }, 'the operator configuration edit was not preserved');
 });
