@@ -151,6 +151,27 @@ try {
   assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
   git('restore', 'a.txt');
 
+  // Build scopes can express a feature without enumerating its directory.
+  {
+    const buildEnv = { ...process.env, DALAN_ACP_BUILD_OWNERS: 'acme', DALAN_ACP_REPO_CONFIG: cfg };
+    const scope = async paths => prepareAssignment({ ...request, brief: `[dot-build] ${paths}\nImplement the fixture feature and run its tests.` }, options, buildEnv);
+    const files = ['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
+    assert.deepEqual((await scope(files.join(' '))).scope_paths, ['.']);
+    assert.deepEqual((await scope('src/')).scope_paths, ['.']);
+    assert.deepEqual((await prepareAssignment({ ...request, brief: '[dot-build]\nImplement the feature.' }, options, buildEnv)).scope_paths, ['.']);
+    const wholeRepo = await scope('.');
+    assert.deepEqual(wholeRepo.scope_paths, ['.']);
+    assert.equal(wholeRepo.execution_scope, 'implementation');
+    const checked = validateSubmission(wholeRepo, { scanInput: input => {
+      const tree = scan(input.base_sha);
+      return {...tree, files:[...tree.files,'.env','fixtures/secret-store.txt']};
+    } });
+    assert.deepEqual(checked.scope_paths, ['.']);
+    assert.ok(checked.scope_excluded.some(file=>file.path==='.env'));
+    assert.ok(checked.scope_excluded.some(file=>file.path==='fixtures/secret-store.txt'));
+    pass('feature scopes admit six paths, directories and repository roots while excluding credential paths');
+  }
+
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
   await assert.rejects(pack(build), /push this branch first: git push origin HEAD:refs\/heads\/main,/);

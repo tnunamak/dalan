@@ -166,7 +166,7 @@ try {
   }
   pass('resume leaves no old-epoch counters, tool state, acquisition id or lease on the new epoch');
 
-  // ---- touch requires the matching active claim_id; get-style note marking does not extend the lease
+  // ---- a first-epoch holder get renews; a stale ID or ambiguous get after reclaim does not
   {
     const s=open('touch');
     s.submit(payload('req_touch'),{mode:'none'},null,'owner');
@@ -175,12 +175,17 @@ try {
     s.touchClaim('req_touch','claim_00000000-0000-0000-0000-000000000000','subject_a');
     s.touchClaim('req_touch',c.claim_id,'subject_b');
     s.markNotesSeen('req_touch','subject_a');
-    assert.equal(activity(s,'req_touch'),lease,'wrong claim_id, wrong subject or get extended the lease');
+    assert.equal(activity(s,'req_touch'),lease,'an unfenced note read or foreign touch extended the lease');
+    assert.equal(s.markNotesSeenByHolder('req_touch','subject_b'),false);
+    assert.equal(activity(s,'req_touch'),lease);
+    assert.equal(s.markNotesSeenByHolder('req_touch','subject_a'),true);
+    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not renew');
+    now+=MIN;
     s.touchClaim('req_touch',c.claim_id,'subject_a');
     assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not extend the lease');
     s.db.close();
   }
-  pass('touch with a wrong claim_id or subject does not extend the lease; get does not either');
+  pass('a first-epoch holder get renews the claim; foreign and unfenced reads do not');
 
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {

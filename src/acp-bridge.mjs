@@ -482,7 +482,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
     if (named?.inputs && build) {
       const actual = context.inputs[0], requested = named.inputs[0];
-      // A build's path checks below inspect the local HEAD. Do not classify paths against a different tree.
+      // The build patch must apply to the caller's own pushed checkout.
       if (!actual || context.packBase || context.note || actual.github_repo.toLowerCase() !== requested.github_repo.toLowerCase() ||
           actual.head_sha !== requested.head_sha)
         throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
@@ -490,26 +490,17 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
-  const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
-  if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note))
     throw new Refusal(env.DOT_ACP_TEXT_ONLY === '1' ? BUILD_NEEDS_PUSHED : await buildCheckoutRefusal(cwd, options));
+  let denyPathTerms;
   if (build) {
-    const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
-    if (why) throw new Refusal(why);
-    // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
-    // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
-    for (const p of buildScope(request.brief)) {
-      const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
-      if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
-      // Only a path git reports as absent from HEAD is a new file; any other git failure (timeout, bad object store) refuses.
-      if (!kind.ok && !/does not exist in|exists on disk, but not in|Not a valid object name|invalid object name/i.test(kind.err)) throw new Refusal(`[dot-build] could not read ${p} at HEAD: ${kind.err.slice(0, 160)}`);
-      if (!kind.ok) newFiles.push(p);
-    }
+    const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
+    if (policy.reason) throw new Refusal(policy.reason);
+    denyPathTerms = policy.terms;
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
+  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, denyPathTerms }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
   let packedPaths = new Set();
   if (context.packBase) ({ assignment, packedPaths } = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE));
   else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
@@ -534,13 +525,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
 // A brief whose first line is exactly BUILD_MARKER asks the worker for a patch: implementation scope (apply_patch, run_check)
 // on the requester's pushed HEAD, task_kind "build" (the delegation gate measures acceptance of these), and a result that
 // carries the patch evidence and the verdict commands. Any other brief keeps read-only scope.
-// The marker line names the repository paths the worker may read and change: `[dot-build] src/a.py tests/test_a.py`. Implementation
-// scope admits no sensitive file in scope (--exclude-sensitive is for read-only work), so a whole-repo scope fails on any
-// repository with a .env.example; an explicit list also keeps the worker's reads, and so its usage, small.
+// Older build markers may include path hints. All builds share the pinned repository with credential paths withheld.
 export const BUILD_MARKER = '[dot-build]';
 const buildLine = /^\[dot-build\]((?:[ \t]+\S+)*)[ \t]*$/;
 export const isBuild = brief => typeof brief === 'string' && buildLine.test(brief.split('\n', 1)[0].trim());
-export const buildScope = brief => (buildLine.exec(brief.split('\n', 1)[0].trim())?.[1] ?? '').trim().split(/[ \t]+/).filter(Boolean);
 export const BUILD_NEEDS_PUSHED = 'a [dot-build] task needs a clean checkout whose HEAD is pushed to a GitHub origin; push first, or use dalan submit with an explicit base_sha';
 async function buildCheckoutRefusal(cwd, options) {
   if (!cwd || !(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return BUILD_NEEDS_PUSHED;
@@ -559,11 +547,9 @@ async function buildCheckoutRefusal(cwd, options) {
   const how = detached ? 'HEAD is detached, so if approved to publish, push it as a new branch first' : 'if approved to publish, push this branch first';
   return `a [dot-build] task needs the committed revision on origin; ${how}: git push origin ${commandArg}, then delegate again`;
 }
-export const BUILD_NEEDS_SCOPE = 'a [dot-build] line must name the files the worker may read and change, e.g. "[dot-build] src/a.py tests/test_a.py"';
 // Who may receive a build comes from the operator's owner allowlist because a parent can send a [dot-build] task without
 // the delegation gate's offer. The repo exclusion config and credential path terms add further restrictions.
 // The current and legacy environment variable names are supported; a missing owner list refuses every build.
-export const BUILD_MAX_FILES = 5;
 const glob = pattern => new RegExp(`^${pattern.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
 function configuredOwners(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -571,18 +557,22 @@ function configuredOwners(value) {
   if (owners.some(owner => !/^[a-z0-9_.-]+$/.test(owner))) return null;
   return owners;
 }
-export function buildIneligible(repo, files, env = process.env) {
+function buildRepositoryPolicy(repo, env) {
   const owners = configuredOwners(env.DALAN_ACP_BUILD_OWNERS || env.DOT_ACP_BUILD_OWNERS);
-  if (!owners) return '[dot-build] refused: DALAN_ACP_BUILD_OWNERS or DOT_ACP_BUILD_OWNERS must list authorized repository owners';
+  if (!owners) return {reason:'[dot-build] refused: DALAN_ACP_BUILD_OWNERS or DOT_ACP_BUILD_OWNERS must list authorized repository owners'};
   const name = String(repo || '').toLowerCase();
-  if (!owners.includes(name.split('/')[0])) return `[dot-build] refused: ${repo} is outside the configured owner allowlist`;
-  if (files.length > BUILD_MAX_FILES) return `[dot-build] names ${files.length} paths; at most ${BUILD_MAX_FILES}`;
+  if (!owners.includes(name.split('/')[0])) return {reason:`[dot-build] refused: ${repo} is outside the configured owner allowlist`};
   let cfg;
   try { cfg = JSON.parse(fs.readFileSync(env.DALAN_ACP_REPO_CONFIG || env.DOT_ACP_REPO_CONFIG || defaultPath(os.homedir(),'.config/dot-bridge/producer.json'), 'utf8')); }
-  catch { return '[dot-build] refused: the repo exclusion config is unreadable'; }
+  catch { return {reason:'[dot-build] refused: the repo exclusion config is unreadable'}; }
   const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
-  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return '[dot-build] refused: the repo exclusion config is malformed';
-  if (exclude.some(g => glob(g).test(name))) return `[dot-build] refused: ${repo} is excluded by the repo exclusion config`;
+  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  if (exclude.some(g => glob(g).test(name))) return {reason:`[dot-build] refused: ${repo} is excluded by the repo exclusion config`};
+  return {terms};
+}
+export function buildIneligible(repo, files, env = process.env) {
+  const {reason, terms} = buildRepositoryPolicy(repo, env);
+  if (reason) return reason;
   const hit = files.find(f => terms.some(t => f.toLowerCase().includes(t.toLowerCase())));
   if (hit) return `[dot-build] refused: ${hit} matches a credential path term`;
   return null;
@@ -600,15 +590,11 @@ export function buildExecution(env = process.env) {
   return value;
 }
 
-// repoScope: on host execution the bridge's checks run only on a whole-repository scope (src/host-execution-policy.mjs#hostCheckRefusal
-// refuses a narrow one), so a host build reads and changes the repository with sensitive paths excluded at submit, as the
-// fleet's own host builds do. The [dot-build] list still names the files the change is about and stays in the brief.
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [], repoScope = false }) {
-  const created = build ? newFiles : [];
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, denyPathTerms = [] }) {
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
-    ...(inputs.length && created.length ? { output_paths: created } : {}),
+    ...(inputs.length ? { scope_paths: ['.'] } : {}),
+    ...(build ? { deny_path_terms: denyPathTerms } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
       (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
         'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+

@@ -404,6 +404,10 @@ const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||f
 export function isSensitiveRepoPath(file,policyPaths=[]) {
   return hardSensitiveRepoPath(file)||softName(file)||ownerSensitiveRepoPath(file,policyPaths);
 }
+export function matchesCredentialPathTerm(file,terms=[]) {
+  const name=file.normalize('NFC').toLowerCase();
+  return terms.some(term=>name.includes(term.normalize('NFC').toLowerCase()));
+}
 // Soft ancestors describe a code topic, not a credential store. Keep the
 // established source exception, but never for a hard or owner-denied ancestor.
 export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
@@ -444,6 +448,11 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
   let rendered=renderAssignment(assignment);
+  const denyTerms=rendered.deny_path_terms===undefined?[]:rendered.deny_path_terms;
+  if(Object.hasOwn(rendered,'deny_path_terms')&&(rendered.execution_scope!=='implementation'||
+    !Array.isArray(denyTerms)||denyTerms.length>128||denyTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))) {
+    throw new Error('invalid deny_path_terms: expected credential path terms for an implementation assignment');
+  }
   const briefBytes=cap(rendered.brief,submissionLimits.brief,'brief');
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');
@@ -493,6 +502,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   function inspectPath(file) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
     if(hardSensitive(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    if(matchesCredentialPathTerm(file,denyTerms)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     const parts=outputPathKeys[3](file).split('/');
     if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
@@ -719,6 +729,9 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
       if(priorOmittedPaths.has(file)) continue;
+      if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
+        dropped.push({path:file,reason:'refused: configured credential path term'});continue;
+      }
       if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }

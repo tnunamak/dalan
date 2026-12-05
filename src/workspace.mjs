@@ -8,7 +8,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
-import { secretContent, isSensitiveRepoPath, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
+import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
@@ -138,9 +138,10 @@ function scopeOf(assignment) {
   }
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
-  const sensitive=assignment.execution_scope==='implementation'&&excluded.size?sensitivePolicyPaths():null;
+  const denyTerms=assignment.deny_path_terms;
+  const sensitive=assignment.execution_scope==='implementation'&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
   if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
-  return paths||excluded.size||outputs.size?{paths,excluded,outputs,sensitive}:null;
+  return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
 }
 // output_paths: new files the job may create. They are readable and writable once they exist, and are the only writable
 // files of a read-only assignment. Submit proved they are absent at the pinned revision and not sensitive.
@@ -153,7 +154,7 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
   (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
@@ -505,21 +506,21 @@ export function excludedPathsAccountedAtBase(mirror,assignment) {
 // Internal producer only: the caller must supply a persisted, validated assignment
 // and its trusted mirror. Do not accept a request-supplied path/ref or reuse checkout files.
 export const SCOPED_SOURCE_MAX_BYTES=512*1024;
-export function pinnedScopedSource(mirror,assignment) {
+export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin=assignmentInput(assignment).base_sha) {
   if(assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
-  const pin=assignmentInput(assignment).base_sha;
   if(typeof pin!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)||
     !Array.isArray(assignment.scope_paths)||!assignment.scope_paths.length)
     throw new Error('validated pinned source scope required');
   const scope=scopeOf({...assignment,output_paths:[]});
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable');
-  const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0'};
+  const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0',GIT_LITERAL_PATHSPECS:'1'};
   const readGit=(args,maxBuffer,input)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer,input});
   const anchor=readGit(['cat-file','-t',pin],1024);
   if(anchor.status!==0||anchor.stdout.toString().trim()!=='commit')
     throw new Error('pinned source commit unavailable');
-  const tree=readGit(['ls-tree','-rlz','--full-tree',pin],16*1024*1024);
+  const paths=scope?.paths?.includes('.')?[]:scope?.paths??[];
+  const tree=readGit(['ls-tree','-rlz','--full-tree',pin,'--',...paths],16*1024*1024);
   if(tree.error||tree.status!==0) throw new Error('pinned source tree unavailable');
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
   const entries=[],spellings=new Map(),refusedPaths=[];
@@ -549,7 +550,7 @@ export function pinnedScopedSource(mirror,assignment) {
     }
     const length=Number(meta[2]);
     total+=length;
-    if(entries.length>=256||total>SCOPED_SOURCE_MAX_BYTES) throw new Error('pinned source snapshot exceeds limits');
+    if(entries.length>=256||total>maxBytes) throw new Error('pinned source snapshot exceeds limits');
     entries.push({file,oid:meta[1],length});
   }
   const files=[],blobs=new Map();
