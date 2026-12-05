@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.6
+
+- Delegate a full feature to a remote worker from a pushed commit. The worker can use the whole authorized repository, with known credential paths withheld.
+- See how many jobs the bridge is offering, why it cannot offer more, and when a claim expires. Reading active work can renew its lease.
+- Small pinned review inputs arrive together from the bridge instead of requiring individual GitHub reads. Worker history breaks down unsuccessful runs by recorded reason.
+
 ## 0.9.5
 
 - Small source edits run the checks that depend on the edited files. Unclear dependencies keep more checks in the run. Release qualification still runs the full suite.

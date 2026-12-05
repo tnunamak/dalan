@@ -1519,6 +1519,7 @@ export class Store {
         a.created_at
       )>=? AND a.target_worker=? AND ${queueKindSql}=? AND a.status IN ('finished','cancelled')`).all(since,worker,kind);
     const outcomes={landed:0,check_passed:0,checks_failed:0,refused_by_provider:0,unable_to_run:0,owner_cancelled:0,finished_unchecked:0};
+    const unable_to_run_reasons={};
     let accepted=0,check_passed=0;
     const durations=[];
     // Check events from an earlier claim of a re-queued job describe a run that did not produce the result, so only the
@@ -1537,7 +1538,11 @@ export class Store {
       else {
         const {failure_type}=this.failureFields(row.request_id);
         if(failure_type==='owner_cancelled') outcomes.owner_cancelled++;
-        else outcomes.unable_to_run++;
+        else {
+          outcomes.unable_to_run++;
+          const reason=failure_type??'unknown';
+          unable_to_run_reasons[reason]=(unable_to_run_reasons[reason]??0)+1;
+        }
       }
     }
     // The provider session is opaque. The final claim and its report delimit an observed span on this job.
@@ -1545,7 +1550,7 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,claim_to_report,session_length:this.sessionLength(worker,days)};
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days)};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {
@@ -2440,8 +2445,9 @@ export class Store {
     try { this.assertMutationConnection(id,claim,connectionId); }
     catch(error) { if(error.destination?.error==='connection_not_live')return false; throw error; }
     this.markNotesSeen(id,subject,worker);
-    // The holder reading its handed job is the first sign of life: end the idle phase of a handoff claim. Other claims are not refreshed by a read.
-    if(this.handoffWorkLeaseMs(claim)!==null&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
+    // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
+    // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
+    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
     return true;
   }); }
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.

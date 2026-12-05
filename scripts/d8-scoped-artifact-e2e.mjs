@@ -169,6 +169,20 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert.equal(response.status, 200, JSON.stringify(response.body));
       return response.body;
     };
+    const bundleId='req_inline_pinned_inputs';
+    assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:['src/safe.txt']})).status,200);
+    const smallClaim=ok(await call('claim',{request_id:bundleId,claimant:'scoped-worker'}));
+    const {pinned_input_bundle:inlineBundle}=ok(await call('get',{request_id:bundleId}));
+    assert.equal(inlineBundle.pin,base);
+    const bundleBytes=Buffer.from(inlineBundle.data_base64,'base64');
+    assert.equal(digest(bundleBytes),inlineBundle.sha256);
+    const bundleFiles=JSON.parse(bundleBytes).files;
+    assert.deepEqual(bundleFiles.map(file=>file.path),['src/safe.txt']);
+    assert.equal(digest(Buffer.from(bundleFiles[0].data_base64,'base64')),bundleFiles[0].sha256);
+    const foreignGet=await call('get',{request_id:bundleId},'wrong-subject');
+    assert.equal(!foreignGet.ok||!foreignGet.record.pinned_input_bundle,true);
+    assert.equal((await admin('/cancel',{id:bundleId})).status,200);
+
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';
     const exactScope = {execution_scope:'read-only',scope_paths:[unicodeFile,'src/safe.txt']};

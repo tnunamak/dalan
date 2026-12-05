@@ -58,6 +58,9 @@ test_H0338();
     logPendingReply:(_reply,_principal,callId,evidence)=>logged.push({callId,evidence}),
   });
   assert.equal(reply.ready_queued,3);
+  assert.equal(reply.claimable_lanes,2);
+  assert.equal(reply.recommended_claims,2);
+  assert.equal(reply.dispatch_reason,'ready');
   assert.equal(reply.next_action,'claim with next=2 now');
   assert.equal(logged.length,1);
   const assertOffer=({callId,evidence})=>{

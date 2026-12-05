@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
-import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, buildScope, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
+import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { Store } from '../src/store.mjs';
 
@@ -95,22 +95,17 @@ try {
   assert.deepEqual(buildAssignment({ requestId: 'dec_abc12345', brief: 'b', inputs: [], validUntil: 'x' }).inputs, []);
 
   assert.ok(isBuild('[dot-build] a.py b.py\nx')); assert.ok(isBuild('[dot-build]\nx')); assert.ok(!isBuild('fix [dot-build] a.py')); assert.ok(!isBuild('[dot-build]x a.py'));
-  assert.deepEqual(buildScope('[dot-build]  a.py\tb/c.py \nx'), ['a.py', 'b/c.py']); assert.deepEqual(buildScope('[dot-build]\nx'), []);
   assert.equal(buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }).execution_scope, 'implementation');
-  { // A listed path that does not exist at HEAD is a new file: it goes to output_paths, never to scope_paths.
-    const a = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'] });
-    assert.deepEqual(a.scope_paths, ['a.py']); assert.deepEqual(a.output_paths, ['a_test.py']);
-    assert.equal('output_paths' in buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }), false);
+  {
+    const a = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build]\nx', inputs, validUntil: 'x', build: true, denyPathTerms: ['secret'] });
+    assert.deepEqual(a.scope_paths, ['.']); assert.deepEqual(a.deny_path_terms, ['secret']);
+    assert.equal('output_paths' in a, false);
   }
   // A build asks for the operator's chosen execution; host is where the bridge runs its checks.
   assert.equal(buildExecution({}), null);
   assert.equal(buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.equal(buildExecution({ DOT_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.throws(() => buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'cloud' }), /must be none, worker or host/);
-  { // A host build gets the whole repository as scope (host checks refuse a narrow one); new files still go to output_paths.
-    const h = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'], repoScope: true });
-    assert.deepEqual(h.scope_paths, ['.']); assert.deepEqual(h.output_paths, ['a_test.py']); assert.equal(h.execution_scope, 'implementation');
-  }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
   const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
@@ -140,7 +135,7 @@ try {
     assert.match(buildIneligible('example-connectors/private-repo', ['a'], connectorsEnv), /excluded/);
     assert.match(buildIneligible('example-connectors/example-repo', ['src/auth/client.py'], connectorsEnv), /credential path term/);
     assert.match(buildIneligible('example-connectors/sample-data', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-owner,example-partner' }), /outside the configured owner allowlist/);
-    assert.match(buildIneligible('example-owner/x', ['a', 'b', 'c', 'd', 'e', 'f'], env1), /at most 5/);
+    assert.equal(buildIneligible('example-owner/x', ['a', 'b', 'c', 'd', 'e', 'f'], env1), null);
     assert.match(buildIneligible('example-owner/x', ['src/auth/a.py'], env1), /credential path term/);
     assert.match(buildIneligible('example-org/secrets', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-org' }), /excluded/);
     assert.match(buildIneligible('example-owner/x', ['a'], { ...env1, DOT_ACP_REPO_CONFIG: join(workDirs, 'missing.json') }), /unreadable/);
@@ -523,8 +518,6 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // returns the build evidence and verdict commands, and the CLI can record the verdict with the ACP-derived owner token
   await writeFile(join(home, '.config', 'dot-bridge', 'producer.json'), JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: ['auth'] }));
   const bs = (await ig.newSession(work)).sessionId;
-  const noScope = await ig.prompt(bs, '[dot-decision:dec_build_noscope]\n[dot-build]\nfix a.txt');
-  assert.match(noScope.error?.message ?? '', /must name the files/, JSON.stringify(noScope));
   const dirtyBuild = await ig.prompt(bs, '[dot-decision:dec_build_dirty]\n[dot-build] a.txt\nfix a.txt');
   assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout; commit your changes first/, JSON.stringify(dirtyBuild));
   assert.equal(rows('dec_build_dirty%').length, 0, 'a refused build submits nothing');
@@ -532,13 +525,16 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await mkdir(join(work, 'sub'), { recursive: true }); await writeFile(join(work, 'sub', 'x.txt'), 'x\n');
   git(work, 'add', 'sub'); git(work, 'commit', '-qm', 'sub dir'); git(work, 'remote', 'set-url', 'origin', bare); git(work, 'push', '-q'); git(work, 'remote', 'set-url', 'origin', 'https://github.com/acme/packer.git');
   const buildBase = git(work, 'rev-parse', 'HEAD').trim();
-  const dirBuild = await ig.prompt(bs, '[dot-decision:dec_build_dir]\n[dot-build] sub\nfix sub');
-  assert.match(dirBuild.error?.message ?? '', /lists a directory \(sub\)/, JSON.stringify(dirBuild));
+  const dirBuild = ig.prompt(bs, '[dot-decision:dec_build_dir]\n[dot-build] sub/\nUpdate the feature in sub.');
+  await Promise.race([waitFor(() => status('dec_build_dir') === 'queued', 'directory build submit'), dirBuild.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
+  assert.deepEqual(JSON.parse(rows('dec_build_dir')[0].payload).scope_paths, ['.']);
+  await finish('dec_build_dir', await claim('dec_build_dir'), 'DIRECTORY BUILD RESULT');
+  assert.equal((await dirBuild).result.stopReason, 'end_turn');
   const buildBrief = '[dot-build] a.txt a_note.txt\nIn a.txt, change one to uno, and write a_note.txt. Check: default.';
   const bt = ig.prompt(bs, `[dot-decision:dec_build_1]\n${buildBrief}`);
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
-  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['a.txt']); assert.deepEqual(buildRow.output_paths, ['a_note.txt']);
+  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['.']); assert.equal(buildRow.output_paths, undefined);
   assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');

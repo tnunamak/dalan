@@ -39,7 +39,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { assignmentInput, loadCapacity } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -179,6 +179,47 @@ if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 const scopedSourceChunk=18*1024;
+function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin) {
+  const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,assignment,maxBytes,pin);
+  if(!manifest.files.length) throw new Error('no approved scoped input files');
+  const files=manifest.files.map(file=>{
+    const bytes=blobs.get(file.path);
+    guardArtifactDownload({bytes,sha256:file.sha256,id:'scoped-input-file',requestId});
+    return {...file,data_base64:bytes.toString('base64')};
+  });
+  const bytes=Buffer.from(JSON.stringify({...manifest,files}));
+  if(bytes.length>maxBytes) throw new Error('scoped input exceeds the download limit; use a smaller scope');
+  const sha256=createHash('sha256').update(bytes).digest('hex');
+  guardArtifactDownload({bytes,sha256,id:'scoped-input',requestId});
+  return {manifest,refusedPaths,bytes,sha256};
+}
+
+// A normal workspace reader can get the already-verified inputs in one reply. The explicit registry
+// artifact still has its own narrower grant and delivery receipts. This never fetches a missing mirror.
+function inlinePinnedSource(row,principal,connectionId,claimId) {
+  const {worker,subject}=principal;
+  const {assignment,request_id:requestId}=row;
+  if(!workspaceEnabled||row.status!=='claimed'||row.cancelled_at||assignment.execution_scope!=='read-only'||
+      assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
+  const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
+  if(!grant) return {};
+  try {
+    if(oauth) needScope(principal,scopeFor('read_file'));
+    if(!workerWorkspaceAllowed(worker,requestId)) return {};
+    assertRepoAllowed(worker,assignment);
+    store.assertMutationConnection(requestId,grant,connectionId);
+    const input=assignmentInput(assignment);
+    if(input.input_patch) return {};
+    const mirror=mirrorPath(input.github_repo,{worker});
+    const {manifest,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,scopedSourceChunk,input.head_sha??input.base_sha);
+    const bundle={sha256,pin:manifest.pin,encoding:'base64-json',data_base64:bytes.toString('base64')};
+    if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
+    return {pinned_input_bundle:bundle};
+  } catch {
+    // A large or unavailable snapshot must not discard a valid claim or deny ordinary workspace reads.
+    return {};
+  }
+}
 const phaseTrace = createPhaseTrace({ log });
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
@@ -239,35 +280,28 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
     },
-    run({args,context:{worker,subject},grantScope,recordOnRead}) {
+    run({args,context:{worker,subject,builtin,connection_id},grantScope,recordOnRead}) {
       const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
       const offset=args.offset??0;
       if(offset%scopedSourceChunk!==0||(offset!==0&&!args.sha256)) throw new RegistryError('invalid_arguments','invalid scoped input offset');
       try {
         const {a,claim,input,mirror}=workspace.context(requestId,claimId,subject,false,worker);
         if(input.head_sha&&input.head_sha!==input.base_sha) throw new Error('scoped input requires the reviewed revision to match the base');
-        const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,a.assignment);
+        const {manifest,refusedPaths,bytes,sha256:hash}=encodePinnedSource(mirror,a.assignment,requestId);
         if(grantScope && manifest.files.some(file=>!a.assignment.scope_paths.includes(file.path)))
           throw new Error('assignment grant requires exact scoped files');
-        if(!manifest.files.length) throw new Error('no approved scoped input files');
-        const files=manifest.files.map(file=>{
-          const bytes=blobs.get(file.path);
-          guardArtifactDownload({bytes,sha256:file.sha256,id:'scoped-input-file',requestId});
-          return {...file,data_base64:bytes.toString('base64')};
-        });
-        const bytes=Buffer.from(JSON.stringify({...manifest,files}));
-        if(bytes.length>SCOPED_SOURCE_MAX_BYTES) throw new Error('scoped input exceeds the download limit; use a smaller scope');
-        const hash=createHash('sha256').update(bytes).digest('hex');
-        guardArtifactDownload({bytes,sha256:hash,id:'scoped-input',requestId});
         if(args.sha256!==undefined&&args.sha256!==hash) throw new Error('scoped input changed');
         if(offset>=bytes.length) throw new Error('invalid scoped input offset');
         const end=Math.min(offset+scopedSourceChunk,bytes.length);
         const result={sha256:hash,size:bytes.length,offset,next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
         const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
-        recordOnRead(()=>store.recordScopedInputChunk(requestId,{
-          epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
-          chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+        recordOnRead(()=>store.inTransaction(()=>{
+          store.touchClaim(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
+          store.recordScopedInputChunk(requestId,{
+            epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
+            chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+          });
         }));
         return result;
       } catch(error) { throw assignmentRegistryRefusal(error); }
@@ -548,7 +582,7 @@ if(batchClaimProfile) {
   // No top-level oneOf: several MCP hosts reject combinators at the schema root. validate() enforces exactly one of request_id or next.
   // The stable catalog stays frozen: claim_id on get (heartbeat for that exact claim) is served only in this profile.
   const get=tools.find(item=>item.name==='get');
-  get.description='Read assignment, available_checks, cancellation, progress, report and delivery facts; optional claim_id scopes heartbeat guidance.';
+  get.description='Read assignment, available checks and delivery facts. For your active claim, pass claim_id to refresh activity and receive heartbeat guidance. Small pinned read-only inputs can come together in pinned_input_bundle.';
   get.inputSchema.properties.claim_id=string;
 }
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
@@ -927,11 +961,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer) {
     ready_queued>0&&hintFree===0?['hint_full','Lanes are free but the claim hint is full; claim again when the hint allows more.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
-  const response={next_action,free_lanes,ready_queued,...rest};
+  const response={next_action,free_lanes,claimable_lanes:available,ready_queued,recommended_claims:reason==='ready'?next:0,dispatch_reason:reason,...rest};
   if(recordListing) {
     const recommended=reason==='ready'?next:0;
     const readyIds=ready.slice(0,recommended).map(item=>item.request_id);
-    logPendingReply(response,principal,callId,{ready_queued,dispatch_reason:reason,recommended_claims:recommended,ready_head_ids:readyIds});
+    logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims:recommended,ready_head_ids:readyIds});
     if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
   }
   return response;
@@ -1405,7 +1439,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
       const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1416,7 +1450,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
-      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),guidance:store.guidanceFor(worker)};
+      const claimId=a.claim_id??(row.claim?.epoch===1?row.claim.claim_id:undefined);
+      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+        ...inlinePinnedSource(row,principal,connectionId,claimId),guidance:store.guidanceFor(worker)};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
