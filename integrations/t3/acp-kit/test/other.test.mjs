@@ -147,13 +147,21 @@ test('t3 envelope: absent tags degrade without losing the task', () => {
 });
 
 test('envelope: an agent-sent delegate_task keeps a [dot-build] first line after T3 attribution and role preamble', async () => {
-  const { isBuild, buildScope } = await import('../../../../src/acp-bridge.mjs');
+  const { buildAssignment, isBuild } = await import('../../../../src/acp-bridge.mjs');
   const sent = '[T3 Code: the agent in T3 thread "mcp:launch:3fb30779" sent this message, not the user.]\n\nAct as the implementation sub-agent for this task.\n\n[dot-build] cmd/a_test.go\nAdd a test.';
   const { brief, id } = parseIdentity(sent, { prefix: 'dot-decision' });
   assert.equal(id, null);
   assert.equal(brief, '[dot-build] cmd/a_test.go\nAdd a test.');
   assert.equal(isBuild(brief), true);
-  assert.deepEqual(buildScope(brief), ['cmd/a_test.go']);
+  const sha = 'a'.repeat(40);
+  const inputs = [{ github_repo: 'fixture/example', base_sha: sha, head_sha: sha }];
+  const assignment = buildAssignment({ requestId: 'req_envelope_fixture', brief, inputs, build: isBuild(brief),
+    denyPathTerms: ['private-fixture'] });
+  assert.deepEqual(assignment.inputs, inputs);
+  assert.deepEqual(assignment.scope_paths, ['.']);
+  assert.equal(assignment.execution_scope, 'implementation');
+  assert.deepEqual(assignment.deny_path_terms, ['private-fixture']);
+  assert.equal(assignment.brief, brief);
   // With a decision token after the attribution, the token is still found.
   assert.equal(parseIdentity('[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\n[dot-decision:abcdefgh12]\n[dot-build] x.go\nbrief', { prefix: 'dot-decision' }).id, 'abcdefgh12');
   // A user's own text that merely mentions the phrase mid-brief is kept.

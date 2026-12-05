@@ -14,7 +14,8 @@ import { defaultPath } from '../src/paths.mjs';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 
-const home=await mkdtemp('/home/tnunamak/.tmp/d2-');
+// The admin socket is below this home; keep the prefix short even when CI's user home is long.
+const home=await mkdtemp('/tmp/d2-');
 const data=defaultPath(home,'.local/share/dot-bridge');
 const socket=adminSocketPath(data);
 const secretFile=join(home,'test-owner-secret');
