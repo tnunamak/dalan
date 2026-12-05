@@ -3050,9 +3050,12 @@ export class Store {
   }
   // Owner messages first (oldest first), then assignments in LIST_ORDER: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: a queued, live, uncancelled assignment targets one of these workers.
+  // A stale-PR claim block is not wakeable work (the ready predicate excludes it): it stays visible in
+  // list_pending as blocked, but alone it must not wake a worker, even while its cancellation waits
+  // for an unresolved delivery and the row therefore remains queued.
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
-    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')}) LIMIT 1`).get(...workerNames);
+    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')}) LIMIT 1`).get(...workerNames);
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) { return this.hasQueuedFor([worker])||this.idleClaims(worker).length>0; }

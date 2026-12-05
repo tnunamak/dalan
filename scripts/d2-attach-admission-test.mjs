@@ -106,6 +106,21 @@ function verifyReservationContention() {
     assert.deepEqual({...store.admissionQueueCounts('dot','normal',true)},{queued:1,queued_same_priority:1});
     assert.equal(store.batchClaimRoom(principal.subject,'dot',6,3).ready[0].request_id,eligible);
     assert.equal(store.startAttempt(wake,null),null,'a queued wake cannot name work blocked after submission');
+    // The blocked row's cancellation waits for an unresolved delivery, so it stays queued and
+    // visible as blocked, but contributes no wake or offer; its eligible neighbor wakes positively.
+    store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,state,created_at) VALUES('fixture-uncertain-delivery','result',?,'{}','uncertain',?)")
+      .run(blocked,new Date(now).toISOString());
+    assert.throws(()=>store.cancel(blocked),/uncertain_delivery/);
+    assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(blocked).status,'queued');
+    assert.equal(store.hasWakeFor('dot'),true,'the eligible neighbor still wakes');
+    assert.deepEqual(store.nextQueued(1,null,'dot').next_queued.map(job=>job.request_id),[eligible],'only the eligible neighbor is offered');
+    store.cancel(eligible);
+    assert.equal(store.hasQueuedFor(['dot']),false,'blocked-only queued work does not wake');
+    assert.equal(store.hasWakeFor('dot'),false,'blocked-only queued work does not wake');
+    assert.deepEqual(store.nextQueued(1,null,'dot'),{},'blocked-only queued work is not offered');
+    const visible=store.listPending('dot').find(job=>job.request_id===blocked);
+    assert.equal(visible?.blocked,true,'the blocked row remains visible');
+    assert.equal(visible?.block_reason,'pr_head_mismatch');
 
   } finally { store.db.close(); }
 }
