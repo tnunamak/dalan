@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.13
+
+- Use Dalan as a native subagent in Claude Code and Codex. Send a local brief up to 64 KiB, recover the full result, and follow up on the same subagent.
+- Read job acceptance, start, questions and results as distinct events. Refusals include the reason and how to continue when Dalan knows the next step.
+- Install Dalan in more agent tools and connect approved A2A requesters and workers.
+- See when queued work has no push subscription and which release each worker has acknowledged.
+
 ## 0.9.12
 
 - Take back unaccepted work from a native remote subagent by its exact work ID. If a reply is lost, recover the original withdrawal with the same key.
