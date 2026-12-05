@@ -1,3 +1,4 @@
+import { requesterLocalContextMarker } from '../src/requester-local-context.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -132,6 +133,13 @@ test('only a current same-recipient claim can read the authoritative prior resul
   change.run('',before);
   assert.equal(current(after,reclaimed).predecessor.reason,'unavailable');
   change.run(originalText,before);
+  // Same-connection continuation may use a result made with selected text.
+  // A standing publication grant still cannot publish either job's output.
+  const originalPayload=store.get(before).assignment;
+  const selectedText={...originalPayload,brief:originalPayload.brief+requesterLocalContextMarker+'fixture selected text'};
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(selectedText),before);
+  assert.equal(store.publicationAuthority(after).publish_restriction,'attachment_standing_publication_forbidden');
+  assert.equal(current(after,reclaimed).predecessor.result,originalText);
   store.db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)')
     .run(before,'fixture lineage marker','{}');
   assert.equal(current(after,reclaimed).predecessor.reason,'unpublished_lineage_withheld');

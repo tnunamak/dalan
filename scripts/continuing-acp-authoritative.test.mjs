@@ -57,6 +57,8 @@ test('real ACP reopen and exact linked follow-up use the owner socket', {timeout
     assert.ok(b.rawText('agent_message_chunk').includes('Original fixture answer.'));
     assert.deepEqual(rows(),[first]);
     assert.equal((await b.prompt(session,'Recover '+first)).result.stopReason,'end_turn');
+    const unknown=await b.prompt(session,'Recover fixture_unknown_work');
+    assert.match(unknown.error?.message??'',/cannot recover the named work/);
     assert.deepEqual(rows(),[first]);
     const nextText='Follow-up '+first+'\nImprove the exact answer for '+first+' with one more example.';
     const follow=b.prompt(session,nextText);

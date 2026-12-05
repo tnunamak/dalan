@@ -86,7 +86,9 @@ function priorWorkReference(store,work,grant) {
      edge.counterpart_ref!==grant.worker||edge.target_worker!==grant.worker||edge.prior_worker!==grant.worker||
      typeof grant.connection_id!=='string'||!grant.connection_id)
     return omit('recipient_unavailable');
-  if(localAttachmentPublicationRestriction(db,work))
+  // The same exact recipient can reuse a result from a selected text brief.
+  // A repository snapshot still requires its own disclosure binding.
+  if(localAttachmentPublicationRestriction(db,work,{includeLocalText:false}))
     return omit('unpublished_lineage_withheld');
   const receipt=db.prepare(`SELECT p.request_id,p.receipt_id,p.claim_id,p.summary,p.result,p.outcome,
       p.created_at,c.subject,c.worker,c.connection_id
