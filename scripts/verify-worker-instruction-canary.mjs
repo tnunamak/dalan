@@ -9,7 +9,7 @@ export function verifyCanary(status,expectedRelease){
   const needed=['dot','muse'],rows=evidence.workers??[];
   const missing=needed.filter(worker=>{
     const all=rows.filter(row=>row.worker===worker);
-    if(all.length!==1)return true;
+    if(all.length!==1||all[0].identity_binding!=='current')return true;
     const sent=Date.parse(all[0].sent_at),ack=Date.parse(all[0].acknowledged_at);
     return !Number.isFinite(sent)||!Number.isFinite(ack)||ack<sent;
   });
