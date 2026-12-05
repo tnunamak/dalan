@@ -883,7 +883,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         s.cancelledRid = null;
         saveSession(s);
       }
-      const recovery=/^(?:Recover|Retrieve) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
+      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       const replay = completedReplay(s, text, recovery);
       if(recovery&&!replay&&ctl.pending?.rid!==recovery)
         throw refuse('This child cannot recover the named work. No new job was submitted.',{failure_type:'adapter_error'});
@@ -1020,7 +1020,10 @@ function explicitWithdrawalRid(meta) {
 function completedReplay(s, text, recovery) {
   const last = s.completed.at(-1);
   const exact=recovery??text.trim();
-  return s.completed.findLast(item=>item.work_id===exact) ??
+  const explicitFollow=/^Follow-up(?:\s|$)/i.test(parsePrompt(text,{worker:WORKER}).brief.trim());
+  if(explicitFollow)return null;
+  return s.completed.findLast(item=>item.work_id===exact||
+    (!item.continuing&&!recovery&&text.includes(item.work_id))) ??
     (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
 const cancellationRetries = new Map();
