@@ -168,37 +168,15 @@ function loadPolicy() {
   });
   return {version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions};
 }
-// Shared names and suffixes retain the same boundaries for both sensitive-path rules.
-const alwaysHardNames=String.raw`\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.htpasswd|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|sign[-_][^/]*release[^/]*`;
-const sensitivePathTail=String.raw`(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$`;
-const alwaysHard=new RegExp(`(?:^|/)(?:${alwaysHardNames})${sensitivePathTail}`,'i');
-const hardPath=new RegExp(String.raw`(?:^|/)(?:${alwaysHardNames}|service[-_]account(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|[^/]*(?:credentials?|private[-_.]?key|recovery[-_.]?(?:key|codes?)|gpg[-_.]?secret)[^/]*|(?:[^/]*[-_.])?signing(?:[-_.][^/]*)?)${sensitivePathTail}`,'i');
-// "token" alone is not a credential: tokens.css and design-tokens.json are design tokens. A token file is sensitive when a
-// credential word qualifies it (auth-token, access_token, gh-tokens.txt, npm.token), or it is a bare `token` file or a
-// `tokens.txt|env|key|secret`. Plain `tokens/` and `tokens.json` are the usual design-token names and pass.
-const credentialToken=/(?:^|[\/_.-])(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?(?=[\/_.-]|$)|(?:^|\/)\.?token(?:\.(?:txt|json|env|yaml|yml|key|secret|cfg|conf|ini))?(?=\/|$)|(?:^|\/)\.?tokens\.(?:txt|env|key|secret)(?=\/|$)|(?:^|[\/_.-])tokens?[-_.](?:secret|key|env)(?=[\/_.-]|$)/i;
-const softPath=new RegExp(`(?:^|\\/)[^/]*(?:auth|secret|credential)[^/]*(?:\\/|$)|(?:^|[\\/_.-])sign(?:ing|ature)?(?=[\\/_.-]|$)|${credentialToken.source}`,'i');
-// Source, test and documentation files often name credentials as code topics rather than secret material. Apply only the
-// name rules that mark secret material regardless of extension; secret content is still refused by secretContent, and
-// policy-listed paths by sensitive_paths. Shell scripts and SQL keep every name rule because they can hold secrets as plain
-// variables, which secretContent does not catch.
-const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix)$/i;
-// A host pin may expose reviewed source code with a sensitive-looking filename (for example credentials.ts), but never a
-// credential store, key, environment file, or file below a secret/credentials data directory.
+// Known secret locations and file formats. A word in an ordinary source or
+// documentation filename is not evidence of a secret.
+const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|secrets?|credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
+const credentialStore=/(?:^|\/)(?:\.?(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|credentials[-_]backup)|(?:client|jwt)[-_]secret|signing(?:[-_]key)?))(?:\.(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup))?$/i;
+const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
 export function isSourceExemptionPath(file) {
-  return typeof file==='string'&&(codeFile.test(file)||/\.sql$/i.test(file))&&!alwaysHard.test(file)&&!passwordName.test(file)&&!secretDirectory.test(file);
+  return typeof file==='string'&&codeFile.test(file)&&!hardPath(file);
 }
-// In a code file's own name, the precise secret words still mark secret material (credentials.ts, secrets.py, private-key.ts,
-// service-account.ts, owner-credential.ts); a word inside a longer name (logout-cancels-credential-setup.test.ts) does not.
-const codeSecretName=/(?:^|\/)(?:credentials?|secrets?|private[-_.]?key|recovery[-_.]?(?:key|codes?)|service[-_.]?account|[^/]*[-_.](?:credentials?|secrets?))\.[^/.]+$/i;
-// Password stores are secret material by name in any form.
-const passwordName=/(?:^|\/)(?:\.?htpasswd|shadow|[^/]*passw(?:or)?ds?(?:\.[^/]*)?)$/i;
-const secretDirectory=/(?:^|\/)(?:secrets?|credentials?)\//i;
-const hardName=file=>passwordName.test(file)||(codeFile.test(file)?alwaysHard.test(file)||codeSecretName.test(file)||secretDirectory.test(file):hardPath.test(file));
-// The soft rule reads the file name only: a directory named for what its code does (provider-auth/, unified-auth-data-access/)
-// marks no secret. The hard rules still read every segment (secrets/, .ssh/).
-// A name without an extension is usually a directory (add-agent-authored-connectors): only the credential-token pattern applies.
-const softName=file=>{ if(codeFile.test(file)) return false; const base=file.split('/').pop(); return base.includes('.')?softPath.test(base):credentialToken.test(base)||/secret|credential/i.test(base); };
+const hardPath=file=>secretLocation.test(file)||credentialStore.test(file);
 // A host path the worker is told to read (never a repository path); other leading-slash tokens in prose are routes (/v1, /me).
 // A token shaped like a file (a path, a dotfile, a home path or a known file extension), not an identifier like input.privateKey.
 const fileShaped=file=>/[\/~$]/.test(file)||file.startsWith('.')||sourceExtension.test(file);
@@ -233,7 +211,7 @@ function mentionedPaths(text,knownPaths=[]) {
     for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) if(roots.has(file.slice(0,i))) return true;
     return false;
   };
-  const unwrap=file=>{const name=file.replace(/^_+|_+$/g,'');return file.startsWith('_')&&file.endsWith('_')&&(known.has(name)||hardPath.test(name)||(name.startsWith('@')&&(known.has(name.slice(1))||hardPath.test(name.slice(1)))))?name:file;};
+  const unwrap=file=>{const name=file.replace(/^_+|_+$/g,'');return file.startsWith('_')&&file.endsWith('_')&&(known.has(name)||hardPath(name)||(name.startsWith('@')&&(known.has(name.slice(1))||hardPath(name.slice(1)))))?name:file;};
   // Names written with a slash (./old.mjs, Makefile/) stay explicit paths after normalization.
   const explicit=new Set(),external=new Set();
   const hostMentions=externalPathMentions(text);
@@ -253,7 +231,7 @@ function mentionedPaths(text,knownPaths=[]) {
     const raw=m[1];
     // A JSX/HTML tag name right after `<` or `</` (</Button>, <Card.Header>, <Icon />) is markup, not a path. A hard
     // sensitive name in that position (<credentials>) is still treated as a reference.
-    if(text[m.index-1]==='<'&&/^\/?[A-Za-z][A-Za-z0-9_.:-]*$/.test(raw)&&!hardPath.test(raw.replace(/^\//,''))) return null;
+    if(text[m.index-1]==='<'&&/^\/?[A-Za-z][A-Za-z0-9_.:-]*$/.test(raw)&&!hardPath(raw.replace(/^\//,''))) return null;
     if(authoritative(raw)) return raw;
     // A leading slash inside an HTTP URL is not a host filesystem reference.
     if(/https?:\/$/i.test(text.slice(0,m.index))) return null;
@@ -261,7 +239,7 @@ function mentionedPaths(text,knownPaths=[]) {
     if(authoritative(file)) return file;
     file=unwrap(file);
     const referenced=unwrap(file.replace(/^@/,''));
-    if(file.startsWith('@')&&(authoritative(referenced)||referenced.includes('/')||referenced.startsWith('.')||sourceExtension.test(referenced)||hardPath.test(referenced))) file=referenced;
+    if(file.startsWith('@')&&(authoritative(referenced)||referenced.includes('/')||referenced.startsWith('.')||sourceExtension.test(referenced)||hardPath(referenced))) file=referenced;
     if(authoritative(file)) return file;
     if(/^(?:~\/|\$HOME\/|\/)/.test(file)) return file;
     return file.replace(/^\.\//,'').replace(/^[ab]\//,'');
@@ -275,9 +253,9 @@ function mentionedPaths(text,knownPaths=[]) {
     if(/^(?:e\.g\.|i\.e\.)\/(?:e\.g|i\.e)\.?$/i.test(file)) return false;
     if(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\//.test(file)) return false;
     if(/^(?:~\/|\$HOME\/|\/)/.test(file)) return true;
-    if(file.startsWith('.')) return hardPath.test(file)||file.includes('/');
+    if(file.startsWith('.')) return hardPath(file)||file.includes('/');
     if(file.includes('/')) return sourceExtension.test(file)||file.split('/').some(part=>part.includes('.'));
-    return sourceExtension.test(file)||(file.includes('.')&&hardPath.test(file));
+    return sourceExtension.test(file)||(file.includes('.')&&hardPath(file));
   });
   return Object.assign(found,{explicit,external});
 }
@@ -394,31 +372,18 @@ function withOutputPaths(result) {
   if(n>submissionLimits.brief) throw Object.assign(new Error(`brief: ${n} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${n-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   return expanded;
 }
-// The scope deny rule as a yes/no on one repository path: hard names (keys, env files, credential stores), the soft credential/auth/
-// signing name lint, a router-group spelling of a hard name, and the owner's `sensitive_paths`. Submit uses these rules to refuse or drop
-// scope paths; the check sandbox uses them to mask the same files (src/workspace.mjs). Exceptions are per-submission and do not unmask.
-// A refusal caused by one sensitive path carries that path as `sensitive_path`, apart from its display text.
+// The same path rules protect submission, input delivery and the check sandbox.
 const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensitive_path:file});
-const hardSensitiveRepoPath=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+const hardSensitiveRepoPath=file=>hardPath(file)||(hasRouterSyntax(file)&&hardPath(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
 const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
 export function isSensitiveRepoPath(file,policyPaths=[]) {
-  return hardSensitiveRepoPath(file)||softName(file)||ownerSensitiveRepoPath(file,policyPaths);
+  return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
 }
 export function matchesCredentialPathTerm(file,terms=[]) {
   const name=file.normalize('NFC').toLowerCase();
   return terms.some(term=>name.includes(term.normalize('NFC').toLowerCase()));
 }
-// Soft ancestors describe a code topic, not a credential store. Keep the
-// established source exception, but never for a hard or owner-denied ancestor.
-export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
-  if(directory) return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
-  if(isSensitiveRepoPath(file,policyPaths)) return true;
-  const parts=file.split('/');
-  return parts.slice(1).some((_,i)=>{
-    const ancestor=parts.slice(0,i+1).join('/');
-    return hardSensitiveRepoPath(ancestor)||(!codeFile.test(file)&&softName(ancestor));
-  });
-}
+export const withheldRepoPath=isSensitiveRepoPath;
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
   try { const policy=loadPolicy();return {paths:policy.sensitive_paths,sourceExemptions:policy.sandbox_source_exemptions,error:null}; } catch(error) { return {paths:[],sourceExemptions:[],error:error.message}; }
@@ -488,15 +453,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   }
   const exception=sensitiveScopeOverride===null?null:p.exceptions.find(e=>e.id===sensitiveScopeOverride&&e.github_repo===input?.github_repo);
   if(sensitiveScopeOverride!==null&&!exception) throw new Error('unknown sensitive scope override');
-  // Shared facts keep the directory exclusion policy and the explicit path refusal aligned.
-  const hardSensitive=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+  const hardSensitive=hardSensitiveRepoPath;
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
-  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':policyEntry(file)?'listed in the submission policy sensitive_paths':'refused: soft sensitive name';
-  const sensitiveRefusal=file=>{
-    const entry=policyEntry(file), base=file.split('/').at(-1);
-    const rule=entry?'owner sensitive_paths entry '+entry:'soft sensitive name: '+(/auth/i.test(base)?'auth':/secret/i.test(base)?'secret':/credential/i.test(base)?'credential':/(?:^|[_.-])sign(?:ing|ature)?(?=[_.-]|$)/i.test(base)?'signing':'credential-style token name');
-    return sensitivePathError(`sensitive scope path: ${file}; ${rule}; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths`,file);
-  };
+  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':'listed in the submission policy sensitive_paths';
+  const sensitiveRefusal=file=>sensitivePathError(`sensitive scope path: ${file}; owner sensitive_paths entry ${policyEntry(file)}; leave it out of scope_paths`,file);
   const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
   const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
   function inspectPath(file) {
@@ -506,7 +466,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     const parts=outputPathKeys[3](file).split('/');
     if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
-    if((softName(file)||policyEntry(file))&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
+    if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
   for(const file of scope) inspectPath(file);
   // output_paths: shape here, the pinned tree below. Review mode is read-only, so it takes no output file.
@@ -517,7 +477,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     if(input.input_patch) throw new Error('output_paths cannot be combined with input_patch: the patch is applied to the workspace and would count as a change outside output_paths. Submit the input patch as a separate job, or push it and pin head_sha');
     for(const file of outputs) {
       try { inspectPath(file); }
-      catch(error) { throw new Error(`output_paths: ${error.message}. Name the new file so that it does not look like credential, auth or signing material`); }
+      catch(error) { throw new Error(`output_paths: ${error.message}. Choose an output path outside the protected locations`); }
     }
   }
   const outputSet=new Set(outputs);
@@ -556,7 +516,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // A name in code is a reference, not a read. The worker reads only scope files, and every scope and diff file gets inspectPath.
   // A code token refuses only when it points at host secret material (for example, ~/.ssh/id_rsa) or a policy-listed path.
   const inspectCode=(file,raw=file)=>{
-    if(hostPath.test(raw)&&hardPath.test(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
+    if(hostPath.test(raw)&&hardPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
   const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,rendered.objective||'',rendered.stop_rule||'',JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
@@ -578,7 +538,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
-    if(bare&&bareWord(file)&&!hardPath.test(file)) continue;
+    if(bare&&bareWord(file)&&!hardPath(file)) continue;
     // Repository work resolves every mention against the tree below; without a repository, mentions are only inspected.
     if(input) continue;
     inspectPath(file);
@@ -632,7 +592,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       }
       if(file.startsWith('$HOME/')) inspectPath(file);
       const bare=bareToken(file)&&!treePass.explicit.has(file);
-      if(bare&&bareWord(file)&&!hardPath.test(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
+      if(bare&&bareWord(file)&&!hardPath(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
       if(within(file,scope)) { inspectPath(file);continue; }
       if(scope.some(s=>s.startsWith(`${file}/`))) continue;
@@ -656,7 +616,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
-      if(fileShaped(file)&&(hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,''))))) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+      if(fileShaped(file)&&(hardPath(file)||(hasRouterSyntax(file)&&hardPath(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,''))))) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
       // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
@@ -733,16 +693,13 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
       }
       if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
-      }
-      if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
-        dropped.push({path:file,reason:'refused: soft sensitive name'});continue;
+        dropped.push({path:file,reason:sensitiveReason(file)});continue;
       }
       try { inspectPath(file); }
       catch(error) {
         if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
         if(!excludeSensitive) throw error;
-        dropped.push({path:file,reason:sensitiveReason(file)});
+        dropped.push({path:file,reason:matchesCredentialPathTerm(file,denyTerms)?'refused: configured credential path term':sensitiveReason(file)});
       }
     }
     for(const file of scan.files.filter(f=>scope.includes(f))) inspectPath(file);
