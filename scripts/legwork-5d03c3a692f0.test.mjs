@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
+const imp=f=>import(path.join(root,f));
+const src=f=>fs.readFileSync(path.join(root,f),'utf8');
+const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
+const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
+const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
+const stale={start:'queued',ahead:{count:99}};const ctr={abort:new AbortController(),promptRequestId:'local',observations:[]};let previews=0,submits=0,reads=0;const readRow=async()=>++reads===1?null:{status:'claimed',execution:'none',admission:stale};const acquire=vmFn('bin/dot-acp-agent.mjs','async function acquire','\nasync function resultText','acquire',{explicitReadIntent:()=>null,sha256:()=> 'fixture',MAX_ATTEMPTS:2,attemptId:x=>x,readRow,WORKER:null,IN_FLIGHT_CAP:5,bridgeRefusal:()=>null,VALID_MS:50000,prepareAssignmentWithContext:async()=>({assignment:{inputs:[],execution_scope:'read-only'}}),tokenFor:()=> 'inert',SUBMIT_DEADLINE_MS:1000,currentTurn:()=>true,publishPending(){},call:async(route)=>{if(route==='/status')return {default_worker:'dot'};if(route==='/submit-preview'){previews++;return {verdict:'admissible'};}if(route==='/submit'){submits++;return {duplicate:true,status:'claimed',execution:'none',admission:stale};}assert.fail(route);},withReadScope:x=>x,withExpectedWait:()=> 'stale queue estimate',attachedAdmission:r=>({status:r.status,execution:r.execution,...(r.status==='queued'?r.admission:{})}),Refusal:class extends Error{},transient:()=>false});const r=await acquire({}, {root:true,requestRoot:'req_fixture',brief:'fixture',priority:'normal'},ctr);assert.equal(r.admission.status,'claimed');assert.notEqual(r.admission.start,'queued');assert.equal(r.expectedWaitLine??'','');assert.equal(previews,1);assert.equal(submits,1);
+console.log('PASS H-5d03c3a692f0');

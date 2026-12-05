@@ -244,7 +244,18 @@ async function acquire(s, parsed, ctl) {
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try {
       const admitted=await call('/submit',null,{method:'POST',payload:body,timeoutMs:SUBMIT_DEADLINE_MS});
-      prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      prepared.joined=admitted.duplicate===true;
+      if (prepared.joined) {
+        // A replay may return the original admission estimate even if the joined job is now active or done.
+        // Failure to refresh a known successful join must not cause another submit.
+        const current=await readRow(rid,ctl.abort.signal,true).catch(()=>null);
+        const state=current?.status??admitted.status??'queued';
+        prepared.admission=current ? attachedAdmission(current)
+          : { status:state, execution:admitted.execution,
+            ...(state==='queued' ? admitted.admission : {}), submission_warnings:admitted.submission_warnings };
+      } else {
+        prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      }
       prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
     }
     catch (e) {
@@ -271,7 +282,7 @@ async function acquire(s, parsed, ctl) {
     }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
-      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: prepared.joined ? '' : withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
