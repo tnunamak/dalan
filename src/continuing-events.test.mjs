@@ -88,3 +88,22 @@ test('answer and decline share owner and epoch fencing, exact replay and closed 
     assert.equal(kinds.filter(k=>k==='question_declined').length,1);
   }finally{store.db.close();}
 }));
+
+test('worker acceptance and owner result acceptance are separate events',()=>fixture(file=>{
+  const store=new Store(file);
+  const job='fixture_result_acceptance';
+  try {
+    store.submit(payload(job),none,null,owner);
+    const grant=store.claim(job,'cli',subject,4);
+    store.finish(job,grant.claim_id,'completed','Inert completed result','Inert result text',subject);
+    store.decide(job,'accepted');
+    const feed=store.continuingEvents(job,owner).events;
+    assert.equal(feed.filter(event=>event.kind==='accepted').length,1);
+    const decision=feed.find(event=>event.kind==='result_accepted');
+    assert(decision);
+    const completion=feed.find(event=>event.kind==='completed');
+    assert.equal(decision.attempt_id,completion.attempt_id);
+    assert(decision.seq>completion.seq);
+    assert.deepEqual(store.continuingEvents(job,owner,{kind:'result_accepted'}).events,[decision]);
+  } finally {store.db.close();}
+}));

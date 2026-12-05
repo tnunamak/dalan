@@ -1,9 +1,9 @@
 import {createHash} from 'node:crypto';
-const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
 const mapped=row=>{
   const q=/^question:(ask|answer|consume|decline):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined'}[q[1]],question_id:q[2]};
-  return {kind:{claimed:'accepted',working:'progress'}[row.kind]??row.kind};
+  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
   'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
