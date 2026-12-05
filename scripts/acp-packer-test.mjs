@@ -159,6 +159,9 @@ try {
     assert.deepEqual((await scope(files.join(' '))).scope_paths, ['.']);
     assert.deepEqual((await scope('src/')).scope_paths, ['.']);
     assert.deepEqual((await prepareAssignment({ ...request, brief: '[dot-build]\nImplement the feature.' }, options, buildEnv)).scope_paths, ['.']);
+    const withExcludedHints=await scope('.env fixtures/secret-store.txt src/');
+    assert.equal(withExcludedHints.brief.split('\n',1)[0],'[dot-build] src/');
+    assert.deepEqual(withExcludedHints.scope_paths,['.']);
     const wholeRepo = await scope('.');
     assert.deepEqual(wholeRepo.scope_paths, ['.']);
     assert.equal(wholeRepo.execution_scope, 'implementation');

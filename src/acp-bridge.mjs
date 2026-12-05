@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { isLiteralScopePath, submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, submissionLimits, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
@@ -494,13 +494,18 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   if (build && (!context.inputs.length || context.packBase || context.note))
     throw new Refusal(env.DOT_ACP_TEXT_ONLY === '1' ? BUILD_NEEDS_PUSHED : await buildCheckoutRefusal(cwd, options));
   let denyPathTerms;
+  let brief=request.brief;
   if (build) {
     const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
     if (policy.reason) throw new Refusal(policy.reason);
     denyPathTerms = policy.terms;
+    const [marker,...body]=brief.split('\n');
+    const hints=marker.trim().split(/[ 	]+/).slice(1)
+      .filter(file=>!matchesCredentialPathTerm(file,denyPathTerms)&&!withheldRepoPath(file));
+    brief=[[BUILD_MARKER,...hints].join(' '),...body].join('\n');
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  let assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, denyPathTerms }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
+  let assignment = { ...buildAssignment({ ...request, brief, inputs: context.inputs, build, denyPathTerms }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
   let packedPaths = new Set();
   if (context.packBase) ({ assignment, packedPaths } = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE));
   else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;

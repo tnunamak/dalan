@@ -196,13 +196,14 @@ function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_M
 
 // A normal workspace reader can get the already-verified inputs in one reply. The explicit registry
 // artifact still has its own narrower grant and delivery receipts. This never fetches a missing mirror.
-function inlinePinnedSource(row,principal,connectionId,claimId) {
+function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_offset:offset=0,input_sha256:expected}) {
   const {worker,subject}=principal;
   const {assignment,request_id:requestId}=row;
-  if(!workspaceEnabled||row.status!=='claimed'||row.cancelled_at||assignment.execution_scope!=='read-only'||
+  if(!claimId||!workspaceEnabled||row.status!=='claimed'||row.cancelled_at||assignment.execution_scope!=='read-only'||
       assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
   const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
   if(!grant) return {};
+  if(offset%scopedSourceChunk!==0||(offset!==0&&!expected)) throw new Error('invalid pinned input offset');
   try {
     if(oauth) needScope(principal,scopeFor('read_file'));
     if(!workerWorkspaceAllowed(worker,requestId)) return {};
@@ -211,12 +212,20 @@ function inlinePinnedSource(row,principal,connectionId,claimId) {
     const input=assignmentInput(assignment);
     if(input.input_patch) return {};
     const mirror=mirrorPath(input.github_repo,{worker});
-    const {manifest,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,scopedSourceChunk,input.head_sha??input.base_sha);
-    const bundle={sha256,pin:manifest.pin,encoding:'base64-json',data_base64:bytes.toString('base64')};
+    const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
+    if(expected!==undefined&&expected!==sha256) return {pinned_input_error:'bundle_changed'};
+    if(offset>=bytes.length) return {pinned_input_error:'offset_out_of_range'};
+    const end=Math.min(offset+scopedSourceChunk,bytes.length);
+    const bundle={sha256,pin:manifest.pin,encoding:'base64-json',size:bytes.length,offset,
+      next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
     if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
+    store.recordScopedInputChunk(requestId,{
+      epoch:grant.epoch,worker,sha256,chunk:offset/scopedSourceChunk,chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+      metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},
+    });
     return {pinned_input_bundle:bundle};
   } catch {
-    // A large or unavailable snapshot must not discard a valid claim or deny ordinary workspace reads.
+    // An unavailable snapshot must not discard a valid claim or deny ordinary workspace reads.
     return {};
   }
 }
@@ -582,8 +591,10 @@ if(batchClaimProfile) {
   // No top-level oneOf: several MCP hosts reject combinators at the schema root. validate() enforces exactly one of request_id or next.
   // The stable catalog stays frozen: claim_id on get (heartbeat for that exact claim) is served only in this profile.
   const get=tools.find(item=>item.name==='get');
-  get.description='Read assignment, available checks and delivery facts. For your active claim, pass claim_id to refresh activity and receive heartbeat guidance. Small pinned read-only inputs can come together in pinned_input_bundle.';
-  get.inputSchema.properties.claim_id=string;
+  get.description='Read assignment, available checks and delivery facts. For your active claim, pass claim_id to refresh activity and receive heartbeat guidance. For pinned read-only input, decode pinned_input_bundle.data_base64. If next_offset is present, pass it as input_offset and the same bundle sha256 as input_sha256; concatenate decoded bytes as one JSON bundle.';
+  Object.assign(get.inputSchema.properties,{
+    claim_id:string,input_offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},input_sha256:hashField,
+  });
 }
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
 if(catalogProfile==='legacy-v46') {
@@ -1450,9 +1461,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
-      const claimId=a.claim_id??(row.claim?.epoch===1?row.claim.claim_id:undefined);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
-        ...inlinePinnedSource(row,principal,connectionId,claimId),guidance:store.guidanceFor(worker)};
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker)};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
@@ -1801,7 +1811,9 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           preflight:p=>preflightPR(p),
           // Advisory only, like Store.submit: a supersede target leaves the queued count unchanged. Store.submit rechecks it in its transaction.
-          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,worker_break:store.holdingBreak(r.target),queued:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n,queued_same_priority:store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND priority=? AND (?=0 OR caller_waiting=1) AND request_id IS NOT ? AND (valid_until IS NULL OR valid_until>?)").get(r.target,body.background===true?'background':'normal',body.caller_waiting===true?1:0,supersedes?.target_id??null,new Date(store.nowMs()).toISOString()).n}),
+          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,
+            worker_break:store.holdingBreak(r.target),
+            ...store.admissionQueueCounts(r.target,body.background===true?'background':'normal',body.caller_waiting===true,supersedes?.target_id??null)}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
           defaultValidity:(kind,r)=>store.defaultValidUntil(r.target,kind),
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
