@@ -173,6 +173,55 @@ if(sub==='inspect'||sub==='read') {
   assert((await marked(lostNotice.id)).length === 1 && !(await transcript()).includes('resend after the crash'), 'resend after the crash dispatched a second time');
   log('lost ack: crash after send, restart, resend of the same commandId: one dispatch');
 
+  for (const keepAck of [true, false]) {
+    const refusal = `req_${randomUUID()}`;
+    await stop(); await start('after_t3_send', refusal);
+    await submit(refusal);
+    const claim = await tool('claim', { request_id: refusal, claimant: 'dot' });
+    assert(claim.claim_id);
+    const beforeRefusal = tickets;
+    const registration = (await tool('list_tools', {})).tools?.find(entry => entry.name === 'finish_provider_refusal');
+    assert(registration?.schema_hash, 'synthetic worker did not receive the authorized refusal tool');
+    let reply, transportError;
+    const finished = tool('call_tool_write', {
+      tool: registration.name, schema_hash: registration.schema_hash,
+      idempotency_key: 'synthetic-refusal-' + refusal,
+      arguments: { request_id: refusal, claim_id: claim.claim_id, result: 'Synthetic test refusal; no provider called.' },
+    }).then(value => { reply = value; }, error => { transportError = error; });
+    await waitFor(() => {
+      assert(!reply?.error, 'fixture refusal was rejected: ' + JSON.stringify(reply));
+      return Boolean(reply?.receipt_id) || service.exitCode !== null;
+    }, 'typed refusal receipt or fixture crash');
+    await waitFor(() => service.exitCode !== null, 'refusal crash after fake send');
+    await finished;
+    assert(!reply?.error, 'fixture refusal was rejected: ' + JSON.stringify(reply));
+    const stored = query('SELECT outcome,receipt_id FROM reports WHERE request_id=?',refusal)[0];
+    assert(stored?.outcome === 'refused_by_provider' && stored.receipt_id,
+      'no accepted refusal persisted before wake observation' + (transportError ? ': ' + transportError.message : ''));
+    if (reply?.receipt_id) assert(reply.receipt_id === stored.receipt_id, 'receipt changed');
+    const wake = notices(refusal).find(n => n.kind === 't3');
+    assert(wake && wake.state !== 'delivered', 'the bridge must lose its local delivery status');
+    assert((await marked(wake.id)).length === 1 && tickets === beforeRefusal + 1, 'one actual fake delivery');
+    const binding = query('SELECT thread_id,environment_id FROM assignments WHERE request_id=?', refusal)[0];
+    assert(binding.thread_id === thread && binding.environment_id === environmentId, 'wrong destination');
+    const ledger = new DatabaseSync(join(home,'.local/share/dalan/delivery-acks.db'));
+    try {
+      const receipt = ledger.prepare('SELECT binding_sha256 FROM acknowledgments WHERE event_id=?').all(wake.id);
+      assert(receipt.length === 1 && receipt[0].binding_sha256, 'no durable destination receipt');
+      // Remove only this synthetic event's evidence to test unresolved recovery.
+      if (!keepAck) assert(ledger.prepare('DELETE FROM acknowledgments WHERE event_id=?').run(wake.id).changes === 1);
+    } finally { ledger.close(); }
+    const atCrash = tickets;
+    await start();
+    const expected = keepAck ? 'delivered' : 'uncertain';
+    await waitFor(() => notices(refusal).find(row => row.id === wake.id)?.state === expected, 'reconcile fixture refusal');
+    await sleep(250);
+    const noticesAfter = notices(refusal).filter(row => row.kind === 't3');
+    assert(noticesAfter.length === 1 && noticesAfter[0].id === wake.id &&
+      noticesAfter[0].state === expected && noticesAfter[0].attempts === wake.attempts, 'stable event without resend');
+    assert(tickets === atCrash && (await marked(wake.id)).length === 1, 'restart sent the refusal again');
+  }
+
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
   for (const state of ['interrupted', 'stopped']) {
