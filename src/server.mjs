@@ -68,7 +68,7 @@ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-r
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
-import { sdkHttpExchange, writeSdkHttpExchange } from './mcp-sdk-http.mjs';
+import { sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
@@ -1846,7 +1846,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       dispatch:async message=>{
         try {
           const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}));
-          return {jsonrpc:'2.0',id:message.id,result:message.method==='initialize'?result:{resultType:'complete',...result}};
+          return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:bytes=>recordMcpResponse(res,terminal,bytes)});

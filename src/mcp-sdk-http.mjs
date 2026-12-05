@@ -1,14 +1,29 @@
 import { once } from 'node:events';
 import {PerRequestHTTPServerTransport,WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/server';
 
+export function isModernWorkerHttp(rpc,headers){
+  return rpc.method!=='initialize'&&(rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion']==='2026-07-28'||
+    headers?.['mcp-protocol-version']==='2026-07-28');
+}
+
+// The old public worker HTTP surface shipped an envelope and fixed
+// serialized discovery order before SDK adoption. Keep that wire stable
+// without touching the local stdio dialect or modern SDK discovery.
+export function workerHttpResult(rpc,headers,result) {
+  if(rpc.method==='server/discover'&&!isModernWorkerHttp(rpc,headers)){
+    const {ttlMs,cacheScope,supportedVersions,capabilities,_meta}=result;
+    return {resultType:'complete',ttlMs,cacheScope,supportedVersions,capabilities,_meta};
+  }
+  return {resultType:'complete',...result};
+}
+
 // The caller has already bounded the body, validated the route, and resolved the
 // authenticated principal. Do not pass its bearer/route secret into the transport.
 export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,onFrame=()=>{}}){
   // The SDK's legacy streamable transport will reject the 2026 header by
   // design. The per-request transport is its modern binding.
-  const version=rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
   const header=headers?.['mcp-protocol-version'];
-  const modern=rpc.method!=='initialize'&&(version==='2026-07-28'||header==='2026-07-28');
+  const modern=isModernWorkerHttp(rpc,headers);
   const sdk=modern?new PerRequestHTTPServerTransport({classification:{era:'modern',revision:'2026-07-28'},
     responseMode:stream?'sse':'auto',keepAliveMs:0}):new WebStandardStreamableHTTPServerTransport({enableJsonResponse:!stream});
   const normalized=new Headers({accept:'application/json, text/event-stream','content-type':'application/json'});
