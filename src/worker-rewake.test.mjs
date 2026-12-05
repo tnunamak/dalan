@@ -7,7 +7,7 @@ import {Store} from './store.mjs';
 import {parseWorkers} from './workers.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
-const workers=parseWorkers({workers:{dot:{}}},{builtin:true,builtinConnectionIds:()=>[connection]});
+const workers=parseWorkers({workers:{['dot']:{}}},{builtin:true,builtinConnectionIds:()=>[connection]});
 function fixture(t){
   const home=mkdtempSync(join(tmpdir(),'ordinary-rewake-')),file=join(home,'fixture.db');
   let now=Date.parse('2026-12-05T17:00:00.000Z'),live=true;

@@ -484,5 +484,6 @@
   "node --test scripts/continuing-requester-cli.test.mjs",
   "node --test src/requester-usable-briefs.test.mjs",
   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
-  "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs"
+  "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
 ]

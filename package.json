@@ -31,6 +31,7 @@
     "scripts/upgrade-drain.mjs",
     "scripts/worker-probe-canary.mjs",
     "scripts/verify-worker-instruction-canary.mjs",
+    "scripts/worker-adoption-report.mjs",
     "scripts/live-trial/common.mjs",
     "docs/",
     "CONTRIBUTING.md",

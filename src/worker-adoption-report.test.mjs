@@ -21,9 +21,9 @@ test('crossing and concurrent claims, known replay exclusions and unknown covera
       {id:'fake-probe',at:b,eligible:true,route:'dalan',request_id:probe,kind:'probe'},
       {id:'outside day',at:a,eligible:true,route:'local'},
     ]});
-  assert.equal(result.workers.dot.claimed_slot_hours,3);
+  assert.equal(result.workers['dot'].claimed_slot_hours,3);
   assert.equal(result.workers.muse.claimed_slot_hours,2);
-  assert.equal(result.workers.dot.unknown_attempt_ends,1);
+  assert.equal(result.workers['dot'].unknown_attempt_ends,1);
   assert.equal(result.excluded_attempts,2);
   assert.deepEqual(Object.values(result.handoffs).slice(0,5),[3,1,1,1,null]);
   assert.doesNotMatch(JSON.stringify(result),/alpha|fake-probe|request_id/);
@@ -45,7 +45,7 @@ test('Store durable caller-waiting and original keyed receipt project through th
     const report=collectReleaseAdoption(store.db,{day:'2026-12-05',now:wall+60_000,handoffs:[{
       id:'known handoff',at:b,eligible:true,route:'dalan',request_id,
     }]});
-    assert.equal(report.workers.dot.claimed_ms,60_000);
+    assert.equal(report.workers['dot'].claimed_ms,60_000);
     assert.equal(report.handoffs.verified_dalan,1);
     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
   }finally{store.db.close();}
