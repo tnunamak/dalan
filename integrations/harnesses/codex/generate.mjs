@@ -3,8 +3,9 @@ import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const here=import.meta.dirname;
-export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared')}={}){
+export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'),model}={}){
   if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>requesterWaitHostMaxSec)throw Error('toolTimeoutSec must be 32..'+requesterWaitHostMaxSec);
+  if(model!==undefined&&(typeof model!=='string'||!/^[-a-zA-Z0-9][-.a-zA-Z0-9_]{0,95}$/.test(model)))throw Error('model must be one supported local Codex model identifier');
   const c=JSON.parse(readFileSync(join(sharedDir,'contract.json'),'utf8'));
   const skill=readFileSync(join(sharedDir,'SKILL.md'),'utf8');
   if(c.type!=='dalan'||c.version!==1||c.native.codex.start!=='spawn_agent'||c.native.codex.continue!=='followup_task')throw Error('unsupported Dalan shared contract');
@@ -25,7 +26,7 @@ enabled_tools = ${JSON.stringify(c.tools)}
     '.codex/agents/dalan.toml':`name = "dalan"
 description = "Offer approved Dalan work, retain its handle, and recover and continue the original result."
 sandbox_mode = "read-only"
-developer_instructions = """
+${model===undefined?'':'model = '+JSON.stringify(model)+'\nmodel_reasoning_effort = "medium"\n'}developer_instructions = """
 Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.
 
 Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Save the original request_id and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
@@ -41,8 +42,8 @@ Provide the exact decoded report.result as native final output with no rewriting
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const out=process.argv[2];
-  if(!out)throw Error('usage: node generate.mjs OUTPUT_DIRECTORY [SECONDS]');
-  for(const [part,data] of Object.entries(codexFiles({toolTimeoutSec:process.argv[3]===undefined?335:Number(process.argv[3])}))){
+  if(!out||process.argv.length>5)throw Error('usage: node generate.mjs OUTPUT_DIRECTORY [SECONDS] [MODEL]');
+  for(const [part,data] of Object.entries(codexFiles({toolTimeoutSec:process.argv[3]===undefined?335:Number(process.argv[3]),model:process.argv[4]}))){
     const file=join(resolve(out),part);
     mkdirSync(dirname(file),{recursive:true});
     writeFileSync(file,data);

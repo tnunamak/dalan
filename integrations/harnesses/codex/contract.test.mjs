@@ -38,3 +38,23 @@ test('explicit native template leaves one second between the child and parent ma
   assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
   assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
 });
+
+test('explicit local child model retains the installed Dalan authority contract',()=>{
+  const original=codexFiles({sharedDir}), tailored=codexFiles({sharedDir,model:'gpt-6-luna'});
+  const path='.codex/agents/dalan.toml';
+  assert.match(tailored[path],/^model = "gpt-6-luna"$/m);
+  assert.match(tailored[path],/^model_reasoning_effort = "medium"$/m);
+  assert.match(tailored[path],/followup_task/);
+  for(const key of Object.keys(original))if(key!==path)assert.equal(tailored[key],original[key]);
+  assert.doesNotMatch(original[path],/^model(?:_reasoning_effort)? = /m);
+  for(const model of ['', 'x"\nprovider = "foreign"', 'a/b', 1])
+    assert.throws(()=>codexFiles({sharedDir,model}),/model must be/);
+  const dir=mkdtempSync(join(tmpdir(),'dalan-model-'));
+  try{
+    const p=spawnSync(process.execPath,[join(import.meta.dirname,'generate.mjs'),dir,'335','gpt-6-luna'],{encoding:'utf8'});
+    assert.equal(p.status,0,p.stderr);
+    assert.equal(readFileSync(join(dir,path),'utf8'),tailored[path]);
+    const parsed=spawnSync('python3',['-c','import pathlib,sys,tomllib; p=pathlib.Path(sys.argv[1]); a=tomllib.loads((p/".codex/agents/dalan.toml").read_text()); assert a["model"]=="gpt-6-luna" and a["model_reasoning_effort"]=="medium" and a["sandbox_mode"]=="read-only"',dir],{encoding:'utf8'});
+    assert.equal(parsed.status,0,parsed.stderr);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});

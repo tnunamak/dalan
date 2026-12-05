@@ -5,6 +5,16 @@ This adapter uses native `spawn_agent`, `followup_task` and Codex's native wait/
 1. From the full source tree (including the shared harness package), run `node integrations/harnesses/codex/generate.mjs /path/to/output`. For a different per-tool wait limit, add seconds, between 32 and 1831. Use 1831 only to opt into a single 1800-second bridge wait with a 30-second child-process margin and one further second for the host. The 335-second template retains the previous 300-second documented default slice. Neither setting qualifies a particular native host; measure the exact installed versions before relying on a 30-minute wait. A cancelled wait does not cancel work. Recover the exact IDs across repeat observations.
 2. Register the generated local plugin using the operator's existing local marketplace/plugin flow. Its manifest names the canonical skill and plugin MCP declaration. Verify that the installed Dalan bridge advertises the expected tools. Do not register a duplicate parallel Dalan server. Where a supported installation uses user-managed MCP config instead of the bundled server, merge the generated `config/dalan.mcp.toml` stanza into the appropriate existing config only after operator approval; do not overwrite it.
 3. Install the single generated `.codex/agents/dalan.toml` under an authorized project's `.codex/agents/` or the operator's `~/.codex/agents/`. The agent file is a separate documented Codex configuration step; the plugin manifest does not claim to install it. Keep other config and credentials untouched.
+   To avoid inheriting the parent model, pass an explicit child model as the
+   third argument, e.g. `node integrations/harnesses/codex/generate.mjs OUT 335 gpt-6-luna`
+   **only where the installed Codex profile exposes that identifier**.
+   This sets child `model` and medium `model_reasoning_effort` without a
+   provider override. Without a model argument both settings inherit from the
+   host as before. Supply the authorized MCP environment (including
+   `DALAN_HOME` and, when needed, `DALAN_REQUESTER_CONTEXT_ROOT`) through the
+   host's existing Dalan MCP stanza, not the child model or a second server.
+   Check the actual child model in the installed trace; a valid TOML file is
+   not proof the account supports it.
 4. On an authorized host, verify that the native spawn tool sees `dalan`, that the child actually sees the configured Dalan MCP, and that native completion delivers the original report digest; use `followup_task` on the same native handle and confirm one linked Dalan request. This is a host gate. Timeout only leaves a pending job; never start a second job on that evidence.
 
 References: [plugin manifest](https://developers.openai.com/plugins/build/plugins), [custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [MCP timeout and tool filtering](https://learn.chatgpt.com/docs/config-file/config-reference). The deterministic fixture checks generation and TOML syntax, not real activation, timing or exact output transport.
