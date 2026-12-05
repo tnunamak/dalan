@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.15
+
+- Offer read-only work without naming a worker. See who accepted the offer and send follow-ups to the same worker.
+- Keep worker discovery compatible with older connectors and count worker time across midnight.
+
 ## 0.9.14
 
 - Keep the existing worker tools compatible across routine updates.
