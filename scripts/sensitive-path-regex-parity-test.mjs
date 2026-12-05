@@ -47,6 +47,7 @@ const cases=[
   ["secrets.json",true,false],
   ["credential",true,false],
   ["credentials.ts",false,true],
+  ["credential-store.json",true,false],
   ["my-credentials-backup.json",false,false],
   ["privatekey",true,false],
   ["private-key.ts",false,true],

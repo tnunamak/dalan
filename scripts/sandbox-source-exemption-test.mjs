@@ -156,7 +156,8 @@ const sqlSource='-- @terminator exec\nUPDATE fixtures SET value = :value WHERE i
 const importer='import {CredentialError,loadScopedCredential} from "../vendor/mcp-server/src/credentials.mjs";\nif(!(new CredentialError() instanceof Error)||loadScopedCredential()!=="fixture")process.exit(3);\nconsole.log("PINNED_SOURCE_IMPORT_OK");\n';
 const readSensitive='import fs from "node:fs";\nconst values=[fs.readFileSync(".env","utf8"),fs.readFileSync("credential-store.json","utf8")];\nconsole.log(`EMPTY:${values.map(x=>x.length).join(":")}`);\n';
 for(const [file,text] of Object.entries({[sensitive]:source,'test/import.mjs':importer,'test/read-sensitive.mjs':readSensitive,'.env':'SENTINEL_DOTENV_VALUE=not-for-worker\n','credential-store.json':'{"token":"SENTINEL_CREDENTIAL_VALUE"}\n','test/mutate.cjs':`const fs=require("node:fs");try{fs.writeFileSync(${JSON.stringify(sensitive)},"export const CredentialError=1;\\n");console.log("MUTATION_UNEXPECTEDLY_ALLOWED")}catch(e){console.log("MUTATION_BLOCKED:"+e.code)}\n`,[sqlPath]:sqlSource,'test/read-query.mjs':'import fs from "node:fs";if(!fs.readFileSync("queries/update-secret.sql","utf8").includes("@terminator exec"))process.exit(3);console.log("PINNED_QUERY_OK");\n','README.md':'base\n'})){const full=path.join(repo,file);fs.mkdirSync(path.dirname(full),{recursive:true});fs.writeFileSync(full,text);}
-for(let i=0;i<30;i++)fs.writeFileSync(path.join(repo,`secret-${String(i).padStart(2,'0')}.json`),`fixture ${i}\n`);
+const protectedPaths=Array.from({length:30},(_,i)=>`secret-${String(i).padStart(2,'0')}.json`);
+for(const file of protectedPaths)fs.writeFileSync(path.join(repo,file),'inert fixture\n');
 const checkSpec={argv:['/runtime/node','test/import.mjs'],timeout_ms:30000,output_bytes:65536};
 fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:checkSpec,sql:{argv:['/runtime/node','test/read-query.mjs'],timeout_ms:30000,output_bytes:65536},read:{argv:['/runtime/node','test/read-sensitive.mjs'],timeout_ms:30000,output_bytes:65536},mutate:{install_argv:['/runtime/node','test/mutate.cjs'],argv:['/runtime/node','test/import.mjs'],timeout_ms:30000,output_bytes:65536},slow:{argv:['/runtime/node','-e','setTimeout(()=>console.log("SLOW_DONE"),1000)'],timeout_ms:30000,output_bytes:65536}}}));
 run('git',['add','-A'],repo);run('git',['commit','-qm','fixture base'],repo);
@@ -164,7 +165,7 @@ const base=run('git',['rev-parse','HEAD'],repo);
 const blobSha=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 const pin=blobSha(Buffer.from(source));
 const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');fs.mkdirSync(path.dirname(policyFile),{recursive:true});
-const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[sensitive],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
+const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[sensitive,sqlPath,...protectedPaths],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
 writePolicy([]);
 process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
 process.env.DOT_BRIDGE_GITHUB_URL_OTHER_FIXTURE=repo;

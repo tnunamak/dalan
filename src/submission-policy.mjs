@@ -171,7 +171,7 @@ function loadPolicy() {
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
 const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|secrets?|credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
-const credentialStore=/(?:^|\/)(?:\.?(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|credentials[-_]backup)|(?:client|jwt)[-_]secret|signing(?:[-_]key)?))(?:\.(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup))?$/i;
+const credentialStore=/(?:^|\/)(?:\.?(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|credentials?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?))(?:\.(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup))?$/i;
 const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
 export function isSourceExemptionPath(file) {
   return typeof file==='string'&&codeFile.test(file)&&!hardPath(file);
