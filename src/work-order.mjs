@@ -11,6 +11,7 @@
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { submissionLimits, instructionBytes } from './submission-policy.mjs';
+import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
 // Exit codes of `dalan submit` (0 = stored or admissible).
@@ -77,6 +78,8 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
+  if(error?.code==='context_too_large'||message==='context_too_large')
+    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:'selected local text is over 65,536 UTF-8 bytes',fix:'select a smaller Markdown or text file'}];
   const out = [];
   const lines = message.split('\n');
   if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
@@ -147,7 +150,15 @@ function malformedFields(r) {
 // assignment becomes a brief); `expanded` is what the bridge stores after it appends its allow-list or scope note. Adapter
 // additions already live in `submitted.brief`, so the actual UTF-8 bytes count in both views.
 // A malformed field yields no counts (null) and names the fields in `invalid_fields`; the compiler rejects it separately.
-export function accountBytes(submitted, expanded) {
+export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) {
+  const measure=r=>{
+    if(!privateOwnerProse||typeof r?.brief!=='string')return {r};
+    let context;
+    try{context=decodeRequesterLocalContext(r.brief);}catch{return {r};}
+    return context?{r:{...r,brief:r.brief.slice(0,r.brief.indexOf(requesterLocalContextMarker))},selected:context.manifest.byte_length}:{r};
+  };
+  const a=measure(submitted),b=measure(expanded);
+  submitted=a.r;expanded=b.r;
   const invalid = [...new Set([...malformedFields(submitted), ...malformedFields(expanded)])];
   if (invalid.length) return { brief: null, instructions: null, after_expansion: null, limits: { ...submissionLimits }, over_by: null, invalid_fields: invalid };
   const sub ={ brief: bytes(submitted?.brief), instructions: submitted ? instructionBytes({ ...submitted, brief: submitted.brief ?? '', expected_output: submitted.expected_output ?? '' }) : 0 };
@@ -157,6 +168,7 @@ export function accountBytes(submitted, expanded) {
   return {
     brief: sub.brief, instructions: sub.instructions,
     after_expansion: after,
+    ...(a.selected===undefined?{}:{selected_context_bytes:a.selected,selected_context_limit:requesterLocalContextMaxBytes}),
     limits: { ...submissionLimits },
     over_by: { brief: over(eff.brief, submissionLimits.brief), instructions: over(eff.instructions, submissionLimits.instructions) },
   };
@@ -234,7 +246,7 @@ export async function compileWorkOrder(request, deps) {
   const result = {
     verdict,
     reasons: reasons.map(publicReason),
-    bytes: accountBytes(payload, expanded),
+    bytes: accountBytes(payload, expanded,{privateOwnerProse:request.privateOwnerProse===true}),
     normalized_scope: effective ? {
       ...Object.fromEntries([['scope_paths',effective.scope_paths??[]],['output_paths',effective.output_paths??[]],['scope_excluded',effective.scope_excluded??[]]].map(([name,value])=>{const shaped=safeRepositoryPaths(value);return [name,shaped.paths]})),
       scope_path_count:listOf(effective.scope_paths).length,output_path_count:listOf(effective.output_paths).length,scope_excluded_count:listOf(effective.scope_excluded).length,
