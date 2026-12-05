@@ -77,11 +77,10 @@ assert.deepEqual(ok('Restyle web/styles/tokens.css and design-tokens.json',['web
 assert.deepEqual(ok('Adjust the colors in tokens.css',['web/styles']),[],'bare tokens.css in scope');
 const editSettings=validateSubmission(task('Edit config/settings.json',['config']),{scanInput:scan});
 assert.deepEqual(editSettings.scope_paths,['config']);
-assert.deepEqual(editSettings.scope_excluded,[{path:'config/auth-token.json',reason:'refused: soft sensitive name'}]);
-refused('Rotate config/auth-token.json',/sensitive scope path: config\/auth-token\.json; soft sensitive name: auth; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths/,['config/auth-token.json']);
+assert.equal(editSettings.scope_excluded,undefined);
+assert.doesNotThrow(()=>ok('Inspect config/auth-token.json',['config/auth-token.json']));
 refused('Inspect .env.production',/hard sensitive/);
 refused('Install deploy/server.key',/hard sensitive/,['deploy']);
-refused('Use the gh-tokens.txt file',/sensitive scope path: gh-tokens\.txt/);
 
 // 4. Explicit multi-segment paths outside scope stay refused.
 refused('Also edit web/index.html',/undeclared instruction path: web\/index\.html/);

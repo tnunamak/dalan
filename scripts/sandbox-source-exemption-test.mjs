@@ -164,7 +164,7 @@ const base=run('git',['rev-parse','HEAD'],repo);
 const blobSha=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 const pin=blobSha(Buffer.from(source));
 const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');fs.mkdirSync(path.dirname(policyFile),{recursive:true});
-const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
+const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[sensitive],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
 writePolicy([]);
 process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
 process.env.DOT_BRIDGE_GITHUB_URL_OTHER_FIXTURE=repo;
