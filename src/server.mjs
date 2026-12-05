@@ -6,6 +6,7 @@ import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
 import { createPhaseTrace } from './phase-trace.mjs';
+import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import http from 'node:http';
@@ -244,7 +245,9 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     return {};
   }
 }
-const phaseTrace = createPhaseTrace({ log });
+const bridgeTelemetry=createBridgeTelemetry();
+const traceBridge=(event,...args)=>{try{bridgeTelemetry[event](...args);}catch{}};
+const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry});
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
@@ -1174,8 +1177,10 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
 // hourly sweep retries. A repeated finish finds no row and does nothing.
 function cleanupFinishedWorkspace(requestId) {
   if(!workspace) return;
+  const startedAt=Date.now();
   void workspace.removeTerminalWorkspace(requestId)
-    .catch(error=>log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message}));
+    .then(changed=>{if(changed)traceBridge('cleanup',{requestId,startedAt,outcome:'cleaned'});})
+    .catch(error=>{traceBridge('cleanup',{requestId,startedAt,outcome:'cleanup_failed'});log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message});});
 }
 // A loader failure carries host paths or quotes the file. Every caller of this policy gets the Store's fixed error instead.
 function repoPolicyFor(assignment) {
@@ -1586,6 +1591,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           };
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
           if(a.outcome==='completed') pullPacing.observe(principal,'completed');
@@ -1666,7 +1672,7 @@ async function dispatch(message,principal,signal,callId,onOffer) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { traceBridge('refuse',p.arguments?.request_id,p.name); const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
