@@ -13,6 +13,7 @@ export function parsePublishGrant(value) {
 
 // authority is the bridge's current answer for the job: {relationship_id, ended, publish_grant} or null.
 export function workGrantProblem(authority, repo) {
+  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(authority?.publish_restriction)) return authority.publish_restriction;
   if (!authority?.relationship_id) return 'no_work_grant';
   if (authority.ended) return 'relationship_ended';
   const [org] = String(repo).toLowerCase().split('/');

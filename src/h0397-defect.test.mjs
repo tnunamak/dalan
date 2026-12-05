@@ -13,6 +13,7 @@ test('ordinary finish defers and returns an unseen owner note before evidence or
     finishPatchOutcome: (_id, _claimId, outcome, summary) => ({outcome,summary}),
     isProtocolJob: () => false,
     db: { prepare(sql) {
+      if (sql.startsWith('SELECT 1 FROM local_attachment_bindings')) return {get:() => null};
       if (sql.startsWith('SELECT * FROM reports')) return {get:() => null};
       if (sql.startsWith('SELECT status,cancelled_reason')) return {get:() => ({status:'claimed'})};
       if (sql.includes('FROM owner_notes')) return {all:(_id, seq) => seq < 5 ? [note] : []};

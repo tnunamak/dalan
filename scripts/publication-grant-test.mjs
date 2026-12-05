@@ -116,6 +116,21 @@ try {
     {published:false,reason:'no_work_grant'}), /git apply[\s\S]*dalan apply/);
 
 
+  // The real owner-side effect path must respect the server's lineage restriction even with a standing grant.
+  const attachmentReason='attachment_standing_publication_forbidden';
+  for (const id of ['pubgrant_attachment_original','pubgrant_attachment_followup']) {
+    const row=makeRow(id,{publication_authority:{...grantedAuthority,publish_restriction:attachmentReason}});
+    await nothing(row,attachmentReason,'local context '+id);
+    const text=buildResultText(row,'Changed a.txt',patch);
+    assert.match(text,/owner attachment verification path/);
+    assert.doesNotMatch(text,/git apply|dalan apply|dalan accept/);
+  }
+  const beforeAttachmentRefresh=[pushes(),drafts()];
+  const refresh=makeRow('pubgrant_attachment_refresh');
+  await assert.rejects(publish(refresh,async()=>({...refresh,publication_authority:{
+    ...grantedAuthority,publish_restriction:attachmentReason}})), /authority changed before publication.*nothing pushed/);
+  assert.deepEqual([pushes(),drafts()],beforeAttachmentRefresh);
+
   // The install file alone is not authority.
   await nothing(makeRow('pubgrant_none_1', { publication_authority: null }), 'no_work_grant', 'no relationship');
   await nothing(makeRow('pubgrant_none_2', { publication_authority: { ...grantedAuthority, publish_grant: null } }), 'no_work_grant', 'relationship without a publish grant');
