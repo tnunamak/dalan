@@ -73,12 +73,23 @@ export async function harness(label,{legacyHome=false}={}) {
       req.setTimeout(10000,()=>req.destroy(new Error('admin timeout')));req.on('error',reject);req.end(body);
     });
   }
-  async function rpc(method,params={},{dropAfterHeaders=false}={}) {
+  async function rpc(method,params={},{dropAfterHeaders=false,streamableAccept=false}={}) {
     const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{
-      method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(10000),
+      method:'POST',headers:{'content-type':'application/json',...(streamableAccept?{accept:'application/json, text/event-stream'}:{})},signal:AbortSignal.timeout(10000),
       body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});
     assert.equal(response.status,200);
     if(dropAfterHeaders) {
+      if (streamableAccept) {
+        const contentType=response.headers.get('content-type')??'';
+        const eventStream=contentType.toLowerCase().includes('text/event-stream');
+        let eventStreamBytes=0;
+        if (eventStream&&response.body) {
+          const reader=response.body.getReader();
+          try { const first=await reader.read(); eventStreamBytes=first.value?.byteLength??0; }
+          finally { await reader.cancel(); }
+        } else await response.body?.cancel();
+        return {contentType,eventStreamBytes};
+      }
       await response.body?.cancel();
       return {headersOnly:true};
     }
@@ -196,6 +207,31 @@ async function main() {
       assert.equal(after.lifecycle_events.filter(event=>event.type==='cancelled'||event.type==='withdraw_work').length,0);
       finishedIds.add(f.id);
       console.log('PASS legacy response loss preserves exact authoritative report and receipt; SSE-era timing not tested');
+    }
+    // Offer documented Streamable HTTP response media. Do not infer that an
+    // event stream actually arrived just from the Accept header.
+    {
+      const f=h.fixture();await h.submit(f);
+      const grant=await h.tool('claim',{request_id:f.id,claimant:'streamable-fixture'});
+      assert.ok(grant.claim_id);
+      const finish={request_id:f.id,claim_id:grant.claim_id,outcome:'completed',
+        summary:'lost negotiated reply',result:'synthetic negotiated result'};
+      const wire=await h.rpc('tools/call',{name:'finish',arguments:finish},
+        {dropAfterHeaders:true,streamableAccept:true});
+      const committed=await h.ownerGet(f);
+      assert.equal(committed.status,'finished');
+      assert.equal(committed.report?.result,finish.result);
+      assert.ok(committed.report?.receipt_id);
+      const replay=await h.tool('finish',finish);
+      const confirmReceipt=expected=>assert.equal(replay.receipt_id,expected);
+      assert.throws(()=>confirmReceipt('deliberately-wrong-fixture-receipt'),{code:'ERR_ASSERTION'});
+      confirmReceipt(committed.report.receipt_id);
+      assert.deepEqual((await h.ownerGet(f)).report,committed.report);
+      finishedIds.add(f.id);
+      const observed=wire.eventStreamBytes>0?'event-stream bytes observed':
+        wire.contentType.toLowerCase().includes('text/event-stream')?'event-stream headers only; no bytes observed':
+          'ordinary response path, discarded';
+      console.log('PASS negotiated lost-reply receipt control: '+observed);
     }
     // Deterministic controls cover both serial outcomes even if all races choose one.
     for(const cancelFirst of [true,false]) {
