@@ -348,12 +348,12 @@ async function inbox() {
   const sinceText=args.includes('--since')?option('--since'):'72h', cutoff=parseWhen(sinceText), beforeCutoff=before===null?null:parseWhen(before);
   const detectedProducer=explicit??producerId();
   const scopeAll=all||(!markRead&&!detectedProducer);
-  const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
+  const producer=markRead&&ids.length ? explicit : scopeAll ? null : detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
   const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
-    if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
+    if(missing.length) throw new Error(`no receipt on this host${producer ? ` for producer ${producer}` : ''} for ${missing.join(', ')}`);
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
   if(!markRead) {
