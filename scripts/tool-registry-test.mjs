@@ -52,6 +52,29 @@ test('unknown tool, not granted, disabled', async () => {
   registry.revoke('echo_tool', 'dot');
 });
 
+test('catalog snapshots do not authorize a later call after revocation', async () => {
+  const { registry, calls, store } = fixture();
+  try {
+    registry.register(spec());
+    registry.grant('echo_tool', 'dot');
+    const initial = registry.listTools('dot').tools;
+    assert.equal(initial.length, 1);
+    const call = schema_hash => registry.callTool({
+      worker: 'dot', tool: 'echo_tool', class: 'read', args: { text: 'catalog fixture' },
+      schema_hash, idempotency_key: `catalog-${keyCounter++}`,
+    });
+    registry.revoke('echo_tool', 'dot');
+    assert.deepEqual(registry.listTools('dot').tools, []);
+    assert.equal(await code(call(initial[0].schema_hash)), 'tool_unavailable');
+    assert.equal(calls.length, 0);
+    registry.grant('echo_tool', 'dot');
+    const restored = registry.listTools('dot').tools;
+    assert.deepEqual(restored, initial);
+    assert.equal((await call(restored[0].schema_hash)).ok, true);
+    assert.deepEqual(calls, [{ text: 'catalog fixture' }]);
+  } finally { store.db.close(); }
+});
+
 test('a live read rechecks its grant and claim after collecting the reply', async () => {
   for (const transition of ['revoke ordinary grant', 'end claim', 'revoke assignment grant', 'expire assignment grant']) {
     let release,entered;
