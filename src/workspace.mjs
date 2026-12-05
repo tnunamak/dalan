@@ -1032,7 +1032,10 @@ export class Workspace {
       const repo=assignment.inputs[0].github_repo;
       const declared=dir?availableChecks(repo,dir):this.availableChecksFor(assignment,worker);
       if(execution!=='host') return {available_checks:declared,
-        available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]))};
+        available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}])),
+        host_check_availability:{execution,cause:'job_execution_mode',
+          worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+          owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
       const namedRequested=assignment.execution_scope==='implementation'&&Array.isArray(assignment.checks)&&assignment.checks.length>0;
       const defaultSpec=namedRequested?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;
       const named=namedRequested&&defaultSpec?assignment.checks.flatMap((_,index)=>{
@@ -1064,7 +1067,10 @@ export class Workspace {
         id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
       ]));
       return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:CHECK_GUIDANCE}:{}),
-        host_execution_available:runnable,host_execution_unavailable_reason:reason};
+        host_execution_available:runnable,host_execution_unavailable_reason:reason,
+        host_check_availability:{execution,cause:runnable?'ready':noHost&&readinessRefusal&&!baseRefusal?'host_readiness':'check_policy_or_configuration',
+          ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
+            owner_action:'Review the reported host readiness or check authorization before retrying; the job already requests host execution.'}:{})}};
     } catch(error) {
       if(!String(error?.message??'').includes('check metadata')) throw error;
       if(execution==='host'&&assignment.execution_scope!=='implementation') throw error;

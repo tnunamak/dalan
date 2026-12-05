@@ -762,6 +762,8 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
+  if (row.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`owner-host checks: not requested (execution=${row.host_check_availability.execution}). ${row.host_check_availability.owner_action}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   const remote = published ? null : publication?.remote_effect;
   if (remote) {

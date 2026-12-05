@@ -8,6 +8,8 @@ export function formatGetSummary(job, { id, cli }) {
   const lines = [`Job ${id}: ${state}`];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+  if (job.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
   if (report?.result) lines.push('', report.result);
