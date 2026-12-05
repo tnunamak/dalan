@@ -134,6 +134,24 @@ function assertNativeBinding(s,continuing,row,follow=null) {
   if((row.follows?.request_id??null)!==follow)throw new Refusal('The bridge did not confirm the original predecessor link.');
   if(continuing&&!s.continuing)s.continuing=continuing;
 }
+// A per-job decision can observe that exact authenticated row without adopting its
+// continuing handle. Persist the membership separately from native session identity.
+function decisionMembership(row) {
+  const assignment=row.assignment;
+  return {rid:row.request_id,worker:row.target_worker,handle:row.subagent_id??null,
+    briefHash:assignment.acp_brief_hash??sha256(withoutNote(assignment.brief??'')),
+    pinHash:sha256(JSON.stringify([assignment.inputs??[],assignment.scope_paths??[],assignment.read_paths??[]]))};
+}
+function assertDecisionMembership(attachment,row) {
+  const current=decisionMembership(row);
+  if(row.follows||row.revises||Object.keys(current).some(key=>current[key]!==attachment[key]))
+    throw new Refusal('The bridge did not confirm the original decision attachment. No new work was submitted.');
+}
+function attachExistingDecision(parsed,attempt,row,worker) {
+  if(!parsed.root||row.request_id!==attemptId(parsed.root,attempt)||!worker||row.target_worker!==worker||row.follows||row.revises)
+    throw new Refusal('Existing work belongs to a different continuation; no new work was submitted.');
+  return decisionMembership(row);
+}
 const attachedAdmission = row => ({ status: row.status, execution: row.execution, ...(row.status === 'queued' ? row.admission : {}) });
 
 function assertReadIntent(intent,assignment) {
@@ -185,17 +203,24 @@ async function acquire(s, parsed, ctl) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       assertReadIntent(readIntent,row.assignment);
+      const prepared=preparedByAttempt.get(rid);
+      const ownHandle=row.subagent_id&&row.subagent_id===nativeContinuingHandle(s.id);
       const expected=ctl.correction?ctl.correction.prior.continuing??null:
-        preparedByAttempt.get(rid)?.continuing??ctl.pending?.continuing??s.continuing??
-        (ctl.continuingSupported?{id:nativeContinuingHandle(s.id),root_rid:rid}:null);
-      if(row.subagent_id||expected||ctl.followup)assertNativeBinding(s,expected,row,ctl.followup?.prior??null);
+        prepared?prepared.continuing??null:
+        ctl.pending?ctl.pending.continuing??null:
+        ownHandle?s.continuing??{id:row.subagent_id,root_rid:rid}:null;
+      const independent=!prepared&&!ctl.pending&&!ctl.correction&&!ctl.followup&&!expected;
+      const attachment=independent&&row.status!=='cancelled'&&(row.subagent_id||ctl.continuingSupported)&&parsed.root
+        ?attachExistingDecision(parsed,attempt,row,WORKER??ctl.initialStatus?.default_worker):null;
+      if(!attachment&&(expected||ctl.followup||row.subagent_id&&(row.status!=='cancelled'||!independent)))
+        assertNativeBinding(s,expected,row,ctl.followup?.prior??null);
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
-        ...(expected?{continuing:expected}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
+        ...(expected?{continuing:expected}:{}),...(attachment?{decisionAttachment:attachment}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
         repositoryContext: storedRepositoryContext(row.assignment, preparedByAttempt.get(rid)?.repositoryContext),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
@@ -310,7 +335,7 @@ async function acquire(s, parsed, ctl) {
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
 
-async function resultText(row, s) {
+async function resultText(row, s, observeOnly = false) {
   const r = row.report;
   if (r?.outcome === 'refused_by_provider') {
     const text = `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
@@ -319,7 +344,7 @@ async function resultText(row, s) {
   }
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
-  if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) {
+  if (observeOnly || !isBuild(withoutNote(row.assignment?.brief ?? ''))) {
     const evidence = workerRunEvidenceLines(row);
     return [text, ...(evidence.length ? [evidence.join('\n')] : []), decideHint(row.request_id)].join('\n\n');
   }
@@ -476,7 +501,11 @@ async function runTurn(s, ctl, text, say, client) {
       publishPending(s, ctl);
       if (!correction) await say('agent_message_chunk', `The correction was not admitted. Continuing earlier work ${prior.rid}.\n`);
     }
-    if(ctl.pending.continuing||row.subagent_id)assertNativeBinding(s,ctl.pending.continuing,row,ctl.pending.follows??null);
+    if(ctl.pending.decisionAttachment) {
+      assertDecisionMembership(ctl.pending.decisionAttachment,row);
+      if(correction&&ctl.pending.decisionAttachment.handle)
+        throw new Refusal('This session can wait for the original decision, but cannot correct another continuation.');
+    } else if(ctl.pending.continuing||row.subagent_id)assertNativeBinding(s,ctl.pending.continuing,row,ctl.pending.follows??null);
     assertReadIntent(incomingRead,row.assignment);
     if (ctl.pending.submission_pending) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
@@ -550,6 +579,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
+      if(ctl.pending.decisionAttachment?.handle)throw new Refusal('The observed decision expired. This session did not submit replacement work.');
       if(ctl.pending.revises) throw refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       await say('agent_thought_chunk', `${ctl.pending.rid} expired unclaimed; resubmitting\n`);
@@ -589,8 +619,9 @@ async function waitLoop(s, ctl, say, client) {
       r = await call(`/wait?id=${encodeURIComponent(ctl.pending.rid)}&timeout=${slice}&peek=1`, ctl.pending.rid, { signal });
       waiting = false;
       if (ctl.cancelled) return { cancelled: true };
-      if (r.status !== 'progress' && r.status !== 'ack_message') {
+      if (ctl.pending.decisionAttachment||r.status !== 'progress' && r.status !== 'ack_message') {
         row = await readRowOrThrow(ctl.pending.rid, signal);
+        if(ctl.pending.decisionAttachment)assertDecisionMembership(ctl.pending.decisionAttachment,row);
       }
       // A successful /wait alone is not recovery if its follow-up read still fails.
       outageSince = null;
@@ -643,7 +674,7 @@ async function waitLoop(s, ctl, say, client) {
     }
     if (r.status === 'question' || r.status === 'blocker') {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
-      try { await handleQuestions(s, ctl, say, client, r); }
+      try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
         if (ctl.cancelled) return { cancelled: true };
         if (error instanceof acp.RequestError) throw error;
@@ -657,7 +688,7 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'finished') {
-      const text = await resultText(row, s);
+      const text = await resultText(row, s, !!ctl.pending.decisionAttachment?.handle);
       if (ctl.cancelled) return { cancelled: true };
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
@@ -889,11 +920,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         throw refuse('This child cannot recover the named work. No new job was submitted.',{failure_type:'adapter_error'});
       s.loaded = false;
       if (!ctl.pending && replay) {
-        if(replay.continuing) {
+        if(replay.continuing||replay.decisionAttachment) {
           const original=await readRow(replay.rid,ctl.abort.signal);
           if(!original||original.status!=='finished'||original.report?.receipt_id!==replay.terminal?.report_receipt_id)
             throw new Refusal('The bridge could not confirm the original result receipt.');
-          assertNativeBinding(s,replay.continuing,original,replay.follows??null);
+          if(replay.decisionAttachment)assertDecisionMembership(replay.decisionAttachment,original);
+          else assertNativeBinding(s,replay.continuing,original,replay.follows??null);
         }
         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
         if (requestId !== replay.original_prompt_request_id && !replay.later_prompt_request_ids.includes(requestId)) replay.later_prompt_request_ids.push(requestId);
@@ -961,11 +993,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     const explicitControl = params._meta?.dalanControl !== undefined;
     const withdrawalRid = explicitControl ? explicitWithdrawalRid(params._meta)
       : ctl?.pending?.rid ?? s.pending?.rid ?? readSession(s.id)?.pending?.rid;
-    const grace = !explicitControl && withdrawalRid ? armWithdrawalGrace(s, withdrawalRid, ctl) : null;
-    if (!ctl) { if (explicitControl && withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
+    const observed=ctl?.pending??s.pending??readSession(s.id)?.pending;
+    const waitOnly=!!observed?.decisionAttachment?.handle;
+    const grace = !waitOnly&&!explicitControl&&withdrawalRid ? armWithdrawalGrace(s, withdrawalRid, ctl) : null;
+    if (!ctl) { if (!waitOnly&&explicitControl&&withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
     ctl.cancelled = true;
-    ctl.withdrawWork = explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
-    if(!explicitControl) ctl.workerState='withdrawal_pending_grace';
+    ctl.withdrawWork = !waitOnly&&explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
+    if(!waitOnly&&!explicitControl) ctl.workerState='withdrawal_pending_grace';
     ctl.cancelDone = ctl.withdrawWork ? cancelPending(s, ctl) : grace ?? Promise.resolve();
     ctl.abort.abort();
   });
@@ -1023,7 +1057,7 @@ function completedReplay(s, text, recovery) {
   const explicitFollow=/^Follow-up(?:\s|$)/i.test(parsePrompt(text,{worker:WORKER}).brief.trim());
   if(explicitFollow)return null;
   return s.completed.findLast(item=>item.work_id===exact||
-    (!item.continuing&&!recovery&&text.includes(item.work_id))) ??
+    (!item.continuing&&!item.decisionAttachment&&!recovery&&text.includes(item.work_id))) ??
     (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
 const cancellationRetries = new Map();
@@ -1049,7 +1083,8 @@ async function cancelYieldedSession(s, rid) {
   // Keep the intent bound to the job the user cancelled, not whichever job next owns this session.
   let lock;
   try {
-    if (!rid || readSession(s.id)?.pending?.rid !== rid) return;
+    const original=readSession(s.id)?.pending;
+    if (!rid||original?.rid!==rid||original.decisionAttachment?.handle) return;
     const intent=readJsonPrivate(cancellationFile(s.id));
     writeJsonPrivate(cancellationFile(s.id), { ...(intent?.rid===rid?intent:{}), rid });
     lock = await lockSession(s.id, CANCEL_BUDGET_MS);
@@ -1059,6 +1094,7 @@ async function cancelYieldedSession(s, rid) {
       log('Stop target changed before lock acquisition; later work was not cancelled.');
       return;
     }
+    if(saved.pending.decisionAttachment?.handle) return;
     ctl.pending = s.pending = saved.pending;
     s.completed = saved.completed ?? [];
     s.continuing = saved.continuing ?? null;
@@ -1073,6 +1109,7 @@ async function cancelYieldedSession(s, rid) {
 }
 
 async function withdrawSavedCancellation(s, ctl) {
+  if(ctl.pending.decisionAttachment?.handle) return;
   ctl.pending.cancel_requested = true;
   publishPending(s, ctl);
   const rid = ctl.pending.rid;
@@ -1085,7 +1122,7 @@ async function withdrawSavedCancellation(s, ctl) {
 
 async function cancelPending(s, ctl) {
   const pending = ctl.pending;
-  if (!pending) return;
+  if (!pending||pending.decisionAttachment?.handle) return;
   try {
     if (currentTurn(s, ctl)) {
       pending.cancel_requested = true;
@@ -1128,7 +1165,7 @@ async function cancelPending(s, ctl) {
     }
     // A worker may have already finished. Cancel the wait, not its result.
     if (row.status === 'finished') {
-      const text = pending.terminal?.text ?? await resultText(row, s);
+      const text = pending.terminal?.text ?? await resultText(row, s, !!pending.decisionAttachment?.handle);
       if (ctl.pending !== pending) return;
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));

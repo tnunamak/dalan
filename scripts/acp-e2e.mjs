@@ -617,12 +617,13 @@ exec "$FIXTURE_REAL_GIT" "$@"
       for await(const chunk of req) chunks.push(chunk);
       const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
       const correction=req.url==='/submit'&&payload?.revises?.prior_id===id;
+      const subagentOwner=req.headers['x-subagent-owner-capability'];
       if(crashBeforeAdmission&&correction) {
-        receivedCorrection.resolve(payload);
+        receivedCorrection.resolve({payload,subagentOwner});
         return;
       }
       try {
-        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability']});
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability'],subagentOwner});
         if(correction&&!droppedCorrectionReply) {
           droppedCorrectionReply=true;
           res.destroy();
@@ -660,12 +661,12 @@ exec "$FIXTURE_REAL_GIT" "$@"
         finally { read.close(); }
       };
       if(crashBeforeAdmission) {
-        const notAdmitted=await receivedCorrection.promise;
+        const {payload:notAdmitted,subagentOwner}=await receivedCorrection.promise;
         child.kill('SIGKILL'); await child.exited; await corrected;
         assert.equal(status(id),'claimed');
         assert.deepEqual(successor(),[]);
         await waitFor(()=>Date.now()>=notAdmitted.facade_submit_until,'first correction deadline');
-        await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:notAdmitted}),/valid_until has expired|facade submission deadline expired/);
+        await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:notAdmitted,subagentOwner}),/valid_until has expired|facade submission deadline expired/);
         child=adapter(); await child.init();
         assert.ok(!(await child.loadSession(session,noGit)).error);
         corrected=child.prompt(session,correctionPrompt);

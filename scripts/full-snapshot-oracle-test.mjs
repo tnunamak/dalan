@@ -71,3 +71,40 @@ test('unlisted unscoped tables still fail closed',t=>{
   db.exec('CREATE TABLE unknown(v BLOB)');
   assert.throws(()=>fullSnapshot(db,'r1'),/full snapshot cannot scope table unknown/);
 });
+
+test('unrelated and orphan continuing handles are still compared globally',t=>{
+  const db=memory(t);
+  db.exec(`
+    CREATE TABLE continuing_subagents(subagent_id TEXT PRIMARY KEY,owner_hash TEXT NOT NULL);
+    CREATE TABLE continuing_subagent_jobs(seq INTEGER PRIMARY KEY,subagent_id TEXT,request_id TEXT UNIQUE);
+    INSERT INTO continuing_subagents VALUES ('h1','fixture'),('h2','other');
+    INSERT INTO continuing_subagent_jobs VALUES (1,'h1','r1'),(2,'h2','r2');
+  `);
+  const before=fullSnapshot(db,'r1');
+  assert.deepEqual(before.continuing_subagent_jobs.map(row=>row.request_id),['r1']);
+  assert.equal(before.continuing_subagents.length,2);
+  db.exec("INSERT INTO continuing_subagents VALUES ('orphan','fixture'); UPDATE continuing_subagents SET owner_hash='changed' WHERE subagent_id='h2'");
+  const after=fullSnapshot(db,'r1');
+  assert.deepEqual(after.continuing_subagent_jobs,before.continuing_subagent_jobs);
+  assert.equal(after.continuing_subagents.at(-1).subagent_id,'orphan');
+  assert.deepEqual(changedColumns(before.continuing_subagents[1],after.continuing_subagents[1]),['owner_hash']);
+});
+
+test('attachment binding and receipts use explicit work scope without ignoring updates',t=>{
+  const db=memory(t);
+  db.exec(`
+    CREATE TABLE local_attachment_bindings(work TEXT PRIMARY KEY,binding TEXT);
+    CREATE TABLE local_attachment_receipts(work TEXT,kind TEXT,reply TEXT,PRIMARY KEY(work,kind));
+    INSERT INTO local_attachment_bindings VALUES ('r1','keep'),('r2','other');
+    INSERT INTO local_attachment_receipts VALUES ('r1','seal','old'),('r2','seal','other');
+  `);
+  const before=fullSnapshot(db,'r1');
+  assert.deepEqual(before.local_attachment_bindings.map(row=>row.work),['r1']);
+  assert.deepEqual(before.local_attachment_receipts.map(row=>row.work),['r1']);
+  db.exec("UPDATE local_attachment_bindings SET binding='changed' WHERE work='r1'; UPDATE local_attachment_receipts SET reply='changed' WHERE work='r1'");
+  const after=fullSnapshot(db,'r1');
+  assert.deepEqual(changedColumns(before.local_attachment_bindings[0],after.local_attachment_bindings[0]),['binding']);
+  assert.deepEqual(changedColumns(before.local_attachment_receipts[0],after.local_attachment_receipts[0]),['reply']);
+  db.exec('CREATE TABLE future_work_table(work TEXT PRIMARY KEY)');
+  assert.throws(()=>fullSnapshot(db,'r1'),/full snapshot cannot scope table future_work_table/);
+});
