@@ -209,7 +209,19 @@ registerCase(4, async () => {
     f.rows.get(root).status = 'cancelled'; f.rows.get(root).cancelled_reason = 'expired';
     const text = steer ? 'also check the follow-up' : 'Continue where you left off.';
     const p = b.prompt(sid, text);
-    await waitFor(() => f.rows.has(`${root}_r2`), 'retry of original root');
+    // Distinguish the two recovery routes if a hosted test stalls, and reject
+    // a bogus legacy lookup even when the eventual retry happens to succeed.
+    const mode=steer?'same-process steer':'restored child';
+    let ended;
+    void p.then(value=>{ended=value;},error=>{ended={error};});
+    const observed=[];
+    f.hook(async ({url,rid})=>{if(url.pathname==='/get')observed.push(rid);return false;});
+    await waitFor(()=>{
+      if(ended?.error)throw new Error(`${mode}: prompt ended before ordinary expiry retry: ${ended.error.message}`);
+      return f.rows.has(`${root}_r2`);
+    }, `${mode}: retry of original root`);
+    assert(!observed.some(id=>/^undefined(?:_r\d+)?$/.test(id)),`${mode}: no lookup for a missing legacy root`);
+
     assert.equal(f.rows.get(`${root}_r2`).assignment.brief, brief);
     f.finish(`${root}_r2`, 'RETRIED RESULT');
     assert.equal((await bounded(p)).result?.stopReason, 'end_turn');

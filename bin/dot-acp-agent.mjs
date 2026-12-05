@@ -174,7 +174,7 @@ function withReadScope(context,scope,count) {
   return accepted===null?context:`${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${accepted}.`;
 }
 
-const isKeyedWithdrawal = (row,rid) => row?.request_id===rid&&row.status==='cancelled'&&
+const isKeyedWithdrawal = (row,rid) => typeof rid==='string'&&row?.request_id===rid&&row.status==='cancelled'&&
   row.offer?.state==='terminal'&&row.offer.status==='cancelled'&&
   row.offer.withdrawal_disposition==='withdrawn_while_queued';
 const withdrawalText = rid => `Work ${rid}: withdrawn_while_queued before acceptance. No replacement work was submitted.`;
@@ -201,7 +201,8 @@ async function acquire(s, parsed, ctl) {
   const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
   // A legacy row belongs to this retry only when its authenticated worker matches.
-  if (!ctl.continuingSupported && !parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
+  if (!ctl.continuingSupported && !parsed.root && !ctl.correction &&
+      typeof parsed.legacyRequestRoot==='string' && parsed.legacyRequestRoot !== parsed.requestRoot) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const legacyRid=attemptId(parsed.legacyRequestRoot,attempt);
       const legacy = await readRow(legacyRid, undefined, true, true);
