@@ -74,9 +74,13 @@ test('selected local text through actual stdio and owner socket survives replay 
     const handle=offered.structuredContent.subagent_id;
     assert.ok(/^sg_/.test(handle));
     assert.equal(offered.structuredContent.request_id,first);
+    assert.equal(offered.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
     const localCredential=ownerToken((await readFile(ownerFile,'utf8')).trim(),'ordinary-stdio-work:'+handle);
     const owner=await h.admin('/get?id='+first+'&peek=1',null,{'x-owner-capability':localCredential});
     assert.equal(owner.status,200);
+    assert.equal(owner.body.selected_worker,h.inspect(s=>s.get(first).target_worker));
+    const foreign=await h.admin('/get?id='+first+'&peek=1',null,{'x-owner-capability':'inert incorrect owner'});
+    assert.notEqual(foreign.status,200);assert.equal(foreign.body.selected_worker,undefined);
     const captured=decodeRequesterLocalContext(owner.body.assignment.brief);
     assert.equal(captured.text,text);
     assert.equal(captured.manifest.byte_length,Buffer.byteLength(text));
@@ -96,6 +100,7 @@ test('selected local text through actual stdio and owner socket survives replay 
     });
     const recovered=await rpc('dalan_work_recover',{subagent_id:handle,request_id:first});
     assert.equal(recovered.structuredContent.report.result,'Fixture result.');
+    assert.equal(recovered.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
     assert.ok(!JSON.stringify(recovered).includes(localCredential));
     const cliResult=await cli('get',first,'--peek');
     assert.equal(cliResult.report.receipt_id,recovered.structuredContent.report.receipt_id);
@@ -116,6 +121,7 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal(next.isError,undefined);
     assert.equal(next.structuredContent.subagent_id,handle);
     assert.equal(next.structuredContent.request_id,follow);
+    assert.equal(next.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
     const exactFollow=await h.admin('/get?id='+follow+'&peek=1',null,{'x-owner-capability':localCredential});
     assert.equal(exactFollow.status,200);
     assert.equal(exactFollow.body.follows.request_id,first);

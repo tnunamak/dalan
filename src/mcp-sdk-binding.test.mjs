@@ -6,7 +6,9 @@ import {Client} from '@modelcontextprotocol/client';
 import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import {main} from './mcp-stdio.mjs';
+import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
+import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
+import {Store} from "./store.mjs";
 import {sdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 const version='2026-07-28', method='server/discover';
@@ -88,4 +90,114 @@ test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
   resolveDispatch({jsonrpc:'2.0',id:42,result:{}});
   await new Promise(r=>setImmediate(r));
   assert.equal(publish,0);
+});
+
+test('native continuing offer and follow advertise the full assignment and refuse incomplete intent before the bridge',async()=>{
+  const discovery=await stdio([rpc(1,'tools/list')]);
+  const tools=Object.fromEntries(discovery[0].result.tools.map(tool=>[tool.name,tool]));
+  const getAssignment=name=>tools[name].inputSchema.properties.assignment;
+  assert.deepEqual(getAssignment('dalan_submit').required,['request_id']);
+  assert.deepEqual(getAssignment('dalan_forecast').required,['request_id']);
+  for(const name of ['dalan_work_offer','dalan_work_follow']){
+    assert.deepEqual(getAssignment(name).required,['request_id','schema_version','inputs','expected_output','execution_scope']);
+    assert.deepEqual(getAssignment(name).properties.execution_scope.enum,['read-only','implementation']);
+    assert.equal(getAssignment(name).properties.execution_scope.default,undefined);
+    assert.equal(getAssignment(name).properties.schema_version.const,1);
+  }
+  const id='fixture-native-offer';
+  const original={request_id:id,schema_version:1,brief:'Return an inert receipt.',inputs:[],
+    expected_output:'One receipt.',execution_scope:'read-only'};
+  let creds=0,captures=0,calls=[];
+  const route=createRequesterWorkRoute({
+    credential:()=>{creds++;return 'inert owner';},
+    capture:()=>{captures++;throw Error('unexpected selection');},
+    call:async(endpoint,{payload})=>{
+      calls.push({endpoint,payload});
+      if(endpoint==='/submit')return {subagent_id:payload.subagent_id,request_id:payload.assignment.request_id,status:'queued',selected_worker:'fixture-worker'};
+      const handle=new URL(endpoint,'http://fixture.invalid').searchParams.get('id');
+      return {subagent_id:handle,work:[]};
+    },
+  });
+  const action=(id,name,args)=>rpc(id,'tools/call',{name,arguments:args});
+  const invalid=await stdio([action(2,'dalan_work_offer',
+    {assignment:{request_id:id,brief:original.brief,inputs:[]},local_context_file:'inert.md',require_local_context:true}),
+    action(3,'dalan_work_follow',{subagent_id:'sg_'+'a'.repeat(22),prior_request_id:'fixture-initial',
+      assignment:{...original,execution_scope:'unknown'}})],{requesterWork:route});
+  for(const reply of invalid){
+    assert.equal(reply.result.isError,true);
+    assert.equal(reply.result.structuredContent.code,'invalid_work_assignment');
+    assert.equal(reply.result.structuredContent.request_certainty,'not_sent');
+    assert.match(reply.result.structuredContent.error,/execution_scope/);
+  }
+  assert.match(invalid[0].result.structuredContent.error,/schema_version.*expected_output.*execution_scope/);
+  assert.equal(creds,0);assert.equal(captures,0);assert.deepEqual(calls,[]);
+  const full=await stdio([action(4,'dalan_work_offer',{assignment:original})],{requesterWork:route});
+  const handle=full[0].result.structuredContent.subagent_id;
+  assert.equal(full[0].result.structuredContent.request_id,id);
+  assert.equal(full[0].result.structuredContent.selected_worker,'fixture-worker');
+  assert.equal(calls[1].payload.continuing_worker_selection,true);
+  assert.deepEqual(calls[1].payload.assignment,original);
+  assert.equal(Object.hasOwn(calls[1].payload,'execution'),false);
+  const successor={...original,request_id:'fixture-native-follow',execution_scope:'implementation'};
+  await stdio([action(5,'dalan_work_follow',{subagent_id:handle,prior_request_id:id,assignment:successor})],{requesterWork:route});
+  assert.deepEqual(calls[3].payload.assignment,successor);
+  assert.equal(calls[3].payload.follows.prior_id,id);
+  const structured={...original,request_id:'fixture-native-structured',objective:'Inspect one point.',stop_rule:'Stop after one observation.'};
+  delete structured.brief;
+  await stdio([action(6,'dalan_work_offer',{assignment:structured})],{requesterWork:route});
+  assert.deepEqual(calls[5].payload.assignment,structured);
+});
+
+test('continuing worker selection considers only eligible candidates and is deterministic',()=>{
+  const a={worker:'alpha',free_lanes:1,admission_ms:200,ahead:1};
+  const b={worker:'beta',free_lanes:2,admission_ms:600,ahead:0};
+  assert.equal(resolveContinuingWorker({candidates:[a,b]}),'beta');
+  assert.equal(resolveContinuingWorker({candidates:[{...b,free_lanes:1},a]}),'alpha');
+  assert.equal(resolveContinuingWorker({candidates:[{worker:'beta'},{worker:'alpha'}]}),'alpha');
+  assert.equal(resolveContinuingWorker({candidates:[{worker:'alpha'},{worker:'beta'}]}),'alpha');
+  assert.equal(resolveContinuingWorker({candidates:[b]}),'beta');
+  assert.equal(resolveContinuingWorker({pin:'alpha',candidates:[a,b]}),'alpha');
+  assert.equal(resolveContinuingWorker({boundTarget:'alpha',candidates:[b]}),'alpha');
+  for(const [input,code] of [
+    [{pin:'forbidden',candidates:[a,b]},'no_eligible_worker'],
+    [{candidates:[]},'no_eligible_worker'],
+    [{pin:'beta',boundTarget:'alpha',candidates:[a,b]},'continuing_worker_conflict'],
+    [{autoAllowed:false,candidates:[a,b]},'worker_pin_required'],
+  ])assert.throws(()=>resolveContinuingWorker(input),error=>error.continuing_selection_code===code);
+});
+
+test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',()=>{
+  const workers=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'none'},{builtin:true});
+  const store=new Store(':memory:',{workers});
+  const author='fixture-owner',handle='sg_'+'a'.repeat(22),first='fixture_sticky_initial',next='fixture_sticky_follow';
+  function original(id){return {request_id:id,schema_version:1,brief:'Read one inert item.',inputs:[],
+    expected_output:'One observation.',execution_scope:'read-only'};}
+  function submit(p,worker,follows=null,token=author){
+    return store.submit(p,{mode:'none'},null,token,false,null,'normal',null,p,null,worker,'none','none',
+      null,null,p.request_id,null,null,null,null,null,null,follows,false,{id:handle});
+  }
+  try{
+    let a=original(first);
+    const initial=resolveContinuingWorker({candidates:[{worker:'alpha',free_lanes:8},{worker:'beta',free_lanes:1}]});
+    const receipt=submit(a,initial);
+    assert.equal(receipt.duplicate,false);
+    assert.deepEqual(store.continuingAttribution(first),{selected_worker:'alpha'});
+    const rebound=store.checkSubagentSubmission(first,author,{id:handle}).binding.target_worker;
+    const after=resolveContinuingWorker({boundTarget:rebound,candidates:[{worker:'beta',free_lanes:8}]});
+    assert.equal(after,'alpha');assert.equal(submit(a,after).duplicate,true);
+    assert.throws(()=>submit({...a,brief:'Different intent.'},after),/KEY_CONFLICT|request_id conflict/);
+    assert.throws(()=>store.checkSubagentSubmission(first,'wrong owner',{id:handle}));
+    assert.throws(()=>store.subagentHistory(handle,'wrong owner'));
+    const claim=store.claim(first,'fixture-claimant','fixture-subject',4,null,'alpha');
+    store.finish(first,claim.claim_id,'completed','result','Exact result.','fixture-subject',null,'alpha');
+    const linked={prior_id:first,prior_token:author};
+    const binding=store.checkSubagentSubmission(next,author,{id:handle},[first]).binding.target_worker;
+    assert.throws(()=>resolveContinuingWorker({boundTarget:binding,pin:'beta'}),/bound/);
+    assert.equal(store.hasAssignment(next),false);
+    submit(original(next),resolveContinuingWorker({boundTarget:binding}),linked);
+    assert.equal(store.get(next).target_worker,'alpha');
+    assert.deepEqual(store.subagentHistory(handle,author).work.map(x=>[x.request_id,x.selected_worker]),
+      [[first,'alpha'],[next,'alpha']]);
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
+  }finally{store.db.close();}
 });

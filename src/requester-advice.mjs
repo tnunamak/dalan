@@ -83,7 +83,17 @@ export function lifecycleAdvice(row) {
 export function ownerAccessError(message) {
   return Object.assign(new Error(message),{owner_access_unavailable:true});
 }
+const continuingSelectionMessages=Object.freeze({
+  no_eligible_worker:'No configured worker is currently eligible for this request.',
+  worker_pin_required:'Select an approved worker for work outside the automatic read-only route.',
+  continuing_worker_conflict:'Use the worker already bound to this continuing job.',
+});
+export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
+
 export function requesterErrorFields(error,{mutationSent=false}={}) {
+  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code))
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code]};
+
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
     [401,403,404].includes(error?.http_status)||
