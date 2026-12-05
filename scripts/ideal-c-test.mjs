@@ -42,7 +42,8 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
   const owner='fixture-owner';
   const admin=(route,body,{capability=owner,agent}={})=>new Promise((resolve,reject)=>{
     const req=request({socketPath:socket,path:route,method:body?'POST':'GET',agent,headers:{
-      'content-type':'application/json','x-owner-capability':capability,'x-operator-key':operator,
+      'content-type':'application/json','x-operator-key':operator,
+      ...(capability===null?{}:{'x-owner-capability':capability}),
     }},res=>{
       let data='';
       res.setEncoding('utf8');
@@ -75,6 +76,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const before=new Agent({keepAlive:true,maxSockets:1});
     const after=new Agent({keepAlive:true,maxSockets:1});
     const foreign=new Agent({keepAlive:true,maxSockets:1});
+    const replayConnection=new Agent({keepAlive:true,maxSockets:1});
     try {
       // Open one owner connection and submit both assignments under that same capability.
       for(const request_id of ids) {
@@ -110,8 +112,37 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
         assert.equal(recovered.value.report.receipt_id,original[i]);
         assert.equal(recovered.value.report.result,text[i]);
       }
+      // Passive peeks and a wrong-owner attempt change no use state; one consuming
+      // read consumes only its own outcome, never the sibling's.
+      const consumed=async(agent=after)=>{
+        const states=await admin('/owner-states',{items:ids.map(id=>({id,capability:owner}))},{agent});
+        assert.equal(states.status,200);
+        return states.value.states.map(state=>state.inbox.consumed);
+      };
+      assert.deepEqual(await consumed(),[false,false],'peek reads are passive');
+      assert.notEqual((await admin('/get?id='+encodeURIComponent(ids[0]),undefined,{capability:'foreign-fixture-owner',agent:foreign})).status,200);
+      assert.deepEqual(await consumed(),[false,false],'a wrong owner cannot consume');
+      const used=await admin('/get?id='+encodeURIComponent(ids[0]),undefined,{agent:after});
+      assert.equal(used.status,200);
+      assert.equal(used.value.report.receipt_id,original[0]);
+      assert.deepEqual(await consumed(),[true,false],'consuming one result leaves its sibling unconsumed');
+      after.destroy();
+      const consumeRoute='/get?id='+encodeURIComponent(ids[0]);
+      const absent=await admin(consumeRoute,undefined,{capability:null,agent:foreign});
+      assert.notEqual(absent.status,200,'operator access alone cannot replace the missing requester identity');
+      assert.deepEqual(await consumed(replayConnection),[true,false],'absent identity must not change either consumption state');
+      const replay=await admin(consumeRoute,undefined,{agent:replayConnection});
+      assert.equal(replay.status,200);
+      assert.equal(replay.value.request_id,ids[0]);
+      assert.equal(replay.value.report.receipt_id,original[0]);
+      assert.equal(replay.value.report.result,text[0]);
+      // Use the new owner connection for both exact receipt bindings.
+      const sibling=await admin('/get?id='+encodeURIComponent(ids[1])+'&peek=1',undefined,{agent:replayConnection});
+      assert.equal(sibling.value.report.receipt_id,original[1]);
+      assert.equal(sibling.value.report.result,text[1]);
+      assert.deepEqual(await consumed(replayConnection),[true,false]);
     } finally {
-      before.destroy(); after.destroy(); foreign.destroy();
+      before.destroy(); after.destroy(); foreign.destroy(); replayConnection.destroy();
     }
   });
 
