@@ -210,7 +210,7 @@ try {
     // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
     const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
     runInNewContext('agent' + source.slice(start,end) + replaySource, {
-      agent, acp, AbortController, WORKER:'dot', CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+      agent, acp, AbortController, WORKER:'dot', parsePrompt, CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
