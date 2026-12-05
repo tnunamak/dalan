@@ -180,6 +180,12 @@ if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const pullPacing=createPullPacing({now:()=>store.nowMs(),log});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
+// Hosted claim credentials currently attest claim identity, not an independently
+// registered attachment recipient route/address. Do not fall back to a published
+// bundle when the work has an explicit unpublished attachment binding.
+const hasUnqualifiedLocalAttachment = work => !!store.db.prepare(
+  'SELECT 1 FROM local_attachment_bindings WHERE work=?').get(work);
+
 const scopedSourceChunk=18*1024;
 function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin) {
   const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,assignment,maxBytes,pin);
@@ -214,6 +220,7 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     if(!workerWorkspaceAllowed(worker,requestId)) return {};
     assertRepoAllowed(worker,assignment);
     store.assertMutationConnection(requestId,grant,connectionId);
+    if(hasUnqualifiedLocalAttachment(requestId))return {pinned_input_error:'attachment_recipient_unavailable'};
     const input=assignmentInput(assignment);
     if(input.input_patch) return {};
     const mirror=mirrorPath(input.github_repo,{worker});
@@ -291,6 +298,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
         const claim=store.assertClaim(requestId,claimId,subject,worker);
         store.assertMutationConnection(requestId,claim,connection);
+        if(hasUnqualifiedLocalAttachment(requestId))throw new Error('attachment_recipient_unavailable');
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
@@ -1499,7 +1507,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
-      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker)};
     }

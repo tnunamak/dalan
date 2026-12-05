@@ -1,3 +1,4 @@
+import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -1196,6 +1197,7 @@ export class Store {
         due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(request_id,owner_hash)
       ) WITHOUT ROWID;`);
+      migrateWorkRecovery(this.db);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -3709,9 +3711,23 @@ export class Store {
     if(this.db.prepare("SELECT 1 FROM lifecycle_events e WHERE e.type IN ('completed','abandoned','cancelled') AND e.at>? AND e.worker=? AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=e.request_id) LIMIT 1").get(at,worker)) return null;
     return iso(Date.parse(at)+capacityHoldMaxMs);
   }
+  workerRecovery(id,claimId,subject,worker,connectionId=null) {
+    if(!this.mayAct(worker,id)||this.isProtocolJob(id))return null;
+    const status=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+    if(status==='finished')return projectWorkRecovery(this,id);
+    const grant=claimId?this.liveHeldClaim(id,claimId,subject,worker):null;
+    if(!grant||status!=='claimed')return null;
+    try {this.assertMutationConnection(id,grant,connectionId);}
+    catch {return null;}
+    return projectWorkRecovery(this,id,grant);
+  }
   progress(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,ctx=null,connectionId=null) {
     const result=this.transaction(()=>{
       if(!this.isProtocolJob(id)) {
+        if(!question&&isRecoveryCheckpoint(note)) {
+          if(blocker)throw new Error('checkpoint must not be a blocker message');
+          return saveWorkCheckpoint(this,{work:id,claimId,subject,worker,connectionId},note);
+        }
         this.assertMutationConnection(id,this.assertClaim(id,claimId,subject,worker),connectionId);
         return this.progressInTransaction(id,claimId,note,subject,blocker,worker,question);
       }

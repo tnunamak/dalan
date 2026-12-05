@@ -78,6 +78,18 @@ export function localAttachmentSnapshots({db, authority, now, resolveRecipient, 
     check(intent, context);
     return {...sealed, input_tree: manifest.input_tree, omitted: manifest.omissions};
   }
+  function authorizeRead({work, actor, claim_id, epoch}) {
+    tx();
+    const row=db.prepare('SELECT identity,binding FROM local_attachment_bindings WHERE work=?').get(work);
+    if(!row)fail('attachment_missing');
+    const binding=JSON.parse(row.binding);
+    const context={work,actor,claim_id,epoch,operation:'read'};
+    const intent=intentFor(work,binding.recipient,binding.manifest_sha256,binding.patch_sha256,binding.expires_at);
+    const recipient=check(intent,context);
+    const current=authority.admit({work,recipient});
+    authority.assertLiveWorker({work,recipient,claim_id,epoch});
+    return current;
+  }
   function read({work, actor, claim_id, epoch}) {
     tx();
     // Never use the request's own recipient label as authentication.
@@ -126,5 +138,5 @@ export function localAttachmentSnapshots({db, authority, now, resolveRecipient, 
       return true;
     }};
   }
-  return {seal, read, verify};
+  return {seal, read, verify, authorizeRead};
 }

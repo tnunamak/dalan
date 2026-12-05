@@ -13,7 +13,10 @@ import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './acp-bridge.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath } from './paths.mjs';
+import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+import { captureRequesterLocalContext, withRequesterLocalContext } from './requester-local-context.mjs';
+import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -102,17 +105,21 @@ export const TOOLS = [
 const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$'};
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
+const localSelectionProps = {
+  local_context_file:{type:'string',description:'One relative Markdown or text file in the local operator-configured requester context root.'},
+  require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
+};
 function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
-    {...submitProperties,subagent_id:handleId,require_native_tasks:nativePolicy},['assignment']),
+    {...submitProperties,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
-    {...submitProperties,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy},['assignment','subagent_id','prior_request_id']),
+    {...submitProperties,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
     workIdProps,['subagent_id','request_id'],true),
   workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
@@ -316,15 +323,22 @@ const handlers = {
 
 // Use the existing local owner client. No raw owner credential crosses stdio.
 function localWorkLink() {
-  const home=path.resolve(process.env.DALAN_HOME??os.homedir());
+  const home=serviceHomeFor();
   const socket=process.env.DOT_ACP_SOCKET||adminSocketPath(defaultPath(home,'.local/share/dot-bridge'));
   const secretFile=process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
   return {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
+    capture:selection=>{
+      const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
+      if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
+      const policy=sensitivePolicyPaths();
+      return captureRequesterLocalContext({root,selection,localRequester:true,
+        policy:{excludedPaths:policy.paths,credentialPathTerms:[],error:policy.error}});
+    },
   };
 }
-export function createRequesterWorkRoute({call, credential}) {
+export function createRequesterWorkRoute({call, credential, capture}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
@@ -346,9 +360,20 @@ export function createRequesterWorkRoute({call, credential}) {
   }
   return async (name,args) => {
     try {
-      const a=args.assignment===undefined?null:normalizedAssignment(args);
+      let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
+      if(args.require_local_context===true&&args.local_context_file===undefined)
+        throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+      if(args.local_context_file!==undefined) {
+        if(!a||typeof capture!=='function')
+          throw unavailable('context_root_unavailable','This requester does not have a local text root configured.');
+        try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
+        catch(e) {
+          const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
+          throw unavailable(code,'The selected local text could not be shared. No request was submitted.');
+        }
+      }
       const root=a?.request_id;
       const handle=args.subagent_id??'sg_'+createHash('sha256').update(root).digest('base64url');
       const token=credential(handle);
