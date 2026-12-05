@@ -29,9 +29,10 @@ test('crossing and concurrent claims, known replay exclusions and unknown covera
   assert.doesNotMatch(JSON.stringify(result),/alpha|fake-probe|request_id/);
 });
 
-test('Store durable caller-waiting and original keyed receipt project through the operator query',async()=>{
+test('historical report counts the in-day portion of a claim that completed just after midnight',async()=>{
   const {Store}=await import('./store.mjs');
-  let wall=Date.parse(b);
+  const claimAt='2026-12-05T23:59:30.000Z';
+  let wall=Date.parse(claimAt);
   const store=new Store(':memory:',{now:()=>wall});
   const request_id='fixture_caller_bound';
   try{
@@ -42,10 +43,11 @@ test('Store durable caller-waiting and original keyed receipt project through th
     const claim=store.claim(request_id,'fixture-worker','fixture-subject',4);
     wall+=60_000;
     store.finish(request_id,claim.claim_id,'completed','fixture summary','owner private output, inert fixture','fixture-subject');
+    store.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id=?").run(request_id);
     const report=collectReleaseAdoption(store.db,{day:'2026-12-05',now:wall+60_000,handoffs:[{
-      id:'known handoff',at:b,eligible:true,route:'dalan',request_id,
+      id:'known handoff',at:claimAt,eligible:true,route:'dalan',request_id,
     }]});
-    assert.equal(report.workers['dot'].claimed_ms,60_000);
+    assert.equal(report.workers['dot'].claimed_ms,30_000);
     assert.equal(report.handoffs.verified_dalan,1);
     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
   }finally{store.db.close();}
