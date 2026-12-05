@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.11
+
+- The requester can read a worker’s test command, exit code and output excerpt in its result.
+- A completed worker patch can open a verified draft pull request under the repository’s standing grant.
+- Pinned input pages require the assignment’s current scoped grant on every read.
+
 ## 0.9.8
 
 - Let a worker declare the slots it can start on this poll. Hosted clients without slot declarations get advice that adjusts to observed completion and capacity pressure.
