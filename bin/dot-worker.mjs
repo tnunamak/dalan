@@ -682,7 +682,28 @@ async function main() {
       if(!json&&!id.startsWith('msg_')&&process.stdout.isTTY) { result=formatGetSummary(result,{id,cli}); plainOutput=true; }
       else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli,decideWords});
       break; }
-    case 'cancel-if-queued': { const id=args[0]; if(!id||id.startsWith('-')) throw new Error('cancel-if-queued requires request id'); result=await request('/cancel-if-queued','POST',{id},{'x-owner-capability':receipt(id).token}); break; }
+    case 'cancel-if-queued': {
+      let id, key, jsonSeen=false;
+      const usage='usage: dalan cancel-if-queued ID [--command-key KEY] [--json]';
+      for(let i=0;i<args.length;i++) {
+        const arg=args[i];
+        if(arg==='--json') {
+          if(jsonSeen)throw new Error(`duplicate --json; ${usage}`);
+          jsonSeen=true;
+        } else if(arg==='--command-key') {
+          if(key!==undefined)throw new Error(`duplicate --command-key; ${usage}`);
+          const value=args[++i];
+          if(!value||!value.trim()||value.startsWith('-')||value.length>128)
+            throw new Error(`--command-key requires a nonempty key of at most 128 characters; ${usage}`);
+          key=value;
+        } else if(arg.startsWith('-')||id!==undefined)throw new Error(usage);
+        else id=arg;
+      }
+      if(!id)throw new Error(usage);
+      const payload={id,...(key===undefined?{}:{command_key:key})};
+      result=await request('/cancel-if-queued','POST',payload,{'x-owner-capability':receipt(id).token});
+      break;
+    }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {

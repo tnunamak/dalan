@@ -1932,7 +1932,8 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
-      if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
+      const operatorPeek=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
+      if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
       store.recordFetched(requestId);
@@ -1941,7 +1942,7 @@ const adminServer=http.createServer(async(req,res)=>{
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;
-      const offer=store.offerView(requestId);
+      const offer=operatorPeek?store.offerView(requestId):store.ownerOfferView(requestId);
       if(offer)got.offer=offer;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;

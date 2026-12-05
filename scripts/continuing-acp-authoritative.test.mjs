@@ -93,3 +93,75 @@ test('real ACP reopen and exact linked follow-up use the owner socket', {timeout
     await h.close();
   }
 });
+
+test('owner projection distinguishes keyed queued withdrawal from other cancelled or requeued states',async()=>{
+  const {Store}=await import('../src/store.mjs');
+  const {mkdtemp,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const dir=await mkdtemp(join(tmpdir(),'dalan-native-queued-withdrawal-'));
+  const db=new Store(join(dir,'bridge.db'));
+  try {
+    const cases=['fixture_keyed','fixture_legacy','fixture_requeued'];
+    for(const request_id of cases)db.submit({schema_version:1,request_id,brief:'Read-only fixture',inputs:[],
+      expected_output:'One finding',execution_scope:'read-only'},{mode:'none'},'','fixture-owner');
+    const [keyed,legacy,requeued]=cases;
+    assert.equal(db.cancelIfQueued(keyed,{key:'fixture-key',owner:'fixture-owner'}).disposition,'withdrawn_while_queued');
+    assert.deepEqual(db.ownerOfferView(keyed),{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'});
+    assert.deepEqual(db.offerView(keyed),{state:'terminal',status:'cancelled'});
+    db.cancelIfQueued(legacy);
+    assert.deepEqual(db.ownerOfferView(legacy),{state:'terminal',status:'cancelled'});
+    db.claim(requeued,'fixture');
+    db.abandon(requeued,{actor:'system',reason:'lease_expired'});
+    assert.equal(db.cancelIfQueued(requeued,{key:'fixture-key',owner:'fixture-owner'}).disposition,'already_accepted');
+    assert.equal(db.ownerOfferView(requeued).withdrawal_disposition,undefined);
+    assert.equal(db.ownerOfferView(requeued).state,'queued');
+  } finally {db.db.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('native ACP restart reports a lost queued withdrawal receipt without making _r2', {timeout:60_000},async()=>{
+  const h=await harness('native-queued-withdrawal',{legacyHome:true});
+  const secretFile=join(h.home,'fixture-owner-seed');
+  const env={HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SOCKET:adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge')),
+    DOT_ACP_SECRET_FILE:secretFile,DOT_ACP_STATE_DIR:join(h.home,'acp'),DOT_ACP_WORKER:'dot',DOT_ACP_HEARTBEAT_MS:'300'};
+  const apps=[];
+  const start=async()=>{const app=startAdapter(env,h.home);apps.push(app);assert.ok(await app.init());return app;};
+  const rows=()=>h.inspect(s=>s.db.prepare('SELECT request_id FROM assignments ORDER BY rowid').all().map(x=>x.request_id));
+  const stop=async app=>{app.kill('SIGKILL');await app.exited;};
+  try {
+    await h.start();
+    const a=await start(), session=(await a.newSession(h.home)).sessionId;
+    const text='Summarize the sample queue note.';
+    const lost=a.prompt(session,text);
+    await h.waitFor(()=>rows().length===1,'first native assignment');
+    const [id]=rows(), secret=(await readFile(secretFile,'utf8')).trim();
+    await stop(a);await lost;
+    const auth={'x-owner-capability':bridge.ownerToken(secret,id)}, command={id,command_key:'fixture-withdraw-'+id};
+    // Discard the reply to model a requester crash after the store transaction commits.
+    await h.admin('/cancel-if-queued',command,auth);
+    const recovered=await h.admin('/cancel-if-queued',command,auth);
+    assert.equal(recovered.body.disposition,'withdrawn_while_queued');
+    const owner=await h.admin('/get?id='+id+'&peek=1',null,auth);
+    assert.deepEqual(owner.body.offer,{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'});
+    assert.notEqual((await h.admin('/get?id='+id+'&peek=1',null,{})).status,200);
+    const b=await start();await b.loadSession(session,h.home);
+    for(const prompt of ['Continue where you left off.','Recover '+id,text]){
+      const reply=await b.prompt(session,prompt);
+      assert.match(reply.error?.message??'',/withdrawn_while_queued/);
+      assert.deepEqual(rows(),[id]);
+    }
+    const next=(await b.newSession(h.home)).sessionId;
+    const expiring=b.prompt(next,'Summarize the separate expiry fixture.');
+    await h.waitFor(()=>rows().length===2,'second native assignment');
+    const expired=rows()[1];
+    h.inspect(s=>{
+      s.db.prepare("UPDATE assignments SET valid_until='2000-01-01T00:00:00Z',valid_until_source='explicit' WHERE request_id=?").run(expired);
+      s.sweepExpired();
+    });
+    await h.waitFor(()=>rows().includes(expired+'_r2'),'ordinary expiry retry');
+    h.inspect(s=>{const c=s.claim(expired+'_r2','fixture');s.finish(expired+'_r2',c.claim_id,'completed','done','expiry retry done');});
+    assert.equal((await expiring).result?.stopReason,'end_turn');
+  } finally {
+    for(const app of apps)if(app.child.exitCode===null)await stop(app);
+    await h.close();
+  }
+});
