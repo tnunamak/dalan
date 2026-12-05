@@ -1,3 +1,4 @@
+import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -1726,6 +1727,12 @@ const adminServer=http.createServer(async(req,res)=>{
   try {
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
+      return writeOwnerCloudEventsPage({
+        store, res, requestId:id(url.searchParams.get('id')), owner:req.headers['x-owner-capability'],
+        options:{after:Number(url.searchParams.get('after')??0),limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')},
+      });
+    }
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
       return json(res,200,await protocolServices.invoke(url.pathname.slice('/protocol/service/'.length),req.headers['x-protocol-service-capability'],body));

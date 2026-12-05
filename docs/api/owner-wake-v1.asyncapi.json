@@ -43,7 +43,7 @@
             "specversion": {"const": "1.0"},
             "id": {"type":"string","pattern":"^evt_[a-f0-9]{64}$"},
             "source": {"type":"string","pattern":"^urn:dalan:bridge:[A-Za-z0-9][A-Za-z0-9_-]{7,127}$"},
-            "type": {"type":"string","enum":["dev.dalan.owner.job.queued","dev.dalan.owner.job.reserved","dev.dalan.owner.job.accepted","dev.dalan.owner.job.started","dev.dalan.owner.job.progress","dev.dalan.owner.job.blocked","dev.dalan.owner.job.completed","dev.dalan.owner.job.abandoned","dev.dalan.owner.job.cancelled","dev.dalan.owner.question.open","dev.dalan.owner.question.answered","dev.dalan.owner.question.declined","dev.dalan.owner.question.consumed"]},
+            "type": {"type":"string","enum":["dev.dalan.owner.job.queued","dev.dalan.owner.job.reserved","dev.dalan.owner.job.accepted","dev.dalan.owner.job.result_accepted","dev.dalan.owner.job.started","dev.dalan.owner.job.progress","dev.dalan.owner.job.blocked","dev.dalan.owner.job.completed","dev.dalan.owner.job.abandoned","dev.dalan.owner.job.cancelled","dev.dalan.owner.question.open","dev.dalan.owner.question.answered","dev.dalan.owner.question.declined","dev.dalan.owner.question.consumed"]},
             "time": {"type":"string","format":"date-time"},
             "datacontenttype": {"const": "application/json"},
             "data": {
