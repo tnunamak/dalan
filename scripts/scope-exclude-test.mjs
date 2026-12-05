@@ -33,6 +33,10 @@ await test('pinned source manifest and transfer include only approved immutable 
   fs.writeFileSync(join(root,'safe','allowed.txt'),'approved at pin\n');
   fs.writeFileSync(join(root,'safe','omitted.txt'),'synthetic withheld marker\n');
   fs.writeFileSync(join(root,'outside.txt'),'different scope marker\n');
+  const protectedFile='safe/.'+'env', inheritedFile='safe/prior-review.txt';
+  fs.writeFileSync(join(root,protectedFile),'opaque fixture protected-path marker\n');
+  fs.writeFileSync(join(root,inheritedFile),'opaque fixture inherited-path marker\n');
+  fs.writeFileSync(join(root,'safe','auth-session.ts'),'export const label = "inert fixture";\n');
   fs.writeFileSync(join(root,'safe','unscannable.bin'),Buffer.from([0,255]));
   fs.symlinkSync('allowed.txt',join(root,'safe','alias.txt'));
   git('add','--all');
@@ -41,15 +45,24 @@ await test('pinned source manifest and transfer include only approved immutable 
   fs.writeFileSync(join(root,'safe','allowed.txt'),'dirty replacement\n');
   const assignment=task(['safe'],{
     inputs:[{github_repo:'test/fixture',base_sha:pin}],
-    scope_excluded:[{path:'safe/omitted.txt',reason:'fixture exclusion'}],
+    scope_excluded:[
+      {path:'safe/omitted.txt',reason:'fixture owner exclusion'},
+      {path:protectedFile,reason:'fixture protected path'},
+      {path:inheritedFile,reason:'fixture inherited exclusion'},
+    ],
   });
   const {manifest,blobs}=pinnedScopedSource(root,assignment);
   const approved=Buffer.from('approved at pin\n');
+  const ordinary=Buffer.from('export const label = "inert fixture";\n');
   assert.deepEqual(manifest,{
     schema_version:1,pin,scope_complete:false,
-    files:[{path:'safe/allowed.txt',length:approved.length,sha256:createHash('sha256').update(approved).digest('hex')}],
+    files:[
+      {path:'safe/allowed.txt',length:approved.length,sha256:createHash('sha256').update(approved).digest('hex')},
+      {path:'safe/auth-session.ts',length:ordinary.length,sha256:createHash('sha256').update(ordinary).digest('hex')},
+    ],
   });
-  assert.deepEqual([...blobs],[['safe/allowed.txt',approved]]);
+  assert.deepEqual([...blobs],[['safe/allowed.txt',approved],['safe/auth-session.ts',ordinary]]);
+  for(const withheld of ['safe/omitted.txt',protectedFile,inheritedFile]) assert.equal(blobs.has(withheld),false);
 });
 
 await test('Git can mark more omitted paths than a single argument vector can hold',t=>{
