@@ -517,6 +517,7 @@ async function waitLoop(s, ctl, say, client) {
   let reportedWaiterConflict = false;
   let queuedSince = null;
   let breakActive = false;
+  let subscriptionNoticeShown = false;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -526,7 +527,10 @@ async function waitLoop(s, ctl, say, client) {
       waiting = false;
       if (ctl.cancelled) return { cancelled: true };
       if (r.status !== 'progress' && r.status !== 'ack_message') {
-        row = await readRowOrThrow(ctl.pending.rid, signal);
+        // Timeout and break waits classify their notice from the queued row's admission snapshot:
+        // worker_state 'break' is only an owner-confirmed hold, 'no_live_subscription' only an
+        // unavailable subscription. Other waits need no snapshot.
+        row = await readRowOrThrow(ctl.pending.rid, signal, r.status === 'timeout' || r.status === 'worker_break');
       }
       // A successful /wait alone is not recovery if its follow-up read still fails.
       outageSince = null;
@@ -559,7 +563,15 @@ async function waitLoop(s, ctl, say, client) {
     if (r.status === 'worker_break') {
       breakActive = true;
       queuedSince = null;
-      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
+      // Only authoritative owner evidence earns the owner-hold label: the admission snapshot's
+      // owner-confirmed break, or an owner-reported expected end on the reply itself. Without
+      // either, the notice's provenance is unknown, so relay it as a usage break unchanged
+      // rather than guessing it was the owner or the provider.
+      const ownerEvidence = row.admission?.worker_state === 'break' || r.until_source === 'owner_reported';
+      const expectedEnd = r.until ?? r.expected_end ?? (row.admission?.until_source === 'owner_reported' ? row.admission.until : null) ?? 'unknown';
+      await say('agent_message_chunk', ownerEvidence
+        ? `Work ${ctl.pending.rid}: owner hold (explicit owner-confirmed break); expected end: ${expectedEnd}. The child turn remains held.\n\n`
+        : `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${expectedEnd}. The child turn remains held.\n\n`);
       await sleep(HEARTBEAT_MS, signal);
       continue;
     }
@@ -570,11 +582,25 @@ async function waitLoop(s, ctl, say, client) {
       const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
       const legacyBreak = (row.target_worker==='dot'||(breakActive&&!row.target_worker)) ? status?.refill?.worker_break : undefined;
       const confirmedBreak = typeof ownedBreak==='boolean' ? ownedBreak : legacyBreak;
+      // A confirmed break here is owner evidence, not a provider observation: owner-states
+      // derives both the owned state and the legacy refill field from the owner-confirmed hold.
       if (typeof confirmedBreak === 'boolean') {
         if (confirmedBreak && !breakActive) {
-          await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break; expected end: unknown. The child turn remains held.\n\n`);
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: owner hold (explicit owner-confirmed break); expected end: unknown. The child turn remains held.\n\n`);
         }
         breakActive = confirmedBreak;
+      } else if (row.admission?.worker_state === 'break') {
+        if (!breakActive) {
+          const expectedEnd = row.admission.until_source === 'owner_reported' && row.admission.until ? row.admission.until : 'unknown';
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: owner hold (explicit owner-confirmed break); expected end: ${expectedEnd}. The child turn remains held.\n\n`);
+        }
+        breakActive = true;
+      }
+      if (row.admission?.worker_state !== 'no_live_subscription') subscriptionNoticeShown = false;
+      else if (!breakActive && !subscriptionNoticeShown) {
+        subscriptionNoticeShown = true;
+        await say('agent_message_chunk', `Work ${ctl.pending.rid}: no live subscription is available for the worker; the request stays queued.\n\n`);
+        if (ctl.cancelled) return { cancelled: true };
       }
       if (breakActive || row.status !== 'queued') queuedSince = null;
       else {

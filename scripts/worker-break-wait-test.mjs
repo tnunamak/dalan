@@ -19,7 +19,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_000,row=()=>({}),cancelOnRelay=false} = {}) {
   let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
-  const seen = [];
+  const seen = [], readAdmission = [];
   const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
     Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS, QUEUE_WAIT_MS: queueWaitMs,
     sleep, transient: () => false, publishPending: () => {},
@@ -42,13 +42,13 @@ function scenario(steps, breakActive = false, confirmMs = 20, {queueWaitMs=60_00
       return { status, ...evidence };
     },
     refuse: (message, details) => Object.assign(new Error(message), details),
-    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
+    readRowOrThrow: async (_rid, _signal, admission) => { readAdmission.push(admission === true); return row(index); }, resultText: async () => 'synthetic result', trackBuild: () => {},
   });
   const say=async (channel,text)=>{
     seen.push([channel,text]);
     if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
   };
-  return { completion: run({},ctl,say),seen,ctl };
+  return { completion: run({},ctl,say),seen,ctl,readAdmission };
 }
 
 // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
@@ -86,7 +86,8 @@ for (const active of [true, 'absent', null]) {
   const s = scenario(['timeout', {status:'timeout',after:35}, 'finished'], true, 5,
     {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
   assert.equal((await s.completion).text, 'synthetic result');
-  assert.ok(s.seen.some(([,text])=>text.includes('worker usage break; expected end: unknown')));
+  assert.ok(s.seen.some(([,text])=>text.includes('owner hold (explicit owner-confirmed break); expected end: unknown')));
+  assert.ok(!s.seen.some(([,text])=>text.includes('worker usage break')), 'owner evidence is not labeled a usage/provider break');
 }
 {
   const s = scenario(['worker_break', 'timeout', {status:'timeout',after:35}], false, 5,
@@ -108,18 +109,30 @@ for (const active of [true, 'absent', null]) {
     assert.equal(actual.worker_state,'no_live_subscription');
     const view=(result,seen)=>({resumable:result.resumable===true,
       queued:/stays queued/.test(result.text??''),finished:result.text==='synthetic result',
-      breakNotice:seen.some(([channel,text])=>channel==='agent_message_chunk'&&text.includes('worker usage break'))});
-    const assertOrdinary=observed=>assert.deepEqual(observed,{resumable:true,queued:true,finished:false,breakNotice:false});
+      subscriptionNotice:seen.some(([channel,text])=>channel==='agent_message_chunk'&&text.includes('no live subscription is available')),
+      ownerNotice:seen.some(([channel,text])=>channel==='agent_message_chunk'&&text.includes('owner hold (explicit owner-confirmed break)')),
+      usageBreakNotice:seen.some(([channel,text])=>channel==='agent_message_chunk'&&text.includes('worker usage break'))});
+    const assertOrdinary=observed=>assert.deepEqual(observed,{resumable:true,queued:true,finished:false,subscriptionNotice:true,ownerNotice:false,usageBreakNotice:false});
     const waiting=scenario(['timeout',{status:'timeout',after:35}], 'absent', 5,
       {queueWaitMs:20,row:()=>({status:'queued', target_worker:'dot', admission:actual})});
     const ordinary=view(await waiting.completion,waiting.seen);
     assertOrdinary(ordinary);
-    assert.throws(()=>assertOrdinary({...ordinary,breakNotice:true}),{name:'AssertionError'});
+    assert.throws(()=>assertOrdinary({...ordinary,usageBreakNotice:true}),{name:'AssertionError'});
+    assert.equal(waiting.seen.filter(([,text])=>text.includes('no live subscription is available')).length,1,
+      'the unavailable-subscription notice is shown once, not on every poll');
+    assert.deepEqual(waiting.readAdmission,[true,true],'timeout waits request the admission snapshot that identifies the source');
+    const subscriptionTerminal=scenario(['timeout','finished'],'absent',5,
+      {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot',admission:actual})});
+    assert.deepEqual(view(await subscriptionTerminal.completion,subscriptionTerminal.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:true,ownerNotice:false,usageBreakNotice:false},
+      'a terminal reply still finishes after an unavailable-subscription notice');
 
     const provider=scenario([{status:'worker_break',notice:'fixture observed provider break'},'timeout',
       {status:'timeout',after:35},'finished'],'absent',5,
       {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
-    assert.deepEqual(view(await provider.completion,provider.seen),{resumable:false,queued:false,finished:true,breakNotice:true});
+    assert.deepEqual(view(await provider.completion,provider.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:false,ownerNotice:false,usageBreakNotice:true},
+      'a break notice without owner evidence keeps its unknown provenance');
     assert.ok(provider.seen.some(([,text])=>text.includes('fixture observed provider break')));
 
     fixture.setBreak('fixture owner-confirmed hold');
@@ -130,8 +143,31 @@ for (const active of [true, 'absent', null]) {
     const confirmed={states:[{request_id:'fixture',status:'queued',worker_break:hold.active}],refill:{worker_break:false}};
     const owner=scenario(['timeout',{status:'timeout',after:35},'finished'],confirmed,5,
       {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot'})});
-    assert.deepEqual(view(await owner.completion,owner.seen),{resumable:false,queued:false,finished:true,breakNotice:true});
+    assert.deepEqual(view(await owner.completion,owner.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:false,ownerNotice:true,usageBreakNotice:false},
+      'an explicit owner hold is not labeled a usage/provider break');
     assert.ok(owner.seen.some(([,text])=>text.includes('expected end: unknown')));
+
+    const ownerAdmissionAnswer=fixture.admissionAnswer('dot','read-only','normal');
+    assert.equal(ownerAdmissionAnswer.worker_state,'break');
+    const ownerAdmission=scenario(['timeout',{status:'timeout',after:35},'finished'],'absent',5,
+      {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot',admission:ownerAdmissionAnswer})});
+    assert.deepEqual(view(await ownerAdmission.completion,ownerAdmission.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:false,ownerNotice:true,usageBreakNotice:false},
+      'the admission snapshot alone identifies an owner hold when heartbeat evidence is absent');
+    const ownerEvent=scenario([{status:'worker_break',notice:'The worker is on a usage break.'},'timeout',
+      {status:'timeout',after:35},'finished'],'absent',5,
+      {queueWaitMs:20,row:()=>({status:'queued',target_worker:'dot',admission:ownerAdmissionAnswer})});
+    assert.deepEqual(view(await ownerEvent.completion,ownerEvent.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:false,ownerNotice:true,usageBreakNotice:false},
+      'a break event backed by owner admission evidence is an owner hold, not a provider break');
+    const ownerForecast=scenario([{status:'worker_break',notice:'The worker is on a usage break.',
+      until:'2030-01-01T00:00:00.000Z',until_source:'owner_reported'},'finished'],'absent',5,
+      {queueWaitMs:20,row:()=>({status:'claimed',target_worker:'dot'})});
+    assert.deepEqual(view(await ownerForecast.completion,ownerForecast.seen),
+      {resumable:false,queued:false,finished:true,subscriptionNotice:false,ownerNotice:true,usageBreakNotice:false},
+      'an owner-reported expected end identifies an owner hold on a claimed row');
+    assert.ok(ownerForecast.seen.some(([,text])=>text.includes('expected end: 2030-01-01T00:00:00.000Z')));
   } finally { fixture.db.close(); }
 }
 // Cancel inside the awaited progress relay on the iteration that would otherwise yield.
@@ -176,6 +212,7 @@ for (const active of [true, 'absent', null]) {
   const resumed=await s.completion;
   assert.equal(resumed.resumable,true,'an owned release wins over the sibling legacy refill field');
   assert.doesNotMatch(resumed.text,/synthetic result/);
+  assert.ok(!s.seen.some(([,text])=>text.includes('owner hold')),'a released owned hold shows no owner notice');
 }
 {
   const isolated={states:[{request_id:'fixture',worker_break:true}],refill:{worker_break:false}};
@@ -183,7 +220,8 @@ for (const active of [true, 'absent', null]) {
     {queueWaitMs:20,row:()=>({status:'queued',target_worker:'lark'})});
   const settled=await s.completion;
   assert.equal(settled.text,'synthetic result','a sibling legacy release does not end the owned wait');
-  assert.ok(s.seen.some(([,text])=>text.includes('usage break')));
+  assert.ok(s.seen.some(([,text])=>text.includes('owner hold (explicit owner-confirmed break)')));
+  assert.ok(!s.seen.some(([,text])=>text.includes('worker usage break')));
 }
 clearInterval(keepAlive);
 console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
