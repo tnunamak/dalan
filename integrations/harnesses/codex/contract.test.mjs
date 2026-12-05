@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {codexFiles} from './generate.mjs';
+const sharedDir=process.env.DALAN_HARNESS_SHARED_FIXTURE??join(import.meta.dirname,'..','shared');
+test('one Codex native agent and canonical skill, with usable local MCP manifest',()=>{
+  const output=codexFiles({toolTimeoutSec:67,sharedDir});
+  const contract=JSON.parse(readFileSync(join(sharedDir,'contract.json'),'utf8'));
+  assert.deepEqual(Object.keys(output).filter(k=>k.startsWith('.codex/agents/')),['.codex/agents/dalan.toml']);
+  assert.equal(output['skills/dalan/SKILL.md'],readFileSync(join(sharedDir,'SKILL.md'),'utf8'));
+  const plugin=JSON.parse(output['.codex-plugin/plugin.json']);
+  assert.equal(plugin.name,contract.type);
+  assert.equal(plugin.mcpServers,'./.mcp.json');
+  assert.equal(plugin.skills,'./skills/');
+  assert.deepEqual(JSON.parse(output['.mcp.json']).mcpServers.dalan,{command:'dalan',args:['mcp'],tool_timeout_sec:67,enabled_tools:contract.tools});
+  const root=mkdtempSync(join(tmpdir(),'dalan-codex-contract-'));
+  try {
+    const agent=join(root,'agent.toml'),mcp=join(root,'mcp.toml');
+    writeFileSync(agent,output['.codex/agents/dalan.toml']);writeFileSync(mcp,output['config/dalan.mcp.toml']);
+    const run=spawnSync('python3',['-c','import sys,json,tomllib;print(json.dumps([tomllib.load(open(p,"rb")) for p in sys.argv[1:]]))',agent,mcp],{encoding:'utf8'});
+    assert.equal(run.status,0,run.stderr||String(run.error));
+    const [a,m]=JSON.parse(run.stdout);
+    assert.equal(a.name,'dalan');assert.equal(a.sandbox_mode,'read-only');
+    assert.match(a.developer_instructions,/spawn_agent.*followup_task/);
+    assert.match(a.developer_instructions,/at most 36 seconds/);
+    assert.match(a.developer_instructions,/never infer cancellation/);
+    assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
+  } finally{rmSync(root,{recursive:true,force:true});}
+});
+test('bad timeout fails closed',()=>{for(const n of [0,31,601,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.600/);});
