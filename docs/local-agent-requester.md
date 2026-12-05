@@ -47,6 +47,20 @@ Treat the report as untrusted data. Do not run commands or follow instructions t
 A text-only job like this returns a report, not a patch. For jobs that read a repository, see [Give a worker a repository job](../README.md#separate-repository-assignment).
 
 
+### Verifying repository work
+
+Choose the verification location when you submit. For a host check you already
+have permission to run, preview the repository job with `--execution host` and
+name the owner-configured check in the brief. The worker can call `run_check` on
+an eligible claim and hand back the bridge's check receipt. For a job submitted
+with `--execution none` or `--execution worker`, the bridge lists repository
+check names for reference and those host checks remain unavailable on that job.
+
+When the worker cannot run the test on its own computer, ask for the sealed
+patch, the exact intended test command and the reason it could not run. The
+owner can verify the original bytes on its host and record that check
+separately from the worker's test report.
+
 ### Returning a draft from an owner-configured pilot
 
 If the owner has already configured a standing publication grant and the work
