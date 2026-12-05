@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { createPullPacing, maxBatchPull } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 
 function test_H0338() {
@@ -34,24 +35,42 @@ test_H0338();
   const start=source.indexOf('function batchRoom(');
   const end=source.indexOf('// Result guidance only',start);
   assert.ok(start>=0&&end>start);
-  const capacity=(free,hint,recent,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)+'\nbatchCapacityReply("list_pending",{},{}).next_action',{
-    batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
-    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved,
-      reservedId:reserved?'fixture-reserved':null}),
-      claimHint:()=>hint,recentClaimCount:()=>recent,paused:()=>false},
+  const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
+    +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
+    slots,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
-  assert.match(capacity(3,1,1),/Lanes are free.*hint is full.*claim again/);
-  assert.equal(capacity(0,1,1),'Continue held work and finish one before claiming more.');
-  assert.equal(capacity(3,3,1),'claim with next=2 now');
-  assert.equal(capacity(0,3,1,4,1),'claim with next=1 now');
-  assert.equal(capacity(0,3,3,4,1),'claim with next=1 now');
-  assert.match(capacity(3,1,1,0),/No ready queued work/);
+  assert.match(capacity(3,0),/executor has capacity/);
+  assert.equal(capacity(0,1),'Continue held work and finish one before claiming more.');
+  assert.equal(capacity(4,4),'claim with next=4 now');
+  assert.equal(capacity(4,4,1),'claim with next=1 now');
+  assert.equal(capacity(0,1,4,1),'claim with next=1 now');
+  assert.match(capacity(3,1,0),/No ready queued work/);
 
+  let at=0;
+  const signals=[];
+  const pacing=createPullPacing({now:()=>at,log:signal=>signals.push(signal)});
+  const worker={worker:'fixture-worker',subject:'synthetic'};
+  assert.equal(pacing.free(worker,0),1);
+  pacing.observe(worker,'completed');
+  assert.equal(pacing.free(worker,1),1);
+  pacing.observe(worker,'completed');
+  assert.equal(pacing.free(worker,0),2,'a finish burst cannot train unlimited advice');
+  pacing.observe(worker,'capacity_rate_limited',90000);
+  assert.equal(pacing.free(worker,0),0);
+  assert.equal(pacing.free({...worker,subject:'other'},0),1);
+  at=90000;
+  assert.equal(pacing.free(worker,0),1);
+  pacing.observe(worker,'completed');
+  assert.equal(pacing.free(worker,0),2);
+  pacing.observe(worker,'live_idle_lease_lost');
+  assert.equal(pacing.free(worker,0),1);
+  assert.deepEqual(signals.map(signal=>signal.signal),['completed','capacity_rate_limited','completed','live_idle_lease_lost']);
   const waiting=['fixture-normal-one','fixture-normal-two','fixture-background'];
   const logged=[];
   const reply=runInNewContext(source.slice(start,end)
-    +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list")',{
-    batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
+    maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
@@ -132,7 +151,7 @@ try {
       if(expectsWork) {
         assert.ok(queuedAction, reply.next_action);
         const next=Number(queuedAction[1]);
-        assert.ok(next>0 && next<=Math.min(reply.free_lanes, reply.ready_queued, 8, 3-held), reply.next_action);
+        assert.ok(next>0 && next<=Math.min(reply.claimable_lanes, reply.ready_queued, maxBatchPull), reply.next_action);
       } else {
         assert.equal(queuedAction,null,reply.next_action);
       }
@@ -148,9 +167,9 @@ try {
     assert.equal(one.assignment.request_id,occupied[0]);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
-    assertBatchInstruction(one,1);
-    assertBatchInstruction(two,2);
-    const listed=parse(await rpc('list_pending'));
+    assertBatchInstruction(one,1,{expectsWork:false});
+    assertBatchInstruction(two,2,{expectsWork:false});
+    const listed=parse(await rpc('list_pending',{free_slots:1}));
     assertBatchInstruction(listed,2);
     assert.match(listed.guidance,/next_action/);
     const requestLog=path.join(home,'.local/state/dalan/requests.jsonl');
@@ -179,6 +198,13 @@ try {
     assert.equal(acceptedList.dispatch_reason,'ready');
     assert.deepEqual(acceptedList.ready_head_ids,[pendingIds[0]]);
     assert(!JSON.stringify(acceptedList).includes('Synthetic fixture'),'the receipt leaked task text');
+    const zero=parse(await rpc('list_pending',{free_slots:0}));
+    assert.equal(zero.recommended_claims,0);
+    assert.equal(zero.demand_source,'worker_declared');
+    assert.equal((await decision()).recommended_claims,0);
+    const four=parse(await rpc('list_pending',{free_slots:4}));
+    assert.equal(four.recommended_claims,2,'broker admission still bounds worker demand');
+    assert.equal((await decision()).recommended_claims,2);
     const operator=fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim();
     assert.equal((await admin('/pause',{reason:'fixture'},{'x-operator-key':operator})).status,200);
     const paused=parse(await rpc('list_pending'));
@@ -196,11 +222,15 @@ try {
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
     assert.match(inconsistent.content[0].text,/exactly one/);
-    const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch'};
+    const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
+    assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+    const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
+    assert.equal(changedTiming.isError,true);
+    assert.match(changedTiming.content[0].text,/parameters changed/);
     assertBatchInstruction(batch,4,{expectsWork:false});
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));

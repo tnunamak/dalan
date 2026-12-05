@@ -1,3 +1,4 @@
+import { createPullPacing, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -177,6 +178,7 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
+const pullPacing=createPullPacing({now:()=>store.nowMs(),log});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 const scopedSourceChunk=18*1024;
 function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin) {
@@ -473,7 +475,7 @@ function maskedForOwner(response) {
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
   return out;
 }
-const publicClaimFields=['request_id','claimant','subject','claimed_at','last_progress_at','last_claim_activity_at','worker','epoch','state','abandoned_at','abandon_reason','lease_expires_at','activity','destination_revision'];
+const publicClaimFields=['request_id','claimant','subject','claimed_at','last_progress_at','last_claim_activity_at','worker','epoch','state','abandoned_at','abandon_reason','lease_expires_at','run_deadline_at','heartbeat_interval_ms','activity','destination_revision'];
 // Worker-visible get must never carry claim capability values. The claim-field
 // allowlist above already drops claim_id; this recursive pass additionally drops
 // claim_id, origin_claim_id and acquisition_id from every other generated
@@ -585,8 +587,20 @@ const tools = [
 ].filter(tool=>((catalogProfile!=='stable'&&!batchClaimProfile)||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
 if(batchClaimProfile) {
   const claim=tools.find(item=>item.name==='claim');
-  claim.description+=' Use next (1 through 8) instead of request_id to claim several queued assignments with one acquisition_id. The reply contains claims and free_lanes.';
-  claim.inputSchema.properties.next={type:'integer',minimum:1,maximum:8};
+  claim.description+=' Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.';
+  const list=tools.find(item=>item.name==='list_pending');
+  list.description+=' Declare free_slots reserved by your local executor, including zero if it cannot start work.';
+  list.inputSchema.properties.free_slots={type:'integer',minimum:0,maximum:maxBatchPull};
+  Object.assign(claim.inputSchema.properties,{
+    next:{type:'integer',minimum:1,maximum:maxBatchPull},
+    heartbeat_ms:{type:'integer',minimum:10000,maximum:300000},
+    run_timeout_ms:{type:'integer',minimum:10000,maximum:store.limits.leaseMs},
+  });
+  const finish=tools.find(item=>item.name==='finish');
+  Object.assign(finish.inputSchema.properties,{
+    capacity_feedback:{type:'string',enum:['capacity_rate_limited','capacity_unavailable']},
+    retry_after_ms:{type:'integer',minimum:0,maximum:900000},
+  });
   claim.inputSchema.required=['claimant'];
   // No top-level oneOf: several MCP hosts reject combinators at the schema root. validate() enforces exactly one of request_id or next.
   // The stable catalog stays frozen: claim_id on get (heartbeat for that exact claim) is served only in this profile.
@@ -751,6 +765,8 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   if(name==='claim'&&batchClaimProfile) {
     if(Object.hasOwn(args,'next')===Object.hasOwn(args,'request_id')) throw new Error('supply exactly one of request_id or next');
     if(Object.hasOwn(args,'next')&&!Object.hasOwn(args,'acquisition_id')) throw refuse('missing','acquisition_id');
+    if(Object.hasOwn(args,'heartbeat_ms')!==Object.hasOwn(args,'run_timeout_ms'))
+      throw new Error('heartbeat_ms and run_timeout_ms must be declared together');
   }
   // The schema no longer requires summary, but one must exist by now: repairArguments could not derive it when the result is blank.
   if(name==='finish'&&(args.summary===undefined||typeof args.summary==='string'&&!args.summary.trim())) throw refuse('missing','summary');
@@ -852,8 +868,16 @@ function notifyStalePrCancellation(requestId) {
 // Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
 function sweepStaleLeases() {
   const ids=store.sweepStaleLeases();
-  if(ids.length) log({kind:'claims_lease_expired',count:ids.length,request_ids:ids.slice(0,20)});
-  for(const id of ids) phaseTrace.expired(id);
+  const idle=[],hard=[];
+  for(const id of ids) {
+    const claim=store.db.prepare('SELECT worker,subject,connection_id,last_progress_at,run_timeout_ms,claimed_at,lease_deadline_at FROM claims WHERE request_id=?').get(id);
+    const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
+    (hardDeadline?hard:idle).push(id);
+    if(batchClaimProfile&&claim?.last_progress_at&&!hardDeadline) pullPacing.observe(claim,'live_idle_lease_lost');
+    phaseTrace.expired(id);
+  }
+  if(idle.length) log({kind:'claims_lease_expired',count:idle.length,request_ids:idle});
+  if(hard.length) log({kind:'claims_run_deadline_reached',count:hard.length,request_ids:hard});
   return ids;
 }
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
@@ -949,13 +973,13 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchRoom(subject,worker) {
-  const {free_lanes,ready,available,reservedId}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const hint=store.claimHint(worker);
-  const hintFree=hint===null?Infinity:Math.max(Number(!!reservedId),hint-store.recentClaimCount(worker));
-  return {free_lanes,ready,available,hintFree,next:Math.min(available,ready.length,8,hintFree)};
+function batchRoom(principal,freeSlots) {
+  const {worker,subject}=principal;
+  const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const desired=freeSlots??pullPacing.free(principal,store.activeClaims(subject,worker).length);
+  return {free_lanes,ready,available,desired,next:Math.min(desired,available,ready.length,maxBatchPull)};
 }
-function batchCapacityReply(name,reply,principal,callId,onOffer) {
+function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
   const recordListing=name==='list_pending'&&!!callId;
   if(!batchClaimProfile) {
@@ -963,20 +987,20 @@ function batchCapacityReply(name,reply,principal,callId,onOffer) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,hintFree,next}=batchRoom(subject,worker);
-  const ready_queued=ready.length;
+  const {free_lanes,ready,available,desired,next}=batchRoom(principal,freeSlots);
+  const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
-    ready_queued>0&&hintFree===0?['hint_full','Lanes are free but the claim hint is full; claim again when the hint allows more.']:
+    ready_queued>0&&desired===0?['no_worker_slots','Continue held work or poll with free_slots when your executor has capacity.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
-  const response={next_action,free_lanes,claimable_lanes:available,ready_queued,recommended_claims:reason==='ready'?next:0,dispatch_reason:reason,...rest};
+  const recommended_claims=reason==='ready'?next:0;
+  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest};
   if(recordListing) {
-    const recommended=reason==='ready'?next:0;
-    const readyIds=ready.slice(0,recommended).map(item=>item.request_id);
-    logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims:recommended,ready_head_ids:readyIds});
+    const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+    logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
     if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
   }
   return response;
@@ -1393,7 +1417,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'list_pending': {
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,free_lanes+Number(!!reserved_request_id),worker,!quiescing);
+      store.recordListed(assignments,batchClaimProfile?batchRoom(principal,a.free_slots).next:free_lanes+Number(!!reserved_request_id),worker,!quiescing);
       phaseTrace.listed(assignments.map(x=>x.request_id));
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
@@ -1408,8 +1432,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const claimant=str(a.claimant,'claimant',128);
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
         const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-        const {claims,retry}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms},
-          (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms})},principal,undefined,signal,mode));
+        const {claims,retry}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
+          (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode));
         return {claims,...(retry?{retry:true}:{}),free_lanes:lanes()};
       }
       const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128),ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
@@ -1446,11 +1470,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // claimant's own connection is still live. The token was verified before
       // the awaited preflight/quiesce above, so a revoke in between must not
       // admit the claim. External-OAuth principals pass null and are unchanged.
-      const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,a.lease_ms,ctx,principal.builtin?(principal.connection_id??''):null,batchMode);
+      const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
+      const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
       const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
+        heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
+        run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
+      }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1539,6 +1567,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
         if(receipt.deferred) return {...receipt,...repaired.marks};
+        if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
+          if(a.outcome==='completed') pullPacing.observe(principal,'completed');
+          else if(a.capacity_feedback) pullPacing.observe(principal,a.capacity_feedback,a.retry_after_ms??30000);
+        }
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
@@ -1614,7 +1646,7 @@ async function dispatch(message,principal,signal,callId,onOffer) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -2364,7 +2396,7 @@ setInterval(()=>{
         AND request_id IN (${ids.map(()=>'?').join(',')}) LIMIT 1`).get(...ids);
       if(!queued) return false;
       if(store.paused()||quiescing||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
-      const {ready,next}=batchRoom(subject,worker);
+      const {ready,next}=batchRoom({subject,worker},maxBatchPull);
       return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
     });
     for(const stall of due) {

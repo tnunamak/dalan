@@ -335,7 +335,7 @@ function admissionText(admission, attached) {
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
   const window = days => count(days) ? `, ${days} days` : '';
-  const line = [start === 'now' && Date.parse(reserved_until)>Date.now() ? 'starts now' : ['queued','now'].includes(start) ? 'queued' :
+  const line = [start === 'now' && Date.parse(reserved_until)>Date.now() ? 'slot reserved' : ['queued','now'].includes(start) ? 'queued' :
     ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
   if (count(ahead?.count)) {

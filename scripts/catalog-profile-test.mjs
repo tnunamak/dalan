@@ -62,13 +62,23 @@ try {
     }
     return tools;
   }
+  const batchSchema=name=>batchCatalog.tools.tools.find(tool=>tool.name===name).inputSchema;
+  for (const [name,field,schema] of [
+    ['list_pending','free_slots',{type:'integer',minimum:0,maximum:8}],
+    ['claim','heartbeat_ms',{type:'integer',minimum:10000,maximum:300000}],
+    ['claim','run_timeout_ms',{type:'integer',minimum:10000,maximum:60000}],
+    ['get','input_offset',{type:'integer',minimum:0,maximum:524288}],
+  ]) {
+    assert.deepEqual(batchSchema(name).properties[field],schema);
+    assert(!batchSchema(name).required.includes(field));
+  }
   const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog.tools,questions:withoutFinishEvidence(enabledCatalog),batch:withoutFinishEvidence(batchCatalog)})
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
     stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
     questions:'92d0b1463853cd7a569d7e39b6ae625fdbcb38c461bb882d02098610361e5bc9',
-    batch:'25e2c22f464c87bdfd47ab1004956448a32e0e68d50638c1ecb8eb8dbc4eb278',
+    batch:'3831db0a44cef061ede33884762e70d2e9f893a7f806763aad1e1952474bfb13',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));

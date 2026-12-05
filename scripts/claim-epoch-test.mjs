@@ -187,6 +187,28 @@ try {
   }
   pass('a first-epoch holder get renews the claim; foreign and unfenced reads do not');
 
+  {
+    const id='req_two_clocks', s=open('two-clocks');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now;
+    const grant=s.claim(id,'fixture','subject_a',6,null,'dot','timed',MIN,null,null,null,2*MIN);
+    assert.equal(Date.parse(row(s,id).lease_deadline_at),began+MIN);
+    now=began+MIN-1;
+    s.touchClaim(id,grant.claim_id,'subject_a');
+    assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN-1);
+    now=began+MIN+1;
+    s.touchClaim(id,grant.claim_id,'subject_a');
+    assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN);
+    s.db.close();
+    const reopened=open('two-clocks');
+    now=began+2*MIN;
+    assert.throws(()=>reopened.assertClaim(id,grant.claim_id,'subject_a'),/expired/i);
+    reopened.touchClaim(id,grant.claim_id,'subject_a');
+    assert.equal(Date.parse(row(reopened,id).lease_deadline_at),began+2*MIN);
+    reopened.db.close();
+  }
+  pass('liveness renews a timed claim only until its original run ceiling');
+
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {
     const s=open('takeover',{capacity:1});
