@@ -121,6 +121,26 @@ const killMidPoll=async(signal,code)=>{
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 };
 test('until-quiescent reopens the gate when killed by SIGTERM mid-poll',()=>killMidPoll('SIGTERM',143));
+
+test('SIGTERM mid-poll preserves a gate that was already closed, with no on or off writes',async()=>{
+  const root=scratch();
+  try {
+    fake(root,[{...idle,admitted_in_flight:1}]);
+    fs.writeFileSync(path.join(root,'gate'),'true');
+    const drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe']});
+    let out='',err='';drain.stdout.on('data',b=>out+=b);drain.stderr.on('data',b=>err+=b);
+    const done=new Promise(resolve=>drain.once('exit',(c,s)=>resolve({code:c,signal:s})));
+    const limit=Date.now()+8000;
+    while(Date.now()<limit&&!(fs.existsSync(path.join(root,'calls.log'))&&calls(root).filter(c=>c==='quiesce status').length>=2))await new Promise(r=>setTimeout(r,20));
+    assert.ok(calls(root).filter(c=>c==='quiesce status').length>=2,'the inherited busy drain must be polling before the kill');
+    drain.kill('SIGTERM');
+    const result=await done;
+    assert.equal(result.code,143,err);
+    assert.match(out,/already quiesced/);
+    assert.deepEqual(calls(root).filter(c=>c==='quiesce on'||c==='quiesce off'),[],'an inherited gate gets zero on/off writes: '+calls(root).join('|'));
+    assert.equal(fs.readFileSync(path.join(root,'gate'),'utf8'),'true','the original gate contents stay');
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
 test('until-quiescent reopens the gate when killed by SIGINT mid-poll',()=>killMidPoll('SIGINT',130));
 
 test('until-quiescent reopens the gate when the terminal hangs up (SIGHUP)',()=>killMidPoll('SIGHUP',129));
@@ -290,7 +310,8 @@ test('a gate that was already closed is left closed when the drain aborts',withR
   const result=runWith(root,['--until-quiescent'],'1000');
   assert.equal(result.status,1,result.stdout+result.stderr);
   assert.match(result.stdout,/already quiesced/);
-  assert.ok(!calls(root).includes('quiesce off'),calls(root).join('|'));
+  assert.deepEqual(calls(root).filter(c=>c==='quiesce on'||c==='quiesce off'),[],'an inherited gate gets zero on/off writes: '+calls(root).join('|'));
+  assert.equal(fs.readFileSync(path.join(root,'gate'),'utf8'),'true','the original gate contents stay');
 }));
 
 test('a lease end that is not an ISO timestamp counts as a live lease',withRoot(root=>{
