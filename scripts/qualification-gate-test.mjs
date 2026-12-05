@@ -80,6 +80,22 @@ for (const field of liveBindingFields) {
     /no passing observation/,`wrong live ${field} cannot qualify the capability`);
 }
 assert.throws(()=>gate(protocol,[witnessed]),/no passing observation/,'local fixtures remain independent of live claims');
+
+const polling=structuredClone(live);
+const pollCap=polling.capabilities.find(c=>c.name==='identified_questions');
+const pollBinding={...binding,mode:'polling'};
+pollCap.live_binding=pollBinding;
+const exactPoll={...observation,kind:'polling_receipt',live_binding:pollBinding,at:'2026-12-05T00:00:00Z'};
+const newForeignActivation={...observation,kind:'activation_receipt',status:202,at:'2026-12-05T00:01:00Z',
+  live_binding:{...pollBinding,mode:'activation',issuer:'other-requester',release:'other-release'}};
+gate(polling,[newForeignActivation,exactPoll]);
+assert.throws(()=>gate(polling,[newForeignActivation]),/no passing observation/,
+  'newer HTTP acceptance for another route and requester cannot replace exact polling evidence');
+assert.equal(polling.activation,'unknown');
+assert.equal(polling.continuity,'unknown');
+const localWithActivation={...protocol,activation:'host_event'};
+assert.throws(()=>gate(localWithActivation,[observation,newForeignActivation]),undefined,
+  'the local fixture plus an HTTP acceptance cannot claim activation');
 const duplicate=structuredClone(protocol);duplicate.capabilities.push(duplicate.capabilities[0]);
 assert.throws(()=>gate(duplicate,[observation]),/exact and unique/);
 for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:[]}]) {
