@@ -118,8 +118,9 @@ function admin(route,body,headers={}) {
   });
 }
 let call=0,secret;
-async function rpc(name,args={},method='tools/call') {
+async function rpc(name,args={},method='tools/call',{loseAfterCommit=false}={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method,params:method==='tools/list'?{}:{name,arguments:args}})});
+  if(loseAfterCommit) { assert.equal(r.status,200); await r.body.cancel(); return; }
   const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -223,7 +224,14 @@ try {
     assert.equal(inconsistent.isError,true);
     assert.match(inconsistent.content[0].text,/exactly one/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
+    await rpc('claim',args,'tools/call',{loseAfterCommit:true});
     const batch=parse(await rpc('claim',args));
+    assert.equal(batch.retry,true,'first observed reply recovers a committed acquisition');
+    assert.ok(Array.isArray(batch.sealed_outcomes),'HTTP must expose immutable slot dispositions');
+    assert.equal(batch.sealed_outcomes.length,3);
+    assert.deepEqual(batch.sealed_outcomes.map(({request_id,claim_id,outcome})=>({request_id,claim_id,outcome})),
+      batch.claims.map(({request_id,claim_id})=>({request_id,claim_id,outcome:'granted'})));
+    assert.ok(batch.sealed_outcomes.every(row=>Number.isFinite(Date.parse(row.lease_expires_at))));
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
@@ -235,13 +243,27 @@ try {
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');
-    assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
-    // No lane is free now: a new id gets an empty first batch, and reusing that id is an error, never a silent empty batch.
-    const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
-    assert.deepEqual(empty.claims,[]);
-    const reused=await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'});
-    assert.equal(reused.isError,true);
-    assert.match(reused.content[0].text,/fresh acquisition_id/);
+    assert.deepEqual(again.sealed_outcomes,batch.sealed_outcomes);
+    const zeroArgs={next:2,claimant:'batch-worker',acquisition_id:'reused-batch'};
+    await rpc('claim',zeroArgs,'tools/call',{loseAfterCommit:true});
+    const zeroReplay=parse(await rpc('claim',zeroArgs));
+    assert.equal(zeroReplay.retry,true);
+    assert.deepEqual(zeroReplay.claims,[]);
+    assert.deepEqual(zeroReplay.sealed_outcomes,[]);
+    // Move the fixture's clock boundary without sleeping or changing the historical receipt.
+    const expire=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:5000});
+    try {
+      const ended=new Date(Date.now()-1000).toISOString();
+      for(const grant of batch.claims) expire.prepare('UPDATE claims SET lease_deadline_at=?,lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL WHERE claim_id=?').run(ended,grant.claim_id);
+    } finally { expire.close(); }
+    const afterExpiry=parse(await rpc('claim',args));
+    assert.equal(afterExpiry.retry,true);
+    assert.deepEqual(afterExpiry.claims,[],'historical receipt is not live authority');
+    assert.deepEqual(afterExpiry.sealed_outcomes,batch.sealed_outcomes);
+    const afterCapacity=parse(await rpc('claim',zeroArgs));
+    assert.equal(afterCapacity.retry,true);
+    assert.deepEqual(afterCapacity.claims,[],'zero replay must not fill newly available slots');
+    assert.deepEqual(afterCapacity.sealed_outcomes,[]);
     const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
     assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
     assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
@@ -317,19 +339,15 @@ if(!batchFixture&&!plainFixture) {
       return store.claim(id,claimant,subject,1,null,worker,perJob);
     };
     const options={next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'capacity-retry',leaseMs:undefined};
-    assert.deepEqual(await store.claimBatch(options,grant),{claims:[],retry:false});
+    const first=await store.claimBatch(options,grant);
+    assert.deepEqual(first,{claims:[],retry:false,sealed_outcomes:[{slot:0,request_id:ready,outcome:'not_granted'}]});
     assert.deepEqual(calls,[{id:ready,kind:'queued'}]);
     assert.equal(store.get(ready).status,'queued');
     store.finish(held,occupy.claim_id,'completed','done','done',subject,null,worker);
-    const resumed=await store.claimBatch(options,grant);
-    assert.equal(resumed.retry,true);
-    assert.deepEqual(resumed.claims.map(row=>row.request_id),[ready]);
-    assert.deepEqual(calls,[{id:ready,kind:'queued'},{id:ready,kind:'queued'}]);
-    const recovered=await store.claimBatch(options,grant);
-    assert.deepEqual(recovered.claims.map(row=>row.claim_id),resumed.claims.map(row=>row.claim_id));
-    store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
-    await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
-    console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+    assert.deepEqual(await store.claimBatch(options,grant),{...first,retry:true});
+    assert.deepEqual(calls,[{id:ready,kind:'queued'}],'a sealed refusal may not top up');
+    assert.equal(store.get(ready).status,'queued');
+    console.log('PASS a persisted refused slot remains refused when capacity returns');
   } finally {store.db.close();}
 }
 
