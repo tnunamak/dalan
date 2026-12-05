@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import {mcpResponseText} from '../src/mcp-sse.mjs';
 import {defaultPath} from '../src/paths.mjs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -20,12 +21,12 @@ function listeningPort(stdout) {
   assert.ok(Number.isInteger(port)&&port>0&&port<=65535,'server reported an invalid bound port');
   return port;
 }
-export async function harness(label,{legacyHome=false}={}) {
+export async function harness(label,{legacyHome=false,trialSse=false}={}) {
   const home=await mkdtemp(join(tmpdir(),'dalan-bridge-'+label+'-'));
   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
   const thread='00000000-0000-4000-8000-000000000001';
-  const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
+  const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DALAN_TRIAL_SSE:trialSse?'1':'0',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
     PATH:join(home,'bin')+':'+process.env.PATH};
   // Bind in the child, rather than releasing a probe's port before startup.
@@ -74,26 +75,41 @@ export async function harness(label,{legacyHome=false}={}) {
     });
   }
   async function rpc(method,params={},{dropAfterHeaders=false,streamableAccept=false}={}) {
-    const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{
-      method:'POST',headers:{'content-type':'application/json',...(streamableAccept?{accept:'application/json, text/event-stream'}:{})},signal:AbortSignal.timeout(10000),
-      body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});
+    const url='http://127.0.0.1:'+port+'/'+secret+'/mcp';
+    const body=JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params});
+    const headers={'content-type':'application/json',...(streamableAccept?{accept:'application/json, text/event-stream'}:{})};
+    if(dropAfterHeaders&&streamableAccept) {
+      // Read exactly the initial SSE comment, never the terminal JSON-RPC frame.
+      // res.read(size) leaves coalesced bytes unread even on a fast loopback.
+      return new Promise((done,reject)=>{
+        const req=http.request(url,{method:'POST',headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{
+          const contentType=res.headers['content-type']??'';
+          if(res.statusCode!==200){res.destroy();return reject(new Error('unexpected HTTP status '+res.statusCode));}
+          if(!/^text\/event-stream(?:;|$)/i.test(contentType)){res.destroy();return done({contentType,eventStreamBytes:0});}
+          const size=Buffer.byteLength(': keepalive\n\n');
+          res.on('error',reject);
+          res.on('end',()=>reject(new Error('no complete initial SSE comment')));
+          let readPrefix=false;
+          res.on('readable',()=>{
+            if(readPrefix)return;
+            const prefix=res.read(size);
+            if(!prefix)return;
+            readPrefix=true;
+            if(prefix.toString()!==': keepalive\n\n'){res.destroy();return reject(new Error('initial SSE frame is not a keepalive'));}
+            done({contentType,eventStreamBytes:prefix.byteLength});
+            res.destroy();
+          });
+        });
+        req.on('error',reject);req.setTimeout(10000,()=>req.destroy(new Error('SSE prefix timeout')));req.end(body);
+      });
+    }
+    const response=await fetch(url,{method:'POST',headers,signal:AbortSignal.timeout(10000),body});
     assert.equal(response.status,200);
     if(dropAfterHeaders) {
-      if (streamableAccept) {
-        const contentType=response.headers.get('content-type')??'';
-        const eventStream=contentType.toLowerCase().includes('text/event-stream');
-        let eventStreamBytes=0;
-        if (eventStream&&response.body) {
-          const reader=response.body.getReader();
-          try { const first=await reader.read(); eventStreamBytes=first.value?.byteLength??0; }
-          finally { await reader.cancel(); }
-        } else await response.body?.cancel();
-        return {contentType,eventStreamBytes};
-      }
       await response.body?.cancel();
       return {headersOnly:true};
     }
-    const value=await response.json();assert.ok(!value.error,JSON.stringify(value));return value.result;
+    const value=JSON.parse(mcpResponseText(await response.text()));assert.ok(!value.error,JSON.stringify(value));return value.result;
   }
   async function tool(name,args={}) {
     const value=await rpc('tools/call',{name,arguments:args});
@@ -208,8 +224,7 @@ async function main() {
       finishedIds.add(f.id);
       console.log('PASS legacy response loss preserves exact authoritative report and receipt; SSE-era timing not tested');
     }
-    // Offer documented Streamable HTTP response media. Do not infer that an
-    // event stream actually arrived just from the Accept header.
+    // Accept alone on the default route is the separate ordinary JSON control.
     {
       const f=h.fixture();await h.submit(f);
       const grant=await h.tool('claim',{request_id:f.id,claimant:'streamable-fixture'});
@@ -218,6 +233,8 @@ async function main() {
         summary:'lost negotiated reply',result:'synthetic negotiated result'};
       const wire=await h.rpc('tools/call',{name:'finish',arguments:finish},
         {dropAfterHeaders:true,streamableAccept:true});
+      assert.match(wire.contentType,/^application\/json(?:;|$)/i);
+      assert.equal(wire.eventStreamBytes,0);
       const committed=await h.ownerGet(f);
       assert.equal(committed.status,'finished');
       assert.equal(committed.report?.result,finish.result);
@@ -228,11 +245,44 @@ async function main() {
       confirmReceipt(committed.report.receipt_id);
       assert.deepEqual((await h.ownerGet(f)).report,committed.report);
       finishedIds.add(f.id);
-      const observed=wire.eventStreamBytes>0?'event-stream bytes observed':
-        wire.contentType.toLowerCase().includes('text/event-stream')?'event-stream headers only; no bytes observed':
-          'ordinary response path, discarded';
-      console.log('PASS negotiated lost-reply receipt control: '+observed);
+      console.log('PASS default negotiated finish stays ordinary JSON');
     }
+    const streamed=await harness('cancel-finish-real-sse',{trialSse:true});
+    try {
+      await streamed.start();
+      const f=streamed.fixture();await streamed.submit(f);
+      const grant=await streamed.tool('claim',{request_id:f.id,claimant:'streamable-fixture'});
+      assert.ok(grant.claim_id);
+      const finish={request_id:f.id,claim_id:grant.claim_id,outcome:'completed',
+        summary:'unread live SSE reply',result:'synthetic live SSE result'};
+      const wire=await streamed.rpc('tools/call',{name:'finish',arguments:finish},
+        {dropAfterHeaders:true,streamableAccept:true});
+      assert.match(wire.contentType,/^text\/event-stream(?:;|$)/i);
+      assert.equal(wire.eventStreamBytes,Buffer.byteLength(': keepalive\n\n'));
+      let committed;
+      await streamed.waitFor(async()=>{
+        committed=await streamed.ownerGet(f);
+        return committed.status==='finished'&&!!committed.report?.receipt_id;
+      },'original finish commits after response close');
+      assert.equal(committed.report.result,finish.result);
+      assert.equal(committed.cancelled_at,null);
+      assert.equal(committed.compute_stopped,false);
+      assert.equal((await streamed.cancel(f)).status,400);
+      const replay=await streamed.rpc('tools/call',{name:'finish',arguments:finish},{streamableAccept:true});
+      const receipt=JSON.parse(replay.content[0].text);
+      assert.equal(receipt.receipt_id,committed.report.receipt_id);
+      assert.equal(receipt.result_authority,committed.report.result_authority);
+      assert.deepEqual((await streamed.ownerGet(f)).report,committed.report);
+      await streamed.waitFor(async()=> (await streamed.ownerGet(f)).delivery.some(
+        event=>event.kind==='t3'&&event.state==='delivered'),'one authorized owner delivery',30000);
+      assert.equal((await streamed.sends()).filter(line=>line.includes('Request '+f.id+':')).length,1);
+      streamed.inspect(s=>{
+        for(const table of ['assignments','claims','reports'])
+          assert.equal(s.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(f.id).n,1,table);
+        assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,0);
+      });
+      console.log('PASS live SSE content-type, '+wire.eventStreamBytes+' prefix bytes, one original receipt and one owner delivery');
+    } finally {await streamed.close();}
     // Deterministic controls cover both serial outcomes even if all races choose one.
     for(const cancelFirst of [true,false]) {
       const f=h.fixture();await h.submit(f);
