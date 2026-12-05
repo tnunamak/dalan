@@ -5,25 +5,32 @@ VARIABLE s
 
 Jobs == {1, 2}
 Operations == {"A", "B"}  \* Two pollers share one service quota.
-Era == {"legacy", "modern"}
+Era == {"2024-11-05", "2025-11-25", "2026-07-28"}
 Phases == {"queued", "active", "revoked", "finished"}
 Epochs == {1, 2}
 NoJobs == [a \in Operations |-> {}]
+SlotKinds == {"unplanned", "granted", "withdrawn", "taken", "capacity", "no-grant"}
+GrantIds == {<<a,j>> : a \in Operations, j \in Jobs}
+Outcome(kind) == [kind |-> kind, grantId |-> <<>>, deadline |-> 0]
+GrantReceipt(a,j) == [kind |-> "granted", grantId |-> <<a,j>>, deadline |-> j]
+EmptySlots == [j \in Jobs |-> Outcome("unplanned")]
+NoOutcomes == [a \in Operations |-> EmptySlots]
+SlotMap == [Jobs -> [kind : SlotKinds, grantId : GrantIds \cup {<<>>}, deadline : 0..3]]
 
 Init ==
-  \E e \in Era:
+  \E e \in (IF Scenario = "transport" THEN Era ELSE {"2024-11-05"}):
     s = [submits |-> 0, submitCall |-> "idle", submitEvidence |-> "none",
          offered |-> Jobs, withdrawn |-> {}, claimObservedByWithdraw |-> {},
          plans |-> NoJobs, planned |-> {},
-         preflight |-> NoJobs, grants |-> NoJobs, live |-> NoJobs,
-         closed |-> {}, closedGrants |-> NoJobs, lostAcqReply |-> {},
-         replay |-> NoJobs, replayCrossedConnection |-> FALSE,
+         preflight |-> NoJobs, grants |-> NoJobs, live |-> NoJobs, ended |-> NoJobs,
+         closed |-> {}, sealed |-> NoOutcomes, lostAcqReply |-> {},
+         replayed |-> {}, replay |-> NoOutcomes, replayCrossedConnection |-> FALSE,
          phase |-> "queued", epoch |-> 0, started |-> {},
          workerWire |-> "attached", awaiting |-> FALSE, controlStops |-> FALSE,
          began |-> {}, effects |-> {}, external |-> {}, effectAtRevocation |-> {},
          badEffect |-> FALSE, claimedStopped |-> FALSE,
          firstReport |-> 0, report |-> 0, auditedLate |-> {}, unauthorizedReport |-> FALSE,
-         era |-> e, disconnect |-> FALSE, requestCancelled |-> FALSE,
+         era |-> e, disconnect |-> FALSE, explicitCancel |-> FALSE, requestCancelled |-> FALSE,
          transportChangedJob |-> FALSE, peerTakesLane |-> FALSE, resultRead |-> FALSE]
 
 TypeOK ==
@@ -38,10 +45,12 @@ TypeOK ==
   /\ s.preflight \in [Operations -> SUBSET Jobs]
   /\ s.grants \in [Operations -> SUBSET Jobs]
   /\ s.live \in [Operations -> SUBSET Jobs]
+  /\ s.ended \in [Operations -> SUBSET Jobs]
   /\ s.closed \in SUBSET Operations
-  /\ s.closedGrants \in [Operations -> SUBSET Jobs]
+  /\ s.sealed \in [Operations -> SlotMap]
   /\ s.lostAcqReply \in SUBSET Operations
-  /\ s.replay \in [Operations -> SUBSET Jobs]
+  /\ s.replayed \in SUBSET Operations
+  /\ s.replay \in [Operations -> SlotMap]
   /\ s.replayCrossedConnection \in BOOLEAN
   /\ s.phase \in Phases
   /\ s.epoch \in 0..2
@@ -61,6 +70,7 @@ TypeOK ==
   /\ s.unauthorizedReport \in BOOLEAN
   /\ s.era \in Era
   /\ s.disconnect \in BOOLEAN
+  /\ s.explicitCancel \in BOOLEAN
   /\ s.requestCancelled \in BOOLEAN
   /\ s.transportChangedJob \in BOOLEAN
   /\ s.peerTakesLane \in BOOLEAN
@@ -120,22 +130,43 @@ CommitAcquire(a, j) ==
   /\ s' = [s EXCEPT !.offered = @ \ {j}, !.grants[a] = @ \cup {j},
                    !.live[a] = @ \cup {j}, !.preflight[a] = @ \ {j}]
 
-\* A terminal response is an abstract closure boundary. How an adapter
-\* durably settles in-flight slots before finality is deliberately unspecified.
+\* T2. Snapshot a terminal disposition for every original slot. The grant
+\* key and deadline are symbolic labels, fixed at grant creation. Live
+\* authority is separate and can end without erasing the sealed receipt.
+CloseSlot(a,j) ==
+  IF j \notin s.plans[a] THEN Outcome("unplanned")
+  ELSE IF j \in s.grants[a] THEN GrantReceipt(a,j)
+  ELSE IF j \in s.withdrawn THEN Outcome("withdrawn")
+  ELSE IF j \notin s.offered THEN Outcome("taken")
+  ELSE IF LiveCount = LaneLimit THEN Outcome("capacity")
+  ELSE Outcome("no-grant")
+
 Finalize(a) ==
   /\ a \in s.planned \ s.closed
-  /\ s' = [s EXCEPT !.closed = @ \cup {a}, !.closedGrants[a] = s.grants[a]]
+  /\ s' = [s EXCEPT !.closed = @ \cup {a},
+            !.sealed[a] = [j \in Jobs |->
+              IF Fault = "omit-denied-slot" /\ j \in s.plans[a] \ s.grants[a]
+              THEN Outcome("unplanned") ELSE CloseSlot(a,j)]]
 LoseAcquisitionReply(a) ==
   /\ a \in s.closed \ s.lostAcqReply
   /\ s' = [s EXCEPT !.lostAcqReply = @ \cup {a}]
+ReplaySlot(a,j) ==
+  LET original == s.sealed[a][j] IN
+    IF Fault = "drop-ended-grant" /\ original.kind = "granted" /\ j \notin s.live[a]
+    THEN Outcome("unplanned")
+    ELSE IF Fault = "slide-replay-deadline" /\ original.kind = "granted"
+    THEN [original EXCEPT !.deadline = @+1]
+    ELSE original
 ReadReplay(a, connection) ==
   /\ a \in s.closed
   /\ connection = a \/ Fault = "replay-to-peer"
-  /\ s' = [s EXCEPT !.replay[a] = s.live[a],
-                   !.replayCrossedConnection = @ \/ (connection # a /\ s.live[a] # {})]
+  /\ s' = [s EXCEPT !.replayed = @ \cup {a}, !.replay[a] = [j \in Jobs |-> ReplaySlot(a,j)],
+                   !.replayCrossedConnection = @ \/ connection # a,
+                   !.live[a] = IF Fault = "revive-ended-on-replay"
+                               THEN @ \cup (s.ended[a] \cap s.grants[a]) ELSE @]
 EndGrant(a, j) ==
   /\ j \in s.live[a]
-  /\ s' = [s EXCEPT !.live[a] = @ \ {j}]
+  /\ s' = [s EXCEPT !.live[a] = @ \ {j}, !.ended[a] = @ \cup {j}]
 
 CapacityBound == LiveCount <= LaneLimit
 WithdrawalWins ==
@@ -145,9 +176,15 @@ StableAcquisition ==
   /\ ~s.replayCrossedConnection
   /\ \A a \in Operations:
     /\ s.grants[a] \subseteq s.plans[a]
-    /\ s.live[a] \subseteq s.grants[a]
-    /\ s.replay[a] \subseteq s.grants[a]
-    /\ (a \in s.closed => s.grants[a] = s.closedGrants[a])
+    /\ s.ended[a] \subseteq s.grants[a]
+    /\ s.live[a] = s.grants[a] \ s.ended[a]
+    /\ a \in s.closed =>
+      \A j \in Jobs:
+        LET slot == s.sealed[a][j] IN
+          /\ ((slot.kind # "unplanned") <=> (j \in s.plans[a]))
+          /\ IF j \in s.grants[a] THEN slot = GrantReceipt(a,j)
+             ELSE slot = Outcome(slot.kind) /\ slot.kind # "granted"
+    /\ (a \in s.replayed => s.replay[a] = s.sealed[a])
 
 \* T4/T8. A worker RPC can cross an await between validation and the
 \* authoritative effect. The epoch at the final transaction is the fence.
@@ -212,16 +249,27 @@ AuthoritativeResult ==
   /\ s.report = s.firstReport
   /\ (s.report # 0 => s.phase = "finished" /\ s.report = s.epoch)
 
-\* T16 models the named protocol families' different request outcomes.
-\* Transport state never acts as authority to revoke a committed job.
+\* T16. 2024 uses a shared event stream and 2025 allows SSE resumption;
+\* those disconnects are separate from an explicit cancel notification.
+\* In 2026 a client closes that request's SSE response stream to cancel it.
+\* These wire actions never authorize withdrawal of an application job.
 LoseTransport ==
   /\ ~s.disconnect
   /\ s' = [s EXCEPT !.disconnect = TRUE,
-                   !.requestCancelled = s.era = "modern" \/ Fault = "cancel-legacy-on-close",
+                   !.requestCancelled = @ \/
+                     (s.era = "2026-07-28" /\ Fault # "ignore-request-close") \/
+                     (s.era = "2024-11-05" /\ Fault = "cancel-legacy-on-close") \/
+                     (s.era = "2025-11-25" /\ Fault = "cancel-resumable-on-close"),
                    !.phase = IF Fault = "cancel-work-on-close" /\ s.phase = "active"
                              THEN "revoked" ELSE @,
                    !.transportChangedJob = Fault = "cancel-work-on-close" /\ s.phase = "active"]
-WireEra == s.disconnect => (s.requestCancelled <=> s.era = "modern")
+ExplicitCancel ==
+  /\ s.era # "2026-07-28"
+  /\ ~s.disconnect /\ ~s.explicitCancel
+  /\ s' = [s EXCEPT !.explicitCancel = TRUE,
+                   !.requestCancelled = Fault # "ignore-explicit-cancel"]
+WireEra ==
+  s.requestCancelled <=> (s.explicitCancel \/ (s.disconnect /\ s.era = "2026-07-28"))
 WireLeavesWork == ~s.transportChangedJob
 
 Ask ==
@@ -256,7 +304,7 @@ Next ==
       \/ (\E acquisition, connection \in Operations: ReadReplay(acquisition,connection))
     [] Scenario = "effects" -> Grant \/ TimeoutWorkerCall \/ Revoke \/ ReadResult
       \/ (\E i \in Epochs: BeginEffect(i) \/ CommitEffect(i) \/ IndependentEffect(i) \/ Finish(i) \/ AuditLate(i))
-    [] Scenario = "transport" -> Grant \/ LoseTransport \/ TimeoutWorkerCall \/ Revoke \/ ReadResult
+    [] Scenario = "transport" -> Grant \/ LoseTransport \/ ExplicitCancel \/ TimeoutWorkerCall \/ Revoke \/ ReadResult
       \/ (\E i \in Epochs: Finish(i) \/ AuditLate(i))
     [] Scenario = "services" -> Grant \/ Ask \/ Answer \/ AcknowledgeStop \/ PeerFillsLane \/ ReadResult
       \/ (\E i \in Epochs: Finish(i))

@@ -24,10 +24,14 @@ specs = {
 mutants = {
     "submit": {"duplicate-submit":"SubmitOnce"},
     "acquire": {"ignore-quota":"CapacityBound", "withdraw-race":"WithdrawalWins", "top-up":"StableAcquisition",
-                "replay-to-peer":"StableAcquisition"},
+                "replay-to-peer":"StableAcquisition", "omit-denied-slot":"StableAcquisition",
+                "drop-ended-grant":"StableAcquisition", "slide-replay-deadline":"StableAcquisition",
+                "revive-ended-on-replay":"StableAcquisition"},
     "effects": {"skip-fence":"MediatedFence", "undo-effect":"TruthfulStop",
                 "invent-stop":"TruthfulStop", "stale-finish":"AuthoritativeResult"},
-    "transport": {"cancel-legacy-on-close":"WireEra", "cancel-work-on-close":"WireLeavesWork"},
+    "transport": {"cancel-legacy-on-close":"WireEra", "cancel-resumable-on-close":"WireEra",
+                  "ignore-request-close":"WireEra", "ignore-explicit-cancel":"WireEra",
+                  "cancel-work-on-close":"WireLeavesWork"},
     "services": {"block-existing":"FullLaneControl"},
 }
 
