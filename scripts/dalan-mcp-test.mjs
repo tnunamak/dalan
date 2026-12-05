@@ -481,6 +481,20 @@ try {
   await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
   await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
 
+
+  const taskConsumption=()=>{
+    const state=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{readOnly:true});
+    try {return state.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'").get(delegatedId).n;}
+    finally {state.close();}
+  };
+  const unread=n=>assert.equal(n,0,'invalid task reads cannot consume the finish receipt');
+  unread(taskConsumption());
+  const badTerminalFrame=JSON.stringify({jsonrpc:'2.0',id:115,method:'tasks/get',params:[handle]})+'\n';
+  const badTerminal=await cli(['mcp'],badTerminalFrame);
+  assert.equal(badTerminal.code,0,badTerminal.stderr);
+  assert.equal(JSON.parse(badTerminal.stdout).error?.code,-32602);
+  unread(taskConsumption());
+  assert.throws(()=>unread(1),{code:'ERR_ASSERTION'});
   // Read the same task in another stdio process, simulating a host reconnect.
   const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
   const afterReconnect = await cli(['mcp'], terminalFrame);
@@ -490,6 +504,13 @@ try {
   assert.equal(taskResult.status, 'completed');
   assert.equal(taskResult.createdAt, createdAt);
   assert.equal(taskResult.result.structuredContent.report.result, 'native task report');
+
+  assert.equal(taskResult.result.structuredContent.request_id,delegatedId);
+  assert.equal(taskConsumption(),1,'the first valid terminal read consumes exactly once');
+  const reread=(await modernRpc('tasks/get',{taskId:handle})).result;
+  assert.equal(reread.result.structuredContent.request_id,delegatedId);
+  assert.equal(reread.result.structuredContent.report.result,'native task report');
+  assert.equal(taskConsumption(),1,'a second valid terminal read does not consume again');
   assertAck(await modernRpc('tasks/cancel', { taskId: handle }));
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'completed');
 
