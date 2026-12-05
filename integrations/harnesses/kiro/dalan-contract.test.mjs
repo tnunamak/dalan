@@ -25,4 +25,6 @@ test('kiro agent is the dalan type with only its Dalan MCP server',()=>{
   assert.equal(a.mcpServers.dalan.command,'dalan'); assert.deepEqual(a.mcpServers.dalan.args,['mcp']);
   assert.equal(a.includeMcpJson,false); assert.equal(a.hooks,undefined);
   assert.match(a.prompt,/dalan_work_follow/); assert.match(a.prompt,/prior_request_id/);
+  assert.doesNotMatch(a.prompt,/integrations\/harnesses\/shared/);
+  assert.deepEqual(a.tools,TOOLS.map(tool=>'@dalan/'+tool));
 });
