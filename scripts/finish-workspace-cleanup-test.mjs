@@ -127,6 +127,76 @@ try {
     console.log('PASS a committed finish removes its worktree, row, cache and ignored-written record; the patch artifact stays; a repeated finish is a no-op');
   }
 
+  // Two blocked results for the same repository are not interchangeable:
+  // only worktree changes may become a nonempty canonical patch.
+  {
+    const {createHash}=await import('node:crypto');
+    const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+    const ownerRead=(route,owner)=>new Promise((resolve,reject)=>{
+      const q=http.request({socketPath:socket,path:route,method:'GET',headers:{'x-owner-capability':owner}},r=>{
+        const parts=[];
+        r.on('data',chunk=>parts.push(chunk));
+        r.on('end',()=>resolve({status:r.statusCode,headers:r.headers,bytes:Buffer.concat(parts)}));
+        r.on('error',reject);
+      });
+      q.on('error',reject);
+      q.end();
+    });
+    const peek=async(job,owner)=>{
+      const reply=await ownerRead('/get?id='+encodeURIComponent(job.id)+'&peek=1',owner);
+      assert(reply.status===200,'authorized passive owner read failed');
+      const snapshot=JSON.parse(reply.bytes);
+      assert(snapshot.status==='finished'&&snapshot.report?.outcome==='blocked','expected a blocked terminal report');
+      return snapshot;
+    };
+    const fetchArtifact=async(id,owner)=>{
+      const reply=await ownerRead('/artifact?id='+encodeURIComponent(id),owner);
+      assert(reply.status===200,'authorized artifact read failed');
+      assert(reply.headers['x-artifact-sha256']===digest(reply.bytes),'artifact header must match downloaded bytes');
+      return reply.bytes;
+    };
+
+    const changed=await newJob();
+    fs.writeFileSync(path.join(tree(changed.id),'hello.txt'),'after fixture change\n');
+    const before=await ok('workspace_result',{request_id:changed.id,claim_id:changed.claimId});
+    assert(before.diff_bytes>0,'positive fixture must contain a native diff');
+    await ok('finish',{...finishArgs(changed),outcome:'blocked',result:'Native change; no host check ran'});
+    assert(await rowGone(changed.id)&&!fs.existsSync(tree(changed.id)),'changed workspace must be gone');
+    const native=(await peek(changed,'fixture-owner')).report.workspace_evidence;
+    assert(native.patch_artifact?.artifact_id,'the native patch reference must outlive the checkout');
+    const patch=await fetchArtifact(native.patch_artifact.artifact_id,'fixture-owner');
+    assert(patch.length===before.diff_bytes&&digest(patch)===before.diff_sha256,'download must match the original native diff');
+    assert(native.diff_bytes===patch.length&&native.diff_sha256===digest(patch),'terminal evidence must preserve exact native bytes and digest');
+    assert((native.checks??[]).length===0,'capturing native bytes must not create host verification');
+
+    const attachmentOwner='fixture-attachment-owner';
+    const id=`req_${randomUUID()}`;
+    const submitted=await admin('/submit',{delivery:'none',owner_token:attachmentOwner,assignment:impl(id)});
+    assert(submitted.status===200,'attachment fixture submit failed');
+    const {claim_id:claimId}=await ok('claim',{request_id:id,claimant:'dot'});
+    await ok('list_files',{request_id:id,claim_id:claimId});
+    const data=Buffer.from('Synthetic report attachment, not a patch.\n');
+    const attachmentId=`art_${randomUUID()}`;
+    await ok('artifact_chunk',{request_id:id,claim_id:claimId,artifact_id:attachmentId,offset:0,
+      data_base64:data.toString('base64'),final:true,sha256:digest(data)});
+    await ok('finish',{...finishArgs({id,claimId}),outcome:'blocked',result:'Attachment only; no host check ran',artifact_ids:[attachmentId]});
+    assert(await rowGone(id)&&!fs.existsSync(tree(id)),'attachment-only workspace must be gone');
+    const attachmentReport=await peek({id},attachmentOwner);
+    const attachment=attachmentReport.report.workspace_evidence;
+    assert(attachment.diff_bytes===0,'generic attachment must not become a nonempty canonical diff');
+    assert((attachment.checks??[]).length===0,'generic bytes must not create host verification');
+    if(attachment.patch_artifact?.artifact_id) {
+      const empty=await fetchArtifact(attachment.patch_artifact.artifact_id,attachmentOwner);
+      assert(empty.length===0&&digest(empty)===attachment.diff_sha256,'an empty native snapshot must stay empty');
+    }
+    const committedUploads=(attachmentReport.artifacts??[]).filter(row=>row.sha256===digest(data)&&row.size===data.length);
+    assert(committedUploads.length===1,'owner inventory must bind exactly one committed generic upload');
+    const storedAttachmentId=committedUploads[0].id;
+    assert(typeof storedAttachmentId==='string'&&storedAttachmentId!==attachmentId,'owner read must use the stored artifact ID, not the worker upload alias');
+    assert(storedAttachmentId!==attachment.patch_artifact?.artifact_id,'generic bytes must not be published as the canonical patch');
+    assert((await fetchArtifact(storedAttachmentId,attachmentOwner)).equals(data),'owner must recover unchanged generic attachment bytes');
+  }
+
   // 2. A refused finish leaves the tree working in (rule: cleanup runs only after the finish commits).
   {
     const job = await newJob();
