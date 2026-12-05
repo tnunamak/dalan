@@ -77,24 +77,36 @@ try {
   const next=/^claim with next=(\d+) now$/.exec(first.next_action??'');
   if(next) held.push(...parse(await rpc('claim',{next:Number(next[1]),claimant:'fixture',acquisition_id:'literal-first-cycle'})).claims);
   assert.ok(held.length>=6,`literal reply follower should hold at least 6 claims after first claim cycle; held ${held.length}`);
-  const check=(reply,free,ready)=>{
-    assert.deepEqual(Object.keys(reply).slice(0,3),['next_action','free_lanes','ready_queued']);
+  // Released reply fields: claimable lanes and recommended claims sit between
+  // free_lanes and ready_queued / after it, as separate facts from ready work.
+  const check=(reply,free,ready,claimable,recommended)=>{
+    assert.deepEqual(Object.keys(reply).slice(0,5),
+      ['next_action','free_lanes','claimable_lanes','ready_queued','recommended_claims']);
     assert.equal(reply.free_lanes,free);
     assert.equal(reply.ready_queued,ready);
+    if(claimable!==null) assert.equal(reply.claimable_lanes,claimable);
+    assert.ok(reply.claimable_lanes<=reply.free_lanes,'claimable lanes cannot exceed free lanes');
+    assert.equal(reply.recommended_claims,recommended);
+    assert.ok(reply.recommended_claims<=Math.min(reply.claimable_lanes,reply.ready_queued),
+      'recommended claims cannot exceed claimable lanes or ready work');
   };
-  check(listed,8,10);
+  check(listed,8,10,8,8);
+  // Seeded false readiness: the stale key order and an inflated recommendation must both be detected.
+  assert.throws(()=>check({...listed,recommended_claims:listed.recommended_claims+1},8,10,8,8));
+  assert.throws(()=>check({next_action:listed.next_action,free_lanes:8,ready_queued:10,
+    claimable_lanes:8,recommended_claims:8},8,10,8,8));
   assert.equal(listed.next_action,'claim with next=8 now');
-  check(first,7,9);
-  check(earlyProgress,7,9);
+  check(first,7,9,7,7);
+  check(earlyProgress,7,9,7,7);
   assert.equal(earlyProgress.next_action,'claim with next=7 now');
   const progress=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'working'}));
-  check(progress,0,2);
+  check(progress,0,2,0,0);
   assert.doesNotMatch(progress.next_action,/claim with next=/);
   const finished=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
-  check(finished,1,2);
+  check(finished,1,2,1,1);
   assert.equal(finished.next_action,'claim with next=1 now');
   const replacement=parse(await rpc('claim',{next:1,claimant:'fixture',acquisition_id:'literal-finish-cycle'}));
-  check(replacement,0,1);
+  check(replacement,0,1,0,0);
   assert.equal(replacement.claims.length,1);
   // Admission state wins over free capacity: never invite a claim during maintenance.
   const second=held[1];
@@ -102,13 +114,13 @@ try {
   const op={'x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()};
   assert.equal((await admin('/pause',{reason:'fixture'},op)).status,200);
   const paused=parse(await rpc('list_pending'));
-  check(paused,1,1);
+  check(paused,1,1,null,0);
   assert.doesNotMatch(paused.next_action,/claim with next=/);
   assert.match(paused.next_action,/paused/);
   assert.equal((await admin('/resume',{},op)).status,200);
   assert.equal((await admin('/quiesce',{on:true},op)).status,200);
   const quiesced=parse(await rpc('list_pending'));
-  check(quiesced,1,1);
+  check(quiesced,1,1,null,0);
   assert.doesNotMatch(quiesced.next_action,/claim with next=/);
   console.log('PASS literal batch reply follower fills eight lanes and refills after finish');
 } finally {
