@@ -795,6 +795,15 @@ function sweepSkipped() {
   for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
   return ids;
 }
+function notifyStalePrCancellation(requestId) {
+  log({kind:'pr_head_mismatch_cancelled',request_id:requestId});
+  const waiter=waiters.get(requestId);
+  if(waiter) {
+    waiters.delete(requestId);
+    clearTimeout(waiter.timer);
+    json(waiter.res,200,waitSummary(requestId));
+  }
+}
 // Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
 function sweepStaleLeases() {
   const ids=store.sweepStaleLeases();
@@ -1374,7 +1383,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(preflight) store.clearPrClaimMismatch(requestId,preflight);
         }
         catch(error) {
-          if(error.prHeadMismatch) store.recordPrClaimMismatch(requestId,error.prHeadMismatch);
+          if(error.prHeadMismatch&&store.recordPrClaimMismatch(requestId,error.prHeadMismatch)) notifyStalePrCancellation(requestId);
           throw error;
         }
       }
@@ -2244,6 +2253,7 @@ function maintain() {
       } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
     }
     sweepExpired();
+    for(const requestId of store.sweepPrClaimMismatches()) notifyStalePrCancellation(requestId);
     sweepSkipped();
     sweepStaleLeases();
     store.retireUnknownSubscriptions();

@@ -51,7 +51,7 @@ process.stdout.write(JSON.stringify(observation));
   for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
   const secret=fs.readFileSync(path.join(home,'.config/dalan/env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,args) {const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});const envelope=await response.json();if(envelope.error) return {error:envelope.error.message};if(envelope.result.isError)return {error:envelope.result.content?.[0]?.text};return JSON.parse(envelope.result.content[0].text);}
-  async function rejectClaim(a,pattern) {const result=await rpc('claim',{request_id:a.request_id,claimant:'pr-test'});assert.match(result.error||'',pattern,JSON.stringify(result));assert.equal(countRows('claims',a.request_id),0,'failed preflight created claim');const row=await get(a.request_id);assert.equal(row.code,200);assert.equal(row.body.status,'queued','failed preflight changed assignment');}
+  async function rejectClaim(a,pattern,status='queued') {const result=await rpc('claim',{request_id:a.request_id,claimant:'pr-test'});assert.match(result.error||'',pattern,JSON.stringify(result));assert.equal(countRows('claims',a.request_id),0,'failed preflight created claim');const row=await get(a.request_id);assert.equal(row.code,200);assert.equal(row.body.status,status);return row.body;}
 
   const accepted=assignment();assert.equal((await submit(accepted)).code,200);
   const submitted=await get(accepted.request_id);assert.equal(submitted.code,200);assert(Array.isArray(submitted.body.pr_preflights),'missing preflight facts');assert.equal(submitted.body.pr_preflights.length,1);assert.equal(submitted.body.pr_preflights[0].phase,'submit');assert.equal(submitted.body.pr_preflights[0].head_sha,head);
@@ -73,22 +73,20 @@ process.stdout.write(JSON.stringify(observation));
   for(const value of ['true',1,'yes',null]) await rejectSubmit(assignment({objective_resolved:value}),/boolean/);
   await rejectSubmit(assignment({valid_until:new Date(Date.now()+7201000).toISOString()}),/validity/);
 
-  const moved=assignment();assert.equal((await submit(moved)).code,200);observe({...open,head:{sha:'a'.repeat(40)}});await rejectClaim(moved,/mismatch/);
+  const moved=assignment();assert.equal((await submit(moved)).code,200);observe({...open,head:{sha:'a'.repeat(40)}});
+  const stale=await rejectClaim(moved,/pr_head_mismatch/,'cancelled');
+  assert.equal(stale.cancelled_reason,'pr_head_mismatch');
+  assert.equal(stale.lifecycle_events.filter(event=>event.type==='cancelled'&&event.reason==='pr_head_mismatch').length,1);
   const afterMismatch=await rpc('list_pending',{});
-  assert.equal(afterMismatch.assignments.find(item=>item.request_id===moved.request_id)?.block_reason,'pr_head_mismatch');
+  assert(!afterMismatch.assignments.some(item=>item.request_id===moved.request_id),'terminal stale revision in worker inventory');
   assert(!afterMismatch.next_queued?.some(item=>item.request_id===moved.request_id),'known stale revision advertised as claimable');
   assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
   observe(open);
-  const occupying=assignment();assert.equal((await submit(occupying)).code,200);
-  const occupyingClaim=await rpc('claim',{request_id:occupying.request_id,claimant:'pr-test'});
-  assert.ok(occupyingClaim.claim_id,JSON.stringify(occupyingClaim));
-  await rejectClaim(moved,/capacity_full/);
-  assert.equal(countRows('pr_claim_blocks',moved.request_id),0,'matching preflight clears the stale block even at capacity');
-  await rpc('finish',{request_id:occupying.request_id,claim_id:occupyingClaim.claim_id,outcome:'completed',result:'done'});
-  const restored=await rpc('claim',{request_id:moved.request_id,claimant:'pr-test'});
-  assert.ok(restored.claim_id,'an explicit claim can recheck a restored pin');
-  assert.equal(countRows('pr_claim_blocks',moved.request_id),0);
-  await rpc('finish',{request_id:moved.request_id,claim_id:restored.claim_id,outcome:'completed',result:'done'});
+  await rejectClaim(moved,/assignment cancelled/,'cancelled');
+  const replacement=assignment();assert.equal((await submit(replacement)).code,200);
+  const restored=await rpc('claim',{request_id:replacement.request_id,claimant:'pr-test'});
+  assert.ok(restored.claim_id,'a freshly prepared request can use the restored pin');
+  await rpc('finish',{request_id:replacement.request_id,claim_id:restored.claim_id,outcome:'completed',result:'done'});
   observe(open);const unknown=assignment();assert.equal((await submit(unknown)).code,200);observe({error:true});await rejectClaim(unknown,/unknown/);assert.equal(countRows('pr_claim_blocks',unknown.request_id),0,'unavailable upstream evidence is not a known mismatch');
   observe(open);const closed=assignment();assert.equal((await submit(closed)).code,200);observe({...open,state:'closed'});await rejectClaim(closed,/open/);
   observe(open);const expires=assignment({valid_until:new Date(Date.now()+5000).toISOString()});assert.equal((await submit(expires)).code,200);await sleep(Math.max(0,Date.parse(expires.valid_until)-Date.now()+50));const beforeExpiredClaim=calls();

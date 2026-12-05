@@ -119,6 +119,23 @@ try {
     s.setPause('maintenance');d=dispatch(s);assert(d.state==='paused','paused '+JSON.stringify(d));
     log('status.dispatch reports dispatch_gap, supply_gap, full and paused; explain carries dispatch=');
   }
+  // Previously blocked revisions are terminalized without waking a worker.
+  {
+    const s=fresh('stale-pr');
+    submit(s,'old-stale-pr');
+    deliverAll(s);
+    s.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
+      .run('old-stale-pr','a'.repeat(40),'b'.repeat(40),s.stamp());
+    now+=25*MIN;
+    assert(dispatch(s).state==='supply_gap','a known stale PR is not queued demand');
+    assert(s.status().by_worker.dot.queued_live===0,'worker status excludes stale PRs');
+    assert(s.liveness().queue_classes.alive_not_claiming===0,'stale PR cannot create a worker inactivity alert');
+    assert(tick(s)===0,'no re-wake for stale PR');
+    assert(s.sweepPrClaimMismatches().join()==='old-stale-pr','previously blocked PR reaches a terminal outcome');
+    assert(s.get('old-stale-pr').cancelled_reason==='pr_head_mismatch','requester sees the reason for re-preparing the PR');
+    assert(s.sweepPrClaimMismatches().length===0,'same stale request cannot be cancelled twice');
+    log('stale PRs leave ready counts and re-wake, then retain one terminal mismatch outcome');
+  }
   // Both dispatch summaries name the same oldest eligible row, with a stable tie.
   {
     const s=fresh('status-oldest-id');
