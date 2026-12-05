@@ -89,6 +89,52 @@ test('a live read rechecks its grant and claim after collecting the reply', asyn
   }
 });
 
+test('a barrier-held live read revoked mid-flight returns no marker bytes, then succeeds under a fresh grant', async () => {
+  const marker = 'synthetic-marker-bytes-7f3a';
+  let release, entered;
+  const gathering = new Promise(resolve => { entered = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  let entries = 0, receipts = 0;
+  const { registry, store, time } = fixture({ handlers: { echo: { requireCurrentRead: true,
+    prepareGrant({ scope }) { return scope; },
+    authorizeGrant(scope, args) { return scope.work === args.text; },
+    authorizeReplay() { return ['fixture-claim', 1]; },
+    async run({ recordOnRead }) {
+      entries++; entered();
+      await resume;
+      recordOnRead(() => { receipts++; });
+      return { text: marker, bytes: [...Buffer.from(marker)] };
+    },
+  } } });
+  registry.register(spec());
+  const scope = { work: 'fixture', expires_at: new Date(time.ms + 60000).toISOString() };
+  registry.grant('echo_tool', 'dot', scope);
+  const input = { worker: 'dot', tool: 'echo_tool', class: 'read', args: { text: 'fixture' } };
+  const held = registry.callTool(input).then(
+    () => assert.fail('revoked live read must be denied'),
+    error => error);
+  await gathering;
+  assert.equal(entries, 1, 'the authorized read is held at the barrier');
+  registry.revoke('echo_tool', 'dot');
+  release();
+  const denial = await held;
+  assert(denial instanceof RegistryError, String(denial));
+  assert.equal(denial.code, 'tool_unavailable', 'revocation during the read denies delivery');
+  assert(!JSON.stringify({ code: denial.code, message: denial.message }).includes(marker),
+    'the denial contains no marker bytes');
+  assert.equal(receipts, 0, 'a revoked read leaves no delivery receipt');
+  const audit = store.db.prepare('SELECT outcome FROM tool_registry_log').all();
+  assert(!JSON.stringify(audit).includes(marker), 'the audit trail contains no marker bytes');
+  // The same inert handler under a fresh authorized request returns the synthetic bytes.
+  registry.grant('echo_tool', 'dot', scope);
+  const fresh = await registry.callTool(input);
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.result.text, marker, 'fresh authorized read returns the synthetic bytes');
+  assert.deepEqual(fresh.result.bytes, [...Buffer.from(marker)]);
+  assert.equal(entries, 2, 'the fresh request ran the same handler once more');
+  assert.equal(receipts, 1, 'only the fresh authorized read records a delivery receipt');
+});
+
 test('class must match in both directions', async () => {
   const { registry } = fixture();
   registry.register(spec({ name: 'reader' })); registry.register(spec({ name: 'writer', class: 'write' }));
