@@ -1,7 +1,7 @@
 # Explicit local A2A worker step
 
 No route runs unless the bridge operator explicitly configures one new worker,
-outside the existing Dot and Muse workers, with the bridge's built-in auth,
+outside the existing built-in workers, with the bridge's built-in auth,
 normal worker connection/claim and a destination disclosure whose provider is
 the exact approved HTTPS endpoint. The requester approves the destination
 revision on normal submission. The worker still acquires its ordinary lane.
@@ -22,7 +22,7 @@ Actions: `offer`, `inspect`, `recover` (original `operation_id`),
 original lease is live. After a lost reply, recover the same operation; without
 a provider-specific qualified proof it may remain unresolved. A new claim
 must not resend the offer. Remote cancel acknowledgment is not physical stop
-or automatic local cancellation. Existing Dot/Muse lanes are unchanged.
+or automatic local cancellation. Existing built-in worker lanes are unchanged.
 
 Host fixture: `node --test src/a2a-owner-worker.test.mjs src/a2a-worker-adapter.test.mjs`.
 It uses a fake SDK transport and a disposable Store; it sends no live work.

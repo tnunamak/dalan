@@ -1,6 +1,6 @@
 # Outbound worker adapter
 
-Use `createApprovedA2aClient` with the owner-approved HTTPS interface and a destination-scoped authenticated fetch from existing configuration. The negotiated official SDK transport is A2A 1.0 JSON-RPC/HTTP, not an arbitrary URL or an alternate authentication flow. `bindStoreA2aWorker` is the integration entry for a qualified host lane holding the current Dalan claim. Bind the exact worker, connection, approved destination and deadline before use. No existing Dot/Muse adapter is replaced or opted in.
+Use `createApprovedA2aClient` with the owner-approved HTTPS interface and a destination-scoped authenticated fetch from existing configuration. The negotiated official SDK transport is A2A 1.0 JSON-RPC/HTTP, not an arbitrary URL or an alternate authentication flow. `bindStoreA2aWorker` is the integration entry for a qualified host lane holding the current Dalan claim. Bind the exact worker, connection, approved destination and deadline before use. No existing built-in worker adapter is replaced or opted in.
 
 Offer a bounded already-authorized text assignment; this adapter never follows file paths or loads file URLs. Acceptance results carry remote task/context IDs. After a lost response, preserve the original operation ID and query qualified independent reconciliation evidence. Generic A2A does not promise lookup by message ID, so an unknown stays unknown and no new key/claim can silently start another remote task. Declaring a client qualified is not itself evidence of acceptance or remote deduplication.
 
