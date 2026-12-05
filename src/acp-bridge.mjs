@@ -1,3 +1,5 @@
+import { workerRunEvidenceLines } from './worker-runs.mjs';
+export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
@@ -740,14 +742,6 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
       remote_effect:error?.remote_effect,cleanup_pending:error?.cleanup_pending===true};
   }
   return buildResultText(row,text,patch,proseCheck,publication);
-}
-
-export function workerRunEvidenceLines(row) {
-  const lines = [];
-  const runs = (row.worker_runs ?? []).map(run => `${run.command} exit ${run.exit_code}`);
-  if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
-  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
-  return lines;
 }
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {

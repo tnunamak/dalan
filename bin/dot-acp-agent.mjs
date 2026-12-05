@@ -278,7 +278,11 @@ async function acquire(s, parsed, ctl) {
 
 async function resultText(row, s) {
   const r = row.report;
-  if (r?.outcome === 'refused_by_provider') return `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
+  if (r?.outcome === 'refused_by_provider') {
+    const text = `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
+    const evidence = workerRunEvidenceLines(row);
+    return [text, ...evidence].join('\n');
+  }
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
   if (!isBuild(withoutNote(row.assignment?.brief ?? ''))) {
