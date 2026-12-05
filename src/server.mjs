@@ -1480,6 +1480,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing&&!store.paused();
+      store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,
+        freeLanes:batchClaimProfile?Math.min(free_lanes,batchRoom(principal,a.free_slots).desired):free_lanes,
+        accepting:claims_accepted});
       const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
@@ -2535,7 +2538,13 @@ async function drain() {
             }
           }
         }
-      } catch(e) { reason=e.message; state=ackDurablyRecorded?'delivered':positiveAckObserved?'uncertain':'failed'; log({kind:'delivery_error',event_id:item.id,reason}); }
+      } catch(e) {
+        reason=e.message;
+        const subscription=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
+        const ordinary=['submit','rewake'].includes(item.wake_kind)&&store.ordinaryRewake(subscription,item.request_id);
+        state=ackDurablyRecorded?'delivered':positiveAckObserved||ordinary?'uncertain':'failed';
+        log({kind:'delivery_error',event_id:item.id,reason});
+      }
       store.finishAttempt(item.id,started.attempt_id,state,reason);
 
     }
