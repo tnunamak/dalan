@@ -134,5 +134,54 @@ try {
     assert.throws(()=>finishBuild('patch-cancelled',cancelled),/assignment_cancelled/);
     assert.equal(report('patch-cancelled'),undefined);
   }
+  {
+    const batchStore=new Store(join(dir,'batch-overlap.sqlite'),{now:()=>now});
+    try {
+      const id='batch-overlap';
+      const job={...payload,request_id:id};
+      batchStore.submit(job,{mode:'none'},null,'offline-owner',false,null,'normal',null,job,null,'dot','worker');
+      const args={next:1,available:1,worker:'dot',subject:'same-subject',
+        connectionId:null,claimant:'same-run',acquisitionId:'same-batch',leaseMs:100};
+      const gate=()=>Promise.withResolvers();
+      const entered=[gate(),gate()],release=[gate(),gate()];
+      const modes=[[],[]];
+      const admit=c=>async (jobId,perJob,mode)=>{
+        assert.equal(jobId,id);
+        modes[c].push(mode);
+        if(mode==='queued') {
+          entered[c].resolve();
+          await release[c].promise;
+        }
+        return batchStore.claim(jobId,args.claimant,args.subject,1,null,args.worker,perJob,args.leaseMs,null,args.connectionId,mode);
+      };
+      const held=()=>batchStore.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+      const original=batchStore.claimBatch(args,admit(0));
+      await entered[0].promise;
+      const overlap=batchStore.claimBatch(args,admit(1));
+      await entered[1].promise;
+      assert.equal(held(),undefined,'both callers selected the saved plan before admission');
+      release[0].resolve();
+      const first=await original;
+      assert.equal(first.claims.length,1);
+      const committed=held(), deadline=batchStore.leaseExpiresAt(committed);
+      release[1].resolve();
+      const recovered=await overlap;
+      assert.equal(recovered.retry,true);
+      assert.equal(recovered.claims.length,1,'overlapping replay must recover the committed grant');
+      assert.deepEqual(modes,[['queued'],['queued','retry']]);
+      assert.equal(recovered.claims[0].claim_id,first.claims[0].claim_id);
+      assert.equal(recovered.claims[0].epoch,first.claims[0].epoch);
+      assert.equal(batchStore.leaseExpiresAt(held()),deadline);
+      assert.equal(batchStore.db.prepare('SELECT count(*) n FROM claims').get().n,1);
+      const unexpected=()=>assert.fail('changed or ended authority must not enter grant');
+      for(const wrong of [{...args,next:2},{...args,connectionId:'another-connection'}]) {
+        await assert.rejects(batchStore.claimBatch(wrong,unexpected),/parameters changed/);
+      }
+      now=Date.parse(deadline);
+      await assert.rejects(batchStore.claimBatch(args,unexpected),/claims have all ended/);
+      assert.equal(held().claim_id,committed.claim_id);
+      console.log('overlapping same-batch replay recovered one original live grant');
+    } finally {batchStore.db.close();}
+  }
   console.log('native claim-command integration passed');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

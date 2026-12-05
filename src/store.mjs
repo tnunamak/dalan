@@ -3087,22 +3087,30 @@ export class Store {
     });
     // Old plans did not record completed grants; keep their conservative
     // replay-only behavior rather than possibly reissuing an ended claim.
-    const replayOnly=plan.retry&&(plan.granted||plan.format!==2);
+    let replayOnly=plan.retry&&(plan.granted||plan.format!==2);
     const replies=[];
     for(const [slot,id] of plan.ids.entries()) {
       const perJob=plan.format===2?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
-      if(replayOnly) {
+      const canRecover=()=>{
         const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-        if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob)) continue;
+        return held?.worker===worker&&this.isExactClaimRetry(held,claimant,subject,perJob);
+      };
+      if(replayOnly&&!canRecover()) continue;
+      const attempt=async mode=>{
+        try { return await grant(id,perJob,mode); }
+        catch { return null; } // A refusal must not erase the successful prefix.
+      };
+      let reply=await attempt(replayOnly?'retry':'queued');
+      // Both calls can have read an ungranted plan before awaiting admission.
+      // A queued-only miss can therefore mean this slot's exact grant committed
+      // in the other call. Recheck through the existing authorized retry mode;
+      // never turn this fallback into a new admission.
+      if((!reply?.claim_id||reply.error)&&!replayOnly&&canRecover()) {
+        replayOnly=true;
+        reply=await attempt('retry');
       }
-      try {
-        const reply=await grant(id,perJob,replayOnly?'retry':'queued');
-        if(!reply?.claim_id||reply.error)break;
-        replies.push(reply);
-      } catch {
-        // A later refusal cannot erase the successful prefix of the batch.
-        break;
-      }
+      if(!reply?.claim_id||reply.error)break;
+      replies.push(reply);
     }
     if(plan.retry&&!replies.length&&(plan.ids.length===0||replayOnly)) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims:replies,retry:plan.retry};
