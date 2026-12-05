@@ -656,17 +656,20 @@ try {
   }
   assert.equal(textOf(await call('dalan_result', { request_id: revisedId })).status, 'queued');
 
-  // Redaction and the size cap apply to a finished report.
+  // The original owner can recover exact bytes; a worker read remains redacted.
   const bigId = `req_${randomUUID()}`;
   await call('dalan_submit', { assignment: { ...assignment, request_id: bigId }, execution: 'none' });
   const bigClaim = await workerCall('claim', { request_id: bigId, claimant: 'acme-agent' });
   const secretLine = `token ${'ghp_'}${'a1B2c3D4e5F6g7H8i9J0k1L2'}`;
-  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: `${secretLine}\n${'x'.repeat(60_000)}` });
+  const exactReport=`${secretLine}\n${'x'.repeat(60_000)}`;
+  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: exactReport });
   const big = await call('dalan_result', { request_id: bigId });
   assert.notEqual(big.isError, true, JSON.stringify(big).slice(0, 500));
-  assert.ok(!big.content[0].text.includes('a1B2c3D4e5F6g7H8i9J0k1L2'), 'secrets are redacted');
-  assert.ok(big.content[0].text.length <= 34_000, `capped: ${big.content[0].text.length}`);
-  assert.match(big.content[0].text, /truncated/);
+  assert.equal(textOf(big).owner_report_exact,true);
+  assert.equal(textOf(big).report.result,exactReport,'original owner retains the exact report');
+  const workerView=await workerCall('get',{request_id:bigId});
+  assert.notEqual(workerView.owner_report_exact,true);
+  assert.ok(!JSON.stringify(workerView).includes('a1B2c3D4e5F6g7H8i9J0k1L2'),'non-owner view stays redacted');
   const rejected = await call('dalan_accept', { request_id: bigId, verdict: 'reject', note: 'fixture rejects' });
   assert.notEqual(rejected.isError, true, JSON.stringify(rejected));
 
