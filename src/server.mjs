@@ -1,3 +1,4 @@
+import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -411,6 +412,25 @@ const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.wo
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
+const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
+let a2aOwnerWorker=null;
+if(a2aRouteFile){
+  if(!as||!path.isAbsolute(a2aRouteFile))throw Error('A2A worker needs an absolute private config path and built-in authorization');
+  const info=fs.lstatSync(a2aRouteFile);
+  if(!info.isFile()||(info.mode&0o777)!==0o600||info.size>1048576||(process.getuid&&info.uid!==process.getuid()))
+    throw Error('A2A worker config must be a local owned mode-0600 regular file');
+  const config=JSON.parse(fs.readFileSync(a2aRouteFile,'utf8'));
+  const token=readEnv('DALAN_A2A_WORKER_TOKEN');
+  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
+  registerSecret(token);
+  a2aOwnerWorker=createA2aOwnerWorker({store,config,
+    connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
+    authenticatedFetch:(url,init)=>{
+      const headers=new Headers(init.headers);headers.set('Authorization','Bearer '+token);
+      return fetch(url,{...init,headers,redirect:'error'});
+    },
+  });
+}
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
 const workspace=workspaceEnabled?new Workspace(store):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
@@ -1726,6 +1746,12 @@ const adminServer=http.createServer(async(req,res)=>{
   try {
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    if(url.pathname==='/a2a-worker/step'&&req.method==='POST'){
+      if(!a2aOwnerWorker)return json(res,404,{error:'not found'});
+      adminOperator(req);
+      return json(res,200,await a2aOwnerWorker({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
+        action:body.action,operationId:body.operation_id,questionId:body.question_id}));
+    }
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
       return json(res,200,await protocolServices.invoke(url.pathname.slice('/protocol/service/'.length),req.headers['x-protocol-service-capability'],body));
