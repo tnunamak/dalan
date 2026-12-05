@@ -12,7 +12,8 @@ export function isModernWorkerHttp(rpc,headers){
 export function workerHttpResult(rpc,headers,result) {
   if(rpc.method==='server/discover'&&!isModernWorkerHttp(rpc,headers)){
     const {ttlMs,cacheScope,supportedVersions,capabilities,_meta}=result;
-    return {resultType:'complete',ttlMs,cacheScope,supportedVersions,capabilities,_meta};
+    const {listChanged: _modernListener,...tools}=capabilities.tools??{};
+    return {resultType:'complete',ttlMs,cacheScope,supportedVersions,capabilities:{...capabilities,tools},_meta};
   }
   return {resultType:'complete',...result};
 }
