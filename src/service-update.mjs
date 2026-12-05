@@ -504,6 +504,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
+      // The transaction phase is recorded before the selection changes. A
+      // prepared abort never selected the candidate, so it must not mark that
+      // release as failed and block a later normal attempt of the same version.
+      const prepared = tx.phase === 'prepared';
       let rollbackError;
       try {
         if (tx.phase === 'switched') validateSnapshot(tx);
@@ -514,14 +518,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; throw e; }
+      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; if (prepared) e.preparedAbort = true; throw e; }
       error.updateOutcome = 'rolled_back';
+      if (prepared) error.preparedAbort = true;
       throw error;
     }
     return result;
   } catch (error) {
     result = failedUpdate(error, phase);
-    if (attempted && UPDATE_FAILURES.has(result.outcome)) {
+    if (attempted && !error.preparedAbort && UPDATE_FAILURES.has(result.outcome)) {
       try { atomic(failedFile(home), JSON.stringify({ version: attempted.version, integrity: attempted.dist.integrity, outcome: result.outcome, timestamp: new Date().toISOString() })); } catch { /* best effort */ }
     }
     throw error;
