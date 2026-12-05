@@ -80,8 +80,10 @@ async function main() {
     // A gate that was already closed belongs to the operator (or another drain) and is never reopened here.
     const alreadyClosed=cli('quiesce','status')?.on===true;
     if(alreadyClosed)console.log('Admission was already quiesced; this drain leaves the gate as it is.');
-    else gateClosed=true;
-    if(cli('quiesce','on')?.on!==true)fail('dalan quiesce on did not report the gate as closed.');
+    else {
+      gateClosed=true;
+      if(cli('quiesce','on')?.on!==true)fail('dalan quiesce on did not report the gate as closed.');
+    }
     console.log('Admission is quiesced. Live leases survive a restart using the same database and are not waited on.');
     const names=gateCounters;
     for(;;) {
