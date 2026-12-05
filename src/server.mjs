@@ -55,7 +55,9 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
-import { acceptsMcpEventStream, beginMcpEventStream } from './mcp-sse.mjs';
+import { acceptsMcpEventStream } from './mcp-sse.mjs';
+import { sdkHttpExchange, writeSdkHttpExchange } from './mcp-sdk-http.mjs';
+import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
@@ -1660,7 +1662,7 @@ function publicErrorText(error,what) {
 async function dispatch(message,principal,signal,callId,onOffer) {
   const p=message.params??{};
   switch(message.method) {
-    case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
+    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:{},events:{}},params:p});
     case 'initialize': return {protocolVersion:['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(p.protocolVersion)?p.protocolVersion:'2025-11-25',capabilities:{tools:{},events:{}},serverInfo};
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
@@ -1710,11 +1712,20 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
     if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
     outcome.state.phase='dispatch';
-    const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
-    // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
+    const stream=readEnv('DALAN_TRIAL_SSE')==='1'&&acceptsMcpEventStream(req.headers.accept);
+    // Finish handoff must stop at disconnect. The SDK handles stream framing;
+    // Dalan retains authorization, dispatch, receipt accounting and abort fencing.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)))}},eventStream); }
-    catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
+    let terminal;
+    const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
+      onFrame:frame=>{terminal=frame;},
+      dispatch:async message=>{
+        try {
+          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)));
+          return {jsonrpc:'2.0',id:message.id,result:message.method==='initialize'?result:{resultType:'complete',...result}};
+        } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+      }});
+    await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:bytes=>recordMcpResponse(res,terminal,bytes)});
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
