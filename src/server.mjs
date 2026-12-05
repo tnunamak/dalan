@@ -1788,8 +1788,9 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw new Error('subagent_unavailable');
-      store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
+      const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
+      const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       let payload=renderAssignment(body.assignment);
       if(!payload||payload.schema_version!==1||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -1862,7 +1863,7 @@ const adminServer=http.createServer(async(req,res)=>{
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
         const inheritedExclusions=priorAssignment?.scope_excluded;
-        order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
+        order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
           admitExecution:(p,r)=>{
@@ -1871,6 +1872,7 @@ const adminServer=http.createServer(async(req,res)=>{
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+            privateOwnerProse,
             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{

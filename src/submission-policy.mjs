@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
+import { decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
@@ -442,7 +443,20 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
   }
 }
-export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={}) {
+// Only the private continuing owner route selects this mode. Inert prose
+// cannot grow a repository allow-list; actual declarations still use all normal
+// repository/path policy, input-patch checks, worker authority and exclusions.
+export function validateSubmission(assignment,options={}) {
+  if(options.privateOwnerProse===true) {
+    const rendered=renderAssignment(assignment);
+    const snapshot=decodeRequesterLocalContext(rendered.brief);
+    const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
+    const normalized=validateSubmissionBase(base,options,true);
+    return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
+  }
+  return validateSubmissionBase(assignment,options,false);
+}
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
   let p;
@@ -543,7 +557,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
   // a well-formed, actually sensitive name from instruction references.
   // Only a standalone quoted path is a display note. It cannot grant access.
-  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
+  const scopedBrief=inertOwnerProse?'':rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
     inspectPath(file.replaceAll('\\','/'));
     return 'note: [external path, not an input]';
   });
@@ -559,7 +573,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     if(hostPath.test(raw)&&hardPath.test(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
-  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,rendered.objective||'',rendered.stop_rule||'',JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
+  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
   warnOutputDirectoryMentions(outputs,text,warn);
   if(input) {
     for(const list of text.matchAll(/(?:read[- ](?:allow[- ]?list|list|paths)|allowed (?:files|paths))[ \t]*:[ \t]*(?:\n)?([^\n]*(?:\n(?!\n)[^\n]+)*)/gi)) {
