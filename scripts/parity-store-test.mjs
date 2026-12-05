@@ -86,6 +86,28 @@ test('admission and report parity over the bridge', async t => {
     }
   });
 
+  await t.test('ordinary blocked prose stays an ordinary blocked report',async()=>{
+    const request_id='parity_blocked_prose';
+    assert.equal((await submit(request_id)).status,200);
+    const {claim_id}=receipt(await tool('claim',{request_id,claimant:'fixture'}));
+    const args={request_id,claim_id,outcome:'blocked',result:'BLOCKED: The provider requires additional authorization.'};
+    const finished=receipt(await tool('finish',args));
+    assert.equal(typeof finished.receipt_id,'string');
+    const repeat=receipt(await tool('finish',args));
+    assert.equal(repeat.receipt_id,finished.receipt_id);
+    const got=(await admin(`/get?id=${request_id}&peek=1`)).value;
+    const waited=(await admin(`/wait?id=${request_id}&timeout=1&peek=1`)).value;
+    assert.equal(got.report.outcome,'blocked');
+    assert.equal(got.report.result,args.result);
+    assert.equal(waited.status,'finished');
+    assert.equal(Object.hasOwn(waited,'outcome'),false);
+    assert.equal(Object.hasOwn(waited,'report_result'),false);
+    for(const row of [got,waited]) {
+      assert.equal(row.failure_type,'worker_blocked');
+      assert.equal(row.failure_type_source,'worker_text_inference');
+    }
+  });
+
   await t.test('explicit refusal survives worker finish, retry and owner reads',async()=>{
     const request_id='parity_refusal';
     assert.equal((await submit(request_id)).status,200);
@@ -117,6 +139,8 @@ test('admission and report parity over the bridge', async t => {
     assert.equal(waited.outcome,'refused_by_provider');
     assert.equal(waited.report_result,result);
     assert.equal(waited.failure_type_source,'worker_reported_outcome');
+    assert.equal(got.failure_type_source,'worker_reported_outcome');
+    for(const row of [got,waited]) assert.equal(row.failure_type,'worker_blocked');
 
     const cancelledId='parity_late_refusal';
     assert.equal((await submit(cancelledId)).status,200);

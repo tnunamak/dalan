@@ -2786,9 +2786,15 @@ export class Store {
     return true;
   }
   sweepPrClaimMismatches(limit=100) { return this.transaction(()=>{
-    const rows=this.db.prepare(`SELECT a.request_id FROM pr_claim_blocks b JOIN assignments a USING(request_id)
+    const rows=this.db.prepare(`SELECT a.request_id,b.pinned,json_extract(a.payload,'$.inputs[0].head_sha') current_pin
+      FROM pr_claim_blocks b JOIN assignments a USING(request_id)
       WHERE a.status='queued' AND ${live(this.nowMs())} ORDER BY b.checked_at LIMIT ?`).all(limit);
-    return rows.map(row=>row.request_id).filter(id=>this.cancelQueuedPrClaimMismatch(id));
+    return rows.filter(({request_id,pinned,current_pin})=>{
+      if(pinned===current_pin) return this.cancelQueuedPrClaimMismatch(request_id);
+      // Obsolete evidence cannot cancel or keep the current queued pin blocked.
+      this.db.prepare('DELETE FROM pr_claim_blocks WHERE request_id=? AND pinned=?').run(request_id,pinned);
+      return false;
+    }).map(row=>row.request_id);
   }); }
   clearPrClaimMismatch(id,{head_sha,checked_at}) {
     this.db.prepare('DELETE FROM pr_claim_blocks WHERE request_id=? AND pinned=? AND checked_at<=?')

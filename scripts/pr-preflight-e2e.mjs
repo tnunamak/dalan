@@ -95,15 +95,35 @@ process.stdout.write(JSON.stringify(observation));
   assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
   const peer=assignment({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:head}]});
   assert.equal((await submit(peer)).code,200);
+  observe(open);
+  const deferredStale=assignment(),deferredExact=assignment();
+  assert.equal((await submit(deferredStale)).code,200);
+  assert.equal((await submit(deferredExact)).code,200);
   await stop();
+  {
+    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));
+    try {
+      const insert=db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)');
+      const differentPin='b'.repeat(40), observed='a'.repeat(40), now=new Date().toISOString();
+      assert.notEqual(differentPin,head);
+      insert.run(deferredStale.request_id,differentPin,observed,now);
+      insert.run(deferredExact.request_id,head,observed,now);
+    } finally { db.close(); }
+  }
   await start();
   const afterRestart=await rpc('list_pending',{});
+  assert.equal((await get(deferredStale.request_id)).body.status,'queued','prior-pin evidence must not cancel the current request');
+  assert.equal(countRows('pr_claim_blocks',deferredStale.request_id),0,'the prior pin must not keep the original blocked');
+  assert.equal((await get(deferredExact.request_id)).body.cancelled_reason,'pr_head_mismatch','same-pin deferred reconciliation still cancels');
   assert(!afterRestart.assignments.some(item=>item.request_id===moved.request_id),'stale revision returned after restart');
   assert(afterRestart.assignments.some(item=>item.request_id===peer.request_id),'eligible unrelated request disappeared');
   const peerGrant=await rpc('claim',{request_id:peer.request_id,claimant:'pr-test'});
   assert(peerGrant.claim_id,JSON.stringify(peerGrant));
   await rpc('finish',{request_id:peer.request_id,claim_id:peerGrant.claim_id,outcome:'completed',result:'done'});
   assert.equal((await get(peer.request_id)).body.status,'finished');
+  const retried=await rpc('claim',{request_id:deferredStale.request_id,claimant:'pr-test'});
+  assert.ok(retried.claim_id,'the current pin must be claimable after the older request finishes');
+  await rpc('finish',{request_id:deferredStale.request_id,claim_id:retried.claim_id,outcome:'completed',result:'done'});
   observe(open);
   await rejectClaim(moved,/assignment cancelled/,'cancelled');
   const replacement=assignment();assert.equal((await submit(replacement)).code,200);

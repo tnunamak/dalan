@@ -461,7 +461,11 @@ try {
   assertAck(await modernRpc('tasks/update', answer));
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
   await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
-  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
+  const terminalReceipt = await workerCall('finish', {
+    request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed',
+    summary: 'native task report', result: 'native task report',
+  });
+  assert.equal(typeof terminalReceipt.receipt_id, 'string');
 
   // Read the same task in another stdio process, simulating a host reconnect.
   const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
@@ -472,8 +476,42 @@ try {
   assert.equal(taskResult.status, 'completed');
   assert.equal(taskResult.createdAt, createdAt);
   assert.equal(taskResult.result.structuredContent.report.result, 'native task report');
+  // Repeat terminal read control: the original signed handle, read again in another fresh
+  // process after reconnect, retains the same work, exact report and result.
+  const terminalIdentity = result => ({
+    taskId: result.taskId, status: result.status, createdAt: result.createdAt,
+    request_id: result.result.structuredContent.request_id,
+    report: result.result.structuredContent.report,
+  });
+  const expectedTerminal = {
+    taskId: handle, status: 'completed', createdAt,
+    request_id: delegatedId,
+    report: taskResult.result.structuredContent.report,
+  };
+  assert.deepEqual(terminalIdentity(taskResult), expectedTerminal);
+  assert.equal(expectedTerminal.report.request_id, delegatedId);
+  assert.equal(expectedTerminal.report.receipt_id, terminalReceipt.receipt_id);
+  const repeated = await cli(['mcp'], terminalFrame);
+  assert.equal(repeated.code, 0, repeated.stderr);
+  const repeatedResult = JSON.parse(repeated.stdout).result;
+  assert.deepEqual(terminalIdentity(repeatedResult), expectedTerminal,
+    'a repeat terminal read must retain the same work, report receipt and result');
+  assert.equal(repeatedResult.result.structuredContent.report.result, 'native task report');
+  // Seeded wrong result identity: the same comparison must reject it.
+  assert.throws(() => assert.deepEqual(
+    terminalIdentity(repeatedResult),
+    { ...expectedTerminal, request_id: 'req_wrong_result_identity' }),
+    /strictly deep-equal/);
+  assert.throws(() => assert.deepEqual(
+    terminalIdentity(repeatedResult),
+    { ...expectedTerminal, report: { ...expectedTerminal.report, result: 'wrong report' } }),
+    /strictly deep-equal/);
+  // The first owner read records consumption after taking its snapshot. Later reads
+  // can observe that event in lastUpdatedAt but must leave just one consumed event.
   assertAck(await modernRpc('tasks/cancel', { taskId: handle }));
-  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'completed');
+  const afterCancel = (await modernRpc('tasks/get', { taskId: handle })).result;
+  assert.deepEqual(terminalIdentity(afterCancel), expectedTerminal);
+  assert.equal(afterCancel.result.structuredContent.lifecycle_events.filter(event => event.type === 'consumed').length, 1);
 
   const stoppingId = `req_${randomUUID()}`;
   const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });
