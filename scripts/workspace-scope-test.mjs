@@ -51,6 +51,19 @@ try {
  // output_paths (docs/usage.md "Creating new files"): declared NEW files, writable and readable, in implementation and read-only scope.
  const openWith=(extra)=>{const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',...extra};store.submit(assignment,'thread','environment','owner');return [id,store.claim(id,'dot','subject',50).claim_id];};
  const create=(file,text)=>`diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+${text}\n`;
+ // Repository-wide implementation may create an ordinary new source path without an output-only grant.
+ {
+  const [id,claim]=openWith({execution_scope:'implementation',scope_paths:['.']});
+  const source='feature/nested/start.mjs';
+  assert(ws.apply(id,claim,'subject',create(source,'export const fixture = true;')).files[0]===source,'standard patch creates the source and new parents');
+  assert(ws.read(id,claim,'subject',source).text==='export const fixture = true;\n','created bytes are readable');
+  assert(ws.result(id,claim,'subject').diff_preview.includes(source),'canonical workspace diff retains the new source');
+  const other='another/nested/source.mjs';
+  const malformed=`diff --git a/${other} b/${other}\n--- a/${other}\n+++ b/${other}\n@@ -0,0 +1 @@\n+// fixture\n`;
+  let message='';try{ws.apply(id,claim,'subject',malformed);}catch(e){message=e.message;}
+  assert(/writable implementation scope/.test(message)&&!/not creatable/.test(message)&&message.includes('--- /dev/null'),
+    'a legal destination with a malformed new-file patch must get the correct non-output-only guidance');
+ }
  const codeOf=(fn)=>{try{fn();}catch(e){try{return JSON.parse(e.message).error;}catch{return e.message;}}return null;};
  {
   // An exact output file never grants its descendants, in either execution scope.
