@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "An MCP job bridge for bounded agent work, durable progress, results, and owner review.",
   "repository": {
     "type": "git",
@@ -61,6 +61,7 @@
     "oidc-provider": "9.13.0"
   },
   "devDependencies": {
+    "acorn": "8.15.0",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
     "marked": "15.0.12"
