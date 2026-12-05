@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs';
+import {realpathSync,readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 
@@ -16,7 +16,8 @@ export function verifyCanary(status,expectedRelease){
   return missing.length?{pass:false,reason:'genuine_worker_acknowledgement_missing',workers:missing}:
     {pass:true,release_id:expectedRelease,workers:needed};
 }
-if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
+const main=()=>{try{return !!process.argv[1]&&pathToFileURL(realpathSync(resolve(process.argv[1]))).href===import.meta.url;}catch{return false;}};
+if(main()){
   try{
     const [, , release, filename]=process.argv;
     if(!filename||process.argv.length!==4)throw Error('usage: verify-worker-instruction-canary.mjs RELEASE_ID OWNER_STATUS.json');

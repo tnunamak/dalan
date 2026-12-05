@@ -31,11 +31,16 @@ export function compatibleReleaseReply(result,aborted=false) {
     result.ok!==false&&result.accepted!==false&&result.denied!==true;
 }
 
-export function builtinReleaseTargets(db,{issuer,subject,resource,now}) {
-  return db.prepare(`SELECT c.worker,c.connection_id,c.client_id FROM connections c
-    JOIN oidc o ON o.model='Grant' AND o.id=c.grant_id
-    WHERE c.revoked_at IS NULL AND c.resource=? AND (o.expires_at IS NULL OR o.expires_at>?)`)
-    .all(resource,now).map(row=>({...row,issuer,subject}));
+export function builtinReleaseTargets(store,{issuer,subject,resource,workers=['dot','muse']}) {
+  // The on-disk resource is sealed. Only the vetted AsStore projection is
+  // comparable to the current resource, and connectionIsLive fences the grant.
+  return [...new Set(workers)].flatMap(worker=>{
+    try{
+      const row=store.activeConnection(worker);
+      return row&&row.resource===resource&&store.connectionIsLive(row.connection_id)
+        ? [{worker,connection_id:row.connection_id,client_id:row.client_id,issuer,subject}]:[];
+    }catch{return [];}
+  });
 }
 
 export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){

@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,realpathSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -64,7 +64,8 @@ function call(cli,args,opts={}){
 }
 // No automatic activation. The owner provides a private plan and separately
 // either opts in to submitting the two probes or only checks current evidence.
-if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
+const main=()=>{try{return !!process.argv[1]&&pathToFileURL(realpathSync(resolve(process.argv[1]))).href===import.meta.url;}catch{return false;}};
+if(main()){
   let tmp;
   try{
     const [, , mode, file,...extra]=process.argv;
