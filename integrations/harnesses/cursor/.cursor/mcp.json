@@ -3,7 +3,7 @@
     "dalan": {
       "command": "dalan",
       "args": [
-        "mcp"
+        "mcp", "--catalog", "continuing"
       ]
     }
   }

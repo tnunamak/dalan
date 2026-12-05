@@ -5,10 +5,12 @@
 In an approved local project, merge the Dalan MCP entry into
 `.cursor/mcp.json` and copy `../shared/SKILL.md` byte-for-byte to
 `.cursor/skills/dalan/SKILL.md`. Use the separately approved parent Cursor MCP
-surface. This entry starts the ordinary local server, whose catalog is broader
-than the six tools in the shared Dalan contract. Naming one MCP server or
-instructing a model to use six tools is not an enforced allowlist. Do not
-install this package in a context that requires six-tool isolation. Keep
+surface. This entry starts the continuing catalog on the existing Dalan executable.
+The bridge restricts both discovery and calls to the six shared tools in
+this process; direct native Tasks and other tools remain unavailable here.
+That is server-side projection, not proof that a Cursor child inherits this
+configuration or that a Cursor client cannot reach separately configured servers.
+Keep
 existing approvals; do not enable auto-run to make this work.
 
 The optional `.cursor/agents/dalan.md` is a read-only helper, not a working
