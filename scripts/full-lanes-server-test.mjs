@@ -89,6 +89,28 @@ try {
   const noGrant=parse(await rpc('claim',{next:1,claimant:'fixture',acquisition_id:'fresh-saturated-cycle'}));
   assert.deepEqual(noGrant.claims,[]);
   check(parse(await rpc('list_pending')),saturated.free_lanes,saturated.ready_queued);
+  // Authoritative holder identity is visible on the owner route, not in the public worker view.
+  const ownerHeaders={'x-owner-capability':'synthetic-owner-capability'};
+  const ownerSnapshot=async grant=>{
+    const got=await admin('/get?id='+encodeURIComponent(grant.request_id)+'&peek=1',{},ownerHeaders);
+    assert.equal(got.status,200);
+    assert.equal(got.body.claim?.claim_id,grant.claim_id,'the active owner-visible holder changed');
+    assert.equal(got.body.claim?.epoch,grant.epoch,'the holder epoch changed');
+    return got.body;
+  };
+  assert.equal((await ownerSnapshot(first)).status,'claimed');
+  const note='Synthetic owner note while all lanes remain held';
+  const posted=await admin('/note',{id:first.request_id,text:note},ownerHeaders);
+  assert.equal(posted.status,200);
+  const current=parse(await rpc('get',{request_id:first.request_id,claim_id:first.claim_id}));
+  const sibling=parse(await rpc('get',{request_id:held[1].request_id,claim_id:held[1].claim_id}));
+  assert.equal(Object.hasOwn(current.claim,'claim_id'),false,'worker view must not disclose claim ids');
+  assert.ok(current.owner_notes.some(row=>row.text===note),'held job did not receive its owner note');
+  assert.ok(!sibling.owner_notes.some(row=>row.text===note),'owner note crossed to another held job');
+  assert.equal((await ownerSnapshot(first)).status,'claimed');
+  const afterNote=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'still working on the original grant'}));
+  assert.equal(afterNote.free_lanes,saturated.free_lanes);
+  assert.equal(afterNote.ready_queued,saturated.ready_queued);
   const finished=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
   check(finished,1,2);
   const receipt=finished.receipt_id ?? finished.report?.receipt_id;
