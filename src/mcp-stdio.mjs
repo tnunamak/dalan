@@ -1,3 +1,6 @@
+import {PassThrough, Writable} from 'node:stream';
+import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
+import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -486,7 +489,8 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
   const { id, method, params } = message;
   if (id === undefined) return null; // notification
   const meta = params?._meta;
-  const modern = method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES)));
+  // initialize is the legacy bootstrap method even if a client sends modern metadata.
+  const modern = method !== 'initialize' && (method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES))));
   const capabilities = meta?.[CLIENT_CAPABILITIES];
   if (modern) {
     const version = meta?.[VERSION_META];
@@ -506,12 +510,16 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
     }
     switch (method) {
-      case 'server/discover': return ok({ supportedVersions: [MODERN_VERSION], capabilities: { tools: {}, ...TASKS_CAPABILITIES },
-        instructions: `${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` });
+      case 'server/discover': {
+        try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
+          capabilities:{tools:{},...TASKS_CAPABILITIES},params,
+          instructions:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
+        catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
+      }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
       case 'ping': return ok({});
-      case 'tools/list': return ok({ tools: modern ? [...TOOLS,...workTools,delegateTool] : [...TOOLS,...workTools] });
+      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,delegateTool],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
@@ -571,19 +579,35 @@ export async function main({ input = process.stdin, output = process.stdout, max
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
-  const inflight = new Set();
-  const write = frame => output.write(`${JSON.stringify(frame)}\n`);
-  for await (const line of inputFrames(input, maxFrameBytes)) {
-    if (line === null) { write(rpcError(null, -32600, 'request frame exceeds byte limit')); continue; }
-    if (!line.trim()) continue;
-    let message;
-    try { message = JSON.parse(line); }
-    catch { write(rpcError(null, -32700, 'parse error')); continue; }
-    // Requests run concurrently: a long dalan_wait must not block a ping or another tool.
-    const work = handleFrame(message,{requesterWork}).then(frame => { if (frame) write(frame); }, error => {
-      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack ?? error, 4000)}\n`); write(rpcError(message?.id ?? null, -32603, 'internal error'));
-    }).finally(() => inflight.delete(work));
+  const inflight=new Set();
+  const admitted=new PassThrough();
+  const wireOutput=typeof output?.listeners==='function'?output:new Writable({
+    write(chunk,encoding,callback){try{output.write(chunk.toString());callback();}catch(error){callback(error);}}
+  });
+  const wire=new StdioServerTransport(admitted,wireOutput,{maxBufferSize:maxFrameBytes+1});
+  const send=frame=>wire.send(frame);
+  wire.onerror=()=>{void send(rpcError(null,-32700,'parse error')).catch(()=>{});};
+  // Use the maintained framing transport but leave Dalan's raw application
+  // extension routing on its exact revision. SDK core negotiation does not
+  // itself supply a server-side Tasks projection.
+  wire.onmessage=message=>{
+    const work=handleFrame(message,{requesterWork}).then(frame=>frame?send(frame):undefined,error=>{
+      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
+      return send(rpcError(message?.id??null,-32603,'internal error'));
+    }).finally(()=>inflight.delete(work));
     inflight.add(work);
+  };
+  await wire.start();
+  try {
+    // Preserve the original per-frame byte fence: oversized frames are refused
+    // without allocation growth or sacrificing the next valid reply.
+    for await(const line of inputFrames(input,maxFrameBytes)){
+      if(line===null){await send(rpcError(null,-32600,'request frame exceeds byte limit'));continue;}
+      if(line.trim())admitted.write(line+'\n');
+    }
+    await Promise.all(inflight);
+  } finally {
+    await wire.close();
+    admitted.destroy();
   }
-  await Promise.all(inflight);
 }
