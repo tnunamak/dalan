@@ -205,6 +205,50 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal((await admin('/cancel',{id:bundleId})).status,200);
     assert.equal(ok(await call('get',next)).pinned_input_bundle,undefined,'closed work terminates bundle access');
 
+
+    const exactGetId='req_single_pinned_input';
+    const exactGetScope='src/safe.txt';
+    const exactGetBytes=expected.get(exactGetScope);
+    assert.equal((await submit(exactGetId,{execution_scope:'read-only',scope_paths:[exactGetScope]})).status,200);
+    const exactGetClaim=ok(await call('claim',{request_id:exactGetId,claimant:'scoped-worker'}));
+    const exactGetBinding={request_id:exactGetId,claim_id:exactGetClaim.claim_id};
+    const originalFixtureHead=git('rev-parse','HEAD');
+    const movedBytes=Buffer.from('fixture moved after acquisition\n');
+    const assertSinglePinnedBundle=(page)=>{
+      assert(page,'live claim get did not return a bundle');
+      assert.equal(page.next_offset,null,'single-file fixture must fit in one response');
+      const bytes=Buffer.from(page.data_base64,'base64');
+      assert.equal(digest(bytes),page.sha256);
+      assert.equal(page.pin,base,'wire response must name the submitted pin');
+      const manifest=JSON.parse(bytes);
+      assert.equal(manifest.pin,base,'manifest must name the submitted pin');
+      assert.equal(manifest.scope_complete,true);
+      assert.deepEqual(manifest.files.map(file=>file.path),[exactGetScope],'only the exact scoped file may appear');
+      const [file]=manifest.files;
+      assert.deepEqual(Buffer.from(file.data_base64,'base64'),exactGetBytes,'file must match submitted pin bytes');
+      assert.equal(file.sha256,digest(exactGetBytes));
+      assert.equal(file.length,exactGetBytes.length);
+      return manifest;
+    };
+    try {
+      fs.writeFileSync(join(repo,exactGetScope),movedBytes);
+      const movedPin=commit();
+      assert.notEqual(movedPin,originalFixtureHead);
+      const {pinned_input_bundle:single}=ok(await call('get',exactGetBinding));
+      const manifest=assertSinglePinnedBundle(single);
+      const [file]=manifest.files;
+      const wrong=Buffer.from(JSON.stringify({
+        ...manifest,files:[{...file,data_base64:movedBytes.toString('base64'),length:movedBytes.length,sha256:digest(movedBytes)}],
+      }));
+      assert.throws(()=>assertSinglePinnedBundle({...single,data_base64:wrong.toString('base64'),sha256:digest(wrong),size:wrong.length}),
+        /file must match submitted pin bytes/,'a self-consistent HEAD bundle must fail the independent byte witness');
+      assert.equal((await ownerGet(exactGetId)).scoped_input_manifests[0].all_chunks_served,true);
+      ok(await call('finish',{...exactGetBinding,outcome:'completed',summary:'Scoped input reviewed',result:'Synthetic review complete.'}));
+      assert.equal(ok(await call('get',exactGetBinding)).pinned_input_bundle,undefined,'finish ends the old live bundle binding');
+    } finally {
+      git('reset','--hard',originalFixtureHead);
+    }
+
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';
     const exactScope = {execution_scope:'read-only',scope_paths:[unicodeFile,'src/safe.txt']};
