@@ -132,23 +132,34 @@ When a peer speaks A2A, Dalan maps A2A task, message and artifact to work, quest
 
 ### 6.1 Worker capacity and pacing
 
-**Status: proposed amendment.** Commit `9d16d8b` added this section after the original v2 review, without its taxonomy, prior-art gap analysis, or cross-family check. The accepted worker-side design remains the surrounding v2 text. Treat the table below as the historical proposal pending that review.
+**Status: proposed amendment.** The original worker-side design remains in
+force. [The first §6.1 proposal](https://github.com/tnunamak/dalan/blob/9d16d8b/docs/design/target-architecture-v2.md#61-worker-capacity-and-pacing)
+was added after the v2 review without its research method.
+[The worker-side amendment register](worker-side-amendment.md) records the
+sources, differences from v2, decisions and falsifiers for this revision.
 
-A caller gives the worker a task and a pushed repository anchor. Dalan tells the caller when that job can start, offers the worker exactly the work it can claim, and delivers pinned inputs through the same live claim. The worker uses its own tools and returns its result through the caller's native child route where qualified, or the durable inbox otherwise.
+1. **Show what happened.** A service reservation has an expiration. Claim and
+   substantive start require their own evidence. Queue and track-record
+   estimates use eligible work and keep incomplete observations visible.
+2. **Match work to worker demand.** A capable worker allocates its own execution
+   slots before asking for work. Dalan grants at most that demand, eligible work
+   and its service's admission limits. The same local slot and acquisition
+   survive an exact retry. Wake hints prompt a pull. Known blocked rows stay out
+   of ready counts and new-work wakes.
+3. **Keep time and authority separate.** Only a current claim's activity can
+   renew its lease. Measure liveness and the absolute attempt bound separately
+   where the adapter supports both. Keep the existing lease contract for other
+   adapters. Expiry fences controlled effects and leaves physical stop unknown
+   unless the host confirms it.
+4. **Qualify adaptive pacing separately.** On an opaque host, the current
+   pull or batch request expresses demand. Unknown headroom remains unknown.
+   Before adapting, compare a route-scoped policy using attributed pressure with
+   the existing behavior. A wake receipt, unrelated 429, or unresolved lease
+   loss cannot establish a provider limit.
 
-| Decision | Dalan parity rows from §1.1 | Acceptance |
-|---|---|---|
-| Full-feature delegation is the default. A build marker selects implementation of the whole authorized repository. Old file hints describe focus. Exclude known secret paths mechanically. | D1 call, D8 repository access, D9 execution, D16 pushed anchor | The native caller submits one build spanning multiple directories on a pushed commit. The worker can edit across the repository and return a patch. Known secret inputs and writes are withheld. No file-count rule. |
-| Each worker gets its own capacity reading. Base a configured ceiling on observed simultaneous claims and genuine provider limits. Use eligible ready work and usable lanes after reservations and holds to compute the one `next_action` on list, claim, progress and finish. | D2 admission, D12 breaks, D14 session length, D17 worker state | Four usable lanes and four ready jobs offer four. Four lanes and one ready job offer one. A hold or reservation reduces the offer with its reason. Recorded claim and session evidence make it possible to verify and revise the ceiling. Silence alone does not establish a provider limit. |
-| Activity on the live claim refreshes its idle lease within the worker's configured limit. Publish the effective duration and deadline. Where a negotiated protocol uses explicit renewal, use its renewal command. | D2 admission, D7 progress, D11 recovery | The current holder's activity moves the deadline. Earlier epochs, expired claims and foreign connections cannot renew it. A queue listing or other work cannot extend the lease. |
-| Authorized scoped reads get one pinned file bundle and manifest, with a hash per path and a digest for the whole bundle. Deliver it inline if it fits; page the same verified bytes by digest when it does not. | D8 repository access, D11 recovery, D16 pushed anchor | A worker reads several pinned files without per-file forge requests. Retrying the bundle returns the same digest or an explicit discrepancy. The worker must present its current claim and retain read authority on every page. A stale holder or revoked reader receives no further bytes. The owner can distinguish a complete set from omitted inputs. |
-| A verified result becomes a patch or a draft PR under current publication authority. | D9 execution, D10 result shape, D11 recovery | The owner verifies the anchor and the scoped delivery evidence where required. A standing install policy and the current relationship or work grant constrain publication at the time of push. Revoked or unrelated grants produce patch-only results. Retrying recovers the original draft. Owner acceptance stays separate. |
-| Known blocked work stays visible with its reason and stays out of ready counts, admission forecasts, dispatch and wakes until verified eligible again or retired. | D2 admission, D12 breaks, D17 worker state | A blocked queue head cannot remove an eligible job from an offer or generate a wake. On reopen, the same rules apply to the persisted block. |
-| Count unsuccessful runs by observed reason, alongside the cohort size. Keep rate-limit evidence distinct from worker-reported inability to run. | D13 policy refusals, D15 output quality, D17 track record | Compare live intervals by worker, kind and release. A reason breakdown sums to the displayed count. An inferred reason never becomes a confirmed provider refusal. |
-
-Verify the combined journey with a synthetic repository: reserve a slot, claim it, verify the input digest, return an exact check, hand back the patch or authorized draft, and observe the native receipt or durable inbox. Repeat with a blocked head and an expired or revoked claim.
-
-The D-numbers here are the caller's parity rows. Section 14 names its separate taxonomy and protocol packet identifiers. Fixtures prove the relevant decisions in isolation. Update the deployment parity evidence after the corresponding live requester and worker journeys.
+Pushed inputs, scoped manifests, result evidence and publication authority
+remain governed by §§3, 7 and 14. The worker-side amendment adds no new
+provider or publication permission.
 
 ## 7. Worker capability (full native ability)
 
@@ -181,7 +192,7 @@ Dalan reports facts about its own work. Fleet-level measures (delegation share p
 | Report | Definition | Source |
 |---|---|---|
 | Track record per kind and worker | Separate counts: unable to run, checks failed, check passed, landed, refused by provider; n and window | Lifecycle events and report outcomes (per-kind grouping is being added) |
-| Admission accuracy | For `start: now`: share that started within 5 minutes. For `queued`: stated p50 against actual start | Admission answer stored at submit (new) |
+| Admission accuracy | For a reservation (legacy `start: now`): share that claimed before expiry and share with an observed substantive start within 5 minutes. For `queued`: stated p50 against actual start, with censoring reported separately | Admission answer stored at submit (new) |
 | Starved minutes | Minutes with queued eligible work and a free, live lane | `lane_utilization.idle_while_queued` exists but is global; per worker is new |
 | Could not check my work | Build results with no passing test run of either evidence label, split into no check run, check failed, and unable to run | Evidence labels (new) |
 | Time to claim, time to start, time to result | p50 and p90 per class and kind; censored samples counted apart | `queue_latency` exists but is global; per class and kind, `started`, and time to result are new |
@@ -219,6 +230,8 @@ Each workaround names the missing capability it supplies and what removes it.
 Captured in the research library (not in this repo): async completion contracts for seven coding harnesses; the late-2026 survey of how Claude Code, Codex, T3 Code, Copilot, Devin and Cursor return delegated work and which allow an outside wake; T3 local ACP providers running delegated children; the finding that delegated-agent products separate the job, its runs and its results, and that none shows a reliable ETA; hosted coding agents bridging to local orchestrators through PR and issue webhooks; the finding that agent standards fit edges, not contributor authority; and the finding that a ChatGPT agent can be woken only through its own conversation (MCP Events).
 
 Primary sources behind the claims in sections 4 and 9, as read on 2026-11-27: [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp) (Tasks support and polling); [ACP v2 migration guide](https://agentclientprotocol.com/protocol/v2/migration) (a preview; not an outside completion path); the MCP Tasks extension proposal SEP-2663 (`io.modelcontextprotocol/tasks`, MCP 2026-07-28); T3 Code source at commit 3dbefda28 (files and lines cited where used); Dalan `main` at d0dd670 (files and lines cited where used).
+
+Worker-side prior art and its limits are recorded in the [amendment register](worker-side-amendment.md#sources).
 
 ## 12. Separation: Dalan and the tooling built on it
 
