@@ -51,6 +51,7 @@ jobs:
       - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
+          DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
           DALAN_TEST_VERIFY_DEPENDENCIES: '1'
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
