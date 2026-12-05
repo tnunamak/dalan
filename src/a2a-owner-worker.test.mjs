@@ -6,14 +6,15 @@ import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {parseWorkers,destinationDisclosure} from './workers.mjs';
 import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
+import {workerAdapterDispatcher} from './worker-adapter-registry.mjs';
 
 test('production owner worker seam uses an ordinary approved Store claim, fake SDK endpoint, and authoritative receipt',async()=>{
   const root=mkdtempSync(join(tmpdir(),'a2a-route-'));
   const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
   const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
     supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
-  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
-  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
+  let now=Date.now(), allowed=true, changed=false, declared='a2a-owner-step-v1', state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
+  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{adapter:'a2a-owner-step-v1',destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
   const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection&&allowed});
   const job=(id,lease=60000)=>{
     const a={schema_version:1,request_id:id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'};
@@ -36,7 +37,11 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     if(state==='TASK_STATE_COMPLETED')remote.artifacts=[{artifactId:'inert',parts:[{text:'Exact returned text\r\n'}]}];
     return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:remote}),{headers:{'content-type':'application/json'}});
   };
-  const make=()=>createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
+  const make=()=>{
+    const step=createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
+    return workerAdapterDispatcher({store,configuredAdapter:()=>declared,
+      entries:[{worker,adapter:'a2a-owner-step-v1',step}]}).step;
+  };
   try{
     assert.equal(createA2aOwnerWorker({store}),null);
     assert.throws(()=>createA2aOwnerWorker({store,config:{...config,endpoint:'http://invalid/no'},authenticatedFetch:fake,connectionLive:()=>true}),/unqualified/);
@@ -44,6 +49,10 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     job(id);
     const step=(action,extra={})=>run({requestId:id,ownerCapability:'fixture-owner-token',action,...extra});
     await assert.rejects(run({requestId:id,ownerCapability:'foreign',action:'offer'}),/invalid owner capability/);
+    declared=undefined;
+    await assert.rejects(step('offer'),error=>error.code==='worker_adapter_unavailable');
+    assert.equal(calls.length,0);
+    declared='a2a-owner-step-v1';
     changed=true;await assert.rejects(step('offer'),/destination/);changed=false;
     allowed=false;await assert.rejects(step('offer'),/destination/);allowed=true;
     assert.equal(calls.length,0);

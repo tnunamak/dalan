@@ -5,6 +5,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+import { workerAdapterDispatcher } from './worker-adapter-registry.mjs';
 import { createA2aRequester } from './a2a-requester.mjs';
 import { adminRequest } from './acp-bridge.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
@@ -429,7 +430,7 @@ store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
-let a2aOwnerWorker=null;
+const registeredWorkerAdapters=[];
 if(a2aRouteFile){
   if(!as||!path.isAbsolute(a2aRouteFile))throw Error('A2A worker needs an absolute private config path and built-in authorization');
   const info=fs.lstatSync(a2aRouteFile);
@@ -437,16 +438,20 @@ if(a2aRouteFile){
     throw Error('A2A worker config must be a local owned mode-0600 regular file');
   const config=JSON.parse(fs.readFileSync(a2aRouteFile,'utf8'));
   const token=readEnv('DALAN_A2A_WORKER_TOKEN');
-  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
+  if(!token||workers.workers.get(config.worker)?.adapter!=='a2a-owner-step-v1')
+    throw Error('A2A worker requires authentication and an explicitly declared a2a-owner-step-v1 profile');
   registerSecret(token);
-  a2aOwnerWorker=createA2aOwnerWorker({store,config,
+  const step=createA2aOwnerWorker({store,config,
     connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
     authenticatedFetch:(url,init)=>{
       const headers=new Headers(init.headers);headers.set('Authorization','Bearer '+token);
       return fetch(url,{...init,headers,redirect:'error'});
     },
   });
+  registeredWorkerAdapters.push({worker:config.worker,adapter:'a2a-owner-step-v1',step});
 }
+const workerAdapters=workerAdapterDispatcher({store,entries:registeredWorkerAdapters,
+  configuredAdapter:worker=>currentRepoPolicy().workers.get(worker)?.adapter});
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
 const workspace=workspaceEnabled?new Workspace(store):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
@@ -1878,10 +1883,11 @@ const adminServer=http.createServer(async(req,res)=>{
       });
     }
     if(url.pathname==='/a2a-worker/step'&&req.method==='POST'){
-      if(!a2aOwnerWorker)return json(res,404,{error:'not found'});
+      if(!workerAdapters.enabled)return json(res,404,{error:'not found'});
       adminOperator(req);
-      return json(res,200,await a2aOwnerWorker({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
-        action:body.action,operationId:body.operation_id,questionId:body.question_id}));
+      try{return json(res,200,await workerAdapters.step({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
+        action:body.action,operationId:body.operation_id,questionId:body.question_id}));}
+      catch(error){if(error?.code==='worker_adapter_unavailable')return json(res,409,{code:error.code,error:error.code});throw error;}
     }
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});

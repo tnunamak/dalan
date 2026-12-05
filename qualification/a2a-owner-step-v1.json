@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_qualification_record_not_wire_protocol",
+  "adapter_id": "a2a-owner-step-v1",
+  "observed_on": "2026-12-05",
+  "pins": {
+    "dalan_commit": "6989ff9ce4fc7aa7315dafa3a190b47efbda7614",
+    "requester_ref": "operator-stepped private admin route",
+    "worker_host_ref": "isolated synthetic SDK fixture only",
+    "protocol": "a2a-1.0-jsonrpc",
+    "sdk": "@a2a-js/sdk 1.3.0",
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "worker"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "private_loopback",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "host_loopback_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "lan_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "unix_sockets_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "credential_services_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "closed_inherited_fds",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "read_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "write_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "full_tree_cancel_verified",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "offline_transition_revokes_connections",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "artifact_export_no_follow",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "runner_observed_evidence",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "native_darwin_execution",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "immutable_input_snapshot",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "identified_questions",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "documentation",
+    "run_refs": []
+  },
+  "limits": [
+    "Registration does not verify a live provider or enable automatic execution.",
+    "No requirement is satisfied by this configuration-only record.",
+    "Existing owner, destination, live-claim and SDK transport fences still apply."
+  ]
+}

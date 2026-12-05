@@ -3,7 +3,9 @@
 No route runs unless the bridge operator explicitly configures one new worker,
 outside the existing built-in workers, with the bridge's built-in auth,
 normal worker connection/claim and a destination disclosure whose provider is
-the exact approved HTTPS endpoint. The requester approves the destination
+the exact approved HTTPS endpoint. Declare `adapter: "a2a-owner-step-v1"` in
+that worker’s existing profile. This opt-in does not qualify capabilities or
+start a new dispatcher loop. The requester approves the destination
 revision on normal submission. The worker still acquires its ordinary lane.
 
 Set an owned mode-0600 absolute JSON file in `DALAN_A2A_WORKER_CONFIG` with
