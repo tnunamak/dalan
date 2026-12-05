@@ -8,3 +8,18 @@ This adapter uses native `spawn_agent`, `followup_task` and Codex's native wait/
 4. On an authorized host, verify that the native spawn tool sees `dalan`, that the child actually sees the configured Dalan MCP, and that native completion delivers the original report digest; use `followup_task` on the same native handle and confirm one linked Dalan request. This is a host gate. Timeout only leaves a pending job; never start a second job on that evidence.
 
 References: [plugin manifest](https://developers.openai.com/plugins/build/plugins), [custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [MCP timeout and tool filtering](https://learn.chatgpt.com/docs/config-file/config-reference). The deterministic fixture checks generation and TOML syntax, not real activation, timing or exact output transport.
+
+### Check the optional 30-minute native hold
+
+On the explicitly approved installed host, capture a metadata-only NDJSON
+export with one monotonic clock, distinct parent/child identities, native
+launch, durable offer, the single 1800-second MCP wait and its actual terminal
+observation. The event names and fields are in the synthetic contract test;
+this is not an importer for undocumented host log formats. Capture only
+observed usage and turn coverage; omit unobservable counters. Run
+`node integrations/harnesses/codex/hold-receipt.mjs CAPTURE.ndjson`.
+Exit 0 qualifies the queued hold, 2 identifies short/ambiguous/host-deadline/
+interrupted observation, and 1 rejects malformed or contradictory evidence.
+The receipt cannot qualify native result delivery or infer model cost from
+wall time alone. Do not include prompts, report bodies, tokens used for sign-in,
+or private paths in the export.
