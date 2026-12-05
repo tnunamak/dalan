@@ -1144,6 +1144,11 @@ export class Store {
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
       setupContinuingEvents(this.db);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_rewake_capacity(
+        worker TEXT NOT NULL,subject TEXT NOT NULL,connection_id TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,free_lanes INTEGER NOT NULL,
+        PRIMARY KEY(worker,subject,connection_id)
+      );`);
       // These owner-only projections need no backfill and leave existing job receipts intact.
       this.db.exec(`CREATE TABLE IF NOT EXISTS continuing_subagents(
         subagent_id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL,
@@ -2705,6 +2710,65 @@ export class Store {
     if(progressMax!==undefined) set.run(progressMax,'denial_progress');
     if(reportMax!==undefined) set.run(reportMax,'denial_report');
   }
+  recordOrdinaryRewakeCapacity({worker,subject,connectionId,freeLanes,accepting}) {
+    if(worker!=='dot'||typeof connectionId!=='string'||!connectionId||!Number.isInteger(freeLanes)||freeLanes<0)return;
+    const now=this.nowMs();
+    this.db.prepare(`INSERT INTO ordinary_rewake_capacity VALUES(?,?,?,?,?)
+      ON CONFLICT(worker,subject,connection_id) DO UPDATE SET observed_at=excluded.observed_at,free_lanes=excluded.free_lanes`)
+      .run(worker,subject,connectionId,now,accepting?freeLanes:0);
+    this.db.prepare('DELETE FROM ordinary_rewake_capacity WHERE observed_at<?').run(now-300_000);
+  }
+  // Only original authorized requester/worker relationships use this strict
+  // evidence fence; preserve legacy and non-caller availability semantics.
+  ordinaryRewake(sub,id) {
+    return sub?.worker==='dot'&&!!sub.connection&&
+      this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND caller_waiting=1 AND priority='normal' AND owner_hash IS NOT NULL").get(id)&&!this.isProtocolJob(id);
+  }
+  ordinaryRewakeEligible(sub,id,limits=this.limits,{eventId=null}={}) {
+    if(!this.subscriptionActive(sub)||!this.subscriptionVisible(sub)||this.holdingBreak(sub.worker))return false;
+    const connection=this.subscriptionConnection(sub);
+    const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
+    const observed=this.db.prepare('SELECT observed_at,free_lanes FROM ordinary_rewake_capacity WHERE worker=? AND subject=? AND connection_id=?')
+      .get(sub.worker,sub.principal,connection?.connection_id??'');
+    if(!observed||observed.free_lanes<1||observed.observed_at>now||
+      now-observed.observed_at>Math.min(300_000,cadence+60_000))return false;
+    const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
+    if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
+    const approved=this.destinationApproval(id);
+    if(approved){
+      let current;
+      try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return false;}
+      if(current?.revision!==approved.revision||current.policy?.allowed!==true)return false;
+    }
+    const earlier=this.db.prepare(`SELECT state,attempt_started_at,created_at FROM notifications
+      WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
+      ORDER BY rowid DESC LIMIT 1`).get(id,sub.id,eventId);
+    // No bypass of a pending/sending/uncertain delivery, and a new
+    // generation only follows positively reconciled transport delivery.
+    const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??'');
+    if(earlier?.state!=='delivered'||!Number.isFinite(previous)||now-previous<cadence)return false;
+    if(!eventId){
+      const prior=this.db.prepare('SELECT next_due_at FROM assignment_reannouncements WHERE request_id=? AND subscription_id=?').get(id,sub.id);
+      if((prior?.next_due_at??0)>now)return false;
+    }
+    return true;
+  }
+  ordinaryRewakeStatus() {
+    const recent=iso(this.nowMs()-24*HOUR);
+    const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
+      max(r.last_announced_at) last_intent_at
+      FROM assignment_reannouncements r JOIN assignments a USING(request_id) WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    const rows=this.db.prepare(`SELECT n.state,count(*) n FROM notifications n JOIN assignments a USING(request_id)
+      JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+    const hops=this.db.prepare(`SELECT n.created_at,min(l.at) claim_at FROM notifications n JOIN lifecycle_events l
+      ON l.request_id=n.request_id AND l.type='claimed' AND l.source='live' AND l.at>=n.created_at
+      JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered' GROUP BY n.id`).all(recent);
+    const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
+    return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
+      claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
+  }
   // Flat queue re-wake. Per active subscription, each tick queues at most one ordinary availability event (wake_kind
   // 'rewake'), and only when the subscription's principal has a free lane, no assignment wake (submit or rewake) for the
   // subscription is pending, sending or failed (a failed one is being retried, at most a minute apart, and that retry is the
@@ -2740,7 +2804,14 @@ export class Store {
       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
       const eligible=this.rewakeCandidates(sub.id,limits);
       if(!eligible.length||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,eligible[0].request_id)<=0) continue;
-      this.queueEvent(eligible[0].request_id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
+      const id=eligible[0].request_id, strict=this.ordinaryRewake(sub,id);
+      if(strict&&!this.ordinaryRewakeEligible(sub,id,limits))continue;
+      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
+      if(!eventId)continue;
+      if(strict)this.db.prepare(`INSERT INTO assignment_reannouncements(request_id,subscription_id,count,last_announced_at,next_due_at)
+        VALUES(?,?,1,?,?) ON CONFLICT(request_id,subscription_id) DO UPDATE SET
+        count=count+1,last_announced_at=excluded.last_announced_at,next_due_at=excluded.next_due_at`)
+        .run(id,sub.id,this.stamp(),now+Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs));
       announced++;
       if(brk) {
         const table=brk.id<0?'scoped_worker_breaks':'worker_breaks';
@@ -2780,6 +2851,8 @@ export class Store {
     if(this.subscriptionFreeLanes(sub,undefined,undefined,row.request_id)<=0) return 'no free lane';
     if(this.capacityHoldUntil(sub.worker)) return 'the worker reported a capacity denial; waiting for a slot';
     if(!this.rewakeCandidates(row.subscription_id).some(x=>x.request_id===row.request_id)) return 'head no longer eligible';
+    if(this.ordinaryRewake(sub,row.request_id)&&!this.ordinaryRewakeEligible(sub,row.request_id,this.limits,{eventId:row.id}))
+      return 'original delivery or recent capacity is not verified';
     return null;
   }
   subscribe(id, url, secret, expires, principal='local-principal',worker='dot',connection=null) {
@@ -4532,9 +4605,12 @@ export class Store {
     if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
   }); }
   recoverSends() { return this.transaction(() => {
-    const rows=this.db.prepare("SELECT id,kind,request_id FROM notifications WHERE state='sending'").all();
+    const rows=this.db.prepare("SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'").all();
     for (const row of rows) {
-      this.db.prepare("UPDATE notifications SET state=?,uncertain_reason='interrupted send' WHERE id=?").run(row.kind==='event'?'failed':'uncertain',row.id);
+      const ordinary=row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&this.ordinaryRewake(
+        this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id),row.request_id);
+      this.db.prepare("UPDATE notifications SET state=?,uncertain_reason='interrupted send' WHERE id=?")
+        .run(row.kind==='event'&&!ordinary?'failed':'uncertain',row.id);
       if(row.request_id&&['t3','blocker','watch'].includes(row.kind)) this.lifecycle(row.request_id,'delivery_uncertain','system',`${row.kind}: interrupted send`);
     }
     for(const row of this.db.prepare("SELECT * FROM notifications WHERE state='waiting'").all()) {
@@ -4661,7 +4737,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
+    return {ordinary_dot_rewake:this.ordinaryRewakeStatus(),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
