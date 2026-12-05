@@ -57,10 +57,12 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "@tnunamak/gozar": "0.5.11",
     "oidc-provider": "9.13.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "acorn": "8.15.0",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
