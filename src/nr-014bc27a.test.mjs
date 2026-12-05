@@ -74,3 +74,41 @@ test('a failed heartbeat closes the HTTP response and aborts its waiting handoff
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('local trial response is SSE only after receiving stream bytes', { timeout: 30_000 }, async () => {
+  const { harness } = await import('../scripts/fault-cancel-finish-e2e.mjs');
+  const method = 'initialize';
+  const input = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'local-fixture', version: '0' } };
+  const prior = process.env.DALAN_TRIAL_SSE;
+  async function open(label, trial) {
+    process.env.DALAN_TRIAL_SSE = trial ? '1' : '0';
+    try { return await harness(label); }
+    finally {
+      if (prior === undefined) delete process.env.DALAN_TRIAL_SSE;
+      else process.env.DALAN_TRIAL_SSE = prior;
+    }
+  }
+
+  const ordinary = await open('ordinary-wire', false);
+  try {
+    await ordinary.start();
+    const wire = await ordinary.rpc(method, input, { dropAfterHeaders: true, streamableAccept: true });
+    assert.match(wire.contentType, /^application\/json(?:;|$)/i);
+    assert.equal(wire.eventStreamBytes, 0);
+    assert.deepEqual(await ordinary.rpc(method, input, { dropAfterHeaders: true }), { headersOnly: true });
+  } finally {
+    await ordinary.close();
+  }
+
+  const trial = await open('trial-wire', true);
+  try {
+    await trial.start();
+    const wire = await trial.rpc(method, input, { dropAfterHeaders: true, streamableAccept: true });
+    assert.match(wire.contentType, /^text\/event-stream(?:;|$)/i);
+    assert.ok(wire.eventStreamBytes > 0, 'headers alone are not proof of a streamed response');
+    // An ordinary request that discards its body is still a separate control.
+    assert.deepEqual(await trial.rpc(method, input, { dropAfterHeaders: true }), { headersOnly: true });
+  } finally {
+    await trial.close();
+  }
+});
