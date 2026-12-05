@@ -73,11 +73,16 @@ export async function harness(label,{legacyHome=false}={}) {
       req.setTimeout(10000,()=>req.destroy(new Error('admin timeout')));req.on('error',reject);req.end(body);
     });
   }
-  async function rpc(method,params={}) {
+  async function rpc(method,params={},{dropAfterHeaders=false}={}) {
     const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{
       method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(10000),
       body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});
-    assert.equal(response.status,200);const value=await response.json();assert.ok(!value.error,JSON.stringify(value));return value.result;
+    assert.equal(response.status,200);
+    if(dropAfterHeaders) {
+      await response.body?.cancel();
+      return {headersOnly:true};
+    }
+    const value=await response.json();assert.ok(!value.error,JSON.stringify(value));return value.result;
   }
   async function tool(name,args={}) {
     const value=await rpc('tools/call',{name,arguments:args});
@@ -168,6 +173,30 @@ async function main() {
       await check(f,claim,results[i%2?1:0],results[i%2?0:1]);
     }
     console.log('PASS 50 concurrent cancel/finish races '+JSON.stringify(counts));
+    // Legacy application floor: abandon a response after its HTTP headers,
+    // without ever decoding the receipt. This is not a wire-era cancellation test.
+    {
+      const f=h.fixture();
+      await h.submit(f);
+      const grant=await h.tool('claim',{request_id:f.id,claimant:'fixture'});
+      assert.ok(grant.claim_id);
+      const finish={request_id:f.id,claim_id:grant.claim_id,outcome:'completed',summary:'lost reply',result:'durable synthetic result'};
+      assert.deepEqual(await h.rpc('tools/call',{name:'finish',arguments:finish},{dropAfterHeaders:true}),{headersOnly:true});
+      const committed=await h.ownerGet(f);
+      assert.equal(committed.status,'finished');
+      assert.equal(committed.report?.result,finish.result);
+      assert.ok(committed.report?.receipt_id);
+      assert.equal(committed.cancelled_at,null,'transport loss does not cancel the job');
+      assert.equal(committed.compute_stopped,false,'receipt does not prove a process stopped');
+      const replay=await h.tool('finish',finish);
+      assert.equal(replay.receipt_id,committed.report.receipt_id);
+      assert.equal(replay.result_authority,committed.report.result_authority);
+      const after=await h.ownerGet(f);
+      assert.deepEqual(after.report,committed.report,'the receipt replay cannot alter the authoritative report');
+      assert.equal(after.lifecycle_events.filter(event=>event.type==='cancelled'||event.type==='withdraw_work').length,0);
+      finishedIds.add(f.id);
+      console.log('PASS legacy response loss preserves exact authoritative report and receipt; SSE-era timing not tested');
+    }
     // Deterministic controls cover both serial outcomes even if all races choose one.
     for(const cancelFirst of [true,false]) {
       const f=h.fixture();await h.submit(f);
