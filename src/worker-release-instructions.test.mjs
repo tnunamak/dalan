@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -45,19 +45,28 @@ test('only a known incompatible exact schema is refused; absent/unknown legacy m
     assert.equal(next.pending({...dot,local:true}),null);
   }finally{db.close();}
 });
-test('notification replay yields stable ID, is not receipt proof, and needs a live capable session',async()=>{
+test('routine instruction or activation evolution does not invalidate a pinned catalog',async()=>{
   const db=new DatabaseSync(':memory:');
-  try {
-    const a=create(db),seen=[];
-    const send=async frame=>{seen.push(frame);};
-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001'},send),false);
-    await assert.rejects(a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},async()=>{throw Error('closed');}));
-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),true);
-    assert.equal(await create(db).replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),false);
-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session002',toolsListChanged:true},send),true);
-    assert.deepEqual(seen[0],seen[1]);
-    assert.equal(seen[0].method,'notifications/tools/list_changed');
-    assert.equal(a.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].acknowledged_at,null);
+  try{
+    const a=create(db), b=create(db,{activation:'install-fixture-b',instructions:'New guidance'});
+    assert.notEqual(a.metadata.release_id,b.metadata.release_id);
+    assert.equal(a.metadata.schema_sha256,b.metadata.schema_sha256);
+    assert.equal(b.refusal(dot,a.metadata,'claim'),null);
+    const never=async()=>{throw Error('unexpected invalidation')};
+    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata},never),false);
+    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},never),false);
+    const changedTools=[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]];
+    const c=create(db,{tools:changedTools}), d=create(db,{tools:changedTools,instructions:'Different instructions'});
+    const seen=[], send=async frame=>{seen.push(frame);};
+    const options={sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata};
+    await assert.rejects(c.replayCatalogEvent(dot,options,async()=>{throw Error('closed');}));
+    assert.equal(await c.replayCatalogEvent(dot,options,send),true);
+    assert.equal(await d.replayCatalogEvent(dot,options,send),false);
+    assert.equal(await d.replayCatalogEvent(dot,{...options,sessionId:'session002'},send),true);
+    assert.equal(seen[0].params._meta['dev.dalan/worker-release'].event_id,seen[1].params._meta['dev.dalan/worker-release'].event_id);
+    assert.equal(c.status(['dot']).workers[0].acknowledged_at,null);
+    const docsOnly=create(db,{tools:[{...tools[0],description:'Different tool description',inputSchema:{...tools[0].inputSchema,description:'Different input documentation'}},tools[1]]});
+    assert.equal(docsOnly.refusal(dot,a.metadata,'claim'),null);
   }finally{db.close();}
 });
 
@@ -97,5 +106,22 @@ test('builtin binding source excludes revoked, expired and other-resource grants
     assert.equal(compatibleReleaseReply({ok:false}),false);
     assert.equal(compatibleReleaseReply({ok:true},true),false);
     assert.equal(compatibleReleaseReply({ok:true}),true);
+  }finally{db.close();}
+});
+
+test('checked-in modern, legacy and T3 catalog fixtures are invariant across two instruction releases',()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    for(const file of ['catalog.golden.json','catalog.legacy-v46.tools.json','catalog.t3-on.tools.golden.json']){
+      const raw=JSON.parse(readFileSync(new URL('../scripts/fixtures/'+file,import.meta.url)));
+      const definitions=Array.isArray(raw)?raw:raw.tools?.tools??raw.tools;
+      assert.ok(Array.isArray(definitions)&&definitions.length>0,file);
+      const snapshot=JSON.stringify(definitions);
+      const before=create(db,{tools:definitions,instructions:'First release'});
+      const after=create(db,{tools:definitions,instructions:'Second release',activation:'second-release'});
+      assert.notEqual(before.metadata.release_id,after.metadata.release_id);
+      assert.equal(before.metadata.schema_sha256,after.metadata.schema_sha256);
+      assert.equal(JSON.stringify(definitions),snapshot);
+    }
   }finally{db.close();}
 });

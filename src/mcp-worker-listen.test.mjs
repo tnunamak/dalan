@@ -27,12 +27,14 @@ async function frames(response,n){
     return out;
   }finally{await reader.cancel();}
 }
-test('official SDK stream delivers ack first then an authenticated release change; reconnect stable, new activation distinct',{timeout:2000},async()=>{
+test('official SDK stream delivers ack first then known catalog change; activation-only replay keeps the same catalog event',{timeout:2000},async()=>{
   const db=new DatabaseSync(':memory:');
+  const old=createWorkerInstructionRelease(db,{version:identity.version,tools:[]});
+  const cached={...rpc,params:{...rpc.params,_meta:{...rpc.params._meta,[releaseMetadataKey]:old.metadata}}};
   async function read(activation){
-    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[],activation});
+    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[{name:'claim',inputSchema:{type:'object'}}],activation});
     const listen=createWorkerListenBoundary({identity,workerRelease:release,maxStreamMs:500});
-    const out=await listen({rpc,headers,principal,stillAuthorized:async p=>p===principal});
+    const out=await listen({rpc:cached,headers,principal,stillAuthorized:async p=>p===principal});
     try{
       assert.equal(out.response.status,200);
       assert.match(out.response.headers.get('content-type'),/text\/event-stream/);
@@ -53,7 +55,7 @@ test('official SDK stream delivers ack first then an authenticated release chang
     assert.equal(isWorkerListen(rpc,{...headers,'mcp-protocol-version':'2025-11-25'}),false);
     const a=await read('activation-a');
     assert.equal(await read('activation-a'),a);
-    assert.notEqual(await read('activation-b'),a);
+    assert.equal(await read('activation-b'),a);
   }finally{db.close();}
 });
 test('wrong principal is rejected and revocation after ACK does not publish late data',{timeout:2000},async()=>{
