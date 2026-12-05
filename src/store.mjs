@@ -1834,6 +1834,12 @@ export class Store {
     return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
       offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
   }
+  // Only authenticated owner projections may call this, after owner/job fencing.
+  continuingAttribution(id) {
+    const row=this.db.prepare(`SELECT a.target_worker FROM assignments a
+      JOIN continuing_subagent_jobs j ON j.request_id=a.request_id WHERE a.request_id=?`).get(id);
+    return row?{selected_worker:row.target_worker}:{};
+  }
   subagentHistory(subagentId, credential, after=0, limit=30) {
     this.subagentOwner(subagentId,credential);
     if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
@@ -1842,7 +1848,7 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
-      return {request_id,status:item.status,created_at:item.created_at,follows:item.follows??null,
+      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at}:null};
     });
