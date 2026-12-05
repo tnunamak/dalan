@@ -13,9 +13,95 @@ import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
-import { handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
+import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+
+// This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
+if(process.argv.includes('--continuing-fixture-only')) {
+  const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
+  const postCalls=[], ownerJobs=new Map();
+  let legacy=false, offer=true, native=false;
+  const credential=()=> 'fixture qualification';
+  const call=async(route,{method,token,payload})=>{
+    assert.equal(token,'fixture qualification');
+    const url=new URL(route,'http://fixture.invalid');
+    if(method==='POST')postCalls.push([url.pathname,payload]);
+    if(url.pathname==='/subagent') {
+      if(legacy)throw Object.assign(new Error('not found'),{http_status:404});
+      if(!ownerJobs.size)throw Object.assign(new Error('subagent_unavailable'),{http_status:400});
+      return {subagent_id:ids.subagent,work:[...ownerJobs.values()]};
+    }
+    if(url.pathname==='/submit') {
+      const job={request_id:payload.assignment.request_id,status:'queued',subagent_id:payload.subagent_id};
+      assert.equal(payload.owner_token,token);
+      if(ownerJobs.has(job.request_id))return {...job,duplicate:true};
+      ownerJobs.set(job.request_id,job);
+      return job;
+    }
+    if(url.pathname==='/get') {
+      assert.equal(url.searchParams.get('peek'),'1');
+      const job=ownerJobs.get(url.searchParams.get('id'));
+      return {...job,...(offer?{offer:{state:'accepted'}}:{})};
+    }
+    if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
+    if(url.pathname==='/answer')return {request_id:payload.id,question_id:payload.question_id,answered:true};
+    if(url.pathname==='/cancel-if-queued')return {request_id:payload.id,status:'claimed',cancelled:false,disposition:'already_accepted'};
+    throw new Error('unexpected owner route');
+  };
+  const newSession=()=>{
+    const requesterWork=createRequesterWorkRoute({call,credential});
+    return (name,args)=>handleFrame({jsonrpc:'2.0',id:21,method:'tools/call',
+      params:{name,arguments:args,...(native?{_meta:{
+        'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities':{extensions:{'io.modelcontextprotocol/tasks':{}}},
+      }}:{})}},{requesterWork});
+  };
+  let rpc=newSession();
+  const assignment={request_id:ids.first,brief:'Read this sample',inputs:[],
+    expected_output:'A short report',execution_scope:'read-only',schema_version:1};
+  const initial={assignment,subagent_id:ids.subagent};
+  const first=await rpc('dalan_work_offer',initial);
+  assert.equal(first.result.structuredContent.request_id,ids.first);
+  assert.equal(first.result.structuredContent.subagent_id,ids.subagent);
+  assert.equal(first.result.structuredContent.status,'queued');
+  assert.ok(!JSON.stringify(first).includes('fixture qualification'));
+  assert.equal(postCalls.length,1);
+  assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32021);
+  native=true;
+  assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32602);
+  native=false;
+  legacy=true;
+  assert.equal((await rpc('dalan_work_offer',initial)).result.structuredContent.code,'owner_work_capability_unavailable');
+  assert.equal(postCalls.length,1,'no write even when legacy submit would accept extra fields');
+  legacy=false;
+  ownerJobs.set(ids.first,{...ownerJobs.get(ids.first),status:'finished',report:{receipt_id:'fixture-original',result:'original result'}});
+  rpc=newSession();
+  const key={subagent_id:ids.subagent,request_id:ids.first};
+  const recovered=(await rpc('dalan_work_recover',key)).result.structuredContent;
+  assert.equal(recovered.report.receipt_id,'fixture-original');
+  assert.equal(recovered.report.result,'original result');
+  const history=(await rpc('dalan_work_recover',{subagent_id:ids.subagent,after:0})).result.structuredContent;
+  assert.deepEqual(history.work.map(row=>row.request_id),[ids.first]);
+  assert.equal((await rpc('dalan_work_follow',{subagent_id:ids.subagent,prior_request_id:ids.first,
+    assignment:{...assignment,request_id:ids.next,brief:'Follow up'}})).result.structuredContent.request_id,ids.next);
+  assert.equal(postCalls[1][1].follows.prior_id,ids.first);
+  const next={...key,request_id:ids.next};
+  assert.equal((await rpc('dalan_work_questions',next)).result.structuredContent.questions[0].question_id,'fixture-question');
+  assert.equal((await rpc('dalan_work_answer',{...next,question_id:'fixture-question',
+    text:'test answer'})).result.structuredContent.answered,true);
+  offer=false;
+  assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.code,
+    'owner_work_capability_unavailable');
+  assert.equal(postCalls.length,3,'no unkeyed withdrawal fallback');
+  offer=true;
+  assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.disposition,'already_accepted');
+  assert.equal(postCalls[3][1].command_key,'fixture-withdraw');
+  const tools=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools;
+  assert.equal(tools.filter(t=>t.name.startsWith('dalan_work_')).length,6);
+  console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
+  process.exit(0);
+}
 
 const answerQuestion = TOOLS.find(tool => tool.name === 'dalan_answer').inputSchema.properties.question_id;
 assert.equal(new RegExp(answerQuestion.pattern).test('-q1'), false, 'question IDs must not start with a dash');
@@ -188,7 +274,7 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait']);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
