@@ -126,6 +126,12 @@ function download(id,output,ownerHeaders) {
     if(socketPathError) return reject(socketPathError);
     if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
     const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+      let ended = false;
+      const interrupted = () => reject(new Error('artifact download interrupted before the response ended'));
+      res.once('end', () => { ended = true; });
+      res.once('aborted', interrupted);
+      res.on('error', interrupted);
+      res.once('close', () => { if (!ended) interrupted(); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -522,8 +528,11 @@ async function main() {
         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.
         input = JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: briefText, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' });
       } else {
-        try { input = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8'); }
+        let bytes;
+        try { bytes = fs.readFileSync(file || 0); }
         catch(e) { if(!file) throw e; throw jobFix(`cannot read the job file ${JSON.stringify(file)}: ${e.code==='ENOENT'?'no such file':e.code==='EISDIR'?'it is a directory':e.message}`, 'check the path, then run the same dalan submit command again'); }
+        try { input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+        catch { throw jobFix(`${file ? `the job file ${JSON.stringify(file)}` : 'the job on standard input'} is not valid UTF-8`, 'save the JSON as UTF-8, then run the same dalan submit command again'); }
       }
       const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
       let body;
