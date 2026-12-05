@@ -5,7 +5,6 @@
   },
   "src/acp-bridge.mjs": {
     "imports": [
-      "../integrations/t3/acp-kit/src/capability.mjs",
       "../integrations/t3/acp-kit/src/t3-envelope.mjs"
     ],
     "tokens": 0

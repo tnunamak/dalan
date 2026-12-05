@@ -14,7 +14,7 @@ import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
 import { isLiteralScopePath, submissionLimits } from './submission-policy.mjs';
 import { readablePath } from './path-syntax.mjs';
-import { readOrCreateSecret, ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
+import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { adminSocketPathError, adminSocketPath } from './admin-socket.mjs';
 

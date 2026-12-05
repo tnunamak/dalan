@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
-import { ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
+import { ownerToken } from './owner-capability.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
