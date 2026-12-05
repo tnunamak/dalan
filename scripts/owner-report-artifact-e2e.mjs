@@ -257,6 +257,23 @@ try {
     await stop();await start();
     assert.equal((await ownerGet(false)).report.receipt_id,done.receipt_id);
     assert.deepEqual(consumption(),['get'],'restart retry cannot add a second consumption');
+    // Test-only control: passive read, intact receipt/archive recovery and the
+    // explicit consuming read each prove only their own effect. None of them,
+    // and no wrong-route read, stands in for activation.
+    const recovered=await ownerGet();
+    assert.equal(recovered.report.receipt_id,done.receipt_id,'receipt recovery stays intact');
+    const recoveredArchive=recovered.artifacts.find(item=>item.kind==='owner-report');
+    assert.equal(recoveredArchive.sha256,archiveRef.sha256,'archive recovery stays intact');
+    assert.notEqual((await admin(`/artifact?id=${splitRef.id}`,'wrong-owner')).status,200,
+      'exact wrong-route negative: another result archive does not open for this owner route');
+    assert.deepEqual(consumption(splitId),['get'],'the other route consumption stays on its own result');
+    assert.notEqual((await admin(`/get?id=${splitId}&peek=1`,'wrong-owner')).status,200);
+    assert.deepEqual(consumption(),['get'],'passive and wrong-route reads add no consumption');
+    const events=new Store(join(data,'bridge.db'));
+    const kinds=events.db.prepare('SELECT type,reason FROM lifecycle_events WHERE request_id=?').all(httpId);
+    events.db.close();
+    assert(!kinds.some(row=>/activat/i.test(`${row.type} ${row.reason}`)),
+      'owner reads and receipt recovery never record activation');
     console.log('PASS HTTP read-only finish, owner-only archive/download, worker exclusion and restart replay');
   } finally {await stop();await new Promise(resolve=>jwks.close(resolve));}
   console.log('PASS owner report archive bytes, ordering, digest, metadata and single-row storage');
