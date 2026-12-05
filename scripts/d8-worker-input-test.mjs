@@ -29,7 +29,7 @@ test('implementation directory withholds sensitive files in its workspace', asyn
     const { Workspace } = await import('../src/workspace.mjs');
     const policy = path.join(home, '.config/dalan/submission-policy.json');
     fs.mkdirSync(path.dirname(policy), { recursive: true });
-    fs.writeFileSync(policy, JSON.stringify({ version: 1, exceptions: [{ id: 'signature', github_repo: 'example-owner/fixture', path: 'src/signature.txt', reason: 'Synthetic approval regression.' }] }), { mode: 0o600 });
+    fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths:['src/signature.txt','src/provider-auth.dev/settings.json','src/café-auth.dev/settings.json'], exceptions: [{ id: 'signature', github_repo: 'example-owner/fixture', path: 'src/signature.txt', reason: 'Synthetic approval regression.' }] }), { mode: 0o600 });
     const id = `req_${randomUUID()}`;
     const input = { schema_version:1, request_id:id, brief:'Update the implementation.', expected_output:'Patch', execution_scope:'implementation', inputs:[{github_repo:'example-owner/fixture',base_sha:base}], scope_paths:['src', 'src/signature.txt'] };
     const options = { excludeSensitive:true, sensitiveScopeOverride:'signature' };
@@ -37,10 +37,10 @@ test('implementation directory withholds sensitive files in its workspace', asyn
     assert.deepEqual(assignment.scope_paths, ['src', 'src/signature.txt']);
     assert.deepEqual(assignment.scope_excluded.map(e => e.path), ['src/.env', 'src/provider-auth.dev/settings.json']);
     const inputPatch = 'diff --git a/src/provider-auth.dev/settings.json b/src/provider-auth.dev/settings.json\n--- a/src/provider-auth.dev/settings.json\n+++ b/src/provider-auth.dev/settings.json\n@@ -1 +1 @@\n-{}\n+{"changed":true}\n';
-    assert.throws(() => validateSubmission({ ...input, inputs: [{ ...input.inputs[0], input_patch: inputPatch }] }, options), /patch.*excluded|patch.*withheld/);
+    assert.throws(() => validateSubmission({ ...input, inputs: [{ ...input.inputs[0], input_patch: inputPatch }] }, options), /sensitive scope path.*owner sensitive_paths|patch.*excluded|patch.*withheld/);
     const unicodeFile = 'src/café-auth.dev/settings.json';
     const quotedDiff = 'diff --git "a/src/caf\\303\\251-auth.dev/settings.json" "b/src/caf\\303\\251-auth.dev/settings.json"\n--- "a/src/caf\\303\\251-auth.dev/settings.json"\n+++ "b/src/caf\\303\\251-auth.dev/settings.json"\n@@ -1 +1 @@\n-{}\n+{"changed":true}\n';
-    assert.throws(() => validateSubmission(input, { ...options, scanInput: () => ({ files: ['src/signature.txt', unicodeFile], diffFiles: [unicodeFile], diff: quotedDiff, symlinks: [] }) }), /patch.*excluded|patch.*withheld/);
+    assert.throws(() => validateSubmission(input, { ...options, scanInput: () => ({ files: ['src/signature.txt', unicodeFile], diffFiles: [unicodeFile], diff: quotedDiff, symlinks: [] }) }), /sensitive scope path.*owner sensitive_paths|patch.*excluded|patch.*withheld/);
     assert.throws(() => validateSubmission({...input,scope_paths:['src/.env']}, {excludeSensitive:true}), /hard sensitive path exclusion/);
     const store = new Store(path.join(home, 'db.sqlite'));
     const ws = new Workspace(store);

@@ -101,12 +101,12 @@ const exists = (a, file) => fs.existsSync(path.join(a.dir, file)) || (() => { tr
 
 try {
   if (want('withheld')) {
-    const withheld = ['.env.example', 'docs/security/credential-evidence.json', '.github/scripts/sign-dataconnect-release/check-draft-before-publish.sh', 'target/auth-data.json'];
+    const withheld = ['.env.example', 'docs/security/credentials.json', '.github/scripts/release-signing/signing.key', 'target/.env'];
     for (const file of withheld) {
       fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
       fs.writeFileSync(path.join(repo, file), 'WITHHELD_SENTINEL\n');
     }
-    const hiddenDirectories = ['.github/scripts/sign-dataconnect-release'];
+    const hiddenDirectories = ['.github/scripts/release-signing'];
     const probe = `const fs=require('fs');for(const p of ${JSON.stringify([...withheld, ...hiddenDirectories])})if(fs.existsSync(p))throw Error('withheld file present');if(fs.existsSync('.git'))throw Error('git exposed');console.log('WITHHELD_CHECK_RAN');`;
     fs.writeFileSync(path.join(repo, 'test/withheld.js'), probe);
     run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'withheld fixture'], repo);

@@ -24,7 +24,7 @@ for(const alias of ['docs/private-note.txt','docs/PRIVATE-NOTE.TXT','docs/Privat
 for(const other of ['docs/private-note.txt.bak','docs/other.txt','docs/private/note.txt']) assert(!isExcludedPath(other,excluded),`wrongly excluded: ${other}`);
 
 // 2. when narrowing around an exclusion would pass the cap, the submission is refused, never kept broad
-const siblings=Array.from({length:201},(_,i)=>`docs/n${i}.md`), files=['docs/auth-token.json',...siblings];
+const siblings=Array.from({length:201},(_,i)=>`docs/n${i}.md`), files=['docs/.env',...siblings];
 const task={schema_version:1,request_id:'req_case_0001',brief:'Read the docs.',expected_output:'A summary',execution_scope:'read-only',scope_paths:['docs'],inputs:[{github_repo:'example-owner/fixture',base_sha:'a'.repeat(40)}]};
 assert.throws(()=>validateSubmission(task,{scanInput:()=>({files,diffFiles:[],diff:'',symlinks:[]}),excludeSensitive:true}),/too many files to exclude from "docs".*submit a narrower scope/s);
 
