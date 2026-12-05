@@ -79,17 +79,7 @@ test('local trial response is SSE only after receiving stream bytes', { timeout:
   const { harness } = await import('../scripts/fault-cancel-finish-e2e.mjs');
   const method = 'initialize';
   const input = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'local-fixture', version: '0' } };
-  const prior = process.env.DALAN_TRIAL_SSE;
-  async function open(label, trial) {
-    process.env.DALAN_TRIAL_SSE = trial ? '1' : '0';
-    try { return await harness(label); }
-    finally {
-      if (prior === undefined) delete process.env.DALAN_TRIAL_SSE;
-      else process.env.DALAN_TRIAL_SSE = prior;
-    }
-  }
-
-  const ordinary = await open('ordinary-wire', false);
+  const ordinary = await harness('ordinary-wire', { trialSse: false });
   try {
     await ordinary.start();
     const wire = await ordinary.rpc(method, input, { dropAfterHeaders: true, streamableAccept: true });
@@ -100,7 +90,7 @@ test('local trial response is SSE only after receiving stream bytes', { timeout:
     await ordinary.close();
   }
 
-  const trial = await open('trial-wire', true);
+  const trial = await harness('trial-wire', { trialSse: true });
   try {
     await trial.start();
     const wire = await trial.rpc(method, input, { dropAfterHeaders: true, streamableAccept: true });
