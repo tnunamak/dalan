@@ -254,6 +254,45 @@ try {
     assert.deepEqual(zeroReplay.sealed_outcomes,[]);
     const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
     assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
+    const freed=parse(await rpc('finish',{request_id:two.request_id,claim_id:two.claim_id,outcome:'completed',result:'done'}));
+    assert.equal(Object.hasOwn(freed,'next_job'),false,'finishing the separate grant must not hand off a replacement');
+    const unrelated=pendingIds[3];
+    const assertLaneAndWork=async()=>{
+      const supply=parse(await rpc('list_pending'));
+      assert.equal(supply.free_lanes,1,'changed replay must be challenged with one physically free lane');
+      assert.ok(supply.claimable_lanes>=1,'the fixture must admit fresh work');
+      assert.equal(parse(await rpc('get',{request_id:unrelated})).status,'queued','unrelated work must stay queued');
+      assert.ok(supply.assignments.some(row=>row.request_id===unrelated),'the exact unrelated work is visible');
+    };
+    await assertLaneAndWork();
+    const changedCount=await rpc('claim',{...args,next:7});
+    assert.equal(changedCount.isError,true);
+    assert.match(changedCount.content[0].text,/parameters changed/);
+    await assertLaneAndWork();
+    const slotDb=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{readOnly:true});
+    let sealedSlotKey;
+    try {
+      sealedSlotKey=slotDb.prepare('SELECT acquisition_id FROM claims WHERE claim_id=?').get(batch.claims[0].claim_id)?.acquisition_id;
+    } finally { slotDb.close(); }
+    assert.match(sealedSlotKey,/^batch_[0-9a-f]{64}_[0-7]$/);
+    const changedNamed=await rpc('claim',{request_id:unrelated,claimant:args.claimant,acquisition_id:sealedSlotKey});
+    assert.equal(changedNamed.isError,true);
+    assert.match(changedNamed.content[0].text,/batch slot already sealed/);
+    await assertLaneAndWork();
+    const intact=parse(await rpc('claim',args,'tools/call',{closeConnection:true}));
+    assert.equal(intact.retry,true);
+    assert.deepEqual(intact.sealed_outcomes,batch.sealed_outcomes);
+    assert.deepEqual(intact.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
+    const freshArgs={request_id:unrelated,claimant:args.claimant,acquisition_id:'fixture-fresh-named'};
+    const fresh=parse(await rpc('claim',freshArgs));
+    assert.equal(fresh.request_id,unrelated);
+    assert.ok(fresh.claim_id);
+    assert.equal(fresh.free_lanes,0);
+    const freshReplay=parse(await rpc('claim',freshArgs));
+    assert.equal(freshReplay.claim_id,fresh.claim_id);
+    assert.equal(freshReplay.free_lanes,0);
+    assert.equal(parse(await rpc('get',{request_id:pendingIds[4]})).status,'queued');
+
     // Move the fixture's clock boundary without sleeping or changing the historical receipt.
     const expire=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:5000});
     try {
