@@ -169,6 +169,15 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert.equal(response.status, 200, JSON.stringify(response.body));
       return response.body;
     };
+    // Serving the last chunk a second time proves server replay, not client consumption.
+    const assertFinalReplay=(original,replay,ownerManifest,manifests)=>{
+      assert.equal(replay.next_offset,null);
+      assert.equal(replay.offset,original.offset);
+      assert.equal(replay.sha256,original.sha256);
+      assert.deepEqual(Buffer.from(replay.data_base64,'base64'),Buffer.from(original.data_base64,'base64'));
+      assert.equal(ownerManifest.all_chunks_served,true);
+      assert.deepEqual(manifests,[ownerManifest]);
+    };
     const bundleId='req_pinned_inputs';
     const requestedFiles=[unicodeFile,'src/safe.txt'];
     assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:requestedFiles})).status,200);
@@ -194,6 +203,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const served=(await ownerGet(bundleId)).scoped_input_manifests[0];
     assert.equal(served.sha256,firstPage.sha256);
     assert.equal(served.all_chunks_served,true);
+    const {pinned_input_bundle:repeatedFinal}=ok(await call('get',next));
+    const inlineReceipts=(await ownerGet(bundleId)).scoped_input_manifests;
+    assertFinalReplay(secondPage,repeatedFinal,served,inlineReceipts);
+    assert.throws(()=>assertFinalReplay(secondPage,{...repeatedFinal,data_base64:''},served,inlineReceipts),{code:'ERR_ASSERTION'});
+    assert.throws(()=>assertFinalReplay(secondPage,repeatedFinal,served,[...inlineReceipts,served]),{code:'ERR_ASSERTION'});
     assert.equal(ok(await call('get',{...next,input_sha256:'0'.repeat(64)})).pinned_input_error,'bundle_changed');
     const bytesFromPages=Buffer.concat([firstPage,secondPage].map(page=>Buffer.from(page.data_base64,'base64')));
     assert.equal(digest(bytesFromPages),firstPage.sha256);
@@ -240,7 +254,13 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(definition?.class,'read');
     assert.equal((await publishGrant(['repo:'+repoName])).status, 200);
     const restrictedFirst = ok(await fetchArtifact(scopedBinding));
-    const restrictedTail = ok(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}));
+    const restrictedNext={...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256};
+    assert.ok(restrictedFirst.next_offset,'registry fixture must span two pages');
+    const restrictedTail = ok(await fetchArtifact(restrictedNext));
+    assert.equal(restrictedTail.next_offset,null);
+    const [restrictedServed]=(await ownerGet(scopedId)).scoped_input_manifests;
+    const registryReplay=ok(await fetchArtifact(restrictedNext));
+    assertFinalReplay(restrictedTail,registryReplay,restrictedServed,(await ownerGet(scopedId)).scoped_input_manifests);
     const restrictedBytes = Buffer.concat([restrictedFirst,restrictedTail].map(chunk=>Buffer.from(chunk.data_base64,'base64')));
     assert.equal(digest(restrictedBytes),restrictedFirst.sha256);
     const restrictedManifest = JSON.parse(restrictedBytes);
