@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
+import { failureTypes } from './failure-type.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
@@ -185,10 +186,18 @@ const asResult = ({ isError, value, message }) => {
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
-const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
-  ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
-  ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
-  ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
+const reasonCountProjection = value => value && typeof value === 'object' && !Array.isArray(value)
+  ? Object.fromEntries(failureTypes.filter(key => Object.hasOwn(value, key) &&
+      Number.isSafeInteger(value[key]) && value[key] >= 0).map(key => [key, value[key]]))
+  : undefined;
+const recordProjection = record => {
+  const reasons = reasonCountProjection(record.unable_to_run_reasons);
+  return { ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
+    ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
+    ...(reasons === undefined ? {} : { unable_to_run_reasons: reasons }),
+    ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
+    ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) };
+};
 export function projectAdmission(admission) {
   const answer = pick(admission, ['start', 'worker_state', 'until', 'until_source', 'at']);
   if (admission.ahead) answer.ahead = pick(admission.ahead, ['count', 'oldest_age_ms']);

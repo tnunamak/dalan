@@ -22,19 +22,26 @@ const nodeCommand = /^(?:timeout --kill-after=5s \d+s nice -n 10 )?(?:\w+=[\w./:
 const nodeFlag = /^--(?:test|test-timeout=\d+|test-force-exit)$/;
 const scriptPath = /^(?:\.\/)?[\w./*-]+\.[cm]?js$/;
 
+export function parseNodeInvocation(command) {
+  const match = nodeCommand.exec(command);
+  if (!match) return null;
+  const words = match[1].trim().split(/\s+/);
+  const testMode = words.includes('--test');
+  while (nodeFlag.test(words[0])) words.shift();
+  const patterns = testMode ? words : words.slice(0, 1);
+  if (!patterns.length || patterns.some(file => !scriptPath.test(file) || file.split('/').includes('..'))) return null;
+  // Only known literal arguments are supported for scripts in the manifest.
+  if (!testMode && words.slice(1).some(word => !/^--[\w-]+$/.test(word))) return null;
+  return { testMode, patterns };
+}
+
 function entryPoints(command, root) {
   if (/[\r\n]/.test(command)) return null;
   const entries = new Set();
   for (const part of command.trim().split(/\s+&&\s+/)) {
-    const match = nodeCommand.exec(part);
-    if (!match) return null;
-    const words = match[1].trim().split(/\s+/);
-    const testMode = words.includes('--test');
-    while (nodeFlag.test(words[0])) words.shift();
-    const patterns = testMode ? words : words.slice(0, 1);
-    if (!patterns.length || patterns.some(file => !scriptPath.test(file) || file.split('/').includes('..'))) return null;
-    // Only known literal arguments are supported for scripts in the manifest.
-    if (!testMode && words.slice(1).some(word => !/^--[\w-]+$/.test(word))) return null;
+    const invocation = parseNodeInvocation(part);
+    if (!invocation) return null;
+    const { patterns } = invocation;
     for (const pattern of patterns) {
       const matches = globSync(pattern, {cwd: root});
       if (!matches.length) return null;

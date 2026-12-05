@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { buildTestDependencies, isTestSource } from './test-dependencies.mjs';
+import { matchesGlob } from 'node:path';
+import { buildTestDependencies, isTestSource, parseNodeInvocation } from './test-dependencies.mjs';
 
 const selectionPolicy = /^scripts\/(?:test-(?:affected|dependencies|performance|segments|qualification|wait-budgets)|check-test-performance)/;
 
@@ -8,11 +9,17 @@ const directTest = /^node[ \t]+(?:--test[ \t]+)?(scripts\/(?:[A-Za-z0-9_-]+\/)*[
 
 function commandMayRun(command, file) {
   if (command.includes(file)) return true;
-  // A wildcard in the same directory could also run this fixture. Commands
-  // using implicit Node test discovery may run it from any directory.
+  // A command that uses Node discovery can include files it never names.
+  const nodeTest = /\bnode\b[^\n;&|]*\s--test(?=\s|$)/;
+  for (const part of command.trim().split(/\s+&&\s+/)) {
+    if (!nodeTest.test(part)) continue;
+    const invocation = parseNodeInvocation(part);
+    if (!invocation?.testMode ||
+        invocation.patterns.some(pattern => matchesGlob(file, pattern.replace(/^\.\//, '')))) return true;
+  }
   const dir = file.slice(0, file.lastIndexOf('/') + 1);
   return command.split(/\s+/).some(word => word.replace(/^['"]?(?:\.\/)?/, '').startsWith(dir) &&
-    /[*?\[\]{}]/.test(word)) || /\bnode\s+--test\s*$/.test(command);
+    /[*?\[\]{}]/.test(word));
 }
 
 export function planAffectedOrdinals({manifest, manifestSha256, changes, root, reviewedFixtures = []}) {

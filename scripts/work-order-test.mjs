@@ -371,7 +371,7 @@ try {
       assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
-      }});
+      },unable_to_run_reasons:{expired:1,guardian_denied:1}});
       const admitted=record.admissionAnswer('dot','review','normal');
       assert.deepEqual(admitted.track_record,got);
       assert.deepEqual(admitted.claim_to_report,got.claim_to_report);

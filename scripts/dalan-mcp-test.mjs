@@ -40,12 +40,23 @@ for (const state of ['live', 'break', 'no_live_subscription']) {
   const admission = projectAdmission({ start: 'queued', worker_state: state, until: 'later', until_source: 'owner_reported',
     ahead: { count: 1, budget: 'budget-sentinel' },
     latency: { claimed: { n: 1, spend: 'spend-sentinel' } },
-    track_record: { worker: 'acme', kind: 'review', n: 2, outcomes: { landed: 1, budget: 'budget-sentinel' }, budget: 'budget-sentinel' },
+    track_record: { worker: 'acme', kind: 'review', n: 4, outcomes: { landed: 1, unable_to_run: 3, budget: 'budget-sentinel' },
+      unable_to_run_reasons: { worker_blocked: 2, expired: 1, unknown: 0, arbitrary: 1, transport_error: -1, adapter_error: 0.5, usage_break: 'budget-sentinel' },
+      budget: 'budget-sentinel' },
     spend: 'spend-sentinel', budget: 'budget-sentinel' });
   assert.equal(admission.worker_state, state);
   assert.equal(admission.until_source, 'owner_reported');
   assert.equal(admission.track_record.outcomes.landed, 1);
+  assert.equal(admission.track_record.n, 4);
+  assert.equal(admission.track_record.outcomes.unable_to_run, 3);
+  assert.deepEqual(admission.track_record.unable_to_run_reasons, { expired: 1, worker_blocked: 2, unknown: 0 });
   assert.doesNotMatch(JSON.stringify(admission), /spend-sentinel|budget-sentinel/);
+}
+
+for (const reasons of [{}, [], 'not-a-map', null]) {
+  const actual = projectAdmission({ track_record: { n: 0, unable_to_run_reasons: reasons } }).track_record;
+  if (reasons && !Array.isArray(reasons) && typeof reasons === 'object') assert.deepEqual(actual.unable_to_run_reasons, {});
+  else assert(!Object.hasOwn(actual, 'unable_to_run_reasons'));
 }
 
 // Small in-memory frames exercise byte counting without a live peer.

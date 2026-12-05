@@ -47,8 +47,20 @@ process.stdout.write(JSON.stringify(observation));
   const open={state:'open',draft:false,merged:false,head:{sha:head}};
   const assignment=(extra={})=>{const now=Date.now();return {schema_version:1,request_id:`req_${randomUUID()}`,brief:'Inspect README.md',inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:head,pr_number:7}],scope_paths:['README.md'],expected_output:'findings',execution_scope:'read-only',prepared_at:new Date(now-1000).toISOString(),valid_until:new Date(now+3600000).toISOString(),...extra};};
   observe(open);
-  service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,output='',stderr='';service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);if(port)ready=true;});service.stderr.on('data',b=>stderr+=b);
-  for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
+  async function start() {
+    port=null;
+    service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:{...env,DALAN_CATALOG_PROFILE:'stable',DOT_BRIDGE_CATALOG_PROFILE:'stable'},stdio:['ignore','pipe','pipe']});
+    let output='',stderr='';
+    service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);});
+    service.stderr.on('data',b=>stderr+=b);
+    for(let i=0;i<200&&!port&&service.exitCode===null;i++) await sleep(25);
+    assert(port,stderr);
+  }
+  async function stop() {
+    if(service?.exitCode!==null||service?.signalCode!==null)return;
+    const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited;
+  }
+  await start();
   const secret=fs.readFileSync(path.join(home,'.config/dalan/env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,args) {const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});const envelope=await response.json();if(envelope.error) return {error:envelope.error.message};if(envelope.result.isError)return {error:envelope.result.content?.[0]?.text};return JSON.parse(envelope.result.content[0].text);}
   async function rejectClaim(a,pattern,status='queued') {const result=await rpc('claim',{request_id:a.request_id,claimant:'pr-test'});assert.match(result.error||'',pattern,JSON.stringify(result));assert.equal(countRows('claims',a.request_id),0,'failed preflight created claim');const row=await get(a.request_id);assert.equal(row.code,200);assert.equal(row.body.status,status);return row.body;}
@@ -81,6 +93,17 @@ process.stdout.write(JSON.stringify(observation));
   assert(!afterMismatch.assignments.some(item=>item.request_id===moved.request_id),'terminal stale revision in worker inventory');
   assert(!afterMismatch.next_queued?.some(item=>item.request_id===moved.request_id),'known stale revision advertised as claimable');
   assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
+  const peer=assignment({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:head}]});
+  assert.equal((await submit(peer)).code,200);
+  await stop();
+  await start();
+  const afterRestart=await rpc('list_pending',{});
+  assert(!afterRestart.assignments.some(item=>item.request_id===moved.request_id),'stale revision returned after restart');
+  assert(afterRestart.assignments.some(item=>item.request_id===peer.request_id),'eligible unrelated request disappeared');
+  const peerGrant=await rpc('claim',{request_id:peer.request_id,claimant:'pr-test'});
+  assert(peerGrant.claim_id,JSON.stringify(peerGrant));
+  await rpc('finish',{request_id:peer.request_id,claim_id:peerGrant.claim_id,outcome:'completed',result:'done'});
+  assert.equal((await get(peer.request_id)).body.status,'finished');
   observe(open);
   await rejectClaim(moved,/assignment cancelled/,'cancelled');
   const replacement=assignment();assert.equal((await submit(replacement)).code,200);

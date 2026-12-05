@@ -80,6 +80,24 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   assert.match(run('--full'), /B ran/);
 });
 
+test('reviewed fixtures widen for Node discovery but keep literal selection', () => {
+  const plan = other => {
+    const manifest = JSON.stringify([`node --test ${a}`, other]);
+    return planAffectedOrdinals({ manifest, manifestSha256: hash(manifest), changes: [edited(a)], reviewedFixtures: [a] });
+  };
+  for (const command of [
+    `node --test ${b}`,
+    `FIXTURE=1 node --test ${b}`,
+    `timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 ${b}`,
+    'node --test integrations/t3/acp-kit/test/*.test.mjs',
+  ]) {
+    assert.deepEqual(plan(command), { selection: 'affected', reason: 'reviewed-standalone-tests', ordinals: [1] }, command);
+  }
+  for (const command of ['node --test --test-reporter=tap', 'node --test scripts']) {
+    assert.deepEqual(plan(command), { selection: 'full', reason: 'unregistered-or-ambiguous-command', ordinals: [1, 2] }, command);
+  }
+});
+
 test('source feedback follows imports, spawned scripts and grouped commands', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'd-source-graph-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
