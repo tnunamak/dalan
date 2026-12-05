@@ -172,6 +172,24 @@ try {
     assert.deepEqual(checked.scope_paths, ['.']);
     assert.ok(checked.scope_excluded.some(file=>file.path==='.env'));
     assert.ok(checked.scope_excluded.some(file=>file.path==='fixtures/secret-store.txt'));
+    const localName='caller-only-untracked-proof.txt';
+    const localText='Synthetic caller-only contents, different from the file name';
+    const brief='[dot-build]\nImplement the fixture feature and run its tests.';
+    write(localName,localText);
+    try {
+      assert.equal(git('status','--porcelain','--untracked-files=all'),`?? ${localName}`);
+      const { assignment, repositoryContext } = await prepareAssignmentWithContext({ ...request, brief },options,buildEnv);
+      assert.ok(repositoryContext.includes(localName),'caller should be told which untracked file was skipped');
+      const pushed=git('rev-parse','refs/remotes/origin/main');
+      assert.equal(pushed,git('rev-parse','HEAD'));
+      assert.deepEqual(assignment.inputs,[{ github_repo:'acme/packer',base_sha:pushed,head_sha:pushed }]);
+      assert.deepEqual(assignment.scope_paths,['.']);
+      assert.equal(assignment.execution_scope,'implementation');
+      assert.equal(assignment.brief,brief);
+      const worker=JSON.stringify(assignment);
+      assert.ok(!worker.includes(localName)&&!worker.includes(localText),'untracked local material escaped into the worker assignment');
+      assert.doesNotMatch(worker,/diff --git|packed context/);
+    } finally { fs.rmSync(join(work,localName),{force:true}); }
     pass('feature scopes admit six paths, directories and repository roots while excluding credential paths');
   }
 
