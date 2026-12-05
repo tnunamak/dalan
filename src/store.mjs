@@ -68,7 +68,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 75;
+const SUPPORTED_SCHEMA_VERSION = 76;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -1136,6 +1136,13 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      if(version<76) this.db.exec(`CREATE TABLE IF NOT EXISTS apply_receipts(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),
+        receipt_id TEXT NOT NULL UNIQUE,
+        report_receipt_id TEXT NOT NULL,
+        input_pins TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL
+      ); PRAGMA user_version=76;`);
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
@@ -4207,12 +4214,28 @@ export class Store {
     if(!row) throw new Error(`no open apply reservation for ${id}`);
     return {row,current:row.attempt===attempt};
   }
+  applyReceipt(id) {
+    const row=this.db.prepare('SELECT * FROM apply_receipts WHERE request_id=?').get(id);
+    return row?{...row,input_pins:JSON.parse(row.input_pins)}:null;
+  }
   confirmApply(id,{attempt,note=null,via='apply'}={}) { return this.transaction(() => {
     const {row,current}=this.currentAttempt(id,attempt);
-    if(row.state==='confirmed'&&current) return {request_id:id,decision:'applied',duplicate:true,at:this.stamp()};
+    if(row.state==='confirmed'&&current) {
+      const apply_receipt=this.applyReceipt(id);
+      return {request_id:id,decision:'applied',duplicate:true,at:apply_receipt?.confirmed_at??this.stamp(),apply_receipt};
+    }
     if(row.state!=='applying') throw new Error(`no open apply reservation for ${id}`);
     if(!current) throw new Error(`superseded apply attempt for ${id}: not the current attempt; reserve again`);
-    return this.recordDecision(id,'applied',{note,via,fenced:true});
+    const result=this.recordDecision(id,'applied',{note,via,fenced:true});
+    // Only this fenced confirmation can attest an actual apply. The terminal
+    // report and assignment inputs are retained, immutable source records.
+    const source=this.db.prepare('SELECT r.receipt_id,a.payload FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=? AND r.late=0').get(id);
+    if(source&&!result.duplicate) {
+      const pins=triageFields(JSON.parse(source.payload),{}).repos??[];
+      this.db.prepare('INSERT INTO apply_receipts(request_id,receipt_id,report_receipt_id,input_pins,confirmed_at) VALUES(?,?,?,?,?)')
+        .run(id,`apply_${randomUUID()}`,source.receipt_id,JSON.stringify(pins),result.at);
+    }
+    return {...result,apply_receipt:this.applyReceipt(id)};
   }); }
   // force is the owner giving up an uncertain reservation on purpose (the token may be lost); otherwise the current token is required.
   releaseApply(id,{attempt,reason=null,force=false}={}) { return this.transaction(() => {

@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
+import { Store } from '../src/store.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -16,6 +17,46 @@ const repo = name => { const d = path.join(base, name); fs.mkdirSync(d); git(d, 
 const write = (d, f, text) => fs.writeFileSync(path.join(d, f), text);
 const commit = (d, msg) => { git(d, 'add', '-A'); git(d, 'commit', '-qm', msg); return git(d, 'rev-parse', 'HEAD'); };
 const sha = b => createHash('sha256').update(b).digest('hex');
+
+function testAuthoritativeApplyReceipt() {
+  const store=new Store(':memory:');
+  try {
+    const pin={github_repo:'fixture/repo',base_sha:'a'.repeat(40)};
+    const finished=id=>{
+      store.submit({schema_version:1,request_id:id,brief:'Synthetic receipt fixture',inputs:[pin],
+        expected_output:'one report',execution_scope:'read-only'},'none',null,'synthetic-apply-receipt-owner');
+      const claim=store.claim(id,'fixture-worker');
+      return store.finish(id,claim.claim_id,'completed','fixture report','fixture result');
+    };
+    const id='req_exact_apply_receipt';
+    const original=finished(id);
+    const first=store.reserveApply(id);
+    const current=store.reserveApply(id);
+    assert.equal(store.applyReceipt(id),null);
+    assert.throws(()=>store.confirmApply(id,{attempt:first.attempt}),/superseded/);
+    assert.equal(store.applyReceipt(id),null);
+    const applied=store.confirmApply(id,{attempt:current.attempt});
+    assert.equal(applied.apply_receipt.request_id,id);
+    assert.equal(applied.apply_receipt.report_receipt_id,original.receipt_id);
+    assert.deepEqual(applied.apply_receipt.input_pins,[pin]);
+    assert.equal(typeof applied.apply_receipt.receipt_id,'string');
+    assert.deepEqual(store.applyReceipt(id),applied.apply_receipt);
+    assert.deepEqual(store.confirmApply(id,{attempt:current.attempt}).apply_receipt,applied.apply_receipt);
+    const direct='req_direct_apply_no_receipt';
+    finished(direct);
+    const reserved=store.reserveApply(direct);
+    store.decide(direct,'applied');
+    assert.equal(store.confirmApply(direct,{attempt:reserved.attempt}).apply_receipt,null);
+    assert.equal(store.applyReceipt(direct),null);
+    const released='req_released_apply_no_receipt';
+    finished(released);
+    const force=store.reserveApply(released);
+    store.releaseApply(released,{force:true});
+    assert.throws(()=>store.confirmApply(released,{attempt:force.attempt}),/no open/);
+    assert.equal(store.applyReceipt(released),null);
+  } finally { store.db.close(); }
+}
+testAuthoritativeApplyReceipt();
 
 // A checkout at BASE, and the patch the worker would build there (a.txt one -> uno, plus a new file).
 const main = repo('main'); write(main, 'a.txt', 'one\ntwo\n'); const BASE = commit(main, 'base');

@@ -1905,6 +1905,8 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      const applyReceipt=store.applyReceipt(requestId);
+      if(applyReceipt) got.apply_receipt=applyReceipt;
       Object.assign(got,repositoryReadScope(got.assignment));
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
