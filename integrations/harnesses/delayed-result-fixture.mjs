@@ -95,7 +95,9 @@ async function run(port,mode,signal){
     const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(join(paths.config_dir,'env'),'utf8'))?.[1];
     if(!secret)throw Error('missing scratch MCP resource');
     const url=origin+'/'+secret+'/mcp';
-    cli('connect','allow-callback',DEMO_REDIRECT);
+    const callback=new URL(DEMO_REDIRECT);
+    callback.port='';
+    cli('connect','allow-callback',callback.href);
     cli('connect','start','--worker',fixtureWorker);
     const pairing=await beginPairing(url,{signal,timeoutMs:15000});
     cli('connect','approve',pairing.code,'--worker',fixtureWorker,'--confirm-redirect',DEMO_REDIRECT,'--replace');
