@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.8
+
+- Let a worker declare the slots it can start on this poll. Hosted clients without slot declarations get advice that adjusts to observed completion and capacity pressure.
+- Timed claims report an effective heartbeat interval and an independent run deadline.
+- Report a reserved worker slot separately from the moment work starts.
+
 ## 0.9.7
 
 - Read a larger pinned input set as one verified bundle over several replies. Each reply requires the current claim.
