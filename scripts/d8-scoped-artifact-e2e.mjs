@@ -191,7 +191,15 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const {pinned_input_bundle:firstPage}=ok(await call('get',bundleBinding));
     assert.equal(firstPage.pin,base);
     assert.ok(firstPage.next_offset,'fixture must exceed one page');
-    assert.equal((await ownerGet(bundleId)).scoped_input_manifests[0].all_chunks_served,false);
+    const incomplete=manifest=>assert.equal(manifest.all_chunks_served,false,'only distinct pages may complete the bundle');
+    const firstReceipt=(await ownerGet(bundleId)).scoped_input_manifests[0];
+    assert.throws(()=>incomplete({...firstReceipt,all_chunks_served:true}),/only distinct pages/);
+    incomplete(firstReceipt);
+    const {pinned_input_bundle:duplicateFirst}=ok(await call('get',bundleBinding));
+    assert.deepEqual(duplicateFirst,firstPage);
+    const repeatReceipt=(await ownerGet(bundleId)).scoped_input_manifests[0];
+    assert.equal(repeatReceipt.sha256,firstReceipt.sha256);
+    incomplete(repeatReceipt);
     const next={...bundleBinding,input_offset:firstPage.next_offset,input_sha256:firstPage.sha256};
     const {pinned_input_bundle:secondPage}=ok(await call('get',next));
     assert.equal(secondPage.next_offset,null);
