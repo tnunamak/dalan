@@ -1,3 +1,4 @@
+import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitChildMs} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
@@ -37,7 +38,7 @@ const isRecord = value => value !== null && typeof value === 'object' && !Array.
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
 export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
-const WAIT_DEFAULT = 120, WAIT_MAX = 300;
+
 const SUBMIT_NEXT = 'Check dalan_status or dalan_result later, or read the inbox.';
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
@@ -174,13 +175,15 @@ function validate(tool, args) {
 }
 
 // Run `dalan <args> --json`. stdout and stderr are collected, never forwarded: stdout of this process is the protocol.
-function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
+function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } = {}) {
   return new Promise(resolve => {
+    if(signal?.aborted){resolve({code:null,termination:'aborted'});return;}
     let child;
     try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
     let stdout = '', stderr = '', done = false;
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+    const abort=()=>{finish({code:null,termination:'aborted'});child.kill('SIGTERM');};
+    const finish = value => { if (!done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort',abort); resolve(value); } };
     const timer = setTimeout(() => {
       finish({ code: null, termination: 'deadline', timeoutMs });
       child.kill('SIGKILL');
@@ -190,7 +193,8 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
     child.on('error', () => finish({ code: null, termination: 'exec_failed' }));
     child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
     child.stdin.on('error', () => {});
-    child.stdin.end(input ?? '');
+    signal?.addEventListener('abort',abort,{once:true});
+    if(signal?.aborted)abort();else child.stdin.end(input ?? '');
   });
 }
 const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
@@ -201,6 +205,8 @@ const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'st
 export function cliError(run, label, requestId) {
   const mutation=!RETRYABLE_CLI_READS.has(label);
   const context={action:label,requestId,mutation};
+  if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
+    status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
   if (run.termination === 'deadline') {
     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
   }
@@ -319,9 +325,9 @@ const handlers = {
   async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
-  async dalan_wait(args) {
-    const seconds = Math.min(args.timeout_seconds ?? WAIT_DEFAULT, WAIT_MAX);
-    const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
+  async dalan_wait(args,{signal}={}) {
+    const seconds=requesterWaitSeconds(args.timeout_seconds);
+    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait', args.request_id));
@@ -504,16 +510,16 @@ async function invokeTool(tool, rawArgs, call) {
     return asResult({ message: `Error executing tool ${tool.name} (error id ${id}; details are in the dalan mcp log)` });
   }
 }
-export async function callTool(name, rawArgs) {
+export async function callTool(name, rawArgs, options) {
   const tool = TOOLS.find(t => t.name === name);
-  return tool ? invokeTool(tool, rawArgs, handlers[name]) : null;
+  return tool ? invokeTool(tool, rawArgs,args=>handlers[name](args,options)) : null;
 }
 
 const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { code, message: redactSinkText(message), ...(data ? { data: redactOutput(data) } : {}) } });
 const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
 // One JSON-RPC message in, zero or one frame out.
-export async function handleFrame(message, {requesterWork=localRequesterWork}={}) {
+export async function handleFrame(message, {requesterWork=localRequesterWork,signal}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -565,7 +571,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
           }
           return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
         }
-        const result = await callTool(params.name, params.arguments);
+        const result = await callTool(params.name, params.arguments,{signal});
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);
@@ -611,7 +617,8 @@ export async function main({ input = process.stdin, output = process.stdout, max
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
-  const inflight=new Set();
+  const inflight=new Set(), ownerWaits=new Map();
+  const abortWaits=()=>{for(const controller of ownerWaits.values())controller.abort();};
   const admitted=new PassThrough();
   const wireOutput=typeof output?.listeners==='function'?output:new Writable({
     write(chunk,encoding,callback){try{output.write(chunk.toString());callback();}catch(error){callback(error);}}
@@ -622,11 +629,21 @@ export async function main({ input = process.stdin, output = process.stdout, max
   // Use the maintained framing transport but leave Dalan's raw application
   // extension routing on its exact revision. SDK core negotiation does not
   // itself supply a server-side Tasks projection.
+  wireOutput.on('close',abortWaits);
   wire.onmessage=message=>{
-    const work=handleFrame(message,{requesterWork}).then(frame=>frame?send(frame):undefined,error=>{
+    if(message?.method==='notifications/cancelled'&&message.id===undefined){
+      ownerWaits.get(message.params?.requestId)?.abort();
+      return;
+    }
+    let controller=null;
+    if(message?.method==='tools/call'&&message.params?.name==='dalan_wait'&&message.id!==undefined){
+      if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
+      controller=new AbortController();ownerWaits.set(message.id,controller);
+    }
+    const work=handleFrame(message,{requesterWork,signal:controller?.signal}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       return send(rpcError(message?.id??null,-32603,'internal error'));
-    }).finally(()=>inflight.delete(work));
+    }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});
     inflight.add(work);
   };
   await wire.start();
