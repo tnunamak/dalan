@@ -472,5 +472,5 @@
   "node --test scripts/continuing-attachment-wire.test.mjs",
   "node --test scripts/continuing-checkpoint-journey.test.mjs",
   "node --test scripts/continuing-requester-cli.test.mjs",
-  "node --test scripts/continuing-acp-authoritative.test.mjs"
+  "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs"
 ]
