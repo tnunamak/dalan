@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.7
+
+- Read a larger pinned input set as one verified bundle over several replies. Each reply requires the current claim.
+- Keep blocked pull requests out of queue forecasts and prevent old availability notices from waking workers for them.
+- Ignore credential-path hints on full-repository build markers and keep those files out of the worker workspace.
+
 ## 0.9.6
 
 - Delegate a full feature to a remote worker from a pushed commit. The worker can use the whole authorized repository, with known credential paths withheld.

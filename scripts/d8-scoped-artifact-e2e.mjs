@@ -79,7 +79,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(config, 'limits.json'),JSON.stringify({max_claimed_outer_assignments:2}),{mode:0o600});
   const env={
     PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
-    DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
+    DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
     DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo,
   };
@@ -169,19 +169,33 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert.equal(response.status, 200, JSON.stringify(response.body));
       return response.body;
     };
-    const bundleId='req_inline_pinned_inputs';
-    assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:['src/safe.txt']})).status,200);
+    const bundleId='req_pinned_inputs';
+    const requestedFiles=[unicodeFile,'src/safe.txt'];
+    assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:requestedFiles})).status,200);
     const smallClaim=ok(await call('claim',{request_id:bundleId,claimant:'scoped-worker'}));
-    const {pinned_input_bundle:inlineBundle}=ok(await call('get',{request_id:bundleId}));
-    assert.equal(inlineBundle.pin,base);
-    const bundleBytes=Buffer.from(inlineBundle.data_base64,'base64');
-    assert.equal(digest(bundleBytes),inlineBundle.sha256);
-    const bundleFiles=JSON.parse(bundleBytes).files;
-    assert.deepEqual(bundleFiles.map(file=>file.path),['src/safe.txt']);
-    assert.equal(digest(Buffer.from(bundleFiles[0].data_base64,'base64')),bundleFiles[0].sha256);
-    const foreignGet=await call('get',{request_id:bundleId},'wrong-subject');
+    const bundleBinding={request_id:bundleId,claim_id:smallClaim.claim_id};
+    assert.equal(ok(await call('get',{request_id:bundleId})).pinned_input_bundle,undefined,'ordinary get must not supply claim-held bytes');
+    const {pinned_input_bundle:firstPage}=ok(await call('get',bundleBinding));
+    assert.equal(firstPage.pin,base);
+    assert.ok(firstPage.next_offset,'fixture must exceed one page');
+    assert.equal((await ownerGet(bundleId)).scoped_input_manifests[0].all_chunks_served,false);
+    const next={...bundleBinding,input_offset:firstPage.next_offset,input_sha256:firstPage.sha256};
+    const {pinned_input_bundle:secondPage}=ok(await call('get',next));
+    assert.equal(secondPage.next_offset,null);
+    assert.equal(secondPage.sha256,firstPage.sha256);
+    const served=(await ownerGet(bundleId)).scoped_input_manifests[0];
+    assert.equal(served.sha256,firstPage.sha256);
+    assert.equal(served.all_chunks_served,true);
+    assert.equal(ok(await call('get',{...next,input_sha256:'0'.repeat(64)})).pinned_input_error,'bundle_changed');
+    const bytesFromPages=Buffer.concat([firstPage,secondPage].map(page=>Buffer.from(page.data_base64,'base64')));
+    assert.equal(digest(bytesFromPages),firstPage.sha256);
+    const bundleFiles=JSON.parse(bytesFromPages).files;
+    assert.deepEqual(bundleFiles.map(file=>file.path).sort(),requestedFiles.sort());
+    for(const file of bundleFiles) assert.equal(digest(Buffer.from(file.data_base64,'base64')),file.sha256);
+    const foreignGet=await call('get',bundleBinding,'wrong-subject');
     assert.equal(!foreignGet.ok||!foreignGet.record.pinned_input_bundle,true);
     assert.equal((await admin('/cancel',{id:bundleId})).status,200);
+    assert.equal(ok(await call('get',next)).pinned_input_bundle,undefined,'closed work terminates bundle access');
 
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';

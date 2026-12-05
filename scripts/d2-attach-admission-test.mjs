@@ -92,6 +92,21 @@ function verifyReservationContention() {
     assert.equal(answer(replacement).start,'now');
     store.retireSubscription(subscriptionId('dot'));
     assert.equal(answer(replacement).start,'queued','a revoked subscription cannot advertise the hold');
+    const blocked='blocked_pr_fixture',eligible='eligible_after_blocked_pr';
+    const principal=identity('dot');
+    store.subscribe(subscriptionId('dot'),'http://127.0.0.1:1/hook','fixture-signing-value',
+      new Date(now+60_000).toISOString(),principal.subject,'dot',principal);
+    store.cancel(replacement);
+    submit(blocked,'dot');
+    const wake=store.db.prepare("SELECT id FROM notifications WHERE request_id=? AND wake_kind='submit'").get(blocked).id;
+    store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
+      .run(blocked,'a'.repeat(40),'b'.repeat(40),new Date(now).toISOString());
+    submit(eligible,'dot');
+    assert.equal(answer(eligible).ahead.count,0,'a blocked PR must not count ahead of its eligible peer');
+    assert.deepEqual({...store.admissionQueueCounts('dot','normal',true)},{queued:1,queued_same_priority:1});
+    assert.equal(store.batchClaimRoom(principal.subject,'dot',6,3).ready[0].request_id,eligible);
+    assert.equal(store.startAttempt(wake,null),null,'a queued wake cannot name work blocked after submission');
+
   } finally { store.db.close(); }
 }
 
