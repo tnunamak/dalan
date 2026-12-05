@@ -823,9 +823,9 @@ function waitSummary(requestId, attention=null) {
   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
   const failure=store.failureFields(requestId);
   // Only /wait registers these response handles, after exact owner auth.
-  const refusal=status==='finished'&&row.report?.outcome===PROVIDER_REFUSAL
-    ? {outcome:PROVIDER_REFUSAL,report_result:row.report.result}:{};
-  return {status,...refusal,owner_report_exact:true,report_summary:row.report?.summary??null,blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const report = status==='finished' ? row.report : null;
+  const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
+  return {status,...refusal,owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
