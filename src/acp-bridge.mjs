@@ -1,4 +1,5 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
+import { adviceFromVerdict, safeRequesterAdvice } from './requester-advice.mjs';
 export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
@@ -108,7 +109,13 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
         if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
           return fail(new Error('invalid admin response'));
         }
-        if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const advice=safeRequesterAdvice(value.requester_advice);
+          reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+            ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+            advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+        }
         else resolve(value);
       });
     });
@@ -215,10 +222,11 @@ export class Refusal extends Error {
 }
 // The words a requester reads for a typed refusal: each reason with its fix, plus the byte accounting when a limit is the cause.
 export function verdictRefusal(order) {
+  const advice=adviceFromVerdict(order);
   const lines = (order.reasons ?? []).map(r => `${r.message}${r.candidates?.length ? ` (did you mean ${r.candidates.join(' or ')}?)` : ''}. Fix: ${r.fix}`);
   const retry = order.verdict === 'defer' && order.retry_after_seconds ? ` Retry in about ${Math.round(order.retry_after_seconds / 60) || 1} min.` : '';
   const failure_type=order.verdict==='defer'?'deferred':order.verdict==='clarify'?'clarification_required':'admission_refused';
-  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
+  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, ...(advice.length?{requester_advice:advice}:{}), failure_type_source:'bridge_work_order_verdict' });
 }
 
 export function unnamedWorkerRefusal(status, worker) {

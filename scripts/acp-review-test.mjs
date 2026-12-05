@@ -209,7 +209,19 @@ registerCase(4, async () => {
     f.rows.get(root).status = 'cancelled'; f.rows.get(root).cancelled_reason = 'expired';
     const text = steer ? 'also check the follow-up' : 'Continue where you left off.';
     const p = b.prompt(sid, text);
-    await waitFor(() => f.rows.has(`${root}_r2`), 'retry of original root');
+    // Distinguish the two recovery routes if a hosted test stalls, and reject
+    // a bogus legacy lookup even when the eventual retry happens to succeed.
+    const mode=steer?'same-process steer':'restored child';
+    let ended;
+    void p.then(value=>{ended=value;},error=>{ended={error};});
+    const observed=[];
+    f.hook(async ({url,rid})=>{if(url.pathname==='/get')observed.push(rid);return false;});
+    await waitFor(()=>{
+      if(ended?.error)throw new Error(`${mode}: prompt ended before ordinary expiry retry: ${ended.error.message}`);
+      return f.rows.has(`${root}_r2`);
+    }, `${mode}: retry of original root`);
+    assert(!observed.some(id=>/^undefined(?:_r\d+)?$/.test(id)),`${mode}: no lookup for a missing legacy root`);
+
     assert.equal(f.rows.get(`${root}_r2`).assignment.brief, brief);
     f.finish(`${root}_r2`, 'RETRIED RESULT');
     assert.equal((await bounded(p)).result?.stopReason, 'end_turn');
@@ -715,11 +727,11 @@ registerCase(27, async () => fixture(async f => {
   const rid='review_other_owner';
   f.hook(async ({url,rid:found,res,json}) => {
     if(found!==rid||url.pathname!=='/get') return false;
-    json(res,{error:'invalid owner capability'},400); return true;
+    json(res,{error:'The original work is unavailable to this requester.',requester_advice:[{code:'owner_access_unavailable'}]},400); return true;
   });
   const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
   const result=await bounded(a.prompt(sid,`[dot-decision:${rid}]\nsomeone else's id`));
-  assert.match(result.error?.message ?? '',/exists under another owner/);
+  assert.match(result.error?.message ?? '',/original work is unavailable to this requester/i);
   assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
   assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
 }));

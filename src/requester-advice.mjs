@@ -1,0 +1,123 @@
+// Safe requester presentation, not a grant or proof that a mutation did not run.
+// Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
+const facts = new Map(Object.entries({
+  missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
+  missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
+  invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
+  invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
+  invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
+  invalid_output_paths:['admission','The requested output paths are invalid.','Name only the permitted new repository-relative files.'],
+  unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision and correct or remove the path.'],
+  ambiguous_path:['admission','A path reference is ambiguous.','Use the full repository-relative path.'],
+  unknown_path:['admission','A referenced file could not be located at the pin.','Check the pinned revision and use the full repository-relative path.'],
+  undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
+  contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
+  diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+  sensitive_path_hard:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+  secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
+  authority_claim:['admission','The assignment text does not establish the requested authority.','Remove the authority claim and use the existing owner-approved route.'],
+  scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
+  brief_too_large:['admission','The brief exceeds its size limit.','Shorten the brief without dropping its acceptance criteria.'],
+  expected_output_too_large:['admission','The expected output description exceeds its size limit.','Shorten the expected output description.'],
+  instructions_too_large:['admission','The combined instructions exceed their size limit.','Shorten instructions or reduce repeated scope material.'],
+  missing_test_scope:['admission','The requested test work has no matching test scope.','Include the permitted test path or remove the test request.'],
+  invalid_valid_until:['admission','The requested deadline is invalid.','Supply a future RFC 3339 deadline or use the configured default.'],
+  head_sha_unsupported:['admission','The execution mode does not accept that pin shape.','Pin the exact base revision or choose an appropriate existing review mode.'],
+  validity_expired:['activation','The preparation deadline has passed.','Refresh and verify the inputs before a new authorized offer.'],
+  expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],
+  owner_cancelled:['activation','The job was cancelled.','Recover the original outcome; cancellation alone is not proof that it never started.'],
+  skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
+  worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
+  worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+  usage_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+  queue_depth:['activation','The requested admission threshold was reached.','Wait for the queue to drain before offering work.'],
+  queue_full:['activation','The requested queue has no room for this submission.','Wait for capacity, then verify the original request before retrying.'],
+  background_capacity_full:['activation','The background lane is full.','Wait for background capacity.'],
+  capability_unsupported:['runner','The selected route does not support a required capability.','Choose an already eligible worker and execution profile that declares that capability.'],
+  capability_unavailable:['runner','A required execution capability is unavailable.','Check the configured runner or choose an already eligible execution profile.'],
+  check_prerequisites_unmet:['runner','The runner cannot start the requested checks.','Have the runner owner verify check prerequisites, or use permitted owner-side checks.'],
+  check_metadata_unreadable:['runner','The check configuration could not be read.','Verify the registered check metadata at the pinned revision.'],
+  check_failed:['runner','A check failure was observed.','Inspect the authorized check evidence for the exact work.'],
+  worker_blocked:['runner','The worker reported being blocked.','Read the original report for the authorized next step.'],
+  provider_refused:['runner','The execution provider refused the work.','Read the original provider outcome; do not retry a policy refusal via another route.'],
+  lease_expired:['runner','The worker lease ended.','Recover the original work and check whether another attempt holds it.'],
+  delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
+  delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+  owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
+  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
+  owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
+  owner_request_refused:['response','No supported refusal detail was returned.','Inspect the original work from the same owner context before retrying.'],
+}));
+
+const verdicts=new Set(['clarify','reject','defer']);
+export function adviceFor(code) {
+  const fact=typeof code==='string'?facts.get(code):undefined;
+  return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
+}
+export function adviceFromVerdict(value) {
+  if(!verdicts.has(value?.verdict)||!Array.isArray(value.reasons))return [];
+  return [...new Set(value.reasons.slice(0,24).map(reason=>reason?.code))].map(adviceFor).filter(Boolean).slice(0,4);
+}
+export function safeRequesterAdvice(value) {
+  return Array.isArray(value)?[...new Set(value.slice(0,16).map(item=>item?.code))].map(adviceFor).filter(Boolean).slice(0,4):[];
+}
+export function lifecycleAdvice(row) {
+  const codes=[];
+  if(row?.status==='worker_break')codes.push('worker_break');
+  if(row?.status==='blocker')codes.push('worker_blocked');
+  // Text inference is not authority. Only observed transitions or the actual report classification drive advice.
+  if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome')
+    codes.push(row.failure_type);
+  if(row?.report?.outcome==='refused_by_provider'||row?.outcome==='refused_by_provider')codes.push('provider_refused');
+  if(Array.isArray(row?.delivery)) {
+    const states=row.delivery.filter(x=>['result','t3','wait'].includes(x?.kind)).map(x=>x.state);
+    if(states.some(state=>['uncertain','uncertain_terminal','sending'].includes(state)))codes.push('delivery_unconfirmed');
+    else if(states.some(state=>state==='failed'))codes.push('delivery_failed');
+  }
+  return [...new Set(codes)].map(adviceFor).filter(Boolean);
+}
+
+// Typed local errors retain their old messages for legacy clients. New surfaces
+// project the same safe advice for not-found and wrong-owner paths.
+export function ownerAccessError(message) {
+  return Object.assign(new Error(message),{owner_access_unavailable:true});
+}
+export function requesterErrorFields(error,{mutationSent=false}={}) {
+  const advice=adviceFromVerdict(error);
+  const access=error?.owner_access_unavailable===true||
+    [401,403,404].includes(error?.http_status)||
+    safeRequesterAdvice(error?.requester_advice).some(item=>item.code==='owner_access_unavailable');
+  if(access) {
+    const item=adviceFor('owner_access_unavailable');
+    return {code:item.code,cause_code:item.code,request_certainty:mutationSent?'unconfirmed':'not_sent',
+      error:item.cause,requester_advice:[item]};
+  }
+  if(advice.length) {
+    const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
+    const uncertain=mutationSent&&!definite;
+    return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
+      error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
+  }
+  const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';
+  const item=adviceFor(code);
+  return {code,cause_code:code,request_certainty:mutationSent?'unconfirmed':'not_sent',error:item.cause,requester_advice:[item]};
+}
+
+const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+const readAdminPosts = new Set(['/submit-preview', '/owner-states']);
+export function adminRequestContext(route,method,payload) {
+  const url = new URL(route,'http://admin.invalid');
+  const action = url.pathname.slice(1);
+  return {action, requestId:safeId(payload?.assignment?.request_id ?? payload?.id ?? payload?.request_id ?? url.searchParams.get('id')),
+    mutation: !['GET','HEAD'].includes(method) && !readAdminPosts.has(url.pathname)};
+}
+export function requesterTransportFields({action,requestId,mutation}, {mayHaveReachedBridge=true}={}) {
+  const uncertain = mutation && mayHaveReachedBridge;
+  const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
+  const item = adviceFor(reason), id=safeId(requestId);
+  return {error:item.cause,code:reason,cause_code:reason,request_certainty:uncertain?'unconfirmed':'not_sent',
+    ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
+}
+export const publicOwnerDenial = () => requesterErrorFields({owner_access_unavailable:true});

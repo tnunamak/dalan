@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createRequesterWorkRoute } from './mcp-stdio.mjs';
+const id='fixture_original_job', handle='sg_'+'A'.repeat(26);
+const assignment={schema_version:1,request_id:id,brief:'Read a fixture.',inputs:[],expected_output:'One result.',execution_scope:'read-only'};
+const offer={assignment,subagent_id:handle};
+const http=(status,fields={})=>Object.assign(new Error('untrusted private detail'),{kind:'http',http_status:status,...fields});
+const route=call=>createRequesterWorkRoute({call,credential:()=> 'not-a-real-value'});
+test('known admission refusal reaches MCP with an actionable safe reason',async()=>{
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    throw http(400,{verdict:'clarify',reasons:[{code:'missing_scope',message:'private path',fix:'private path'}]});
+  });
+  const {structuredContent:s}=await work('dalan_work_offer',offer);
+  assert.equal(s.cause_code,'missing_scope');
+  assert.equal(s.request_certainty,'declined');
+  assert.equal(s.requester_advice[0].stage,'admission');
+  assert.match(s.requester_advice[0].fix,/scope_paths/);
+  assert.doesNotMatch(JSON.stringify(s),/private/);
+});
+
+test('same follow-up receives stable reason and no private text', async()=>{
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[{request_id:id}]};
+    throw http(409,{verdict:'defer',reasons:[{code:'queue_depth',message:'private queue label'},{code:'capability_unavailable',fix:'private host'}]});
+  });
+  const s=(await work('dalan_work_follow',{subagent_id:handle,prior_request_id:id,assignment:{...assignment,request_id:'fixture_follow_job'}})).structuredContent;
+  assert.equal(s.request_certainty,'declined');
+  assert.deepEqual(s.requester_advice.map(x=>x.stage),['activation','runner']);
+  assert.doesNotMatch(JSON.stringify(s),/private/);
+});
+
+test('unknown owner, wrong owner, and inaccessible original are indistinguishable to MCP',async()=>{
+  const rs=await Promise.all([http(400,{owner_access_unavailable:true}),
+    http(400,{requester_advice:[{code:'owner_access_unavailable',cause:'foreign owner label'}]}),http(404)]
+    .map(error=>route(async()=>{throw error;})('dalan_work_recover',{subagent_id:handle,request_id:id})));
+  assert.deepEqual(rs[0].structuredContent,rs[1].structuredContent);
+  assert.deepEqual(rs[0].structuredContent,rs[2].structuredContent);
+  assert.equal(rs[0].structuredContent.code,'owner_access_unavailable');
+  assert.doesNotMatch(JSON.stringify(rs),/foreign owner label|private detail/);
+});
+
+test('lost admission reply does not trigger a fresh offer; the same identity recovers',async()=>{
+  let post=0, saved;
+  const call=async(path,{payload})=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    if(path==='/submit') {
+      post++;
+      saved={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+      throw Object.assign(new Error('lost fixture response'),{kind:'transport'});
+    }
+    if(path.startsWith('/get?'))return saved;
+    throw new Error('unexpected route');
+  };
+  const first=(await route(call)('dalan_work_offer',offer)).structuredContent;
+  assert.equal(first.code,'owner_result_unconfirmed');
+  assert.equal(first.request_certainty,'unconfirmed');
+  const next=(await route(call)('dalan_work_recover',{subagent_id:handle,request_id:id})).structuredContent;
+  assert.equal(post,1); assert.equal(next.request_id,id); assert.equal(next.subagent_id,handle);
+});
+
+test('after send, a known cause need not imply a definite rejection',async()=>{
+  for(const error of [http(503,{verdict:'defer',reasons:[{code:'capability_unavailable'}]}),
+    http(400,{request_certainty:'unconfirmed',verdict:'defer',reasons:[{code:'capability_unavailable'}]})]) {
+    const work=route(async path=>{
+      if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+      throw error;
+    });
+    const s=(await work('dalan_work_offer',offer)).structuredContent;
+    assert.equal(s.cause_code,'capability_unavailable');
+    assert.equal(s.request_certainty,'unconfirmed');
+    assert.equal(s.requester_advice.at(-1).code,'owner_result_unconfirmed');
+  }
+});
+
+test('recover distinguishes activation, runner and uncertain delivery without promoting inferred text',async()=>{
+  const evidence=[
+    [{status:'cancelled',failure_type:'expired',failure_type_source:'bridge_observed_transition'},['activation']],
+    [{status:'finished',failure_type:'check_failed',failure_type_source:'bridge_observed_transition',
+      delivery:[{kind:'t3',state:'uncertain',last_error:'private failure detail'}]},['runner','delivery']],
+    [{status:'finished',failure_type:'guardian_denied',failure_type_source:'worker_text_inference'},[]],
+    [{status:'finished',report:{outcome:'refused_by_provider'}},['runner']],
+    [{status:'finished',delivery:[{kind:'t3',state:'failed',last_error:'private failure detail'}]},['delivery']],
+  ];
+  for(const [row,phases] of evidence) {
+    const s=(await route(async()=>({subagent_id:handle,request_id:id,...row}))(
+      'dalan_work_recover',{subagent_id:handle,request_id:id})).structuredContent;
+    assert.deepEqual((s.requester_advice??[]).map(item=>item.stage),phases);
+    assert.doesNotMatch(JSON.stringify(s),/private failure detail/);
+  }
+});
+
+test('unrecognized codes cannot supply arbitrary cause or a certainty claim',async()=>{
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    throw http(400,{verdict:'reject',reasons:[{code:'not_a_supported_cause',message:'private path'}]});
+  });
+  const s=(await work('dalan_work_offer',offer)).structuredContent;
+  assert.equal(s.code,'owner_result_unconfirmed');
+  assert.equal(s.request_certainty,'unconfirmed');
+  assert.doesNotMatch(JSON.stringify(s),/private|not_a_supported_cause/);
+});
+
+test('shared native HTTP client carries typed advice alongside response certainty',async(t)=>{
+  const {default:httpModule}=await import('node:http');
+  const {EventEmitter}=await import('node:events');
+  const {adminRequest}=await import('./acp-bridge.mjs');
+  t.mock.method(httpModule,'request',(_,callback)=>{
+    const request=new EventEmitter();
+    request.end=()=>queueMicrotask(()=>{
+      const response=new EventEmitter();
+      response.headers={};response.statusCode=400;
+      callback(response);
+      response.emit('data',Buffer.from(JSON.stringify({error:'legacy message',verdict:'defer',
+        reasons:[{code:'capability_unavailable',message:'legacy label',fix:'legacy fix'}],request_certainty:'unconfirmed',
+        requester_advice:[{code:'capability_unavailable',cause:'private fixture',fix:'private fixture'}]})));
+      response.emit('end');
+    });
+    request.destroy=()=>{};
+    return request;
+  });
+  await assert.rejects(adminRequest('/tmp/dalan-fixture.sock','/submit',{method:'POST',payload:{}}),e=>
+    e.verdict==='defer'&&e.request_certainty==='unconfirmed'&&e.requester_advice[0].stage==='runner'&&
+    !JSON.stringify(e.requester_advice).includes('private'));
+});

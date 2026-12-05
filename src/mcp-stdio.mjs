@@ -1,6 +1,7 @@
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+import { requesterTransportFields } from './requester-advice.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -11,8 +12,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
-import { safeDiagnostic } from './diagnostic.mjs';
 import { failureTypes } from './failure-type.mjs';
+import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './acp-bridge.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
@@ -194,18 +195,23 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
-export function cliError(run, label) {
+export function cliError(run, label, requestId) {
+  const mutation=!RETRYABLE_CLI_READS.has(label);
+  const context={action:label,requestId,mutation};
   if (run.termination === 'deadline') {
-    return { isError: true, value: { code: 'cli_deadline', retryable: RETRYABLE_CLI_READS.has(label),
-      error: `dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s` } };
+    return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
   }
   if (run.termination === 'exec_failed') {
-    return { isError: true, value: { code: 'cli_exec_failed', retryable: false, error: `could not start dalan ${label}` } };
+    return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
   const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
-  if (body) return { isError: true, value: body };
-  const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
-  return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
+  if (body) {
+    const advice=safeRequesterAdvice(body.requester_advice);
+    if(advice.some(item=>item.code==='owner_access_unavailable'))
+      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true})};
+    return { isError: true, value: body };
+  }
+  return { isError: true, value:requesterTransportFields(context) };
 }
 
 function capped(value) {
@@ -273,7 +279,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
-  const error = cliError(run, forecast ? 'forecast' : 'submit');
+  const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }
@@ -282,13 +288,13 @@ async function ownerTransition(command, id, flag, text) {
   if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
   const run = await runCli([command, id, ...(text === undefined ? [] : [flag, text])]);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command));
+  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, id));
 }
 
 async function readCli(command, id, flags = []) {
   const run = await runCli([command, id, ...flags]);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-  return value !== undefined ? { value } : cliError(run, command);
+  return value !== undefined ? { value } : cliError(run, command, id);
 }
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
 const readQuestions = id => readCli('questions', id);
@@ -305,7 +311,7 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
+    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait', args.request_id));
   },
   async dalan_result(args) { return asResult(await readJob(args.request_id)); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
@@ -317,7 +323,7 @@ const handlers = {
     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer'));
+    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
   },
   async dalan_status() {
     const run = await runCli(['status']);
@@ -379,14 +385,17 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       return result;
     } catch(e) {
       if(e?.http_status===404) throw ownerUnsupported();
-      if(e?.message==='subagent_unavailable') {
+      // A legacy marker means only that discovery could not prove the link.
+      // A new submission still goes through the server's owner fence.
+      if(e?.owner_access_unavailable===true||e?.message==='subagent_unavailable') {
         if(allowMissing)return null;
-        throw unavailable('work_handle_unavailable','The continuing work handle does not exist or is not owned here.');
+        throw Object.assign(e,{owner_access_unavailable:true});
       }
       throw e;
     }
   }
   return async (name,args) => {
+    let mutationSent=false;
     try {
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
@@ -418,6 +427,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+        mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
@@ -430,17 +440,21 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         const result=await send('/get'+suffix+'&peek=1',token);
         if(result?.request_id!==work||result.subagent_id!==handle)
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+        const advice=safeRequesterAdvice(result.requester_advice);
+        const readable=advice.length?advice:lifecycleAdvice(result);
         return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
-          subagent_id:handle,...receiptStatus(work,token)}});
+          subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+        mutationSent=true;
         return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
       }
       if(name==='dalan_work_withdraw') {
         const view=await send('/get'+suffix+'&peek=1',token);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        mutationSent=true;
         const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
           throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
@@ -448,11 +462,11 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
-      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message}});
+      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message,
+        request_certainty:mutationSent?'unconfirmed':'not_sent',
+        ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
       if(e instanceof SafeError)throw e;
-      if(e?.http_status===404)return asResult({isError:true,value:{code:'owner_work_capability_unavailable',error:'The local owner route is unavailable. No fallback was used.'}});
-      return asResult({isError:true,value:{code:e?.kind==='http'?'owner_request_refused':'owner_result_unconfirmed',
-        error:e?.kind==='http'?'The local bridge refused this owner request. Check its authority and state.':'The local owner reply could not be confirmed. Recover the original request before repeating any action.'}});
+      return asResult({isError:true,value:requesterErrorFields(e,{mutationSent})});
     }
   };
 }
