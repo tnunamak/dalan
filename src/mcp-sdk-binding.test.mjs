@@ -42,7 +42,8 @@ test('strict vendored discovery schema on both bindings, not a CallToolResult',a
 for(const mode of ['legacy','auto'])test('official strict stdio client '+mode,async()=>{
   const client=new Client({name:'strict-fixture',version:'1.0.0'},{versionNegotiation:{mode}});
   const cwd=new URL('..',import.meta.url).pathname;
-  const transport=new StdioClientTransport({command:process.execPath,args:['bin/dalan.mjs','mcp'],cwd});
+  const transport=new StdioClientTransport({command:process.execPath,args:['bin/dalan.mjs','mcp'],cwd,
+    env:{DALAN_NO_FOLLOW:'1'}});
   try {
     await client.connect(transport,{timeout:4000});
     const {tools}=await client.listTools();
