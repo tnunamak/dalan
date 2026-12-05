@@ -153,7 +153,11 @@ try {
     assert(await rowGone(changed.id)&&!fs.existsSync(tree(changed.id)),'changed workspace must be gone');
     const native=(await peek(changed,'fixture-owner')).report.workspace_evidence;
     assert(native.patch_artifact?.artifact_id,'the native patch reference must outlive the checkout');
+    const foreign=await ownerRead('/artifact?id='+encodeURIComponent(native.patch_artifact.artifact_id),'fixture-other-owner');
+    assert(foreign.status>=400&&foreign.status<500,'a different owner must be refused');
+    assert(!foreign.headers['x-artifact-sha256'],'a refused owner read must not return artifact metadata');
     const patch=await fetchArtifact(native.patch_artifact.artifact_id,'fixture-owner');
+    assert(!foreign.bytes.equals(patch),'a refused owner read must not return the patch');
     assert(patch.length===before.diff_bytes&&digest(patch)===before.diff_sha256,'download must match the original native diff');
     assert(native.diff_bytes===patch.length&&native.diff_sha256===digest(patch),'terminal evidence must preserve exact native bytes and digest');
     assert((native.checks??[]).length===0,'capturing native bytes must not create host verification');
