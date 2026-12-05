@@ -731,10 +731,33 @@ for(const native of [false,true]) {
   };
   test('control: the granting connection get advances the note cursor ('+mode+')',{timeout:60000},async t=>{
     const {f,a,id}=await cursorFixture(t,'control'),before=f.snapshot(id);
+    const lastObserved = Math.max(Date.parse(before.tables.claims[0].last_claim_activity_at),
+      Date.parse(before.tables.claims[0].last_tool_at));
+    assert.ok(Number.isFinite(lastObserved), 'the initial grant has an activity timestamp');
+    const stopWaiting = performance.now() + 1000;
+    while (Date.now() <= lastObserved) {
+      assert.ok(performance.now() < stopWaiting, 'fixture clock did not advance beyond the persisted timestamps');
+      await new Promise(resolve => setImmediate(resolve));
+    }
     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
     const after=f.snapshot(id);
-    assert.equal(after.tables.claims[0].last_seen_note_seq,1);
-    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),CURSOR_ACTIVITY);
+    const previous=before.tables.claims[0], current=after.tables.claims[0];
+    assert.equal(current.last_seen_note_seq,1);
+    assert.ok(Date.parse(current.last_claim_activity_at)>Date.parse(previous.last_claim_activity_at),'holder get did not record activity');
+    assert.equal(current.tool_calls,previous.tool_calls+1);
+    assert.equal(current.last_tool,'get');
+    const leaseFields=['lease_deadline_at','lease_deadline_monotonic_ms','lease_boot_id','lease_ms'];
+    const changed=changedColumns(previous,current);
+    assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
+    if(native) {
+      assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'native get must not implicitly renew the protocol deadline');
+    } else {
+      assert.ok(Date.parse(current.lease_deadline_at)>Date.parse(previous.lease_deadline_at),'compatibility get did not renew the lease');
+      assert.equal(current.lease_ms,previous.lease_ms);
+      assert.equal(current.lease_boot_id,previous.lease_boot_id);
+      if(previous.lease_deadline_monotonic_ms!==null)
+        assert.ok(current.lease_deadline_monotonic_ms>previous.lease_deadline_monotonic_ms,'compatibility get did not advance the monotonic deadline');
+    }
     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });
