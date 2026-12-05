@@ -1,3 +1,4 @@
+import {releaseMetadataKey} from './worker-release-instructions.mjs';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {createMcpHandler,InMemoryServerEventBus,Server} from '@modelcontextprotocol/server';
@@ -36,7 +37,7 @@ export function createWorkerListenBoundary({identity,workerRelease,maxActive=32,
           try{
             if(ended.signal.aborted||rpc.params?.notifications?.toolsListChanged!==true||
               await stillAuthorized(principal)!==true||ended.signal.aborted)return;
-            await workerRelease.replayCatalogEvent(principal,{sessionId:listenIdentity,toolsListChanged:true},async frame=>{
+            await workerRelease.replayCatalogEvent(principal,{sessionId:listenIdentity,toolsListChanged:true,cachedRelease:rpc.params?._meta?.[releaseMetadataKey]},async frame=>{
               if(ended.signal.aborted)throw Error('listener closed');
               sdkBus.publish({kind:'tools_list_changed',params:frame.params});
             });
