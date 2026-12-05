@@ -480,7 +480,7 @@ export function excludedPathsAbsent(dir,assignment) {
       if(entry.name==='.git') return true;
       const file=base?`${base}/${entry.name}`:entry.name;
       const directory=entry.isDirectory();
-      if(withheldRepoPath(file,policy.paths)) return false;
+      if(withheldRepoPath(file,policy.paths,{directory})) return false;
       return !directory||walk(file);
     });
     return walk('');

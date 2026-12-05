@@ -383,7 +383,12 @@ export function matchesCredentialPathTerm(file,terms=[]) {
   const name=file.normalize('NFC').toLowerCase();
   return terms.some(term=>name.includes(term.normalize('NFC').toLowerCase()));
 }
-export const withheldRepoPath=isSensitiveRepoPath;
+export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
+  if(isSensitiveRepoPath(file,policyPaths)) return true;
+  if(directory) return false;
+  const parts=file.split('/');
+  return parts.slice(1).some((_,i)=>hardSensitiveRepoPath(parts.slice(0,i+1).join('/')));
+}
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
   try { const policy=loadPolicy();return {paths:policy.sensitive_paths,sourceExemptions:policy.sandbox_source_exemptions,error:null}; } catch(error) { return {paths:[],sourceExemptions:[],error:error.message}; }
@@ -453,15 +458,14 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   }
   const exception=sensitiveScopeOverride===null?null:p.exceptions.find(e=>e.id===sensitiveScopeOverride&&e.github_repo===input?.github_repo);
   if(sensitiveScopeOverride!==null&&!exception) throw new Error('unknown sensitive scope override');
-  const hardSensitive=hardSensitiveRepoPath;
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
-  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':'listed in the submission policy sensitive_paths';
+  const sensitiveReason=file=>hardSensitiveRepoPath(file)?'hard sensitive path (credential, key or signing material)':'listed in the submission policy sensitive_paths';
   const sensitiveRefusal=file=>sensitivePathError(`sensitive scope path: ${file}; owner sensitive_paths entry ${policyEntry(file)}; leave it out of scope_paths`,file);
   const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
   const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
   function inspectPath(file) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
-    if(hardSensitive(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    if(hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
     if(matchesCredentialPathTerm(file,denyTerms)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     const parts=outputPathKeys[3](file).split('/');
     if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
@@ -616,7 +620,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
-      if(fileShaped(file)&&(hardPath(file)||(hasRouterSyntax(file)&&hardPath(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,''))))) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+      if(fileShaped(file)&&hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
       // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
@@ -693,7 +697,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
       }
       if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:sensitiveReason(file)});continue;
+        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'hard sensitive ancestor directory'});continue;
       }
       try { inspectPath(file); }
       catch(error) {

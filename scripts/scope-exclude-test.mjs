@@ -88,8 +88,9 @@ await test('Git can mark more omitted paths than a single argument vector can ho
   const code = 'connect/static-secret/page.tsx';
   const fixture = 'connect/static-secret/.env';
   const hardCode = 'diagnostics/.ssh/notes.ts';
+  const hardAncestor = 'diagnostics/backup.pem/note.ts';
   const extra = 'connect/static-secret/key.pem';
-  const fixtureFiles = [code, fixture, hardCode];
+  const fixtureFiles = [code, fixture, hardCode, hardAncestor];
   const gitFixture = (...args) => {
     const result = spawnSync('git', ['-C', checkRoot, ...args], {encoding:'utf8'});
     assert.equal(result.status, 0, result.stderr);
@@ -110,7 +111,7 @@ await test('Git can mark more omitted paths than a single argument vector can ho
       inputs:[{github_repo:'test/fixture',base_sha:gitFixture('rev-parse','HEAD')}],
     }), {scanInput:()=>({files:fixtureFiles,diffFiles:[],diff:'',symlinks:[]})});
     assert.deepEqual(assignment.scope_paths, ['.']);
-    assert.deepEqual(assignment.scope_excluded.map(entry=>entry.path).sort(), [fixture,hardCode].sort());
+    assert.deepEqual(assignment.scope_excluded.map(entry=>entry.path).sort(), [fixture,hardCode,hardAncestor].sort());
     assert.equal(excludedPathsAccountedAtBase(checkRoot, assignment), true, 'pinned tree admits code without admitting data');
     // Other refusals depend on this host's check switch; the proof must only remove the read-isolation refusal.
     assert.doesNotMatch(String(hostCheckRefusal(assignment,null,null,null,excludedPathsAccountedAtBase(checkRoot,assignment))), /scope_paths_read_isolation_unavailable/);
