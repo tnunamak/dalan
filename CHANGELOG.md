@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.9
+
+- Delegate changes to ordinary authentication source files and test fixtures. Known credential locations, operator exclusions and recognized secret content stay protected in worker input.
+
 ## 0.9.7
 
 - Read a larger pinned input set as one verified bundle over several replies. Each reply requires the current claim.
