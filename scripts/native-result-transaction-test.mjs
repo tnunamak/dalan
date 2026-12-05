@@ -84,6 +84,21 @@ try {
  assert.equal(publishes,count);assert.equal(snapshot(input.job),finished);
  assert.throws(()=>store.transaction(()=>bindings.bind({...input,artifacts:[]},publish)),/result_conflict/);
  assert.throws(()=>store.transaction(()=>bindings.bind({...input,subject:'other'},publish)),/unauthorized/);
+ // Old delayed finish: the first claim epoch (lease expired, taken over by
+ // current) issues its finish only after the current result is sealed. The
+ // attempt is observed separately as a refusal; it must not overwrite the
+ // authoritative report, binding, lifecycle or exact receipt.
+ assert.ok(current.epoch>first.epoch,'takeover epoch must fence the old epoch');
+ assert.notEqual(done.receipt_id,'report_seeded-swapped-receipt');
+ const oldDelayed={...input,claim:first.claim_id,epoch:first.epoch,
+  summary:'old delayed result',result:'stale result'};
+ assert.throws(()=>store.transaction(()=>bindings.bind(oldDelayed,publish)),
+  /unauthorized|result_conflict/);
+ assert.equal(publishes,count,'old delayed finish must not publish');
+ assert.equal(snapshot(input.job),finished,'old delayed finish must not change the sealed snapshot');
+ assert.equal(store.get(input.job).report.receipt_id,done.receipt_id);
+ assert.ok(JSON.stringify(store.get(input.job).report).includes('exact result'));
+ assert.ok(!JSON.stringify(store.get(input.job).report).includes('stale result'));
  submit('cancelled-job');
  const cancelClaim=store.claim('cancelled-job','fixture',subject,10,null,worker,'cancel',1000);
  store.cancel('cancelled-job','owner cancelled');
