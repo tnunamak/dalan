@@ -36,6 +36,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh bubblewrap lsof strace
+          # The offline sandbox invokes /usr/bin/go and mounts /usr, not
+          # a hosted Go toolcache. Restore the distro package's entrypoint.
+          sudo apt-get install -y --reinstall golang-go
+          go_binary="$(readlink -e /usr/bin/go)"
+          echo "Offline Go executable: $go_binary"
+          case "$go_binary" in
+            /usr/*) ;;
+            *) echo "::error::The distro Go executable must resolve under the sandbox's existing /usr mount"; exit 1 ;;
+          esac
+          test -x "$go_binary"
+          env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version
       - run: npm ci
       - name: Run tests
         env:
