@@ -26,6 +26,12 @@ export function builtinReleaseTargets(db,{issuer,subject,resource,now}) {
     .all(resource,now).map(row=>({...row,issuer,subject}));
 }
 
+// Report only workers configured in this installation. The separate
+// two-worker release probe still verifies its explicit built-in cohort.
+export function configuredWorkerReleaseStatus(release,profile,currentPrincipals){
+  return release.status(profile.workers.keys(),{currentPrincipals});
+}
+
 export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
   const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
   const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));

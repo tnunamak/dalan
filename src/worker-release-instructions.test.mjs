@@ -4,7 +4,8 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply} from './worker-release-instructions.mjs';
+import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply,configuredWorkerReleaseStatus} from './worker-release-instructions.mjs';
+import {parseWorkers} from './workers.mjs';
 import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
 const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
 const dot={subject:'observed-dot',client_id:'client-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
@@ -97,5 +98,28 @@ test('builtin binding source excludes revoked, expired and other-resource grants
     assert.equal(compatibleReleaseReply({ok:false}),false);
     assert.equal(compatibleReleaseReply({ok:true},true),false);
     assert.equal(compatibleReleaseReply({ok:true}),true);
+  }finally{db.close();}
+});
+
+test('configured status is name-neutral and custom acknowledgments cannot qualify the built-in probe',()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const release=create(db),profile=parseWorkers({workers:{sample:{}},default_execution:'none'},{builtin:true});
+    const neutral={worker:'sample',subject:'fixture',issuer:'fixture',client_id:'sample-client',connection_id:'sample-binding'};
+    const retired={...neutral,worker:'retired'};
+    release.sent(neutral);release.sent(retired);
+    assert.equal(release.observed(neutral,release.metadata),true);
+    const status=configuredWorkerReleaseStatus(release,profile,[neutral,retired]);
+    assert.deepEqual(status.workers.map(w=>w.worker),['sample']);
+    assert.equal(status.canary_pass,true); // observation for the configured cohort only
+    assert.equal(verifyCanary({worker_instruction_release:status},release.metadata.release_id).pass,false);
+
+    const builtins=parseWorkers({workers:{dot:{},muse:{}},default_execution:'none'},{builtin:true});
+    const first={...neutral,worker:'dot',connection_id:'first-binding'};
+    const second={...neutral,worker:'muse',connection_id:'second-binding'};
+    for(const actor of [first,second]){release.sent(actor);release.observed(actor,release.metadata);}
+    const observed=configuredWorkerReleaseStatus(release,builtins,[neutral,first,second]);
+    assert.deepEqual(observed.workers.map(w=>w.worker),['dot','muse']);
+    assert.equal(verifyCanary({worker_instruction_release:observed},release.metadata.release_id).pass,true);
   }finally{db.close();}
 });

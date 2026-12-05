@@ -85,6 +85,8 @@ try {
   assert.equal(got.report?.result, 'neutral worker report');
   await dalan(['decide', requestId, 'accepted']);
   const status = await dalan(['status', '--json']);
+  assert.deepEqual(JSON.parse(status).worker_instruction_release.workers.map(row => row.worker), [WORKER],
+    'instruction uptake reports only configured worker names');
   await dalan(['status']);
   await dalan(['paths']);
   await dalan(['worker', 'list', '--json']);
