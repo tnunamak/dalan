@@ -79,6 +79,20 @@ for (const field of liveBindingFields) {
   assert.throws(()=>gate(live,[{...witnessed,live_binding:{...binding,[field]:'another-'+field}}]),
     /no passing observation/,`wrong live ${field} cannot qualify the capability`);
 }
+const newRelease='fixture-release-after-pinned-worker';
+assert.notEqual(newRelease,live.pins.worker_host_ref);
+const inconsistentRelease=structuredClone(live);
+inconsistentRelease.pins.worker_host_ref=newRelease;
+assert.throws(()=>gate(inconsistentRelease,[witnessed]),/live observation must name the pinned worker release/,
+  'an internally inconsistent release pin must fail before evidence lookup');
+
+const consistentRelease=structuredClone(inconsistentRelease);
+const consistentCap=consistentRelease.capabilities.find(c=>c.name==='identified_questions');
+consistentCap.live_binding.release=newRelease;
+const newReleaseWrongRoute={...witnessed,live_binding:{...consistentCap.live_binding,mode:'another-fixture-route'}};
+assert.throws(()=>gate(consistentRelease,[witnessed,newReleaseWrongRoute]),/no passing observation/,
+  'a consistent new release may not inherit old-release or different-route evidence');
+
 assert.throws(()=>gate(protocol,[witnessed]),/no passing observation/,'local fixtures remain independent of live claims');
 
 const polling=structuredClone(live);
