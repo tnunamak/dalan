@@ -285,6 +285,29 @@ try {
   }
   fs.unlinkSync(path.join(root,'remove-denied'));
 
+
+  // The same local fake repository and standing policy do not confer the other job's grant.
+  const allowedWork = makeRow('pubgrant_pair_allowed');
+  const sealedWork = makeRow('pubgrant_pair_sealed', {
+    publication_authority: {...grantedAuthority,relationship_id:'rel_fixture_sealed',publish_grant:null},
+  });
+  const beforePair=[pushes(),drafts()];
+  const allowed = await publish(allowedWork);
+  const sealed = await nothing(sealedWork,'no_work_grant','same repository, different report authority');
+  const pairOutcome = ([permitted, withheld]) => {
+    assert.equal(permitted.published,true,'the owner-authorized report publishes');
+    assert.equal(permitted.branch,'dalan/pubgrant_pair_allowed');
+    assert.equal(withheld.published,false,'the sealed report must not publish');
+    assert.equal(withheld.reason,'no_work_grant');
+  };
+  pairOutcome([allowed,sealed]);
+  assert.throws(() => pairOutcome([sealed,allowed]), {code:'ERR_ASSERTION'});
+  const sealedText=buildResultText(sealedWork,'Changed a.txt',patch,null,sealed);
+  assert.match(sealedText,/git apply[\s\S]*dalan apply/);
+  assert.match(sealedText,/artifact-test/);
+  assert.match(sealedText,/pubgrant_pair_sealed/);
+  assert.equal(git(root,'ls-remote',bare,'refs/heads/dalan/pubgrant_pair_sealed'),'');
+  assert.deepEqual([pushes(),drafts()],[beforePair[0]+1,beforePair[1]+1]);
   console.log('PASS publication grant: current work grant required, fail closed, scope, revoke before push and between push and PR');
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
