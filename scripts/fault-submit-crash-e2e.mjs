@@ -57,11 +57,12 @@ async function rpc(method, params = {}) {
   assert(!value.error, JSON.stringify(value));
   return value.result;
 }
-function submit(payload, discard = false) {
+function submit(payload, discard = false, commandKey = null) {
   // The discard case drops the entire response body after headers, guaranteeing
   // a committed-but-unacknowledged case without pretending a received JSON body was lost.
   return new Promise(resolve => {
-    const body = JSON.stringify({ delivery: 't3:' + thread, assignment: payload, owner_token: 'test-owner-' + payload.request_id });
+    const body = JSON.stringify({ delivery: 't3:' + thread, assignment: payload, owner_token: 'test-owner-' + payload.request_id,
+      ...(commandKey === null ? {} : { command_key: commandKey }) });
     const req = http.request({
       socketPath: join(home, '.local/share/dot-bridge/admin.sock'),
       path: '/submit', method: 'POST', agent: false,
@@ -93,7 +94,15 @@ function durableSubmitBinding(id) {
     ).all(id);
     assert(assignment, 'the committed unread assignment has no durable binding');
     assert(deliveryIds.length > 0, 'the committed unread assignment has no delivery identity');
-    return { assignment, deliveryIds };
+    const queuedEvents = db.prepare(
+      "SELECT id FROM lifecycle_events WHERE request_id=? AND type='queued' ORDER BY id"
+    ).all(id);
+    assert.equal(queuedEvents.length, 1, 'committed unread submit has exactly one queue event');
+    const command = db.prepare(
+      'SELECT key_digest,intent_digest,receipt FROM owner_submit_commands WHERE request_id=?'
+    ).get(id);
+    assert(command, 'the committed unread submit has a durable command receipt');
+    return { assignment, deliveryIds, queuedEvents, command };
   } finally { db.close(); }
 }
 function inspect(expected, acknowledged, subscriptions) {
@@ -170,7 +179,8 @@ try {
     assert.equal(anchorResponse.value.duplicate, false);
     acknowledged.add(anchor.request_id);
     const unread = payload('unread');
-    assert((await submit(unread, true)).headersOnly, 'lost-response fixture never reached response headers');
+    const unreadKey = 'submit-' + unread.request_id;
+    assert((await submit(unread, true, unreadKey)).headersOnly, 'lost-response fixture never reached response headers');
     const racing = Array.from({ length: burst }, (_, index) => payload(index));
     const pending = racing.map(async value => {
       const response = await submit(value);
@@ -191,25 +201,29 @@ try {
     const originalBinding = durableSubmitBinding(unread.request_id);
     await start(round, 'restart');
     assert.deepEqual(inspect(expected, acknowledged, subscriptions), before, 'restart changed durable assignments');
-    const conflicting = await submit({ ...unread, brief: unread.brief + ' changed intent' });
+    const conflicting = await submit({ ...unread, brief: unread.brief + ' changed intent' }, false, unreadKey);
     assert(
       conflicting.status >= 400 && conflicting.status < 500,
       'same retry identity with changed intent should return a checked client refusal'
     );
-    assert.match(JSON.stringify(conflicting.value), /request_id conflict/);
+    assert.equal(conflicting.value.verdict, 'reject');
+    assert.ok(conflicting.value.reasons.some(reason => /^KEY_CONFLICT: command intent changed/.test(reason.message)),
+      'same command key and changed intent did not produce a typed conflict');
     assert.deepEqual(durableSubmitBinding(unread.request_id), originalBinding, 'conflicting retry changed durable binding');
     for (const [id, value] of expected) {
       if (acknowledged.has(id)) continue;
-      const retry = await submit(value);
+      const key = id === unread.request_id ? unreadKey : null;
+      const retry = await submit(value, false, key);
       assert.equal(retry.status, 200, JSON.stringify(retry));
       assert.equal(retry.value.request_id, id);
       assert.equal(retry.value.duplicate, before.has(id), 'retry duplicate does not match durable acceptance');
       if (id === unread.request_id) {
         assert.deepEqual(durableSubmitBinding(id), originalBinding, 'unchanged recovery altered the assigned delivery identity');
       }
-      const twice = await submit(value);
+      const twice = await submit(value, false, key);
       assert.equal(twice.status, 200);
       assert.equal(twice.value.duplicate, true, 'second retry created another assignment');
+      if (key !== null) assert.deepEqual(durableSubmitBinding(id), originalBinding, 'repeated recovery changed queue or delivery identity');
       if (before.has(id)) summary.committedLostResponses++; else summary.absentLostResponses++;
     }
     const allIds = inspect(expected, new Set(expected.keys()), subscriptions);
