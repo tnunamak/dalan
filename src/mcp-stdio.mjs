@@ -3,19 +3,29 @@
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
 // Trust is the CLI's: whoever can run `dalan` here (the admin socket) can use these tools.
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+import { adminRequest } from './acp-bridge.mjs';
+import { adminSocketPath } from './admin-socket.mjs';
+import { defaultPath, ownerReceiptFile } from './paths.mjs';
+import { writeAtomic } from './as-files.mjs';
+import { serviceHomeFor } from './default-home.mjs';
+import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+import { captureRequesterLocalContext, withRequesterLocalContext } from './requester-local-context.mjs';
+import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge.';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
@@ -93,6 +103,33 @@ export const TOOLS = [
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { title: 'Bridge status', readOnlyHint: true, openWorldHint: false } }
+];
+const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$'};
+const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
+const workIdProps = {subagent_id:handleId,request_id:requestId};
+const localSelectionProps = {
+  local_context_file:{type:'string',description:'One relative Markdown or text file in the local operator-configured requester context root.'},
+  require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
+};
+function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
+  return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
+    annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
+}
+const workTools = [
+  workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+    {...submitProperties,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+  workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
+    {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
+  workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
+    {...submitProperties,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+  workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
+    workIdProps,['subagent_id','request_id'],true),
+  workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
+    {...workIdProps,question_id:TOOLS.find(t=>t.name==='dalan_answer').inputSchema.properties.question_id,text:{type:'string'}},
+    ['subagent_id','request_id','question_id','text']),
+  workTool('dalan_work_withdraw','Withdraw unaccepted work','Withdraw only still-queued work and return the exact keyed disposition; never cancel a grant.',
+    {...workIdProps,command_key:{type:'string',pattern:'^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$'}},
+    ['subagent_id','request_id','command_key'],false,true),
 ];
 const submitTool = TOOLS[0];
 const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
@@ -211,13 +248,18 @@ const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: p
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
-async function submit(args, extraFlags = [], {forecast = false} = {}) {
+function normalizedAssignment(args) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
   if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
   if (args.task !== undefined && ['brief', 'objective', 'stop_rule'].some(field => args.assignment[field] !== undefined)) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
     ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base }] } : {}) };
+  return assignment;
+}
+
+async function submit(args, extraFlags = [], {forecast = false} = {}) {
+  const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   if (args.worker) flags.push('--worker', args.worker);
   if (args.execution) flags.push('--execution', args.execution);
@@ -281,6 +323,136 @@ const handlers = {
   }
 };
 
+// Leave the existing CLI a private receipt for a confirmed assignment. Only
+// the bridge's matching reply authorizes recording it under this request ID.
+function rememberContinuingReceipt(directory, requestId, token) {
+  const file=ownerReceiptFile(directory,requestId);
+  fs.mkdirSync(directory,{recursive:true,mode:0o700});
+  try {
+    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery:'none'})+'\n',{createOnly:true});
+  } catch(error) {
+    if(error.code!=='EEXIST')throw error;
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||(stat.mode&0o777)!==0o600)throw new Error('unsafe owner receipt');
+    const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(saved.request_id!==requestId||saved.token!==token)throw new Error('different owner receipt');
+  }
+}
+
+// No raw owner credential crosses stdio.
+function localWorkLink() {
+  const home=serviceHomeFor();
+  const dataDir=defaultPath(home,'.local/share/dot-bridge');
+  const socket=process.env.DOT_ACP_SOCKET||adminSocketPath(dataDir);
+  const secretFile=process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
+  return {
+    call:(route,options)=>adminRequest(socket,route,options),
+    credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
+    remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
+    capture:selection=>{
+      const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
+      if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
+      const policy=sensitivePolicyPaths();
+      return captureRequesterLocalContext({root,selection,localRequester:true,
+        policy:{excludedPaths:policy.paths,credentialPathTerms:[],error:policy.error}});
+    },
+  };
+}
+export function createRequesterWorkRoute({call, credential, capture, remember}) {
+  const unavailable=(code,message)=>({kind:'work_error',code,message});
+  const esc=encodeURIComponent;
+  function receiptStatus(id,token) {
+    if(!remember)return {};
+    try { remember(id,token); return {cli_receipt:'saved'}; }
+    catch { return {cli_receipt:'unavailable'}; }
+  }
+  const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
+  function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
+  async function history(handle,token,after=0,allowMissing=false) {
+    if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
+    try {
+      const result=await send('/subagent?id='+esc(handle)+'&after='+after,token);
+      if(result?.subagent_id!==handle||!Array.isArray(result.work)) throw ownerUnsupported();
+      return result;
+    } catch(e) {
+      if(e?.http_status===404) throw ownerUnsupported();
+      if(e?.message==='subagent_unavailable') {
+        if(allowMissing)return null;
+        throw unavailable('work_handle_unavailable','The continuing work handle does not exist or is not owned here.');
+      }
+      throw e;
+    }
+  }
+  return async (name,args) => {
+    try {
+      let a=args.assignment===undefined?null:normalizedAssignment(args);
+      if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+      if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
+      if(args.require_local_context===true&&args.local_context_file===undefined)
+        throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+      if(args.local_context_file!==undefined) {
+        if(!a||typeof capture!=='function')
+          throw unavailable('context_root_unavailable','This requester does not have a local text root configured.');
+        try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
+        catch(e) {
+          const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
+          throw unavailable(code,'The selected local text could not be shared. No request was submitted.');
+        }
+      }
+      const root=a?.request_id;
+      const handle=args.subagent_id??'sg_'+createHash('sha256').update(root).digest('base64url');
+      const token=credential(handle);
+      if(name==='dalan_work_offer'||name==='dalan_work_follow') {
+        const prior=args.prior_request_id;
+        if(prior===a.request_id) throw fail('follow-up requires a distinct request_id');
+        // On an older /submit, an unknown field might be ignored and work would
+        // still be queued. Prove the owner endpoint first; do not fall back.
+        await history(handle,token,0,prior===undefined);
+        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+          ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
+          ...(args.priority_class==='background'?{background:true}:{}),
+          ...(args.requirements?{required_capabilities:args.requirements}:{}),
+          ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+        const reply=await send('/submit',token,'POST',payload);
+        if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
+          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
+        }
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
+      }
+      if(name==='dalan_work_recover'&&args.request_id===undefined) return asResult({value:await history(handle,token,args.after)});
+      const work=args.request_id, suffix='?id='+esc(work);
+      if(name==='dalan_work_recover') {
+        const result=await send('/get'+suffix+'&peek=1',token);
+        if(result?.request_id!==work||result.subagent_id!==handle)
+          throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+        return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
+          subagent_id:handle,...receiptStatus(work,token)}});
+      }
+      if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+      if(name==='dalan_work_answer') {
+        if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+        return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
+      }
+      if(name==='dalan_work_withdraw') {
+        const view=await send('/get'+suffix+'&peek=1',token);
+        if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
+        if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
+          throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
+        return asResult({value:result});
+      }
+      throw fail('unknown continuing work operation');
+    } catch(e) {
+      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message}});
+      if(e instanceof SafeError)throw e;
+      if(e?.http_status===404)return asResult({isError:true,value:{code:'owner_work_capability_unavailable',error:'The local owner route is unavailable. No fallback was used.'}});
+      return asResult({isError:true,value:{code:e?.kind==='http'?'owner_request_refused':'owner_result_unconfirmed',
+        error:e?.kind==='http'?'The local bridge refused this owner request. Check its authority and state.':'The local owner reply could not be confirmed. Recover the original request before repeating any action.'}});
+    }
+  };
+}
+const localRequesterWork = (name,args)=>createRequesterWorkRoute(localWorkLink())(name,args);
+
 const tasks = createTaskRoute({
   submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
@@ -306,7 +478,7 @@ const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { co
 const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
 // One JSON-RPC message in, zero or one frame out.
-export async function handleFrame(message) {
+export async function handleFrame(message, {requesterWork=localRequesterWork}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -339,11 +511,19 @@ export async function handleFrame(message) {
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
       case 'ping': return ok({});
-      case 'tools/list': return ok({ tools: modern ? [...TOOLS, delegateTool] : TOOLS });
+      case 'tools/list': return ok({ tools: modern ? [...TOOLS,...workTools,delegateTool] : [...TOOLS,...workTools] });
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
+        }
+        const workTool = workTools.find(tool=>tool.name===params.name);
+        if(workTool) {
+          if(isRecord(params.arguments)&&params.arguments.require_native_tasks===true) {
+            if(!hasTasks)return missingTasks();
+            return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
+          }
+          return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
         }
         const result = await callTool(params.name, params.arguments);
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
@@ -387,7 +567,7 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
-export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES } = {}) {
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork } = {}) {
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
@@ -400,7 +580,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
     try { message = JSON.parse(line); }
     catch { write(rpcError(null, -32700, 'parse error')); continue; }
     // Requests run concurrently: a long dalan_wait must not block a ping or another tool.
-    const work = handleFrame(message).then(frame => { if (frame) write(frame); }, error => {
+    const work = handleFrame(message,{requesterWork}).then(frame => { if (frame) write(frame); }, error => {
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack ?? error, 4000)}\n`); write(rpcError(message?.id ?? null, -32603, 'internal error'));
     }).finally(() => inflight.delete(work));
     inflight.add(work);

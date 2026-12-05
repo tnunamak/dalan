@@ -200,12 +200,13 @@ export function validateIntegrationPatch(dir,patch,assignment) {
   }
   return files;
 }
-function newFilePatchHint(file,scope) {
+function newFilePatchHint(file,scope,implementation=false) {
   const creatable = scope?.outputs?.has(file) === true;
-  return `${file}: ${creatable?'creatable (listed in output_paths)':'not creatable (not listed in output_paths)'}; for an absent file use these headers: diff --git a/${file} b/${file}, new file mode 100644, --- /dev/null, +++ b/${file}`;
+  const status=creatable?'creatable (listed in output_paths)':implementation?'within the writable implementation scope; a valid new-file hunk can create its parent directory':'not creatable (not listed in output_paths)';
+  return `${file}: ${status}; for an absent file use these headers: diff --git a/${file} b/${file}, new file mode 100644, --- /dev/null, +++ b/${file}`;
 }
 
-function normalizeGrantedNewFiles(dir,patch,scope) {
+function normalizeGrantedNewFiles(dir,patch,scope,implementation) {
   return patch.split(/(?=^diff --git )/m).map(section=>{
     const lines=section.split('\n');
     const match=/^diff --git a\/(.+) b\/(.+)$/.exec(lines[0]);
@@ -224,19 +225,19 @@ function normalizeGrantedNewFiles(dir,patch,scope) {
       if(scope?.outputs?.has(file)) throw new Error(`patch rejected: ${file} already exists; use an ordinary edit hunk for an existing file`);
       return section; // an ordinary zero-context insertion into a tracked file
     }
-    if(!scope?.outputs?.has(file)) throw new Error(`patch rejected: ${newFilePatchHint(file,scope)}`);
+    if(!scope?.outputs?.has(file)) throw new Error(`patch rejected: ${newFilePatchHint(file,scope,implementation)}`);
     return [lines[0],'new file mode 100644','--- /dev/null',`+++ b/${file}`,...lines.slice(first)].join('\n');
   }).join('');
 }
 
-function applyPatchToTree(dir,patch,scope=null) {
+function applyPatchToTree(dir,patch,scope=null,implementation=false) {
   if(Buffer.byteLength(patch)>262144) throw new Error('patch too large');
   const files=patchPaths(patch);
   for(const p of files) requireScope(p,scope);
   for(const p of files) safePath(dir,p);
-  const normalized=normalizeGrantedNewFiles(dir,patch,scope);
+  const normalized=normalizeGrantedNewFiles(dir,patch,scope,implementation);
   const check=spawnSync('git',['-C',dir,'apply','--check','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
-  if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)} ${files.slice(0,3).map(file=>newFilePatchHint(file,scope)).join('; ')}`);
+  if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)} ${files.slice(0,3).map(file=>newFilePatchHint(file,scope,implementation)).join('; ')}`);
   const applied=spawnSync('git',['-C',dir,'apply','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(applied.status!==0) throw new Error(`patch apply failed: ${(applied.stderr||'').slice(0,200)}`);
   for(const p of files) {const f=path.join(dir,p);if(fs.existsSync(f))safePath(dir,p,true);}
@@ -804,7 +805,7 @@ export class Workspace {
     // patch with no error. Refuse it here instead. A tracked file under such a name is not new and is not refused (see restoreOutsideWritable).
     const generatedNew=patchPaths(patch).filter(file=>isGenerated(file)&&!existsAtHead(dir,file));
     if(generatedNew.length) throw coded('generated_path',`${generatedNew[0]} is a new file under a build-output directory. Files under node_modules/.venv/target/__pycache__ are treated as build output and are not included in the patch; choose another path. Nothing was applied. This affects only this action on ${requestId}.`);
-    const files=this.store.transaction(()=>{const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment));this.noteIgnoredWritten(requestId,dir,changed);return changed;});return {files,diff_sha256:this.diff(dir,input.base_sha).sha256}; }
+    const files=this.store.transaction(()=>{const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment),a.assignment.execution_scope==='implementation');this.noteIgnoredWritten(requestId,dir,changed);return changed;});return {files,diff_sha256:this.diff(dir,input.base_sha).sha256}; }
   // Paths a patch wrote that git ignores are outside the candidate source (a check can still run them). They are listed, not refused,
   // and kept beside the workspace (never inside it) until the next receipt carries them.
   ignoredWrittenFile(requestId) { return path.join(worktrees,`${requestId}.ignored-written.json`); }
@@ -1031,7 +1032,10 @@ export class Workspace {
       const repo=assignment.inputs[0].github_repo;
       const declared=dir?availableChecks(repo,dir):this.availableChecksFor(assignment,worker);
       if(execution!=='host') return {available_checks:declared,
-        available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]))};
+        available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}])),
+        host_check_availability:{execution,cause:'job_execution_mode',
+          worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+          owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
       const namedRequested=assignment.execution_scope==='implementation'&&Array.isArray(assignment.checks)&&assignment.checks.length>0;
       const defaultSpec=namedRequested?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;
       const named=namedRequested&&defaultSpec?assignment.checks.flatMap((_,index)=>{
@@ -1063,7 +1067,10 @@ export class Workspace {
         id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
       ]));
       return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:CHECK_GUIDANCE}:{}),
-        host_execution_available:runnable,host_execution_unavailable_reason:reason};
+        host_execution_available:runnable,host_execution_unavailable_reason:reason,
+        host_check_availability:{execution,cause:runnable?'ready':noHost&&readinessRefusal&&!baseRefusal?'host_readiness':'check_policy_or_configuration',
+          ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
+            owner_action:'Review the reported host readiness or check authorization before retrying; the job already requests host execution.'}:{})}};
     } catch(error) {
       if(!String(error?.message??'').includes('check metadata')) throw error;
       if(execution==='host'&&assignment.execution_scope!=='implementation') throw error;

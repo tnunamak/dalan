@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
-import { createPullPacing, maxBatchPull } from '../src/pull-pacing.mjs';
+import { createPullPacing, describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 
 function test_H0338() {
@@ -37,10 +37,10 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
-  assert.match(capacity(3,0),/executor has capacity/);
+  assert.match(capacity(3,0),/declared zero free slots/);
   assert.equal(capacity(0,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(4,4),'claim with next=4 now');
   assert.equal(capacity(4,4,1),'claim with next=1 now');
@@ -70,7 +70,7 @@ test_H0338();
   const logged=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
@@ -204,6 +204,10 @@ try {
     assert.equal((await decision()).recommended_claims,0);
     const four=parse(await rpc('list_pending',{free_slots:4}));
     assert.equal(four.recommended_claims,2,'broker admission still bounds worker demand');
+    assert.equal(four.claim_offer.declared_worker_free_slots,4);
+    assert.equal(four.claim_offer.advised_worker_free_slots,null);
+    assert.equal(four.claim_offer.effective_worker_slots,4);
+    assert.ok(four.claim_offer.limiting_inputs.includes('claimable_lanes'));
     assert.equal((await decision()).recommended_claims,2);
     const operator=fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim();
     assert.equal((await admin('/pause',{reason:'fixture'},{'x-operator-key':operator})).status,200);
@@ -228,6 +232,16 @@ try {
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+    const grant=batch.claims[0];
+    const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
+    assert.equal(requestOnly.claim_lease.mode,'request_only');
+    assert.equal(requestOnly.claim_lease.renewed,undefined);
+    const exactLease=parse(await rpc('get',{request_id:grant.request_id,claim_id:grant.claim_id})).claim_lease;
+    assert.equal(exactLease.mode,'current');
+    assert.equal(exactLease.epoch,grant.epoch);
+    assert.equal(typeof exactLease.renewed,'boolean');
+    assert.ok(Date.parse(exactLease.lease_expires_at)>=Date.parse(grant.lease_expires_at));
+    assert.ok(Date.parse(exactLease.lease_expires_at)<=Date.parse(grant.run_deadline_at));
     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
     assert.equal(changedTiming.isError,true);
     assert.match(changedTiming.content[0].text,/parameters changed/);

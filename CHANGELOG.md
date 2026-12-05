@@ -4,6 +4,14 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.11
+
+- Offer work to a remote subagent through ordinary MCP and keep working while the worker picks it up. Use the same handle to recover the original result and send a follow-up.
+- Select a local text brief for the job. Dalan records the selected bytes and refuses missing or withheld files before submitting.
+- Take a queued offer back only while it remains unaccepted. Retrying the same withdrawal returns its original decision.
+- Resume open work from an accepted checkpoint after a worker loses its run. The bridge labels whether it observed the original work start.
+- See the commands and exit codes a worker reported for a repository job. Owners with a standing publication grant can receive a verified draft pull request for eligible work.
+
 ## 0.9.8
 
 - Let a worker declare the slots it can start on this poll. Hosted clients without slot declarations get advice that adjusts to observed completion and capacity pressure.

@@ -1,3 +1,5 @@
+import { workerRunEvidenceLines } from './worker-runs.mjs';
+export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
@@ -48,7 +50,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs, maxResponseBytes } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -61,7 +63,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
     const bytes = payload ? JSON.stringify(payload) : '';
     let timer;
     const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}) };
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
     // A response intrinsically over the cap will be over it on every retry, so it is a
     // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
     // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
@@ -191,6 +193,14 @@ export function parsePrompt(prompt, { worker = null } = {}) {
   const identity = worker === null ? text : JSON.stringify([worker, text]);
   return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
 }
+export const nativeContinuingHandle=id=>'sg_'+sha256('native-acp-continuation-v1:'+id);
+export function parseNativeFollow(brief) {
+  if(!/^Follow-up(?:\s|$)/i.test(brief))return null;
+  const match=/^Follow-up ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(brief);
+  if(!match||!match[2].trim())throw new Refusal('Use Follow-up WORK_ID on the first line and the new task below it. No work was submitted.');
+  return {prior:match[1],brief:match[2].trim()};
+}
+
 // Attempt 1 is the root itself. After a cancelled or expired row the next attempt is `<root>_r<n>` (the bridge accepts only
 // [-\w] in a request id, so the doc's `#` separator cannot be used).
 export const attemptId = (root, n) => {
@@ -732,7 +742,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
-      grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
+      grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
       download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
   } catch(error) {
@@ -740,14 +750,6 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
       remote_effect:error?.remote_effect,cleanup_pending:error?.cleanup_pending===true};
   }
   return buildResultText(row,text,patch,proseCheck,publication);
-}
-
-export function workerRunEvidenceLines(row) {
-  const lines = [];
-  const runs = (row.worker_runs ?? []).map(run => `${run.command} exit ${run.exit_code}`);
-  if (runs.length) lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.join('; ')}`);
-  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${row.worker_run_limit}`);
-  return lines;
 }
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
@@ -768,6 +770,8 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
+  if (row.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`owner-host checks: not requested (execution=${row.host_check_availability.execution}). ${row.host_check_availability.owner_action}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   const remote = published ? null : publication?.remote_effect;
   if (remote) {
@@ -791,8 +795,16 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
     lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
     return lines.join('\n');
   }
+  if (publication?.reason === 'report_not_completed') {
+    lines.push(`Next: inspect the worker's outcome and evidence with dalan get ${rid} --json.`);
+    return lines.join('\n');
+  }
   if (remote) {
     lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(row.publication_authority?.publish_restriction)) {
+    lines.push('Next: use the owner attachment verification path. No automatic publish, plain-base apply, or ordinary acceptance is available.');
     return lines.join('\n');
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);

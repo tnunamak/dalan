@@ -1,4 +1,4 @@
-import { createPullPacing, maxBatchPull } from './pull-pacing.mjs';
+import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -180,6 +180,12 @@ if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const pullPacing=createPullPacing({now:()=>store.nowMs(),log});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
+// Hosted claim credentials currently attest claim identity, not an independently
+// registered attachment recipient route/address. Do not fall back to a published
+// bundle when the work has an explicit unpublished attachment binding.
+const hasUnqualifiedLocalAttachment = work => !!store.db.prepare(
+  'SELECT 1 FROM local_attachment_bindings WHERE work=?').get(work);
+
 const scopedSourceChunk=18*1024;
 function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin) {
   const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,assignment,maxBytes,pin);
@@ -196,8 +202,8 @@ function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_M
   return {manifest,refusedPaths,bytes,sha256};
 }
 
-// A normal workspace reader can get the already-verified inputs in one reply. The explicit registry
-// artifact still has its own narrower grant and delivery receipts. This never fetches a missing mirror.
+// Inline pinned inputs require the same assignment-scoped grant as the registry artifact.
+// This never fetches a missing mirror.
 function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_offset:offset=0,input_sha256:expected}) {
   const {worker,subject}=principal;
   const {assignment,request_id:requestId}=row;
@@ -205,22 +211,29 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
       assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
   const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
   if(!grant) return {};
+  const binding={request_id:requestId,claim_id:claimId};
+  const canRead=()=>toolRegistry.hasScopedReadGrant(scopedInputRegistration.name,worker,binding);
+  if(!canRead()) return {};
   if(offset%scopedSourceChunk!==0||(offset!==0&&!expected)) throw new Error('invalid pinned input offset');
   try {
     if(oauth) needScope(principal,scopeFor('read_file'));
     if(!workerWorkspaceAllowed(worker,requestId)) return {};
     assertRepoAllowed(worker,assignment);
     store.assertMutationConnection(requestId,grant,connectionId);
+    if(hasUnqualifiedLocalAttachment(requestId))return {pinned_input_error:'attachment_recipient_unavailable'};
     const input=assignmentInput(assignment);
     if(input.input_patch) return {};
     const mirror=mirrorPath(input.github_repo,{worker});
     const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
+    if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path))) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     if(expected!==undefined&&expected!==sha256) return {pinned_input_error:'bundle_changed'};
     if(offset>=bytes.length) return {pinned_input_error:'offset_out_of_range'};
     const end=Math.min(offset+scopedSourceChunk,bytes.length);
     const bundle={sha256,pin:manifest.pin,encoding:'base64-json',size:bytes.length,offset,
       next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
     if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     store.recordScopedInputChunk(requestId,{
       epoch:grant.epoch,worker,sha256,chunk:offset/scopedSourceChunk,chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
       metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},
@@ -285,6 +298,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
         const claim=store.assertClaim(requestId,claimId,subject,worker);
         store.assertMutationConnection(requestId,claim,connection);
+        if(hasUnqualifiedLocalAttachment(requestId))throw new Error('attachment_recipient_unavailable');
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
         if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
         assertRepoAllowed(worker,row.assignment);
@@ -976,8 +990,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 function batchRoom(principal,freeSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const desired=freeSlots??pullPacing.free(principal,store.activeClaims(subject,worker).length);
-  return {free_lanes,ready,available,desired,next:Math.min(desired,available,ready.length,maxBatchPull)};
+  const advised=freeSlots===undefined?pullPacing.free(principal,store.activeClaims(subject,worker).length):null;
+  const {next,evidence}=describePullOffer({declared:freeSlots,advised,free:free_lanes,available,ready:ready.length});
+  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
@@ -987,17 +1002,19 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,desired,next}=batchRoom(principal,freeSlots);
+  const {free_lanes,ready,available,desired,next,evidence}=batchRoom(principal,freeSlots);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
-    ready_queued>0&&desired===0?['no_worker_slots','Continue held work or poll with free_slots when your executor has capacity.']:
+    ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
+      ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
+      :'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
-  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest};
+  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
@@ -1290,7 +1307,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     try {
       const rid=a?.request_id;
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
-        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
+        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { admittedInFlight--; }
   }
@@ -1395,7 +1412,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   sweepExpired();
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
-  if(!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)) store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId);
+  const touchedLease=!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
+    ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
   if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
   // touch above, so this is their only check; legacy jobs get a second, post-await check. It runs synchronously right before
@@ -1489,7 +1507,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
-      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+        ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker)};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
@@ -1506,7 +1526,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         catch { /* Telemetry never changes a tool result. */ }
       }
       notifyAttachedWaiter(requestId);
-      return {...receipt,...repaired.marks};
+      return {...receipt,...(!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{}),...repaired.marks};
     }
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
@@ -1725,7 +1745,10 @@ const adminServer=http.createServer(async(req,res)=>{
     dryRequested=url.pathname==='/submit-preview';
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
-    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
+    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
+      if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
+      return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
+    }
     if(url.pathname==='/submit'||url.pathname==='/submit-preview') {
       if(typeof body.assignment?.request_id==='string'&&store.pullQueue.row(body.assignment.request_id))throw new Error('request_id reserved for policy work; retry with routing');
       // Set before any check below, so every refusal carries typed reasons, answers a dry run with a verdict and is logged.
@@ -1752,6 +1775,10 @@ const adminServer=http.createServer(async(req,res)=>{
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
+      if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw new Error('subagent_unavailable');
+      store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
+        [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
       let payload=renderAssignment(body.assignment);
       if(!payload||payload.schema_version!==1||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -1882,7 +1909,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         admitWorkerAdapter();
       }
-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
+      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
@@ -1896,6 +1923,12 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+    if(url.pathname==='/subagent'&&req.method==='GET') {
+      res.setHeader('Cache-Control','no-store');
+      const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
+        Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
+      return json(res,200,{...history,work:history.work.map(maskedForOwner)});
+    }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
@@ -1906,6 +1939,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
       Object.assign(got,repositoryReadScope(got.assignment));
+      const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
+      if(membership)got.subagent_id=membership.subagent_id;
+      const offer=store.offerView(requestId);
+      if(offer)got.offer=offer;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -1989,7 +2026,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -2142,7 +2179,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      const result=store.cancelIfQueued(requestId);
+      const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
       return json(res,200,result.cancelled?{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:result);
     }

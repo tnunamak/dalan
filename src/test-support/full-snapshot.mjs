@@ -13,8 +13,11 @@ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices',
   'learned_limits','lifecycle_daily','lifecycle_retention','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls']);
 // Not scoped to one assignment, but a claim-bound tool call must never write them.
-const unscopedCompared=new Set(['relationships','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions']);
+
+// Only these two attachment tables use work as the assignment foreign identity.
+const workScoped=new Set(['local_attachment_bindings','local_attachment_receipts']);
 
 export function fullSnapshot(db,id) {
   const out={};
@@ -26,7 +29,7 @@ export function fullSnapshot(db,id) {
     const order=/WITHOUT\s+ROWID/i.test(sql??'')
       ?info.filter(column=>column.pk>0).sort((a,b)=>a.pk-b.pk).map(column=>quote(column.name)).join(',')
       :'rowid';
-    const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':null;
+    const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':workScoped.has(name)&&columns.includes('work')?'work':null;
     if(key) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE ${key}=? ORDER BY ${order}`).all(id); continue; }
     if(unscopedCompared.has(name)) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${order}`).all(); continue; }
     if(!unscopedIgnored.has(name)) throw new Error(`full snapshot cannot scope table ${name}: add a request_id/job column or list it`);
