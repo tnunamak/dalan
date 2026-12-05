@@ -25,4 +25,5 @@ test('amp skill bundles only the canonical Dalan MCP tools',()=>{
   assert.deepEqual(m.dalan.includeTools,TOOLS);
   const r=readFileSync(join(import.meta.dirname,'README.md'),'utf8');
   assert.match(r,/no named custom subagent type/); assert.match(r,/dalan_work_follow/);
+  assert.match(r,/~\/.config\/agents\/skills\/dalan\//); assert.doesNotMatch(r,/\.config\/amp\/skills/);
 });

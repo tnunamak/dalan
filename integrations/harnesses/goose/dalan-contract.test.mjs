@@ -23,5 +23,7 @@ test('goose recipe is the dalan type with only the Dalan MCP extension',()=>{
   assert.match(y,/^id: dalan$/m); assert.match(y,/^title:/m); assert.match(y,/^description:/m);
   assert.match(y,/type: stdio/); assert.match(y,/name: dalan/); assert.match(y,/cmd: dalan/);
   assert.match(y,/dalan_work_follow/); assert.match(y,/prior_request_id/);
+  assert.doesNotMatch(y,/integrations\/harnesses\/shared/);
+  for(const tool of TOOLS)assert.match(y,new RegExp('available_tools:[\\s\\S]*- '+tool));
   assert.doesNotMatch(y,/hooks:|developer|computer/);
 });
