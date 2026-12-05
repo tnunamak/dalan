@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 export const cloudEventWakeProfile='owner-cloudevents-v1';
 const types=Object.freeze({
   queued:'dev.dalan.owner.job.queued',reserved:'dev.dalan.owner.job.reserved',
-  accepted:'dev.dalan.owner.job.accepted',started:'dev.dalan.owner.job.started',
+  accepted:'dev.dalan.owner.job.accepted',result_accepted:'dev.dalan.owner.job.result_accepted',started:'dev.dalan.owner.job.started',
   progress:'dev.dalan.owner.job.progress',blocked:'dev.dalan.owner.job.blocked',
   completed:'dev.dalan.owner.job.completed',abandoned:'dev.dalan.owner.job.abandoned',
   cancelled:'dev.dalan.owner.job.cancelled',question_open:'dev.dalan.owner.question.open',
@@ -23,7 +23,7 @@ export function ownerWakeEnvelope({bridge_scope,event}){
   if(typeof at!=='string'||!Number.isFinite(Date.parse(at))||new Date(Date.parse(at)).toISOString()!==at)
     throw Error('invalid_authorized_event_time');
   const source='urn:dalan:bridge:'+bridge_scope,
-    id='evt_'+createHash('sha256').update(JSON.stringify([source,seq,job_id])).digest('hex');
+    id='evt_'+createHash('sha256').update(JSON.stringify([source,seq,job_id,type,at])).digest('hex');
   // Deliberately select fields rather than spread any caller/Store payload.
   return {specversion:'1.0',id,source,type,time:at,datacontenttype:'application/json',data:{job_id,sequence:seq}};
 }
