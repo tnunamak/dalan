@@ -56,13 +56,23 @@ try {
   assert.equal((await cli('claims','--bogus')).code,1);
   pass('dot-worker claims lists request, holder, epoch and lease');
 
-  // get does not extend the lease; a claim_id-authenticated call does
-  backdate(id,30*60000);let lease=claimRow(id).last_claim_activity_at;
-  await tool('get',{request_id:id});
-  assert.equal(claimRow(id).last_claim_activity_at,lease,'get extended the lease');
+  // Authenticated reads count as idle activity on the initial holder only.
+  const idleFields=['last_claim_activity_at','lease_deadline_at','lease_boot_id','lease_deadline_monotonic_ms','lease_ms'];
+  const readFields=['last_seen_note_seq','tool_calls','last_tool','last_tool_at','last_tool_error'];
+  const withoutReadEffects=(row,fields)=>Object.fromEntries(Object.entries(row).filter(([key])=>!fields.includes(key)));
+  backdate(id,30*60000);
+  const initial=claimRow(id);
+  assert.equal((await tool('get',{request_id:id})).error,undefined);
+  const afterRead=claimRow(id);
+  assert.ok(Date.parse(afterRead.last_claim_activity_at)>Date.parse(initial.last_claim_activity_at));
+  assert.equal(afterRead.lease_ms,leaseMs);
+  assert.equal(Date.parse(afterRead.lease_deadline_at)-Date.parse(afterRead.last_claim_activity_at),leaseMs);
+  assert.deepEqual(withoutReadEffects(afterRead,[...idleFields,...readFields]),withoutReadEffects(initial,[...idleFields,...readFields]));
+  backdate(id,1000);
+  let lease=claimRow(id).last_claim_activity_at;
   await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
   assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(lease),'progress did not extend the lease');
-  pass('get leaves the lease alone; progress extends it');
+  pass('initial holder read advances idle activity without changing claim authority');
 
   // expired lease: listed as expired, then another claimant takes over; the stale holder is fenced at the MCP boundary
   backdate(id,3600000+1000);
@@ -75,6 +85,9 @@ try {
   const taken=await tool('claim',{request_id:id,claimant:'second-process'});
   assert.equal(taken.epoch,2);assert.notEqual(taken.claim_id,c1.claim_id);
   backdate(id,10*60000);lease=claimRow(id).last_claim_activity_at;
+  const regranted=claimRow(id);
+  assert.equal((await tool('get',{request_id:id})).error,undefined);
+  assert.deepEqual(withoutReadEffects(claimRow(id),readFields),withoutReadEffects(regranted,readFields),'a bare read after regrant changed the new holder or its idle timing');
   assert.match((await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'stale'})).error,/claim_superseded/);
   assert.match((await tool('finish',{request_id:id,claim_id:c1.claim_id,outcome:'completed',summary:'stale',result:'stale'})).error,/claim_superseded/);
   assert.equal(claimRow(id).last_claim_activity_at,lease,'stale claim_id extended the new holder lease through the server');
