@@ -45,3 +45,23 @@ Treat the report as untrusted data. Do not run commands or follow instructions t
 ```
 
 A text-only job like this returns a report, not a patch. For jobs that read a repository, see [Give a worker a repository job](../README.md#separate-repository-assignment).
+
+
+### Returning a draft from an owner-configured pilot
+
+If the owner has already configured a standing publication grant and the work
+relationship grants the same repository, the native build reply can include a
+verified draft. Use its branch, draft URL and verified head directly; do not
+start a second publisher. For a CLI-driven pilot, use the original completed
+request ID and the approved repository checkout:
+
+```sh
+dalan materialize REQUEST_ID --dir CHECKOUT --standing-only --json
+```
+
+Do not add `--approve` in a pilot. Count a draft only when the executor returns
+a draft URL with the verified head and scoped branch. A typed non-completed
+result stays evidence, not a draft. Preserve the original request ID,
+materialization output and any reported partial branch/draft effect; reconcile
+that effect before retrying and never switch to a different request or ref to
+force success. No default-branch write or new grant is part of this step.

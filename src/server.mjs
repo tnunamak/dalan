@@ -196,8 +196,8 @@ function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_M
   return {manifest,refusedPaths,bytes,sha256};
 }
 
-// A normal workspace reader can get the already-verified inputs in one reply. The explicit registry
-// artifact still has its own narrower grant and delivery receipts. This never fetches a missing mirror.
+// Inline pinned inputs require the same assignment-scoped grant as the registry artifact.
+// This never fetches a missing mirror.
 function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_offset:offset=0,input_sha256:expected}) {
   const {worker,subject}=principal;
   const {assignment,request_id:requestId}=row;
@@ -205,6 +205,9 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
       assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
   const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
   if(!grant) return {};
+  const binding={request_id:requestId,claim_id:claimId};
+  const canRead=()=>toolRegistry.hasScopedReadGrant(scopedInputRegistration.name,worker,binding);
+  if(!canRead()) return {};
   if(offset%scopedSourceChunk!==0||(offset!==0&&!expected)) throw new Error('invalid pinned input offset');
   try {
     if(oauth) needScope(principal,scopeFor('read_file'));
@@ -215,12 +218,15 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     if(input.input_patch) return {};
     const mirror=mirrorPath(input.github_repo,{worker});
     const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
+    if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path))) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     if(expected!==undefined&&expected!==sha256) return {pinned_input_error:'bundle_changed'};
     if(offset>=bytes.length) return {pinned_input_error:'offset_out_of_range'};
     const end=Math.min(offset+scopedSourceChunk,bytes.length);
     const bundle={sha256,pin:manifest.pin,encoding:'base64-json',size:bytes.length,offset,
       next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
     if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     store.recordScopedInputChunk(requestId,{
       epoch:grant.epoch,worker,sha256,chunk:offset/scopedSourceChunk,chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
       metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},

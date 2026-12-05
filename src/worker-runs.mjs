@@ -33,3 +33,28 @@ export function parseWorkerSession(session, nowMs) {
   if (end - start > SESSION_MAX_MS) throw new Error('invalid session: longer than 24 hours is not a hosted session');
   return { started_at: new Date(start).toISOString(), ended_at: new Date(end).toISOString(), duration_ms: end - start };
 }
+
+// Requester views reuse stored, redacted evidence. Keep the raw bounded record in get --json;
+// display only a small inert preview so a worker tail cannot create new report headings.
+const RUN_PREVIEW_BYTES = 512;
+const quoteText = value => JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/gu,
+  c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+const oneLine = value => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value) ? quoteText(value) : value;
+
+export function workerRunEvidenceLines(row) {
+  const runs = (row.worker_runs ?? []).slice(0, WORKER_RUNS_MAX);
+  const lines = [];
+  if ((runs.length || row.worker_run_limit) && row.report?.receipt_id)
+    lines.push(`Result receipt: ${oneLine(row.report.receipt_id)}`);
+  if (runs.length) {
+    lines.push(`worker runs (worker_reported, not checked by the bridge): ${runs.map(run => `${oneLine(run.command)} exit ${run.exit_code}`).join('; ')}`);
+    runs.forEach((run, index) => {
+      if (!run.output_tail) return;
+      const bytes = Buffer.from(run.output_tail);
+      const preview = bytes.subarray(Math.max(0, bytes.length - RUN_PREVIEW_BYTES)).toString();
+      lines.push(`  output ${index + 1} (quoted worker data${bytes.length > RUN_PREVIEW_BYTES ? '; tail preview truncated' : ''}): ${quoteText(preview)}`);
+    });
+  }
+  if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${oneLine(row.worker_run_limit)}`);
+  return lines;
+}
