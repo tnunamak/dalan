@@ -4,13 +4,20 @@ The ordered commands in `scripts/test-segments.json` are the audit boundary. The
 
 ## Pull request feedback
 
-`npm test` runs affected segments when every changed path is a modified
-standalone test in `scripts/test-affected.json`. The list records tests whose
-only suite entry points are direct manifest commands. Commands and receipts
-keep their original manifest ordinals. The runner uses committed, staged,
-unstaged and untracked paths. An unreviewed path, an ambiguous command or
-missing Git evidence selects the full manifest. Hosted PR checks compare the
-tested merge commit to its recorded base.
+`npm test` reads committed, staged, unstaged and untracked changes. It follows
+first-party imports and script paths from each manifest command to select
+affected segments. An edit limited to the reviewed standalone tests in
+`scripts/test-affected.json` can use their verified direct commands.
+Commands and receipts keep their original manifest ordinals.
+Segments with unresolved dynamic imports run on source edits. Global inputs,
+unknown files or commands, and missing Git evidence select the full manifest.
+Hosted PR checks compare the tested merge commit to its recorded base.
+
+On Linux, `strace` checks the files opened by a selected segment and its
+descendants. A first-party source read missing from the dependency graph fails
+the segment. Use a literal module specifier or script path to make the dependency
+visible. Without a working tracer, local feedback uses the full manifest.
+Manually dispatched GitHub test runs also audit the full manifest.
 
 Use `npm test -- --full` for an explicit serial run. A detached checkout
 without a PR base also runs the full manifest. Profile recording runs the

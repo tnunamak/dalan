@@ -16,12 +16,13 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const preload = fileURLToPath(new URL('./host-neutrality-preload.mjs', import.meta.url));
 const baselinePath = new URL('./host-neutrality-allowlist.json', import.meta.url);
 const tokenPattern = /['"`]t3['"`:]|\bt3[_.]/g;
-function coreFiles(directory = 'src') {
-  return fs.readdirSync(path.join(root, directory), {withFileTypes:true})
+function coreFiles(directory = fileURLToPath(new URL('../src/', import.meta.url))) {
+  return fs.readdirSync(directory, {withFileTypes:true})
     .flatMap(entry => {
-      const relative = directory + '/' + entry.name;
+      const file = path.join(directory, entry.name);
+      const relative = path.relative(root, file);
       if (relative === 'src/test-support') return [];
-      if (entry.isDirectory()) return coreFiles(relative);
+      if (entry.isDirectory()) return coreFiles(file);
       return entry.isFile() && relative.endsWith('.mjs') &&
         !/^src\/t3[^/]*\.mjs$/.test(relative) && relative !== 'src/destinations/t3.mjs' ? [relative] : [];
     }).sort();
