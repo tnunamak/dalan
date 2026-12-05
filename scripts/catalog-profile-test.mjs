@@ -62,13 +62,26 @@ try {
     }
     return tools;
   }
+  // Only the batch profile advertises the pinned-input continuation on get.
+  const getSchema=catalog=>catalog.tools.tools.find(tool=>tool.name==='get').inputSchema;
+  for (const catalog of [stableCatalog,enabledCatalog]) {
+    assert.deepEqual(getSchema(catalog).properties,{request_id:{type:'string'}});
+    assert.deepEqual(getSchema(catalog).required,['request_id']);
+  }
+  assert.deepEqual(getSchema(batchCatalog).properties,{
+    request_id:{type:'string'},claim_id:{type:'string'},
+    input_offset:{type:'integer',minimum:0,maximum:512*1024},
+    input_sha256:{type:'string',maxLength:128},
+  });
+  assert.deepEqual(getSchema(batchCatalog).required,['request_id']);
+  assert.equal(getSchema(batchCatalog).additionalProperties,false);
   const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog.tools,questions:withoutFinishEvidence(enabledCatalog),batch:withoutFinishEvidence(batchCatalog)})
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
     stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
     questions:'92d0b1463853cd7a569d7e39b6ae625fdbcb38c461bb882d02098610361e5bc9',
-    batch:'25e2c22f464c87bdfd47ab1004956448a32e0e68d50638c1ecb8eb8dbc4eb278',
+    batch:'a95eb14c09f03e88a7a0d75f18f64d13950a7ac153d92495098a02e3b6956404',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
