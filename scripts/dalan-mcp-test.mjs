@@ -35,6 +35,24 @@ assert.equal(await handleFrame({jsonrpc:'2.0',method:'ping'}),null);
 console.log('PASS stdio validates request identifier types before dispatch');
 // END invalid identifier fixture
 
+const taskMeta = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } },
+};
+for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel', 'tasks/result']) {
+  const frame = { jsonrpc: '2.0', method, id: 'malformed-task' };
+  for (const variant of [frame, ...[null, [], 'fixture', 2, false].map(params => ({ ...frame, params }))]) {
+    const reply = await handleFrame(JSON.parse(JSON.stringify(variant)));
+    assert.equal(reply.id, frame.id);
+    assert.equal(reply.error?.code, -32602, method + ' malformed params: ' + JSON.stringify(variant.params));
+    assert.equal(reply.result, undefined);
+  }
+  assert.equal((await handleFrame({ ...frame, params: { taskId: 'fixture-task' } })).error?.code, -32601);
+  const modern = await handleFrame({ ...frame, params: { taskId: 'fixture-task', _meta: taskMeta } });
+  assert.equal(modern.error?.code, method === 'tasks/result' ? -32601 : -32602);
+}
+console.log('PASS stdio rejects malformed task parameters without changing method negotiation or signed handles');
+
 // Admission is a caller view, including state and outcomes but not host budgets.
 for (const state of ['live', 'break', 'no_live_subscription']) {
   const admission = projectAdmission({ start: 'queued', worker_state: state, until: 'later', until_source: 'owner_reported',
