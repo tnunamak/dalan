@@ -1,3 +1,4 @@
+import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey } from './worker-release-instructions.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
@@ -1660,10 +1661,11 @@ function publicErrorText(error,what) {
 }
 const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
   activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
+const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
 async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   const p=message.params??{};
   switch(message.method) {
-    case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
+    case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:oauth&&!principal.local&&principal.scopes.has('dalan.read')?{listChanged:true}:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
     case 'initialize': return {protocolVersion:['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(p.protocolVersion)?p.protocolVersion:'2025-11-25',capabilities:{tools:{},events:{}},serverInfo};
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
@@ -1738,6 +1740,20 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
     if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
     outcome.state.phase='dispatch';
+    if(rpc.method==='subscriptions/listen'){
+      if(!oauth||principal.local||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
+      if(!isWorkerListen(rpc,req.headers))return json(res,400,rpcError(rpc.id,-32022,'Unsupported listener protocol version'));
+      const listenerGone=new AbortController();
+      res.once('close',()=>listenerGone.abort());
+      const stillAuthorized=async()=>{try{
+        if(listenerGone.signal.aborted)return false;
+        const fresh=as?await as.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
+        return fresh.subject===principal.subject&&(fresh.client_id??null)===(principal.client_id??null)&&(fresh.connection_id??null)===(principal.connection_id??null)&&
+          resolveWorker(workers,fresh)===principal.worker&&fresh.scopes.has('dalan.read');
+      }catch{return false;}};
+      const exchange=await workerListen({rpc,headers:req.headers,principal,signal:listenerGone.signal,stillAuthorized});
+      return await writeWorkerListen(res,exchange,listenerGone.signal);
+    }
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
