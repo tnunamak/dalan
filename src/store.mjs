@@ -2411,17 +2411,23 @@ export class Store {
   // `authorize` runs on the live claim row before the write. An exact claim retry passes none: assertRetryConnection already proved the holder.
   touchHeldClaim(id,claimId,subject,worker,authorize=null) {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
-    if(!c)return;
+    if(!c)return false;
     authorize?.(c);
-    this.refreshClaimActivity(id,claimId);
+    const deadline=this.refreshClaimActivity(id,claimId);
+    return deadline!==null&&deadline>this.leaseExpiresAt(c);
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     const leaseMs=Math.min(this.handoffWorkLeaseMs(claim)??claim?.lease_ms??this.limits.leaseMs,this.workerClaimLeaseCap(claim?.worker));
     const deadline=Math.min(Date.parse(at)+leaseMs,claim.run_timeout_ms==null?Infinity:Date.parse(claim.claimed_at)+claim.run_timeout_ms);
-    if(this.isProtocolJob(id)) this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
-    else this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
-      .run(at,leaseMs,iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
+    if(this.isProtocolJob(id)) {
+      this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
+      return null;
+    }
+    const expiresAt=iso(deadline);
+    this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
+      .run(at,leaseMs,expiresAt,this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
+    return expiresAt;
   }
   handoffWorkingLeaseMs(worker) {
     const cap=this.workerClaimLeaseCap(worker);
@@ -3031,6 +3037,18 @@ export class Store {
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;
     return row.status==='claimed'&&!row.cancellation_requested&&c?.state==='active'&&c.worker===worker&&c.subject===subject&&(claimId===undefined||c.claim_id===claimId)&&!this.leaseExpired(c)?this.workerHeartbeatFields(worker,c):{};
+  }
+  workerGetLease(id,worker,subject,claimId,connectionId=null,renewed=false) {
+    if(claimId===undefined) return {claim_lease:{mode:'request_only',
+      guidance:'Use progress with your current claim ID. After reacquisition, a get without claim_id cannot renew the new claim.'}};
+    const c=this.liveHeldClaim(id,claimId,subject,worker);
+    if(!c) return {claim_lease:{mode:'not_current',renewed:false,
+      guidance:'This claim is not a current live grant. Stop using it; do not borrow another claim ID from get.'}};
+    this.assertMutationConnection(id,c,connectionId);
+    const explicit=this.isProtocolJob(id);
+    return {claim_lease:{mode:explicit?'explicit_renewal':'current',renewed:!explicit&&renewed===true,
+      epoch:c.epoch,lease_expires_at:this.leaseExpiresAt(c),
+      guidance:explicit?'Protocol jobs require renew_claim before this deadline; get does not renew them.':'Send progress with this claim while working and stop if it expires.'}};
   }
   heartbeatForHeldClaim(id,claimId,worker) {
     if(this.workerHeartbeatMs(worker)===null||!claimId) return {};

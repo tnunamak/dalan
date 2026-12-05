@@ -467,5 +467,6 @@
   "node --test scripts/ideal-c-test.mjs",
   "node scripts/publication-grant-test.mjs",
   "node --test scripts/d8-scoped-artifact-e2e.mjs",
-  "node --test scripts/finding-pilot-test.mjs"
+  "node --test scripts/finding-pilot-test.mjs",
+  "node --test scripts/host-execution-mode-evidence.test.mjs scripts/pull-offer-evidence.test.mjs"
 ]

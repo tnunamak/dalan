@@ -40,6 +40,27 @@ try {
   assert.equal(next.epoch,2,'claim did not regrant at the stored deadline');
   assert.equal(store.leaseExpiresAt(store.db.prepare('SELECT * FROM claims WHERE request_id=?').get('req_long')),new Date(now+100).toISOString());
 
+  // get uses the live grant's clock. A passive observation or the exact previous epoch cannot renew.
+  const readLease=(claimId,subject='local-principal')=>{
+    const renewed=claimId===undefined?false:store.touchClaim('req_long',claimId,subject,'dot');
+    return store.workerGetLease('req_long','dot',subject,claimId,null,renewed).claim_lease;
+  };
+  const beforeRead=store.get('req_long').claim.lease_expires_at;
+  now+=25;
+  const requestOnly=readLease();
+  assert.equal(requestOnly.mode,'request_only');
+  assert.equal(requestOnly.renewed,undefined);
+  assert.equal(store.get('req_long').claim.lease_expires_at,beforeRead);
+  assert.equal(readLease(long.claim_id).mode,'not_current');
+  assert.equal(readLease(next.claim_id,'foreign-fixture').mode,'not_current');
+  assert.equal(store.get('req_long').claim.lease_expires_at,beforeRead);
+  const exact=readLease(next.claim_id);
+  assert.deepEqual([exact.mode,exact.epoch,exact.renewed,exact.lease_expires_at],
+    ['current',2,true,new Date(now+100).toISOString()]);
+  now+=100;
+  assert.equal(readLease(next.claim_id).mode,'not_current','exactly at deadline cannot renew');
+  assert.equal(store.get('req_long').claim.lease_expires_at,exact.lease_expires_at);
+
   const sweepId='req_sweep';
   store.submit(payload(sweepId),{mode:'none'},null,'owner');
   store.claim(sweepId,'sweep-worker','local-principal',6,null,'dot',null,500);
