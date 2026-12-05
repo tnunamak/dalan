@@ -46,6 +46,9 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     CREATE TABLE IF NOT EXISTS outbound_a2a_bindings(
       binding TEXT PRIMARY KEY, task_id TEXT NOT NULL, context_id TEXT NOT NULL, finish_receipt TEXT
     );
+    CREATE TABLE IF NOT EXISTS outbound_a2a_cancellations(
+      binding TEXT PRIMARY KEY, state TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS outbound_a2a_inputs(
       binding TEXT PRIMARY KEY, question_id TEXT NOT NULL, message_id TEXT NOT NULL
     );`);
@@ -150,8 +153,16 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     async cancel(ctx){
       const b=check(ctx), bound=current(b);
       if(!bound)return {state:'acceptance_unresolved',compute_stopped:null};
+      const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations VALUES(?,'cancel_unresolved')").run(b);
+      if(!start.changes){
+        const old=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b).state;
+        return {state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null};
+      }
       try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
-        check(ctx);taskBinding(b,task);return {state:state[task.status.state],cancel_request_acknowledged:true,compute_stopped:null};}
+        check(ctx);taskBinding(b,task);
+        const status=state[task.status.state];
+        db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(status,b);
+        return {state:status,cancel_request_acknowledged:true,compute_stopped:null};}
       catch(error){if(error?.code?.startsWith('a2a_'))throw error;return {state:'cancel_unresolved',compute_stopped:null};}
     }
   };
