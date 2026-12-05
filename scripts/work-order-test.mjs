@@ -368,7 +368,10 @@ try {
       assert.equal(got.check_passed,2);
       assert.deepEqual(got.claim_to_report,{source:'final_claim_to_report',n:10,min_samples:5,p50_ms:60000});
       assert.deepEqual(record.trackRecord('dot','build').claim_to_report,{source:'final_claim_to_report',n:1,min_samples:5,p50_ms:null});
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},outcomes:{
+      assert.deepEqual(got.unable_to_run_reasons,{guardian_denied:1,expired:1});
+      assert.equal(Object.values(got.unable_to_run_reasons).reduce((total,count)=>total+count,0),got.outcomes.unable_to_run);
+      assert.equal(Object.values(got.outcomes).reduce((total,count)=>total+count,0),got.n);
+      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,unable_to_run_reasons:{guardian_denied:1,expired:1},claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
       }});
