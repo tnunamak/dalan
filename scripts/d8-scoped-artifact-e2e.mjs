@@ -324,6 +324,24 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
     assert.deepEqual((await ownerGet(scopedId)).publication_authority.publish_grant, ['repo:'+repoName]);
     fs.unlinkSync(installGrantFile);
+
+    // A different assignment's exact grant serves only its first chunk before revocation.
+    const interruptedBinding = {request_id:sameScopeId,claim_id:peerClaim.claim_id};
+    assert.equal((await restrict(interruptedBinding,Date.now()+20_000)).status,200);
+    definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);
+    assert.equal(definition?.class,'read');
+    const interruptedFirst = ok(await fetchArtifact(interruptedBinding));
+    assert.ok(interruptedFirst.next_offset,'interrupted fixture must have a continuation');
+    const incompleteBefore = (await ownerGet(sameScopeId)).scoped_input_manifests;
+    assert.equal(incompleteBefore.length,1);
+    assert.equal(incompleteBefore[0].sha256,interruptedFirst.sha256);
+    incomplete(incompleteBefore[0]);
+    assert.throws(() => incomplete({...incompleteBefore[0],all_chunks_served:true}), /only distinct pages/);
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+    denied(await fetchArtifact({...interruptedBinding,offset:interruptedFirst.next_offset,sha256:interruptedFirst.sha256}),/tool unavailable/);
+    const incompleteAfter = (await ownerGet(sameScopeId)).scoped_input_manifests;
+    assert.deepEqual(incompleteAfter,incompleteBefore,'denied continuation cannot update the durable manifest');
+    incomplete(incompleteAfter[0]);
     const expiresAt = Date.now()+900;
     assert.equal((await restrict(scopedBinding,expiresAt)).status,200);
     definition = ok(await call('list_tools')).tools.find(tool => tool.name===select);

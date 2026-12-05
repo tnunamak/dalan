@@ -485,6 +485,19 @@ try {
   });
   assert.equal(typeof terminalReceipt.receipt_id, 'string');
 
+  const taskConsumption=()=>{
+    const state=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{readOnly:true});
+    try {return state.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='consumed'").get(delegatedId).n;}
+    finally {state.close();}
+  };
+  const unread=n=>assert.equal(n,0,'invalid task reads cannot consume the finish receipt');
+  unread(taskConsumption());
+  const badTerminalFrame=JSON.stringify({jsonrpc:'2.0',id:115,method:'tasks/get',params:[handle]})+'\n';
+  const badTerminal=await cli(['mcp'],badTerminalFrame);
+  assert.equal(badTerminal.code,0,badTerminal.stderr);
+  assert.equal(JSON.parse(badTerminal.stdout).error?.code,-32602);
+  unread(taskConsumption());
+  assert.throws(()=>unread(1),{code:'ERR_ASSERTION'});
   // Read the same task in another stdio process, simulating a host reconnect.
   const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
   const afterReconnect = await cli(['mcp'], terminalFrame);
@@ -509,6 +522,7 @@ try {
   assert.deepEqual(terminalIdentity(taskResult), expectedTerminal);
   assert.equal(expectedTerminal.report.request_id, delegatedId);
   assert.equal(expectedTerminal.report.receipt_id, terminalReceipt.receipt_id);
+  assert.equal(taskConsumption(),1,'the first valid terminal read consumes exactly once');
   const repeated = await cli(['mcp'], terminalFrame);
   assert.equal(repeated.code, 0, repeated.stderr);
   const repeatedResult = JSON.parse(repeated.stdout).result;
@@ -530,6 +544,7 @@ try {
   const afterCancel = (await modernRpc('tasks/get', { taskId: handle })).result;
   assert.deepEqual(terminalIdentity(afterCancel), expectedTerminal);
   assert.equal(afterCancel.result.structuredContent.lifecycle_events.filter(event => event.type === 'consumed').length, 1);
+  assert.equal(taskConsumption(),1,'repeated reads do not consume again');
 
   const stoppingId = `req_${randomUUID()}`;
   const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });

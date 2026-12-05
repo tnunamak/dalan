@@ -64,6 +64,27 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   assert.deepEqual(readTestChanges(dir), [edited(a), {status:'?', path:'untracked'}]);
   git('add', a);
   rmSync(path.join(dir, 'untracked'));
+  // A staged deletion beside a separate unstaged edit cannot use the
+  // modified-only reviewed-fixture narrowing, even when both files are
+  // reviewed fixtures: feedback widens to every original manifest ordinal.
+  git('rm', '-q', b);
+  write(a, 'console.log("A ran with unstaged change")');
+  const mixedChanges = readTestChanges(dir);
+  assert.deepEqual(mixedChanges, [{status:'D', path:b}, edited(a)]);
+  const widened = planAffectedOrdinals({
+    manifest, manifestSha256: hash(manifest), changes: mixedChanges, reviewedFixtures: [a, b],
+  });
+  assert.deepEqual(widened.ordinals, [1, 2, 3]);
+  // Seeded control: dropping an ordinal must fail that assertion.
+  assert.throws(() => assert.deepEqual(widened.ordinals.slice(0, 2), [1, 2, 3]),
+    /deepStrictEqual|Expected values to be strictly deep-equal/);
+  // Modified-only literal fixture control: narrowing still selects only the
+  // segments that name the edited fixture.
+  assert.deepEqual(planAffectedOrdinals({
+    manifest, manifestSha256: hash(manifest), changes: [edited(a)], reviewedFixtures: [a],
+  }), {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[1, 3]});
+  git('restore', '--staged', '--worktree', b);
+  write(a, 'console.log("A ran")');
   git('switch', '-qc', 'topic');
   write(a, 'console.log("A ran with PR change")');
   git('commit', '-qam', 'PR change');

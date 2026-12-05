@@ -118,6 +118,20 @@ function verifyReservationContention() {
     assert.equal(store.hasQueuedFor(['dot']),false,'blocked-only queued work does not wake');
     assert.equal(store.hasWakeFor('dot'),false,'blocked-only queued work does not wake');
     assert.deepEqual(store.nextQueued(1,null,'dot'),{},'blocked-only queued work is not offered');
+
+    const independent='eligible_lark_while_dot_blocked';
+    submit(independent,'lark');
+    const split=([blockedWorker,otherWorker,group])=>assert.deepEqual([blockedWorker,otherWorker,group],[false,true,true],'only the independent worker is ready');
+    split([store.hasQueuedFor(['dot']),store.hasQueuedFor(['lark']),store.hasQueuedFor(['dot','lark'])]);
+    assert.throws(()=>split([true,true,true]),{code:'ERR_ASSERTION'});
+    assert.equal(store.hasWakeFor('dot'),false);
+    assert.equal(store.hasWakeFor('lark'),true);
+    assert.deepEqual(store.nextQueued(1,null,'dot'),{});
+    assert.deepEqual(store.nextQueued(1,null,'lark').next_queued.map(job=>job.request_id),[independent]);
+    store.cancel(independent);
+    assert.equal(store.hasQueuedFor(['dot','lark']),false);
+    assert.equal(store.hasWakeFor('lark'),false);
+    assert.deepEqual(store.nextQueued(1,null,'lark'),{});
     const visible=store.listPending('dot').find(job=>job.request_id===blocked);
     assert.equal(visible?.blocked,true,'the blocked row remains visible');
     assert.equal(visible?.block_reason,'pr_head_mismatch');

@@ -61,6 +61,31 @@ test('implementation directory withholds sensitive files in its workspace', asyn
     assert.equal(result.diff_unavailable, undefined);
     assert.equal(result.diff_preview, '');
     assert.equal(git('show', `${base}:src/.env`), 'synthetic withheld');
+
+    // Whole-tree tests use a separate synthetic repo revision; the named .env path above stays a separate hard exclusion.
+    const deniedFile = 'src/policy-muted-fixture/fixture.txt';
+    fs.mkdirSync(path.join(repo,path.dirname(deniedFile)),{recursive:true});
+    fs.writeFileSync(path.join(repo,deniedFile),'policy-muted fixture only\n');
+    fs.writeFileSync(path.join(repo,'src/public-neighbor.txt'),'permitted fixture\n');
+    git('add','-f','.'); git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','deny term fixture');
+    const wholeId = `req_${randomUUID()}`;
+    const wholeBase = git('rev-parse','HEAD');
+    const whole = validateSubmission({...input,request_id:wholeId,scope_paths:['.'],
+      deny_path_terms:['policy-muted-fixture'],inputs:[{github_repo:'example-owner/fixture',base_sha:wholeBase}]},{...options,worker:'dot'});
+    assert(whole.scope_excluded.some(entry => entry.path === deniedFile),'stored deny term must withhold the fixture');
+    store.submit(whole,'thread','environment','owner');
+    const wholeClaim=store.claim(wholeId,'dot','subject',10).claim_id;
+    assert.equal(ws.read(wholeId,wholeClaim,'subject','src/public-neighbor.txt').text,'permitted fixture\n');
+    const files=ws.list(wholeId,wholeClaim,'subject','src').files;
+    assert(files.includes('src/public-neighbor.txt'));
+    assert(!files.includes(deniedFile));
+    assert.throws(() => ws.read(wholeId,wholeClaim,'subject',deniedFile), /outside scope_paths/);
+    const deniedPatch = patch.replaceAll('src/.env', deniedFile);
+    assert.throws(() => ws.apply(wholeId,wholeClaim,'subject',deniedPatch), /outside scope_paths/);
+    const noDeniedPath = result => assert(!result.diff_preview.includes(deniedFile),'the report must never include the policy-excluded fixture');
+    const wholeResult=ws.result(wholeId,wholeClaim,'subject');
+    noDeniedPath(wholeResult);
+    assert.throws(() => noDeniedPath({...wholeResult,diff_preview:deniedPatch}), /report must never include/);
     store.db.close();
   } finally { fs.rmSync(home, { recursive:true, force:true }); }
 });

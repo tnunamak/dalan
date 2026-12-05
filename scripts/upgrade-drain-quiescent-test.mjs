@@ -29,6 +29,23 @@ else{if(args[0]==='quiesce')fs.writeFileSync(gate,String(args[1]==='on'));proces
 };
 const run=(root,timeout='4000')=>spawnSync(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:timeout},encoding:'utf8',timeout:15000});
 const calls=root=>fs.readFileSync(path.join(root,'calls.log'),'utf8').trim().split('\n');
+// Register before checking the file so a fast fake CLI cannot race the listener.
+const waitForCalls=(root,ready)=>new Promise((resolve,reject)=>{
+  const log=path.join(root,'calls.log');
+  const watcher=fs.watch(root,check);
+  const deadline=setTimeout(()=>finish(new Error('fixture calls did not reach the expected state')),8000);
+  watcher.once('error',finish);
+  function finish(error) {
+    watcher.close();
+    clearTimeout(deadline);
+    if(error)reject(error);
+    else resolve();
+  }
+  function check() {
+    if(fs.existsSync(log)&&ready(calls(root)))finish();
+  }
+  check();
+});
 const idle={admitted_in_flight:0,delivery_in_flight:0,host_checks_unverified:0};
 
 test('until-quiescent closes the gate, ignores live leases and never pauses claims',()=>{
@@ -110,8 +127,7 @@ const killMidPoll=async(signal,code)=>{
     const drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe']});
     let err='';drain.stderr.on('data',b=>err+=b);
     const done=new Promise(resolve=>drain.once('exit',(c,s)=>resolve({code:c,signal:s})));
-    const limit=Date.now()+8000;
-    while(Date.now()<limit&&!(fs.existsSync(path.join(root,'calls.log'))&&calls(root).filter(c=>c==='quiesce status').length>=2))await new Promise(r=>setTimeout(r,20));
+    await waitForCalls(root,seen=>seen.filter(c=>c==='quiesce status').length>=2);
     assert.ok(calls(root).filter(c=>c==='quiesce status').length>=2,'the drain must be polling before the kill');
     drain.kill(signal);
     const result=await done;
@@ -130,8 +146,7 @@ test('SIGTERM mid-poll preserves a gate that was already closed, with no on or o
     const drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe']});
     let out='',err='';drain.stdout.on('data',b=>out+=b);drain.stderr.on('data',b=>err+=b);
     const done=new Promise(resolve=>drain.once('exit',(c,s)=>resolve({code:c,signal:s})));
-    const limit=Date.now()+8000;
-    while(Date.now()<limit&&!(fs.existsSync(path.join(root,'calls.log'))&&calls(root).filter(c=>c==='quiesce status').length>=2))await new Promise(r=>setTimeout(r,20));
+    await waitForCalls(root,seen=>seen.filter(c=>c==='quiesce status').length>=2);
     assert.ok(calls(root).filter(c=>c==='quiesce status').length>=2,'the inherited busy drain must be polling before the kill');
     drain.kill('SIGTERM');
     const result=await done;
@@ -346,7 +361,7 @@ test('SIGTERM during the lease wait releases the pause the drain issued',async()
     const child=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--pause'],{cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe']});
     let stderr='';child.stderr.on('data',d=>stderr+=d);
     const exited=new Promise(resolve=>child.on('exit',(code,signal)=>resolve({code,signal})));
-    for(let i=0;i<100&&!(fs.existsSync(path.join(root,'calls.log'))&&calls(root).some(c=>c.startsWith('claims')));i++)await new Promise(r=>setTimeout(r,50));
+    await waitForCalls(root,seen=>seen.some(c=>c.startsWith('claims')));
     assert.ok(calls(root).some(c=>c.startsWith('claims')),'the drain reached the lease wait');
     child.kill('SIGTERM');
     const {code}=await exited;
