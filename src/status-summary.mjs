@@ -25,8 +25,14 @@ function workerLine(name, w, { now, oldestMs }) {
   const connection = [(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
+  const push=w.event_subscription;
+  const reason={revoked:'last subscription revoked',expired:'last subscription expired',
+    callback_auth_failures:'callback authentication refused',rotation_blocked:'signing-key rotation pending',
+    polling_observed_push_unverified:'polling observed',unmanaged:'unmanaged route'}[push?.state];
+  const alert=push?.queued_without_verified_subscription?
+    `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`];
+    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
 }
 
