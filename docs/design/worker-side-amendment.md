@@ -47,16 +47,22 @@ belongs to that work and route. A grant is the claim recorded by Dalan that
 authorizes a worker to act. Display a hold that expires before the caller sees
 it as queued. A local slot does not consume service capacity by itself.
 
-Dalan first checks live claims, live requester holds, relationship and
-capability rules, then queue order. A grant for the held job consumes its
-reservation atomically. Other work cannot use the held lane. A qualified
-same-holder successor may reuse its own lane as part of an authorized atomic
-handoff. It still needs worker demand, eligibility and fresh claim authority.
-If the adapter cannot transfer it atomically, the successor enters the
-ordinary queue and the no-wait handoff stays unqualified. A batch acquires
-remaining capacity in normal queue order. This gives an implementation one
-authority to consult at the grant boundary. [Pool contracts][pool] ·
-[Reservation and execution][reservation] · [Consumer credit and replay][credit]
+At each service quota, **live grants plus unconsumed live requester holds
+must fit within that quota**. Use the same atomic accounting for a batch,
+single claim, hold and successor transfer. Claiming the held job converts its
+own hold into one grant. Other work cannot use the hold. Expiry releases that
+hold once. Work without a hold can use unreserved capacity in normal queue
+order, after relationship and capability checks.
+
+A qualified same-holder successor may reuse its predecessor's lane in an
+atomic handoff. The transaction fences the old authority and records a fresh,
+eligible grant within the same quota. It requires worker demand. Without that
+transfer, the successor follows the ordinary queue and no-wait continuity stays
+unqualified. Section 14(a) still controls correction: preserve the exact
+successor link, distinguish explicit withdrawal from detach, and fence old
+material effects and requester acceptance. Ordinary finish-next is a separate
+operation. [Pool contracts][pool] · [Reservation and execution][reservation]
+· [Consumer credit and replay][credit]
 
 | Demand at the pull | Offer and grant | Effect on reservation and wake |
 |---|---|---|
@@ -65,25 +71,32 @@ authority to consult at the grant boundary. [Pool contracts][pool] ·
 | Positive demand | Offer at most demand, eligible work, and service room. Recheck all three on grant. Partial grants settle individually. | Returned items are offers until claimed. Existing holds can be consumed only by their own work and route. |
 
 A batch acquisition is keyed to the authenticated worker and subject on its
-qualified route. Save its requested demand and input parameters and the
-committed item grants. A retry with changed parameters is a conflict. After a
-partial commit, replay those grants without selecting new IDs or topping up.
-A retry of an in-progress plan may finish that plan only before its first
-committed grant, within the existing exact-retry contract. Live original grants
-may be replayed with their original deadlines. An ended grant is reported as
-ended and cannot be renewed by replay. Retain the keyed decision for at least
-the later of the route's supported retry window and its last possible live
-grant. Outside that window require explicit reconciliation and a new acquisition
-identity. Each slot is released once on definitive denial, completion or
-expiry. A crash with an indeterminate slot requires reconciliation before new
-demand.
+qualified route. Store the immutable demand and local slot order. Each slot in
+the returned batch has a final disposition, either a specific grant with its
+original deadline or no grant. Keep any in-progress slots unresolved. Only
+one transaction may close the plan. It records all dispositions, including an
+empty batch, before replying and prevents any further grants under that plan.
+After any grant has committed, another invocation with the same key may
+reconcile or help close the plan once its in-flight admissions settle. It
+cannot open a new admission or replace a slot's disposition. An in-progress
+plan before its first grant can finish only its original selected IDs.
 
-Add cuts for a partial committed batch with a lost reply, changed demand under
-the same key, expiry before replay and concurrent demand for the last service
-lane while a requester hold or a same-holder successor is eligible. The
-negative for opaque legacy mode is four eligible jobs with four service lanes
-and repeated valid pulls. Preserve existing throughput and receipt identities.
-The zero cut makes no grant and retains truthful status.
+A retry with changed parameters is a conflict. Replay a closed plan with its
+original slot-to-grant association and report which grants have ended.
+Replaying an ended grant gives no authority. Keep the keyed decision for at
+least the later of the supported retry window and the last possible live grant.
+Outside that window require reconciliation and a fresh acquisition identity.
+Release unused local slots only after their definitive no-grant disposition,
+and release the granted ones once on completion, withdrawal or expiry. A lost
+response or uncertain crash leaves unresolved slots unavailable for new demand.
+No plan can commit another grant after reporting a slot as ungranted.
+
+| Cut | Required observation |
+|---|---|
+| Lost partial reply and concurrent retry | Four slots, two original grants. The closed plan returns the original grant IDs and deadlines and two explicit no-grant dispositions. New demand may use just those two released slots. No old operation can fill them. A finalized zero-grant plan stays zero when service room returns. Changed demand conflicts. Expiry replay stays ended. |
+| Contention with a requester hold | One service lane and competing workers. An unrelated pull acquires nothing while the hold is live. The held job converts the hold with one charge. In a separate expiry cut, release the hold once, then grant at most one claimant. Check quota accounting after every transition. |
+| Contention with a successor transfer | One service lane, a predecessor and its eligible linked successor, plus an unrelated pull. Atomic reuse keeps one live writer and fences the predecessor before the successor acts. If reuse is unsupported, queue the successor and report no continuity guarantee. Test a late predecessor effect and owner acceptance after withdrawal. Check quota accounting after every transition. |
+| Compatibility and zero | Pin the pre-experiment 0.9.7 semantics. With four eligible jobs and four usable service lanes, repeat four valid named claims and separately request four in a qualified explicit batch. Both paths can take all four under the same service policy. An absent list field preserves the negotiated catalog; explicit zero offers zero on that poll. Provider headroom remains unknown after ready offers, successful wake receipts, silence, or a generic failure. |
 
 ## Clocks and evidence
 
@@ -92,7 +105,7 @@ The zero cut makes no grant and retains truthful status.
 | Queue eligibility and requester hold | Dalan's authoritative time at admission. Queue validity and the §6 reservation limit keep their own anchors. |
 | Claim idle lease and attempt ceiling | Dalan records the grant and anchors any negotiated attempt ceiling there. Authorized activity is checked against Dalan's time inside the claim transition. A heartbeat uses its arrival at the authority, never a worker timestamp. The earlier effective idle deadline or attempt ceiling fences the next activity. |
 | Heartbeat cadence | A qualified adapter uses elapsed monotonic time to schedule a heartbeat while it can actually run. A repeated acquisition, heartbeat operation or delayed receipt proves at most the original accepted action. |
-| First substantive action | Dalan timestamps the first accepted workspace action or explicitly typed substantive progress for the live epoch. Listing, successful notification, brief delivery, a generic note or heartbeat leaves it unset. |
+| First substantive action | Dalan timestamps the first accepted workspace action or explicitly typed substantive progress for each live epoch. The requester forecast uses the first observed start of the work across epochs. Duplicated or old-epoch events cannot rewrite either fact. Listing, successful notification, brief delivery, a generic note or heartbeat leaves start unset. |
 | Provider session or break | Accept a source-labeled provider observation only at its stated account, route and time boundary. Missing provider time stays unknown. |
 
 An activity that reaches the transaction after expiry or a new epoch cannot
@@ -102,7 +115,7 @@ cannot preserve authority through a bad service clock or downgrade must leave
 timed leases unqualified. The conformance cut includes a simulated backwards
 clock on restart and verifies that known expired authority stays expired.
 Test a skewed worker clock, a repeated heartbeat receipt, and both orderings of
-activity versus expiry/takeover. Report idle expiry apart from run deadline and
+activity versus expiry/takeover. Race a stale-holder renew, finish and controlled publication with the superseding grant and assert refusal at each actual effect boundary. Report idle expiry apart from run deadline and
 pre-start lapse. [Fenced queues][fence] · [Timeouts][timeouts]
 
 ## What would justify adaptive pacing
@@ -120,8 +133,7 @@ a comparison. The denominator is service time with eligible backlog and a
 usable service lane, measured independently of worker demand, and segmentation
 includes the legacy route. Keep expired-unclaimed, cancelled-unclaimed and
 claimed-without-observed-start samples visible. Apply §6's insufficient-history
-rule. Add an idle interval, unrelated 429, two workers sharing a confirmed
-limit, and a censored start to the replay. Success requires more observed starts
+rule. Compare a current rate limit at the matched resource with an unrelated 429, the same signal after expiry, and two workers sharing a confirmed limit. Include an idle interval and censored start. At scope expiry, a formerly constrained eligible worker can request new work under the ordinary policy. Success requires more observed starts
 without worse expiry, refusal or p90 wait in the matched cohort. Sparse or
 unattributable records leave the baseline in place. [Adaptive concurrency][adaptive]
 · [Ramp and retries][ramp]
