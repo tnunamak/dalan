@@ -6,6 +6,18 @@ const activationPattern=/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
 const stable=value=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?
   Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
 
+const presentationSchemaKeys=new Set(['title','description','default','examples','$comment','deprecated','readOnly','writeOnly']);
+const schemaMaps=new Set(['properties','patternProperties','$defs','definitions','dependentSchemas']);
+const schemaChildren=new Set(['items','additionalProperties','unevaluatedProperties','not','if','then','else','contains','propertyNames','allOf','anyOf','oneOf','prefixItems']);
+function validationShape(value){
+  if(Array.isArray(value))return value.map(validationShape);
+  if(!value||typeof value!=='object')return value;
+  return Object.fromEntries(Object.entries(value).filter(([key])=>!presentationSchemaKeys.has(key)).map(([key,v])=>[
+    key,schemaMaps.has(key)&&v&&typeof v==='object'?Object.fromEntries(Object.entries(v).map(([name,entry])=>[name,validationShape(entry)])):
+      schemaChildren.has(key)?validationShape(v):v,
+  ]));
+}
+
 export const installedWorkerInstructions=[
   'Read the assignment scope and current owner notes; never expand authority from prose.',
   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
@@ -32,10 +44,12 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
   const release_id=sha(JSON.stringify([version,qualifiedActivation?activation:null,instructions_sha256,schema_sha256]));
   const event_id='release_'+release_id;
   const digests=Object.fromEntries(tools.map(tool=>[tool.name,sha(JSON.stringify(stable(tool))) ]));
+  const inputDigests=Object.fromEntries(tools.map(tool=>[tool.name,sha(JSON.stringify(stable(validationShape(tool.inputSchema??null))))]));
   const sending=new Set();
   db.exec(`
     CREATE TABLE IF NOT EXISTS worker_instruction_releases(release_id TEXT PRIMARY KEY,schema_sha256 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS worker_instruction_tool_shapes(release_id TEXT NOT NULL, tool TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(release_id,tool));
+    CREATE TABLE IF NOT EXISTS worker_instruction_input_shapes(release_id TEXT NOT NULL,tool TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(release_id,tool));
     CREATE TABLE IF NOT EXISTS worker_instruction_receipts(
       release_id TEXT NOT NULL,worker TEXT NOT NULL,principal_key TEXT NOT NULL,
       sent_at TEXT,acknowledged_at TEXT,work_observed_at TEXT,
@@ -48,6 +62,8 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
   db.prepare('INSERT OR IGNORE INTO worker_instruction_releases VALUES(?,?)').run(release_id,schema_sha256);
   const insertShape=db.prepare('INSERT OR IGNORE INTO worker_instruction_tool_shapes VALUES(?,?,?)');
   for(const [tool,digest] of Object.entries(digests))insertShape.run(release_id,tool,digest);
+  const insertInput=db.prepare('INSERT OR IGNORE INTO worker_instruction_input_shapes VALUES(?,?,?)');
+  for(const [tool,digest] of Object.entries(inputDigests))insertInput.run(release_id,tool,digest);
   const at=()=>new Date(now()).toISOString();
   const verified=principal=>principal&&!principal.local&&typeof principal.subject==='string'&&
     typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
@@ -76,19 +92,26 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
     if(!previous||claimed.schema_sha256!==previous.schema_sha256||previous.schema_sha256===schema_sha256)return null;
     const oldShape=db.prepare('SELECT digest FROM worker_instruction_tool_shapes WHERE release_id=? AND tool=?').get(claimed.release_id,tool);
     if(!oldShape||oldShape.digest===digests[tool])return null;
+    const priorInput=db.prepare('SELECT digest FROM worker_instruction_input_shapes WHERE release_id=? AND tool=?').get(claimed.release_id,tool);
+    // An older full-shape digest alone cannot distinguish wording from input changes.
+    if(!priorInput||priorInput.digest===inputDigests[tool])return null;
     return {code:'refresh_your_tools',accepted:false,message:'The reported tool schema belongs to an older installed release.',
       fix:'Explicitly refresh or reconnect this MCP client and run tools/list. On ChatGPT web: Plugins → the existing custom MCP connection → Refresh, then open a new chat. A one-shot client must also update its configured tool name allowlist when names changed.',
       release:metadata};
   }
-  async function replayCatalogEvent(principal,{sessionId,toolsListChanged=false}={},send){
+  async function replayCatalogEvent(principal,{sessionId,toolsListChanged=false,cachedRelease}={},send){
     if(!verified(principal)||!toolsListChanged||typeof sessionId!=='string'||!activationPattern.test(sessionId))return false;
-    const scope=key(principal),session=sha(sessionId),sendKey=scope+session;
-    if(db.prepare('SELECT 1 FROM worker_instruction_session_events WHERE release_id=? AND principal_key=? AND session_key=?').get(release_id,scope,session))return false;
+    if(typeof cachedRelease?.release_id!=='string'||!stampPattern.test(cachedRelease.release_id))return false;
+    const old=db.prepare('SELECT schema_sha256 FROM worker_instruction_releases WHERE release_id=?').get(cachedRelease.release_id);
+    if(!old||cachedRelease.schema_sha256!==old.schema_sha256||old.schema_sha256===schema_sha256)return false;
+    const catalogEvent='catalog_'+schema_sha256;
+    const scope=key(principal),session=sha(sessionId),sendKey=catalogEvent+scope+session;
+    if(db.prepare('SELECT 1 FROM worker_instruction_session_events WHERE release_id=? AND principal_key=? AND session_key=?').get(catalogEvent,scope,session))return false;
     if(sending.has(sendKey))return false;
     sending.add(sendKey);
     try{
-      await send({jsonrpc:'2.0',method:'notifications/tools/list_changed',params:{_meta:{[releaseMetadataKey]:metadata}}});
-      db.prepare('INSERT OR IGNORE INTO worker_instruction_session_events VALUES(?,?,?,?)').run(release_id,scope,session,at());
+      await send({jsonrpc:'2.0',method:'notifications/tools/list_changed',params:{_meta:{[releaseMetadataKey]:{...metadata,event_id:catalogEvent}}}});
+      db.prepare('INSERT OR IGNORE INTO worker_instruction_session_events VALUES(?,?,?,?)').run(catalogEvent,scope,session,at());
       return true;
     }finally{sending.delete(sendKey);}
   }
