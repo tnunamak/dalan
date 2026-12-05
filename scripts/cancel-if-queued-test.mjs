@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Store-level proof for the ACP adapter's two bridge needs: atomic cancel-if-queued and a stable HMAC-derived owner token.
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHmac, randomBytes } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { competingWrites } from './store-competing-writers.mjs';
@@ -113,5 +115,86 @@ try {
     assert.ok(!Object.hasOwn(started,'claim_id'));
     console.log('PASS keyed withdrawal replay and reservation, accepted lease, and fenced start evidence are distinct');
   } finally { reservations.db.close(); }
+  // Real CLI subprocess + production SQLite Store. Replace only the Unix HTTP transport
+  // with an in-process fixture, so this also runs where Unix socket listeners are blocked.
+  const cliDb=join(dir,'cli.db'), fixture=join(dir,'transport.mjs'), ownerFile=join(dir,'owner-fixture');
+  const fixtureMaterial=randomBytes(32).toString('hex');
+  writeFileSync(ownerFile,fixtureMaterial,{mode:0o600});
+  const nativeOwner=id=>createHmac('sha256',fixtureMaterial).update(id).digest('hex');
+  const cliStore=new Store(cliDb);
+  const ids=['queued','active','requeued','legacy'].map((_,i)=>'acp-'+String(i+1).repeat(24));
+  for(const id of ids)cliStore.submit(payload(id),none,'env',nativeOwner(id),false,null,'normal',meta);
+  cliStore.claim(ids[2],'dot');
+  cliStore.abandon(ids[2],{actor:'system',reason:'lease_expired'});
+  cliStore.claim(ids[1],'dot');
+  cliStore.db.close();
+  writeFileSync(fixture,`
+    import http from 'node:http';
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import { Store } from ${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)};
+    http.request=(opts,reply)=>{
+      const req=new EventEmitter();
+      req.setTimeout=()=>req;
+      req.end=bytes=>queueMicrotask(()=>{
+        const res=new EventEmitter();
+        assert.equal(opts.path,'/cancel-if-queued');
+        assert.equal(opts.method,'POST');
+        const body=JSON.parse(bytes);
+        const db=new Store(process.env.CIQ_TEST_DB);
+        try {
+          db.owner(body.id,opts.headers['x-owner-capability']);
+          const result=db.cancelIfQueued(body.id,{key:body.command_key,owner:opts.headers['x-owner-capability']});
+          res.statusCode=200;
+          reply(res);
+          res.emit('data',JSON.stringify({...result,transport_fixture:true}));
+        } catch(error) {
+          res.statusCode=400;
+          reply(res);
+          res.emit('data',JSON.stringify({error:error.message}));
+        } finally { db.db.close(); }
+        res.emit('end');
+      });
+      return req;
+    };
+  `);
+  const cliPath=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+  const cli=(...args)=>spawnSync(process.execPath,['--import',fixture,cliPath,'cancel-if-queued',...args],{
+    env:{PATH:process.env.PATH,HOME:dir,DALAN_HOME:dir,DOT_ACP_SECRET_FILE:ownerFile,CIQ_TEST_DB:cliDb},
+    encoding:'utf8',timeout:5000,
+  });
+  const run=(...args)=>{
+    const p=cli(...args,'--json');
+    assert.equal(p.status,0,p.stderr||p.stdout);
+    assert.ok(!p.stdout.includes(fixtureMaterial)&&!p.stderr.includes(fixtureMaterial));
+    return JSON.parse(p.stdout);
+  };
+  const keyFor=id=>'withdraw-'+id;
+  const firstReceipt=run(ids[0],'--command-key',keyFor(ids[0]));
+  assert.deepEqual(firstReceipt,{request_id:ids[0],status:'cancelled',cancelled:true,disposition:'withdrawn_while_queued',
+    offer_at_decision:{state:'queued',started_at:null},transport_fixture:true});
+  assert.deepEqual(run(ids[0],'--command-key',keyFor(ids[0])),firstReceipt);
+  const changed=cli(ids[0],'--command-key','different','--json');
+  assert.notEqual(changed.status,0);
+  assert.match(changed.stderr+changed.stdout,/KEY_CONFLICT/);
+  for(const id of ids.slice(1,3)) {
+    const observed=run(id,'--command-key',keyFor(id));
+    assert.equal(observed.disposition,'already_accepted');
+    assert.equal(observed.cancelled,false);
+    assert.deepEqual(run(id,'--command-key',keyFor(id)),observed);
+  }
+  assert.deepEqual(run(ids[3]),{request_id:ids[3],status:'cancelled',cancelled:true,transport_fixture:true});
+  assert.deepEqual(run(ids[3]),{request_id:ids[3],status:'cancelled',cancelled:false,transport_fixture:true});
+  for(const bad of [[],[ids[3],'--command-key'],[ids[3],'--command-key','--json'],[ids[3],'--command-key',''],
+    [ids[3],'--command-key','x'.repeat(129)],[ids[3],'--command-key','x','--command-key','y'],
+    [ids[3],'--unknown'],[ids[3],ids[0]],[ids[3],'--json','--json']]) {
+    const p=cli(...bad);
+    assert.notEqual(p.status,0);
+    assert.match(p.stderr+p.stdout,/usage: dalan cancel-if-queued/);
+  }
+  const help=cli('--help');
+  assert.equal(help.status,0);
+  assert.match(help.stdout,/--command-key/);
+  console.log('PASS actual owner CLI keyed wire binding, durable receipt replay, active/requeued guards, legacy semantics and argument validation');
   console.log('PASS cancel-if-queued with competing writers is atomic and returns state; HMAC owner token is idempotent, and a changed payload conflicts');
 } finally { rmSync(dir,{recursive:true,force:true}); }

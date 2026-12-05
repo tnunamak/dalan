@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.12
+
+- Take back unaccepted work from a native remote subagent by its exact work ID. If a reply is lost, recover the original withdrawal with the same key.
+
 ## 0.9.11
 
 - Offer work to a remote subagent through ordinary MCP and keep working while the worker picks it up. Use the same handle to recover the original result and send a follow-up.

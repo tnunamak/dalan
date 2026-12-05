@@ -4025,6 +4025,19 @@ export class Store {
     return {state:start?'started':'accepted',claim_epoch:claim.epoch,accepted_at:claim.claimed_at,
       started_at:start?.at??null,...(start?{start_source:'successful_fenced_workspace_operation'}:{})};
   }
+  // Only an authenticated owner read projects this durable disposition.
+  // A generic cancelled row or an unsuccessful keyed withdrawal is not proof.
+  ownerOfferView(id) {
+    const offer=this.offerView(id);
+    if(offer?.state!=='terminal'||offer.status!=='cancelled') return offer;
+    const row=this.db.prepare(`SELECT r.receipt FROM offer_withdraw_receipts r
+      JOIN assignments a ON a.request_id=r.request_id AND a.owner_hash=r.owner_digest
+      WHERE r.request_id=?`).get(id);
+    const receipt=row?JSON.parse(row.receipt):null;
+    return receipt?.request_id===id&&receipt.status==='cancelled'&&receipt.cancelled===true&&
+      receipt.disposition==='withdrawn_while_queued'
+      ?{...offer,withdrawal_disposition:'withdrawn_while_queued'}:offer;
+  }
   cancelIfQueued(id,{key,owner}={}) { return this.transaction(() => {
     if(key===undefined)return this.cancelIfQueuedInTransaction(id);
     this.owner(id,owner);

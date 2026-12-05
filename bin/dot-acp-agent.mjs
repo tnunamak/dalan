@@ -77,7 +77,7 @@ const sessionFile = id => {
 // Keep active work and terminal receipts; probes and idle sessions leave nothing behind.
 function saveSession(s) {
   if (!s.pending && !s.completed?.length && !s.builds?.length && !s.cancelledRid && !s.continuing) { fs.rmSync(sessionFile(s.id), { force: true }); return; }
-  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, continuing:s.continuing??null, cancelledRid: s.cancelledRid ?? null, cancelledAt:s.cancelledAt ?? null, cancelledByGrace:s.cancelledByGrace === true, finishedAfterCancel:s.finishedAfterCancel===true, builds: s.builds ?? [], completed: s.completed ?? [] });
+  writeJsonPrivate(sessionFile(s.id), { id: s.id, cwd: s.cwd, model: s.model, pending: s.pending, continuing:s.continuing??null, cancelledRid: s.cancelledRid ?? null, keyedWithdrawal: s.keyedWithdrawal===true, cancelledAt:s.cancelledAt ?? null, cancelledByGrace:s.cancelledByGrace === true, finishedAfterCancel:s.finishedAfterCancel===true, builds: s.builds ?? [], completed: s.completed ?? [] });
 }
 const readSession = id => readJsonPrivate(sessionFile(id));
 // Independent of the session lock: never overwrite another process's live session record.
@@ -174,11 +174,28 @@ function withReadScope(context,scope,count) {
   return accepted===null?context:`${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${accepted}.`;
 }
 
+const isKeyedWithdrawal = (row,rid) => row?.request_id===rid&&row.status==='cancelled'&&
+  row.offer?.state==='terminal'&&row.offer.status==='cancelled'&&
+  row.offer.withdrawal_disposition==='withdrawn_while_queued';
+const withdrawalText = rid => `Work ${rid}: withdrawn_while_queued before acceptance. No replacement work was submitted.`;
+const withdrawalRefusal = rid => new Refusal(withdrawalText(rid),'owner_cancelled',
+  {failure_type_source:'bridge_observed_transition'});
+function rememberKeyedWithdrawal(s,ctl,rid) {
+  s.cancelledRid=rid;
+  s.keyedWithdrawal=true;
+  s.cancelledAt=null;
+  s.cancelledByGrace=false;
+  s.finishedAfterCancel=false;
+  ctl.pending=null;
+  publishPending(s,ctl);
+}
+
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
 //   no row                     -> check eligibility, submit
 //   row with another brief     -> refuse (one root token must not serve two briefs)
-//   row cancelled or expired   -> next attempt id `<root>_r<n>`
+//   keyed pre-acceptance withdrawal -> report the terminal receipt; do not submit
+//   other cancellation or expiry   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
 async function acquire(s, parsed, ctl) {
   const readIntent=explicitReadIntent(parsed.brief);
@@ -186,7 +203,14 @@ async function acquire(s, parsed, ctl) {
   // A legacy row belongs to this retry only when its authenticated worker matches.
   if (!ctl.continuingSupported && !parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const legacy = await readRow(attemptId(parsed.legacyRequestRoot, attempt), undefined, true, true);
+      const legacyRid=attemptId(parsed.legacyRequestRoot,attempt);
+      const legacy = await readRow(legacyRid, undefined, true, true);
+      if(isKeyedWithdrawal(legacy,legacyRid)) {
+        const storedHash=legacy.assignment.acp_brief_hash??sha256(withoutNote(legacy.assignment.brief??''));
+        if(storedHash!==sha256(parsed.brief))throw new Refusal('The withdrawn work does not match the original brief.');
+        assertReadIntent(readIntent,legacy.assignment);
+        throw withdrawalRefusal(legacyRid);
+      }
       if (!legacy || legacy.status === 'cancelled') continue;
       parsed = { ...parsed, requestRoot: parsed.legacyRequestRoot, legacyAttempt: attempt }; break;
     }
@@ -203,6 +227,7 @@ async function acquire(s, parsed, ctl) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       assertReadIntent(readIntent,row.assignment);
+      if(isKeyedWithdrawal(row,rid)) throw withdrawalRefusal(rid);
       const prepared=preparedByAttempt.get(rid);
       const ownHandle=row.subagent_id&&row.subagent_id===nativeContinuingHandle(s.id);
       const expected=ctl.correction?ctl.correction.prior.continuing??null:
@@ -515,6 +540,11 @@ async function runTurn(s, ctl, text, say, client) {
       delete ctl.pending.correctionPrior;
       delete ctl.pending.admitUntil;
     }
+    if(isKeyedWithdrawal(row,ctl.pending.rid)) {
+      const rid=ctl.pending.rid;
+      rememberKeyedWithdrawal(s,ctl,rid);
+      throw withdrawalRefusal(rid);
+    }
     ctl.pending.admission = attachedAdmission(row);
     ctl.pending.revises ??= row.revises?.request_id;
     ctl.pending.repositoryContext = storedRepositoryContext(row.assignment, ctl.pending.repositoryContext);
@@ -699,8 +729,12 @@ async function waitLoop(s, ctl, say, client) {
     }
     if (r.status === 'cancelled') {
       if (ctl.cancelled) return { cancelled: true };
-      if (row.cancelled_reason === 'expired') return { expired: true };
       const rid = ctl.pending.rid;
+      if(isKeyedWithdrawal(row,rid)) {
+        rememberKeyedWithdrawal(s,ctl,rid);
+        throw withdrawalRefusal(rid);
+      }
+      if (row.cancelled_reason === 'expired') return { expired: true };
       ctl.pending = null;
       publishPending(s, ctl);
       throw refuse(`assignment ${rid} was cancelled (not by this session)`,{failure_type:'owner_cancelled',failure_type_source:'bridge_observed_transition'});
@@ -867,6 +901,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
       s.cancelledRid = saved?.cancelledRid ?? null;
+      s.keyedWithdrawal = saved?.keyedWithdrawal === true;
       s.cancelledAt = saved?.cancelledAt ?? null;
       s.cancelledByGrace = saved?.cancelledByGrace === true;
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
@@ -906,15 +941,23 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         await say('agent_message_chunk', `Your earlier work ${s.cancelledRid} ${state} This message was not submitted. Resend the full task if you want new work.\n`);
         return {stopReason:'end_turn'};
       }
+      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
+      if (!ctl.pending && s.cancelledRid && s.keyedWithdrawal &&
+          (text.trim()===CONTINUE_PROMPT||recovery===s.cancelledRid)) {
+        const original=await readRow(s.cancelledRid,ctl.abort.signal);
+        if(isKeyedWithdrawal(original,s.cancelledRid))
+          throw refuse(withdrawalText(s.cancelledRid),{failure_type:'owner_cancelled',failure_type_source:'bridge_observed_transition'});
+        throw refuse('The bridge could not confirm the original withdrawal. No new work was submitted.',{failure_type:'adapter_error'});
+      }
       if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
         await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
         return { stopReason: 'cancelled' };
       }
       if (!ctl.pending && s.cancelledRid) {
         s.cancelledRid = null;
+        s.keyedWithdrawal = false;
         saveSession(s);
       }
-      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       const replay = completedReplay(s, text, recovery);
       if(recovery&&!replay&&ctl.pending?.rid!==recovery)
         throw refuse('This child cannot recover the named work. No new job was submitted.',{failure_type:'adapter_error'});
@@ -1142,6 +1185,12 @@ async function cancelPending(s, ctl) {
     };
     ctl.cancelledWorkId = pending.rid;
     let row = await readRowOrThrow(pending.rid);
+    if(isKeyedWithdrawal(row,pending.rid)) {
+      ctl.workerState='withdrawn';
+      clearIntent();
+      rememberKeyedWithdrawal(s,ctl,pending.rid);
+      return;
+    }
     const grace = readJsonPrivate(cancellationFile(s.id));
     if (grace?.bridge && !ctl.withdrawWork) {
       const decision=await askGraceBridge(grace,'settle');
