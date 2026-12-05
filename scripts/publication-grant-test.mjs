@@ -170,12 +170,11 @@ try {
     assert.ok(reply.split('\n').includes(`patch: ${size} bytes, sha256 ${sha256}, artifact ${artifact_id}`), 'sealed patch reference is missing');
     const fence = String.fromCharCode(96).repeat(3);
     const start = reply.indexOf(fence + 'diff\n');
-    if (start !== -1) {
-      const body = start + fence.length + 'diff\n'.length;
-      const end = reply.indexOf(fence, body);
-      assert.notEqual(end, -1, 'patch preview has no closing fence');
-      assert.deepEqual(Buffer.from(reply.slice(body, end), 'utf8'), Buffer.from(patch), 'preview must equal the sealed patch bytes');
-    }
+    assert.notEqual(start, -1, 'patch preview fence is missing');
+    const body = start + fence.length + 'diff\n'.length;
+    const end = reply.indexOf(fence, body);
+    assert.notEqual(end, -1, 'patch preview has no closing fence');
+    assert.deepEqual(Buffer.from(reply.slice(body, end), 'utf8'), Buffer.from(patch), 'preview must equal the sealed patch bytes');
   };
   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
@@ -186,6 +185,12 @@ try {
     if (mutation === 'head-ref') {
       const dropped = reply.split('\n').filter(line => !line.startsWith('patch: ')).join('\n');
       assert.throws(() => assertSealedPatch(dropped, row), /sealed patch reference is missing/);
+      const fence = String.fromCharCode(96).repeat(3);
+      const stripped = reply.replace(fence + 'diff\n', '');
+      assert.throws(() => assertSealedPatch(stripped, row), /patch preview fence is missing/);
+      const altered = reply.replace('\n+after\n', '\n+altered\n');
+      assert.notEqual(altered, reply, 'byte-mismatch fixture alters the preview');
+      assert.throws(() => assertSealedPatch(altered, row), /preview must equal the sealed patch bytes/);
     }
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
