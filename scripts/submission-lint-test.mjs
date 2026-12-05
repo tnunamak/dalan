@@ -202,11 +202,11 @@ await test('explicit local text is lossless in an ordinary repository-less brief
       assert.throws(()=>captureRequesterLocalContext({...args,selection}),{code:'context_unsupported_file'});
     for (const value of ['Work starts at /srv/private/report.md','See C:\\Users\\fixture\\report.md','See ~/notes.md']) {
       fs.writeFileSync(file,value);
-      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_local_path_withheld'});
+      assert.equal(captureRequesterLocalContext(args).text,value);
     }
     fs.writeFileSync(file,Buffer.from([255]));
     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_invalid_utf8'});
-    fs.writeFileSync(file,'a'.repeat(4097));
+    fs.writeFileSync(file,'a'.repeat(65537));
     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_too_large'});
     const marker='fixture protected phrase for local context';
     registerSecret(marker);

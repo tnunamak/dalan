@@ -4,20 +4,17 @@ import { createHash } from 'node:crypto';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
 import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
 
-const maxBytes = 4096;
+export const requesterLocalContextMaxBytes = 64 * 1024;
+const maxBytes = requesterLocalContextMaxBytes;
 export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
-// Do not send rooted local path forms in this first, bounded text profile.
-// URL paths (including HTTPS examples) are not filesystem selections.
-const localPath = /(?:^|[\s"'(`=])(?:file:\/\/|~\/|[a-z]:[\\/]|\\\\|\/(?!\/)[^\s"'`<>]+|\/\/[^\s/])/im;
 const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
 const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
 function scan(text, bytes) {
   if (controls.test(text)) fail('context_not_plain_text');
-  if (localPath.test(text)) fail('context_local_path_withheld');
   if (artifactSecretRule(bytes) || hasSecretContent(text) || hasCredentialFieldText(text))
     fail('context_sensitive_content_withheld');
 }
@@ -83,17 +80,19 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
 function validate({manifest,text}={}) {
   if (!manifest || Object.keys(manifest).sort().join(',')!=='byte_length,display_name,encoding,kind,sha256,version' ||
       manifest.version!==1 || manifest.kind!=='requester_text'||manifest.encoding!=='utf-8'||
-      !nameOK(manifest.display_name)||typeof text!=='string'||text.length>maxBytes) fail('context_invalid_manifest');
+      !nameOK(manifest.display_name)||typeof text!=='string') fail('context_invalid_manifest');
+  if(text.length>maxBytes)fail('context_too_large');
   const bytes=Buffer.from(text,'utf8');
-  if (bytes.length>maxBytes || bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
+  if (bytes.length>maxBytes) fail('context_too_large');
+  if (bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
       new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)!==text) fail('context_digest_mismatch');
   scan(manifest.display_name,Buffer.from(manifest.display_name));
   scan(text,bytes);
   return {manifest:{version:1,kind:'requester_text',display_name:manifest.display_name,encoding:'utf-8',
     byte_length:bytes.length,sha256:manifest.sha256},text};
 }
-// Render losslessly into the ordinary assignment brief, not unknown side-car fields.
-// The normal submission scanner, instruction limits and exact submit identity still apply.
+// Render losslessly into the ordinary assignment brief, not caller-chosen authority fields.
+// The explicitly authenticated owner route accounts selected text separately.
 export function withRequesterLocalContext(assignment, snapshot) {
   if (typeof assignment?.brief!=='string'||assignment.brief.includes(requesterLocalContextMarker)||assignment.objective!==undefined)
     fail('context_requires_literal_brief');

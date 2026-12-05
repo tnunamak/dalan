@@ -396,7 +396,9 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
-          throw unavailable(code,'The selected local text could not be shared. No request was submitted.');
+          throw unavailable(code,code==='context_too_large'
+            ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
+            : 'The selected local text could not be shared. No request was submitted.');
         }
       }
       const root=a?.request_id;

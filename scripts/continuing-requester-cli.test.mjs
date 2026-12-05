@@ -30,7 +30,9 @@ test('selected local text through actual stdio and owner socket survives replay 
     DOT_ACP_SECRET_FILE:ownerFile,DALAN_REQUESTER_CONTEXT_ROOT:root};
   const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,['bin/dalan.mjs',...args,'--json'],{env,timeout:12_000})).stdout);
   const first='fixture_continuing_initial',follow='fixture_continuing_follow';
-  const choice='Plan.md',text='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
+  const choice='Plan.md',opening='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
+  const intro=opening+'Discuss /home/operator/review.md and .env only as prose.\r\n';
+  const text=intro+'x'.repeat(65536-Buffer.byteLength(intro));
   const options={assignment:{request_id:first,schema_version:1,brief:'Summarize these notes.',
     inputs:[],execution_scope:'read-only',expected_output:'One result'},require_local_context:true};
   async function rpc(name,args) {
@@ -54,12 +56,13 @@ test('selected local text through actual stdio and owner socket survives replay 
     await mkdir(join(root,'excluded'),{recursive:true});
     await mkdir(privateRoot);
     await writeFile(join(root,choice),text);
+    await writeFile(join(root,'Too large.md'),text+'x');
     await writeFile(join(root,'excluded','Denied.md'),'blocked fixture');
     await writeFile(join(privateRoot,'Other.md'),'not inside the approved root');
     const config=defaultPath(h.home,'.config/dot-bridge/submission-policy.json');
     await writeFile(config,JSON.stringify({version:1,sensitive_paths:['excluded']}),{mode:0o600});
     for(const [file,code] of [[undefined,'context_selection_required'],['missing.md','context_selection_unavailable'],
-      ['excluded/Denied.md','context_path_withheld'],['../outside/Other.md','context_invalid_selection']]){
+      ['Too large.md','context_too_large'],['excluded/Denied.md','context_path_withheld'],['../outside/Other.md','context_invalid_selection']]){
       const r=await rpc('dalan_work_offer',{...options,...(file===undefined?{}:{local_context_file:file})});
       assert.equal(r.structuredContent.code,code);
     }
