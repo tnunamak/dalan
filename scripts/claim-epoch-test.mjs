@@ -211,10 +211,19 @@ try {
     assert.throws(()=>s.progress('req_take',c1.claim_id,'stale','subject_a'),/^Error: invalid claim$/);
     assert.throws(()=>s.finish('req_take',c1.claim_id,'completed','stale','stale','subject_a'),/^Error: invalid claim$/);
     const lease=activity(s,'req_take');
-    now+=MIN;s.touchClaim('req_take',c1.claim_id,'subject_a');
+    const successorDeadline=r.lease_deadline_at;
+    const unchanged=claim=>assert.equal(claim.lease_deadline_at,successorDeadline,'stale holder extended the successor deadline');
+    now+=MIN;
+    assert.throws(()=>unchanged({...r,lease_deadline_at:new Date(now+r.lease_ms).toISOString()}),/stale holder extended the successor deadline/);
+    s.touchClaim('req_take',c1.claim_id,'subject_a');
+    unchanged(row(s,'req_take'));
     assert.equal(activity(s,'req_take'),lease,'stale holder extended the new holder lease');
     assert.throws(()=>s.claim('req_take','dot','subject_a',1),/already claimed by another claimant/,'old holder took the claim back inside the new lease');
     assert.equal(s.progress('req_take',t.claim_id,'mine now','subject_b').recorded,true);
+    const refreshed=row(s,'req_take');
+    assert.equal(refreshed.epoch,t.epoch);
+    assert.equal(Date.parse(refreshed.lease_deadline_at),now+r.lease_ms,'current holder activity did not renew the deadline');
+    assert.ok(Date.parse(refreshed.lease_deadline_at)>Date.parse(successorDeadline));
     s.db.close();
   }
   pass('takeover refused before lease expiry; after expiry it bumps the epoch and fences the old holder');
