@@ -320,5 +320,42 @@ Native recovery fixture`);
       await new Promise(resolve=>faux.close(resolve));
     }
   }
-  console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read');
+
+  // 11. Lost delivery acknowledgement: a second read of a completed item retains the
+  // original receipt and cannot create a second terminal outcome.
+  {
+    const d11=await claim(await submit(producer,'d11 lost acknowledgement'));
+    const d11Finish=await finish(d11);
+    assert.ok(d11Finish.receipt_id,'finish returned no receipt');
+    const terminalReports=()=>writeDb(db=>db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(d11.request_id).n);
+    const assertOneTerminal=receipts=>{
+      assert.equal(receipts.length,1,'exactly one terminal outcome per completed item');
+      assert.equal(receipts[0],d11Finish.receipt_id,'second read retained the original receipt');
+    };
+    // Seeded duplicate: the oracle must reject two terminal receipts for one item.
+    assert.throws(()=>assertOneTerminal([d11Finish.receipt_id,d11Finish.receipt_id]),/exactly one terminal outcome/);
+    assert.throws(()=>assertOneTerminal(['report_seeded_other']),/original receipt/);
+    const readItem=async()=>{
+      const items=(await inbox('--producer',producer,'--since','all')).items.filter(i=>i.request_id===d11.request_id);
+      assert.equal(items.length,1,'completed item listed exactly once');
+      const [item]=items;
+      return {group:item.group,status:item.status,title:item.title,finished_at:item.finished_at};
+    };
+    const firstRead=await readItem();
+    assert.equal(firstRead.group,'finished_unread');
+    assert.deepEqual(await readItem(),firstRead,'second inbox read changed the completed item');
+    assert.equal(terminalReports(),1);
+    const duplicateFinish=await finish(d11);
+    assert.equal(duplicateFinish.receipt_id,d11Finish.receipt_id,'duplicate finish minted a new receipt');
+    assert.equal(duplicateFinish.duplicate,true);
+    assert.equal(terminalReports(),1,'duplicate finish created a second terminal outcome');
+    const consumedBeforeD11=consumed();
+    assert.equal((await cli('get',d11.request_id,'--json')).code,0);
+    assert.equal((await cli('get',d11.request_id,'--json')).code,0);
+    assert.equal(consumed(),consumedBeforeD11+1,'second get recorded a second read');
+    assert.equal(terminalReports(),1);
+    assertOneTerminal([d11Finish.receipt_id]);
+  }
+
+  console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read, lost-acknowledgement second read');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(home,{recursive:true,force:true}); }
