@@ -123,13 +123,32 @@ function workTool(name,title,description,properties,required,readOnlyHint=false,
   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
+const workExecutionScopes = ['read-only','implementation'];
+const continuingAssignment = {
+  ...submitProperties.assignment,
+  description:'A complete authorized assignment. Choose execution_scope explicitly; supply brief, top-level task, or objective plus stop_rule.',
+  required:['request_id','schema_version','inputs','expected_output','execution_scope'],
+  properties:{
+    ...submitProperties.assignment.properties,
+    schema_version:{type:'integer',const:1},
+    expected_output:{type:'string'},
+    execution_scope:{type:'string',enum:workExecutionScopes,description:'Choose read-only or implementation as authorized. This is separate from the optional execution capability.'},
+    objective:{type:'string'},stop_rule:{type:'string'},
+    inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
+      base_sha:{type:'string'},head_sha:{type:'string'}}}},
+    scope_paths:{type:'array',items:{type:'string'}},read_paths:{type:'array',items:{type:'string'}},
+    output_paths:{type:'array',items:{type:'string'}},valid_until:{type:'string'},
+  },
+};
+const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
+  description:'Exact output of the existing owner-approved destination review. Never guess or infer it.'}};
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
-    {...submitProperties,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
-    {...submitProperties,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
     workIdProps,['subagent_id','request_id'],true),
   workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
@@ -419,6 +438,20 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
+      if(name==='dalan_work_offer'||name==='dalan_work_follow'){
+        if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
+        const nonblank=v=>typeof v==='string'&&v.trim().length>0;
+        const structured=a.objective!==undefined||a.stop_rule!==undefined;
+        const invalid=[
+          a.schema_version!==1&&'schema_version (must be 1)',
+          !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
+          typeof a.expected_output!=='string'&&'expected_output (a string)',
+          !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
+          (structured?!(nonblank(a.objective)&&nonblank(a.stop_rule)):!nonblank(a.brief))&&'brief (or top-level task, or objective and stop_rule)',
+        ].filter(Boolean);
+        if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
+      }
+
       if(args.require_local_context===true&&args.local_context_file===undefined)
         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
       if(args.local_context_file!==undefined) {
@@ -445,13 +478,14 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
+          continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         const result=await history(handle,token,args.after);
@@ -464,7 +498,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','offer','worker_runs','checks','artifacts','owner_report_exact']),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
           subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
@@ -485,10 +519,10 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       throw fail('unknown continuing work operation');
     } catch(e) {
       if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message,
-        request_certainty:mutationSent?'unconfirmed':'not_sent',
+        request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
       if(e instanceof SafeError)throw e;
-      return asResult({isError:true,value:requesterErrorFields(e,{mutationSent})});
+      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent})}});
     }
   };
 }

@@ -1,5 +1,5 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
-import { adviceFromVerdict, safeRequesterAdvice } from './requester-advice.mjs';
+import { adviceFromVerdict, safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
 export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
@@ -114,6 +114,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+            isContinuingSelectionCode(value.code)?{code:value.code}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);
