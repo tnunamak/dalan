@@ -85,18 +85,19 @@ export async function harness(label,{legacyHome=false,trialSse=false}={}) {
         const req=http.request(url,{method:'POST',headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{
           const contentType=res.headers['content-type']??'';
           if(res.statusCode!==200){res.destroy();return reject(new Error('unexpected HTTP status '+res.statusCode));}
-          if(!/^text\/event-stream(?:;|$)/i.test(contentType)){res.destroy();return done({contentType,eventStreamBytes:0});}
-          const size=Buffer.byteLength(': keepalive\n\n');
+          const isSse=/^text\/event-stream(?:;|$)/i.test(contentType);
+          const expected=isSse?': keepalive\n\n':'{';
+          const size=Buffer.byteLength(expected);
           res.on('error',reject);
-          res.on('end',()=>reject(new Error('no complete initial SSE comment')));
+          res.on('end',()=>reject(new Error('no complete initial response prefix')));
           let readPrefix=false;
           res.on('readable',()=>{
             if(readPrefix)return;
             const prefix=res.read(size);
             if(!prefix)return;
             readPrefix=true;
-            if(prefix.toString()!==': keepalive\n\n'){res.destroy();return reject(new Error('initial SSE frame is not a keepalive'));}
-            done({contentType,eventStreamBytes:prefix.byteLength});
+            if(prefix.toString()!==expected){res.destroy();return reject(new Error('unexpected initial response prefix'));}
+            done({contentType,prefix:prefix.toString(),eventStreamBytes:isSse?prefix.byteLength:0});
             res.destroy();
           });
         });
@@ -224,6 +225,40 @@ async function main() {
       finishedIds.add(f.id);
       console.log('PASS legacy response loss preserves exact authoritative report and receipt; SSE-era timing not tested');
     }
+    async function exactDelivery(harness,f) {
+      let rows;
+      await harness.waitFor(async()=>{
+        rows=(await harness.ownerGet(f)).delivery.filter(row=>row.kind==='t3'&&row.state==='delivered');
+        return rows.length>0;
+      },'authorized owner delivery',30000);
+      assert.equal(rows.length,1);
+      assert.equal((await harness.sends()).filter(line=>line.includes('Request '+f.id+':')).length,1);
+      return rows[0];
+    }
+    async function recoverFromFreshOwnerRead(harness,f,committed,delivery) {
+      // Use a fresh owner request after confirmed delivery, separate from the
+      // discarded wire response and the worker's exact finish replay.
+      const before=await harness.ownerGet(f);
+      const consumptions=row=>row.lifecycle_events.filter(event=>event.type==='consumed');
+      assert.equal(consumptions(before).length,0,'the fixture must start with an unconsumed result');
+      const read=await harness.admin('/get?id='+encodeURIComponent(f.id)+'&peek=1',null,
+        {'x-owner-capability':f.owner,connection:'close'});
+      assert.equal(read.status,200);
+      const recovered=read.body;
+      assert.equal(recovered.request_id,f.id);
+      assert.deepEqual(recovered.report,committed.report);
+      const after=await harness.ownerGet(f);
+      assert.deepEqual(consumptions(after),consumptions(before),'passive owner read must not consume the result');
+      assert.deepEqual(await exactDelivery(harness,f),delivery,'a passive owner read cannot add a delivery');
+    }
+    function exactEffects(harness,f,grant) {
+      harness.inspect(s=>{
+        for(const table of ['assignments','claims','reports'])
+          assert.equal(s.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(f.id).n,1,table);
+        assert.equal(s.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(f.id).claim_id,grant.claim_id);
+        assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,0);
+      });
+    }
     // Accept alone on the default route is the separate ordinary JSON control.
     {
       const f=h.fixture();await h.submit(f);
@@ -234,18 +269,25 @@ async function main() {
       const wire=await h.rpc('tools/call',{name:'finish',arguments:finish},
         {dropAfterHeaders:true,streamableAccept:true});
       assert.match(wire.contentType,/^application\/json(?:;|$)/i);
+      assert.equal(wire.prefix,'{','ordinary JSON control must observe response bytes');
       assert.equal(wire.eventStreamBytes,0);
       const committed=await h.ownerGet(f);
       assert.equal(committed.status,'finished');
       assert.equal(committed.report?.result,finish.result);
       assert.ok(committed.report?.receipt_id);
-      const replay=await h.tool('finish',finish);
+      const delivery=await exactDelivery(h,f);
+      await recoverFromFreshOwnerRead(h,f,committed,delivery);
+      const retry=await h.rpc('tools/call',{name:'finish',arguments:finish},{streamableAccept:true});
+      const replay=JSON.parse(retry.content[0].text);
+      assert.equal(replay.result_authority,committed.report.result_authority);
       const confirmReceipt=expected=>assert.equal(replay.receipt_id,expected);
       assert.throws(()=>confirmReceipt('deliberately-wrong-fixture-receipt'),{code:'ERR_ASSERTION'});
       confirmReceipt(committed.report.receipt_id);
       assert.deepEqual((await h.ownerGet(f)).report,committed.report);
+      assert.deepEqual(await exactDelivery(h,f),delivery);
+      exactEffects(h,f,grant);
       finishedIds.add(f.id);
-      console.log('PASS default negotiated finish stays ordinary JSON');
+      console.log('PASS observed JSON bytes, one original receipt and one owner delivery');
     }
     const streamed=await harness('cancel-finish-real-sse',{trialSse:true});
     try {
@@ -258,6 +300,7 @@ async function main() {
       const wire=await streamed.rpc('tools/call',{name:'finish',arguments:finish},
         {dropAfterHeaders:true,streamableAccept:true});
       assert.match(wire.contentType,/^text\/event-stream(?:;|$)/i);
+      assert.equal(wire.prefix,': keepalive\n\n');
       assert.equal(wire.eventStreamBytes,Buffer.byteLength(': keepalive\n\n'));
       let committed;
       await streamed.waitFor(async()=>{
@@ -268,19 +311,15 @@ async function main() {
       assert.equal(committed.cancelled_at,null);
       assert.equal(committed.compute_stopped,false);
       assert.equal((await streamed.cancel(f)).status,400);
+      const delivery=await exactDelivery(streamed,f);
+      await recoverFromFreshOwnerRead(streamed,f,committed,delivery);
       const replay=await streamed.rpc('tools/call',{name:'finish',arguments:finish},{streamableAccept:true});
       const receipt=JSON.parse(replay.content[0].text);
       assert.equal(receipt.receipt_id,committed.report.receipt_id);
       assert.equal(receipt.result_authority,committed.report.result_authority);
       assert.deepEqual((await streamed.ownerGet(f)).report,committed.report);
-      await streamed.waitFor(async()=> (await streamed.ownerGet(f)).delivery.some(
-        event=>event.kind==='t3'&&event.state==='delivered'),'one authorized owner delivery',30000);
-      assert.equal((await streamed.sends()).filter(line=>line.includes('Request '+f.id+':')).length,1);
-      streamed.inspect(s=>{
-        for(const table of ['assignments','claims','reports'])
-          assert.equal(s.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(f.id).n,1,table);
-        assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,0);
-      });
+      assert.deepEqual(await exactDelivery(streamed,f),delivery);
+      exactEffects(streamed,f,grant);
       console.log('PASS live SSE content-type, '+wire.eventStreamBytes+' prefix bytes, one original receipt and one owner delivery');
     } finally {await streamed.close();}
     // Deterministic controls cover both serial outcomes even if all races choose one.
