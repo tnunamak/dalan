@@ -795,6 +795,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
     lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
     return lines.join('\n');
   }
+  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(row.publication_authority?.publish_restriction)) {
+    lines.push('Next: use the owner attachment verification path. No automatic publish, plain-base apply, or ordinary acceptance is available.');
+    return lines.join('\n');
+  }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
   lines.push(`Or apply it for you: dalan apply ${rid} [--dir <checkout>] (checks the digest and base, then records applied). ${decideHint(rid)}`);
   return lines.join('\n');

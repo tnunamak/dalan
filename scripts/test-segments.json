@@ -467,5 +467,6 @@
   "node --test scripts/ideal-c-test.mjs",
   "node scripts/publication-grant-test.mjs",
   "node --test scripts/d8-scoped-artifact-e2e.mjs",
-  "node --test scripts/host-execution-mode-evidence.test.mjs scripts/pull-offer-evidence.test.mjs"
+  "node --test scripts/host-execution-mode-evidence.test.mjs scripts/pull-offer-evidence.test.mjs",
+  "node --test scripts/local-attachment-authority.test.mjs scripts/local-attachment-capture.test.mjs scripts/local-attachment-cli.test.mjs scripts/local-attachment-owner-verify.test.mjs scripts/local-attachment-result.test.mjs"
 ]

@@ -18,6 +18,8 @@ import fs from 'node:fs';
 import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
 import {migrateArtifactJournal} from './artifact-journal.mjs';
 import {migrateResultBindings} from './result-binding.mjs';
+import {migrateLocalAttachments} from './local-attachment-authority.mjs';
+import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary} from './local-attachment-result.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
@@ -68,7 +70,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 75;
+const SUPPORTED_SCHEMA_VERSION = 76;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -1136,6 +1138,7 @@ export class Store {
         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
+      if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
@@ -2762,6 +2765,8 @@ export class Store {
   }
   // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
   publicationAuthority(id) {
+    const restriction=localAttachmentPublicationRestriction(this.db,id);
+    if(restriction) return {publish_restriction:restriction};
     const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
     return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
   }
@@ -3746,6 +3751,7 @@ export class Store {
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
+    assertOrdinaryLocalAttachmentBoundary(this.db,id);
     const submittedOutcome=outcome;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
@@ -4205,6 +4211,7 @@ export class Store {
   // revised job's result is never recorded accepted or applied. A refused takeover of an open reservation records nothing.
   reserveApply(id) {
     const result=this.transaction(() => {
+      assertOrdinaryLocalAttachmentBoundary(this.db,id);
       const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
       if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
       const open=this.db.prepare("SELECT reserved_at FROM apply_reservations WHERE request_id=? AND state='applying'").get(id);
@@ -4244,6 +4251,7 @@ export class Store {
     return {request_id:id,state:'released'};
   }); }
   recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false}={}) {
+    if(actor==='owner'&&(decision==='accepted'||decision==='applied'))assertOrdinaryLocalAttachmentBoundary(this.db,id);
     if(!decisionTypes.includes(decision)) throw new Error(`decision must be one of ${decisionTypes.join(', ')}`);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
