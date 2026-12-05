@@ -87,7 +87,7 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
     FROM assignments a`).all().map(j=>({request_id:j.request_id,caller_waiting:j.caller_waiting,owner_bound:j.bound===1,durable_offer:j.offer===1}));
   const events=db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
     FROM lifecycle_events WHERE source='live' AND type IN ('claimed','completed','cancelled','abandoned','detach','revoke_grant','withdraw_work')
-    AND at < ? ORDER BY id`).all(new Date(Math.min(now,Date.parse(day+'T00:00:00.000Z')+dayMs)).toISOString());
+    AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
   const claims=db.prepare("SELECT request_id,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
   return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
 }
