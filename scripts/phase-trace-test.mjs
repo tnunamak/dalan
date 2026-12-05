@@ -162,6 +162,33 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
 
 }
 
+// A wholly different offered set is a new episode: the first offer expiring
+// while another item remains visible must not alert on the old call, and the
+// replacement gets its own full five-minute window. An overlapping repeat,
+// by contrast, keeps the original call and clock.
+{
+  const { OFFER_STALL_MS } = await import('../src/phase-trace.mjs');
+  let now = 0;
+  const events = [];
+  const trace = createPhaseTrace({log: event => events.push(event), now: () => now});
+  trace.offered({worker:'dot',subject:'holder',callId:'C31',readyIds:['first']});
+  now += OFFER_STALL_MS-1;
+  trace.offered({worker:'dot',subject:'holder',callId:'replacement',readyIds:['other']});
+  now++;
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[],'expired first offer does not alert once replaced');
+  now += OFFER_STALL_MS-2;
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[],'replacement window is a full five minutes');
+  now++;
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[{worker:'dot',call_id:'replacement',stall_ms:OFFER_STALL_MS}],'replacement alerts on its own call, never the old C31 call');
+  assert(!events.some(event=>event.call_id==='C31'),'old C31 call is not retained');
+  // Overlapping control: a repeated list sharing an ID keeps the first call.
+  trace.offered({worker:'muse',subject:'holder',callId:'overlap-first',readyIds:['a']});
+  now += OFFER_STALL_MS-1;
+  trace.offered({worker:'muse',subject:'holder',callId:'overlap-again',readyIds:['a','b']});
+  now++;
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[{worker:'muse',call_id:'overlap-first',stall_ms:OFFER_STALL_MS}],'overlapping repeat preserves the original offer');
+}
+
 // A claim replay cannot make an automatically handed, unstarted job look busy.
 {
   let now=1000;
