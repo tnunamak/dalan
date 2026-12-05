@@ -1,6 +1,8 @@
+import {AsStore} from './as-store.mjs';
+import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -82,20 +84,61 @@ test('rotated/revoked connection loses credit; stale/wrong or ambiguous identiti
     assert.equal(status([rotated,muse]).canary_pass,true);
   }finally{db.close();}
 });
-test('builtin binding source excludes revoked, expired and other-resource grants; tool refusal is not uptake',()=>{
-  const db=new DatabaseSync(':memory:');
+test('encrypted built-in storage projects exact serving resource, expires and rotates verified targets',()=>{
+  const root=mkdtempSync(join(tmpdir(),'release-binding-fixture-'));
+  let wall=Date.now();
+  const db=new AsStore(join(root,'as.sqlite'),{now:()=>wall});
+  const resource='https://bridge.example.invalid/mcp';
+  const targets=()=>builtinReleaseTargets(db,{issuer:'fixture',subject:'owner',resource});
+  function approve(worker,label,{target=resource,expiry=3600,replace=false}={}){
+    const client_id='client-'+label,grantId='grant-'+label;
+    const snapshot={client_id,client_name:'fixture',redirect_uri:'https://fixture.invalid/callback',resource:target,
+      scopes:'dalan.read dalan.work',interaction_expires_at:wall+600000};
+    db.addStaticClient(client_id,{client_id,redirect_uris:[snapshot.redirect_uri],token_endpoint_auth_method:'none'});
+    db.closeWindow();
+    const pairing=db.pairingFor('interaction-'+label,snapshot,db.openWindow(worker,5));
+    assert.equal(db.reserve(pairing.code),true);
+    const {connection_id}=db.commitApproval({code:pairing.code,worker,grantId,snapshot,replace});
+    db.upsert('Grant',grantId,{clientId:client_id},expiry);
+    return connection_id;
+  }
   try{
-    db.exec(`CREATE TABLE connections(worker,connection_id,client_id,resource,revoked_at,grant_id);
-      CREATE TABLE oidc(model,id,expires_at);
-      INSERT INTO connections VALUES('dot','a','1','fixture',NULL,'ga'),('dot','b','1','fixture',5,'gb'),
-        ('dot','c','1','fixture',NULL,'gc'),('dot','d','1','different',NULL,'gd');
-      INSERT INTO oidc VALUES('Grant','ga',100),('Grant','gb',100),('Grant','gc',5),('Grant','gd',100);`);
-    const rows=builtinReleaseTargets(db,{issuer:'fixture',subject:'owner',resource:'fixture',now:10});
-    assert.deepEqual(rows.map(row=>row.connection_id),['a']);
+    const first=approve('dot','dot-first'), short=approve('muse','muse-first',{expiry:30});
+    // Reproduces the old failure against actual ciphertext, not mock rows.
+    assert.equal(db.db.prepare('SELECT count(*) n FROM connections WHERE resource=?').get(resource).n,0);
+    assert.deepEqual(targets().map(t=>t.connection_id),[first,short]);
+    const next=approve('dot','dot-new',{replace:true});
+    assert.deepEqual(targets().map(t=>t.connection_id),[next,short]);
+    assert.equal(db.connectionIsLive(first),false);
+    wall+=61_000;
+    assert.deepEqual(targets().map(t=>t.connection_id),[next]);
+    approve('dot','wrong-resource',{target:'https://different.example.invalid/mcp',replace:true});
+    assert.deepEqual(targets(),[]);
     assert.equal(compatibleReleaseReply({error:'denied'}),false);
     assert.equal(compatibleReleaseReply({accepted:false}),false);
     assert.equal(compatibleReleaseReply({ok:false}),false);
     assert.equal(compatibleReleaseReply({ok:true},true),false);
     assert.equal(compatibleReleaseReply({ok:true}),true);
-  }finally{db.close();}
+  }finally{db.close();rmSync(root,{recursive:true,force:true});}
+});
+test('both owner canary scripts enter the CLI from the package path and a managed current symlink',()=>{
+  const root=mkdtempSync(join(tmpdir(),'canary-link-fixture-'));
+  try{
+    const pkg=new URL('../',import.meta.url).pathname, link=join(root,'current');
+    symlinkSync(pkg,link,'dir');
+    for(const script of ['verify-worker-instruction-canary.mjs','worker-probe-canary.mjs']){
+      for(const base of [pkg,link]){
+        const r=spawnSync(process.execPath,[join(base,'scripts',script)],{encoding:'utf8'});
+        assert.equal(r.status,1,script);
+        assert.match(r.stderr,/^usage:/m);
+      }
+    }
+    // Verify CLI recognizes an inert status artifact over the managed path.
+    const release='a'.repeat(64), path=join(root,'status.json');
+    writeFileSync(path,JSON.stringify({worker_instruction_release:{release_id:release,activation_bound:true,workers:['dot','muse'].map(worker=>({
+      worker,identity_binding:'current',sent_at:'2026-12-05T18:00:00.000Z',acknowledged_at:'2026-12-05T18:01:00.000Z',
+    }))}}));
+    const r=spawnSync(process.execPath,[join(link,'scripts/verify-worker-instruction-canary.mjs'),release,path],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);assert.equal(JSON.parse(r.stdout).pass,true);
+  }finally{rmSync(root,{recursive:true,force:true});}
 });

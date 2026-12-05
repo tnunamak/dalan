@@ -1701,7 +1701,7 @@ const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVers
   activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
 const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
 function releaseTargets(){
-  if(as)return builtinReleaseTargets(as.store.db,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,now:store.nowMs()});
+  if(as)return builtinReleaseTargets(as.store,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,workers:[...workers.workers.keys()]});
   // External grants without a complete connection pin cannot distinguish
   // authenticated rotations; do not credit a previous actor by worker label.
   return [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(pin=>({...pin,worker})));
