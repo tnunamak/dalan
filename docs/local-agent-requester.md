@@ -25,6 +25,12 @@ Register `dalan mcp` as a local stdio MCP server on the machine that runs the br
 
 This route supports recovery by ID after a requester exits. Its calls work with ordinary MCP and return while a worker is still picking up the job. If your caller requires native MCP Tasks, set `require_native_tasks` so the offer is refused before any job is created.
 
+For files returned by the worker, use `dalan get REQUEST_ID --json` to obtain the artifact ID and index it for `dalan artifact ARTIFACT_ID --output FILE`. The local MCP server saves the owner receipt after the bridge confirms the job. If the response says `cli_receipt: unavailable`, continue to use the handle and request ID to recover the report.
+
+In a native ACP child, reopen the original child session to recover the job. To request new work from that same subagent, put `Follow-up WORK_ID` on the first line and the new task below it. Use work from that child as the predecessor. Switch to the local MCP tools when you need the local text selector.
+
+Unpublished repository snapshots require a route with proof of its recipient and its ability to reconstruct the selected input. A route without that proof refuses the snapshot. Use local MCP for text briefs you have explicitly chosen to share.
+
 ## Instructions to paste
 
 Add the block below to your local agent's instructions, for example CLAUDE.md or AGENTS.md. Before using it, replace WORKER with the exact worker name from setup. TEXT means the brief you give the requester; REQUEST_ID means the ID returned by submit; VALUE means your later review decision. Do not send these placeholder words literally.

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
+import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
+import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
 
 const prefix='CHECKPOINT v1: ';
 export const isRecoveryCheckpoint=note=>typeof note==='string'&&note.startsWith(prefix);
@@ -63,6 +64,57 @@ export function saveWorkCheckpoint(store,context,note) {
   return {recorded:true,checkpoint:{sequence:Number(saved.lastInsertRowid),accepted_at,epoch:claim.epoch},duplicate:false};
 }
 
+const priorMaxBytes=8*1024;
+function priorWorkReference(store,work,grant) {
+  const {db}=store;
+  // A mere common worker, shared policy relationship, request string, or
+  // copied brief has no disclosure authority. Only the sealed follow edge
+  // under the same continuing handle is considered.
+  const edge=db.prepare(`SELECT f.prior_id,a.relationship_id,p.relationship_id AS prior_relationship,
+      a.target_worker,p.target_worker AS prior_worker,p.status AS prior_status,
+      r.counterpart_ref,r.ended_at
+    FROM job_follows f
+    JOIN assignments a ON a.request_id=f.request_id
+    JOIN assignments p ON p.request_id=f.prior_id
+    JOIN continuing_subagent_jobs c ON c.request_id=f.request_id
+    JOIN continuing_subagent_jobs d ON d.request_id=f.prior_id AND d.subagent_id=c.subagent_id
+    LEFT JOIN relationships r ON r.relationship_id=a.relationship_id
+    WHERE f.request_id=?`).get(work);
+  if(!edge)return undefined;
+  const omit=reason=>({kind:'prior_result_omitted',reason,runtime_state:'not_resumed'});
+  if(!edge.relationship_id||edge.relationship_id!==edge.prior_relationship||edge.ended_at!==null||
+     edge.counterpart_ref!==grant.worker||edge.target_worker!==grant.worker||edge.prior_worker!==grant.worker||
+     typeof grant.connection_id!=='string'||!grant.connection_id)
+    return omit('recipient_unavailable');
+  if(localAttachmentPublicationRestriction(db,work))
+    return omit('unpublished_lineage_withheld');
+  const receipt=db.prepare(`SELECT p.request_id,p.receipt_id,p.claim_id,p.summary,p.result,p.outcome,
+      p.created_at,c.subject,c.worker,c.connection_id
+    FROM reports p JOIN claims c ON c.request_id=p.request_id AND c.claim_id=p.claim_id
+    WHERE p.request_id=? AND p.late=0`).get(edge.prior_id);
+  if(edge.prior_status!=='finished'||!receipt||receipt.outcome!=='completed'||
+     typeof receipt.summary!=='string'||typeof receipt.result!=='string'||!receipt.result.length)
+    return omit('unavailable');
+  if(receipt.worker!==grant.worker||receipt.subject!==grant.subject||receipt.connection_id!==grant.connection_id)
+    return omit('recipient_unavailable');
+  const maxGate=Buffer.byteLength(receipt.summary)+Buffer.byteLength(receipt.result);
+  if(maxGate>priorMaxBytes)return omit('size_limit');
+  const source={summary:receipt.summary,result:receipt.result};
+  if(hasSecretContent(source)||Object.values(source).some(text=>hasCredentialFieldText(text)||
+      artifactSecretRule(Buffer.from(text))||text.includes('[redacted secret]'))||
+      JSON.stringify(redactOutput(source))!==JSON.stringify(source))
+    return omit('redaction');
+  try {
+    if(!store.liveHeldClaim(work,grant.claim_id,grant.subject,grant.worker))return undefined;
+    store.assertMutationConnection(work,grant,grant.connection_id);
+  } catch {return undefined;}
+  const hasArtifacts=!!db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND sealed=1 LIMIT 1').get(edge.prior_id);
+  return {kind:'prior_result_reference',request_id:receipt.request_id,receipt_id:receipt.receipt_id,
+    issuer:'worker_report_accepted',...source,runtime_state:'not_resumed',
+    ...(hasArtifacts?{omissions:['artifact_delivery_not_verified']}:{}),
+  };
+}
+
 export function projectWorkRecovery(store,work,grant=null) {
   const {db}=store;
   const status=db.prepare('SELECT status FROM assignments WHERE request_id=?').get(work)?.status;
@@ -78,7 +130,8 @@ export function projectWorkRecovery(store,work,grant=null) {
   const present=db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND id=? AND sealed=1 AND sha256=? AND size=?');
   const artifacts=latest?JSON.parse(latest.artifact_refs).map(a=>({...a,
     availability:present.get(work,a.artifact_id,a.sha256,a.size)?'owner_artifact_lookup_required':'retained_artifact_unavailable'})):[];
-  return {kind:'open_work',claim_epoch:grant?.epoch??null,
+  const predecessor=grant?priorWorkReference(store,work,grant):undefined;
+  return {kind:'open_work',claim_epoch:grant?.epoch??null,...(predecessor?{predecessor}:{}),
     prior_runtime_stop:'not_observed_by_bridge_lease',
     checkpoint:latest?{summary:latest.summary,accepted_at:latest.accepted_at,epoch:latest.epoch,sequence:latest.seq,
       evidence:'worker_report_accepted',artifacts}:null,

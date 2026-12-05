@@ -5,7 +5,7 @@ import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './
 import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
 
 const maxBytes = 4096;
-const marker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
+export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
@@ -95,16 +95,16 @@ function validate({manifest,text}={}) {
 // Render losslessly into the ordinary assignment brief, not unknown side-car fields.
 // The normal submission scanner, instruction limits and exact submit identity still apply.
 export function withRequesterLocalContext(assignment, snapshot) {
-  if (typeof assignment?.brief!=='string'||assignment.brief.includes(marker)||assignment.objective!==undefined)
+  if (typeof assignment?.brief!=='string'||assignment.brief.includes(requesterLocalContextMarker)||assignment.objective!==undefined)
     fail('context_requires_literal_brief');
   const {manifest,text}=validate(snapshot);
-  return {...assignment,brief:assignment.brief+marker+JSON.stringify(manifest)+'\n'+text};
+  return {...assignment,brief:assignment.brief+requesterLocalContextMarker+JSON.stringify(manifest)+'\n'+text};
 }
 export function decodeRequesterLocalContext(brief) {
   if (typeof brief!=='string') fail('context_requires_literal_brief');
-  const start=brief.indexOf(marker);
+  const start=brief.indexOf(requesterLocalContextMarker);
   if (start<0) return null;
-  const at=start+marker.length, end=brief.indexOf('\n',at);
+  const at=start+requesterLocalContextMarker.length, end=brief.indexOf('\n',at);
   if (end<0||end-at>1024) fail('context_invalid_manifest');
   let manifest;
   try { manifest=JSON.parse(brief.slice(at,end)); }

@@ -50,7 +50,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs, maxResponseBytes } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -63,7 +63,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, si
     const bytes = payload ? JSON.stringify(payload) : '';
     let timer;
     const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}) };
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
     // A response intrinsically over the cap will be over it on every retry, so it is a
     // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
     // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
@@ -193,6 +193,14 @@ export function parsePrompt(prompt, { worker = null } = {}) {
   const identity = worker === null ? text : JSON.stringify([worker, text]);
   return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
 }
+export const nativeContinuingHandle=id=>'sg_'+sha256('native-acp-continuation-v1:'+id);
+export function parseNativeFollow(brief) {
+  if(!/^Follow-up(?:\s|$)/i.test(brief))return null;
+  const match=/^Follow-up ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(brief);
+  if(!match||!match[2].trim())throw new Refusal('Use Follow-up WORK_ID on the first line and the new task below it. No work was submitted.');
+  return {prior:match[1],brief:match[2].trim()};
+}
+
 // Attempt 1 is the root itself. After a cancelled or expired row the next attempt is `<root>_r<n>` (the bridge accepts only
 // [-\w] in a request id, so the doc's `#` separator cannot be used).
 export const attemptId = (root, n) => {

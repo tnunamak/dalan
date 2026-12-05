@@ -4,6 +4,7 @@
 // Trust is the CLI's: whoever can run `dalan` here (the admin socket) can use these tools.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
@@ -12,7 +13,8 @@ import { failureTypes } from './failure-type.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './acp-bridge.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
-import { defaultPath } from './paths.mjs';
+import { defaultPath, ownerReceiptFile } from './paths.mjs';
+import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
 import { captureRequesterLocalContext, withRequesterLocalContext } from './requester-local-context.mjs';
@@ -321,14 +323,32 @@ const handlers = {
   }
 };
 
-// Use the existing local owner client. No raw owner credential crosses stdio.
+// Leave the existing CLI a private receipt for a confirmed assignment. Only
+// the bridge's matching reply authorizes recording it under this request ID.
+function rememberContinuingReceipt(directory, requestId, token) {
+  const file=ownerReceiptFile(directory,requestId);
+  fs.mkdirSync(directory,{recursive:true,mode:0o700});
+  try {
+    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery:'none'})+'\n',{createOnly:true});
+  } catch(error) {
+    if(error.code!=='EEXIST')throw error;
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||(stat.mode&0o777)!==0o600)throw new Error('unsafe owner receipt');
+    const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(saved.request_id!==requestId||saved.token!==token)throw new Error('different owner receipt');
+  }
+}
+
+// No raw owner credential crosses stdio.
 function localWorkLink() {
   const home=serviceHomeFor();
-  const socket=process.env.DOT_ACP_SOCKET||adminSocketPath(defaultPath(home,'.local/share/dot-bridge'));
+  const dataDir=defaultPath(home,'.local/share/dot-bridge');
+  const socket=process.env.DOT_ACP_SOCKET||adminSocketPath(dataDir);
   const secretFile=process.env.DOT_ACP_SECRET_FILE||defaultPath(home,'.config/dot-bridge/acp-secret');
   return {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
+    remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
     capture:selection=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -338,9 +358,14 @@ function localWorkLink() {
     },
   };
 }
-export function createRequesterWorkRoute({call, credential, capture}) {
+export function createRequesterWorkRoute({call, credential, capture, remember}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
+  function receiptStatus(id,token) {
+    if(!remember)return {};
+    try { remember(id,token); return {cli_receipt:'saved'}; }
+    catch { return {cli_receipt:'unavailable'}; }
+  }
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
   function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
   async function history(handle,token,after=0,allowMissing=false) {
@@ -392,14 +417,16 @@ export function createRequesterWorkRoute({call, credential, capture}) {
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:pick(reply,['subagent_id','request_id','status','duplicate','admission'])});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) return asResult({value:await history(handle,token,args.after)});
       const work=args.request_id, suffix='?id='+esc(work);
       if(name==='dalan_work_recover') {
         const result=await send('/get'+suffix+'&peek=1',token);
-        if(result?.request_id!==work) throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
-        return asResult({value:{...pick(result,['request_id','status','report','offer']),subagent_id:handle}});
+        if(result?.request_id!==work||result.subagent_id!==handle)
+          throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+        return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
+          subagent_id:handle,...receiptStatus(work,token)}});
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
       if(name==='dalan_work_answer') {

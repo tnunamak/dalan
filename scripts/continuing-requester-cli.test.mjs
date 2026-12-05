@@ -10,12 +10,14 @@ test('continuing requester advertises an explicit selection on offer and follow-
   }
 });
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { harness } from './fault-cancel-finish-e2e.mjs';
-import { defaultPath } from '../src/paths.mjs';
+import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
 import { ownerToken } from '../src/owner-capability.mjs';
 import { decodeRequesterLocalContext } from '../src/requester-local-context.mjs';
 
@@ -26,6 +28,7 @@ test('selected local text through actual stdio and owner socket survives replay 
   const ownerFile=join(h.home,'owner-fixture');
   const env={PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,
     DOT_ACP_SECRET_FILE:ownerFile,DALAN_REQUESTER_CONTEXT_ROOT:root};
+  const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,['bin/dalan.mjs',...args,'--json'],{env,timeout:12_000})).stdout);
   const first='fixture_continuing_initial',follow='fixture_continuing_follow';
   const choice='Plan.md',text='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
   const options={assignment:{request_id:first,schema_version:1,brief:'Summarize these notes.',
@@ -75,15 +78,37 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal(captured.text,text);
     assert.equal(captured.manifest.byte_length,Buffer.byteLength(text));
     assert.equal(captured.manifest.display_name,choice);
+    assert.equal(owner.body.publication_authority.publish_restriction,'attachment_standing_publication_forbidden');
     assert.equal((await rpc('dalan_work_offer',selected)).structuredContent.duplicate,true);
+    const artifactId='art_fixture_document';
+    const artifactBytes=Buffer.from('A complete example deliverable.\n');
+    const artifactDigest=createHash('sha256').update(artifactBytes).digest('hex');
+    const artifactFile=join(h.home,'sealed-fixture.txt');
+    await writeFile(artifactFile,artifactBytes);
     h.inspect(s=>{
       const claim=s.claim(first,'fixture runner');
-      s.finish(first,claim.claim_id,'completed','Initial result','Fixture result.');
+      s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at)
+        VALUES(?,?,?,?,?,?,?,1,?)`).run(artifactId,first,claim.claim_id,'upload',artifactFile,artifactBytes.length,artifactDigest,s.stamp());
+      s.finish(first,claim.claim_id,'completed','Initial result','Fixture result.','local-principal',{artifacts:[{id:artifactId}]});
     });
     const recovered=await rpc('dalan_work_recover',{subagent_id:handle,request_id:first});
     assert.equal(recovered.structuredContent.report.result,'Fixture result.');
     assert.ok(!JSON.stringify(recovered).includes(localCredential));
+    const cliResult=await cli('get',first,'--peek');
+    assert.equal(cliResult.report.receipt_id,recovered.structuredContent.report.receipt_id);
+    const output=join(h.home,'downloaded-fixture.txt');
+    assert.equal((await cli('artifact',artifactId,'--output',output)).sha256,artifactDigest);
+    assert.deepEqual(await readFile(output),artifactBytes);
+    const receiptDirectory=defaultPath(h.home,'.local/share/dot-bridge/receipts');
+    const receiptFile=ownerReceiptFile(receiptDirectory,first);
+    const unrelatedReceipt=JSON.stringify({request_id:first,token:'fixture unrelated owner'});
+    await writeFile(receiptFile,unrelatedReceipt);
+    const stillRecoverable=await rpc('dalan_work_recover',{subagent_id:handle,request_id:first});
+    assert.equal(stillRecoverable.structuredContent.cli_receipt,'unavailable');
+    assert.equal(stillRecoverable.structuredContent.report.receipt_id,cliResult.report.receipt_id);
+    assert.equal(await readFile(receiptFile,'utf8'),unrelatedReceipt);
     const nextOptions={...selected,subagent_id:handle,prior_request_id:first,assignment:{...options.assignment,request_id:follow}};
+    const noNewAttachment={subagent_id:handle,prior_request_id:first,assignment:{...options.assignment,request_id:'fixture_follow_from_private'}};
     const next=await rpc('dalan_work_follow',nextOptions);
     assert.equal(next.isError,undefined);
     assert.equal(next.structuredContent.subagent_id,handle);
@@ -95,6 +120,10 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal((await rpc('dalan_work_follow',nextOptions)).structuredContent.duplicate,true);
     await writeFile(join(root,choice),'changed before replay');
     assert.equal((await rpc('dalan_work_follow',nextOptions)).isError,true);
-    assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow]);
+    const inherited=await rpc('dalan_work_follow',noNewAttachment);
+    assert.equal(inherited.isError,undefined);
+    const inheritedAuthority=h.inspect(s=>s.publicationAuthority(noNewAttachment.assignment.request_id));
+    assert.equal(inheritedAuthority.publish_restriction,'attachment_standing_publication_forbidden');
+    assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
   } finally { await h.close(); }
 });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
+import { requesterLocalContextMarker } from './requester-local-context.mjs';
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const tree=v=>typeof v==='string'&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
 const fail=code=>{throw Object.assign(new Error(code),{code});};
@@ -9,6 +10,7 @@ const dispositionKey='attachment_standing_publication_forbidden';
 export function localAttachmentPublicationRestriction(db,id) {
   const pending=[id],seen=new Set();
   const attachment=db.prepare('SELECT 1 FROM local_attachment_bindings WHERE work=?');
+  const localBrief=db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND instr(json_extract(payload,'$.brief'),?)>0");
   const parents=db.prepare(`SELECT prior_id AS prior FROM job_revisions WHERE request_id=?
     UNION SELECT prior_id FROM job_follows WHERE request_id=?
     UNION SELECT target_id FROM submit_supersedes WHERE request_id=?`);
@@ -16,7 +18,7 @@ export function localAttachmentPublicationRestriction(db,id) {
     const next=pending.pop();
     if(seen.has(next))continue;
     if(seen.size>=1024||typeof next!=='string')return 'attachment_lineage_unverified';
-    if(attachment.get(next))return dispositionKey;
+    if(attachment.get(next)||localBrief.get(next,requesterLocalContextMarker))return dispositionKey;
     seen.add(next);
     for(const {prior} of parents.all(next,next,next))pending.push(prior);
   }

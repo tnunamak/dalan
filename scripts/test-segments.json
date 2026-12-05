@@ -471,5 +471,6 @@
   "node --test scripts/local-attachment-authority.test.mjs scripts/local-attachment-capture.test.mjs scripts/local-attachment-cli.test.mjs scripts/local-attachment-owner-verify.test.mjs scripts/local-attachment-result.test.mjs",
   "node --test scripts/continuing-attachment-wire.test.mjs",
   "node --test scripts/continuing-checkpoint-journey.test.mjs",
-  "node --test scripts/continuing-requester-cli.test.mjs"
+  "node --test scripts/continuing-requester-cli.test.mjs",
+  "node --test scripts/continuing-acp-authoritative.test.mjs"
 ]

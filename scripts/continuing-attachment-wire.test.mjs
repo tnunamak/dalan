@@ -127,3 +127,28 @@ test('qualified snapshot wire scopes each chunk, owner proof, expiry, and omissi
   transaction(()=>authority.revoke({work,capability:owner}));
   assert.throws(()=>gate.read(remaining),{code:'attachment_revoked'});
 });
+
+import {Store} from '../src/store.mjs';
+test('runtime lists unqualified attached jobs as blocked and creates no lease, while ordinary work stays usable',t=>{
+  const folder=fs.mkdtempSync(path.join(os.tmpdir(),'attached-admission-fixture-'));
+  const store=new Store(path.join(folder,'bridge.db'));
+  t.after(()=>{store.db.close();fs.rmSync(folder,{recursive:true,force:true});});
+  const attached='fixture_attached_unqualified',ordinary='fixture_ordinary_context';
+  const submit=request_id=>store.submit({schema_version:1,request_id,brief:'Inert fixture work',inputs:[],
+    expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+  submit(attached);submit(ordinary);
+  store.db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)').run(attached,'fixture marker','{}');
+  assert.throws(()=>store.claim(attached,'host','fixture subject',6),/attachment_recipient_unavailable/);
+  assert.equal(store.get(attached).claim??null,null);
+  const queued=store.listPending('dot');
+  assert.equal(queued.find(r=>r.request_id===attached).blocked,true);
+  assert.equal(queued.find(r=>r.request_id===attached).block_reason,'attachment_recipient_unavailable');
+  assert.equal(queued.find(r=>r.request_id===ordinary).blocked,undefined);
+  const grant=store.claim(ordinary,'host','fixture subject',6);
+  assert.ok(grant.claim_id);
+  // Inert control: a job that acquires a binding later cannot create a new epoch
+  // through the explicit resume path either; its old lease is not falsely revoked.
+  store.db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)').run(ordinary,'fixture marker','{}');
+  assert.throws(()=>store.resume(ordinary,'fixture subject'),/attachment_recipient_unavailable/);
+  assert.equal(store.get(ordinary).claim.epoch,grant.epoch);
+});

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
+import { LEGACY_PROFILE } from "../src/workers.mjs";
 
 test('ordinary work has a current-claim recovery view, never inferred from a heartbeat',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-journey-'));
@@ -70,4 +71,75 @@ test('expired-host recovery carries only the accepted checkpoint and keeps origi
   const finished=store.finish(work,again.claim_id,'completed','actual result','durable result','fixture subject');
   assert.deepEqual(fresh(),{kind:'completed_result',receipt_id:finished.receipt_id,outcome:'completed'});
   assert.equal(store.get(work).report.result,'durable result');
+});
+
+test('only a current same-recipient claim can read the authoritative prior result',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-prior-'));
+  let now=Date.parse('2026-11-18T10:00:00Z'),live=true;
+  const connection='fixture registered connection', subject='fixture authenticated subject';
+  const store=new Store(path.join(dir,'bridge.db'),{now:()=>now,resumeIdleMs:0,
+    connectionIsLive:id=>id===connection&&live,destinationProfile:()=>LEGACY_PROFILE});
+  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  store.db.prepare('INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run('fixture relation','requester','dot','outbound_only','checkpoint_replay','none',store.stamp());
+  const handle='sg_'+ 'j'.repeat(30), token='fixture owner', independent='sg_'+ 'k'.repeat(30);
+  const make=(id,h=handle,previous=null)=>{
+    const a={schema_version:1,request_id:id,brief:'Resolve the fixture work.',inputs:[],expected_output:'One result',execution_scope:'read-only'};
+    const follows=previous?{prior_id:previous,prior_token:token}:null;
+    return store.submit(a,{mode:'none'},null,token,false,null,'normal',null,a,null,'dot',null,'none',
+      null,null,null,null,null,null,null,'fixture relation',null,follows,undefined,{id:h});
+  };
+  const claim=id=>store.claim(id,'fixture native run',subject,8,null,'dot',null,store.limits.leaseMs,null,connection);
+  const result=(id,grant,summary,text)=>store.finish(id,grant.claim_id,'completed',summary,text,subject,null,'dot',null,null,connection);
+  const current=(id,grant)=>store.workerRecovery(id,grant.claim_id,subject,'dot',connection);
+  const before='fixture_prior_original',after='fixture_prior_followup',foreign='fixture_other_subagent';
+  make(before);
+  const prev=claim(before);
+  const originalText='Original answer with exact whitespace.\r\n  Continue here.\n';
+  const finished=result(before,prev,'Original summary.',originalText);
+  make(after,handle,before);
+  const next=claim(after);
+  const view=current(after,next);
+  assert.equal(view.kind,'open_work');
+  assert.equal(view.checkpoint,null);
+  assert.equal(view.predecessor.kind,'prior_result_reference');
+  assert.equal(view.predecessor.receipt_id,finished.receipt_id);
+  assert.equal(view.predecessor.result,originalText);
+  assert.equal(view.predecessor.runtime_state,'not_resumed');
+  assert.ok(!Object.hasOwn(store.get(after),'predecessor'));
+  assert.equal(store.workerRecovery(after,null,subject,'dot',connection),null);
+  assert.equal(store.workerRecovery(after,prev.claim_id,subject,'dot',connection),null);
+  assert.equal(store.workerRecovery(after,next.claim_id,subject,'dot','different connection'),null);
+  make(foreign,independent);
+  const unrelated=claim(foreign);
+  assert.equal(current(foreign,unrelated).predecessor,undefined);
+  assert.equal(store.workerRecovery(foreign,next.claim_id,subject,'dot',connection),null);
+  const expired=Date.parse(store.get(after).claim.lease_expires_at);
+  live=false;
+  assert.equal(current(after,next),null);
+  live=true;
+  now=expired;
+  assert.equal(current(after,next),null);
+  const reclaimed=claim(after);
+  assert.equal(current(after,reclaimed).predecessor.result,originalText);
+  // Simulate retention/withholding policies on the exact historical receipt.
+  // The result bytes themselves must never be echoed in omission views.
+  const change=store.db.prepare('UPDATE reports SET result=? WHERE request_id=?');
+  change.run('a'.repeat(8193),before);
+  assert.deepEqual(current(after,reclaimed).predecessor,{kind:'prior_result_omitted',reason:'size_limit',runtime_state:'not_resumed'});
+  change.run('already withheld [redacted secret]',before);
+  assert.deepEqual(current(after,reclaimed).predecessor,{kind:'prior_result_omitted',reason:'redaction',runtime_state:'not_resumed'});
+  change.run('',before);
+  assert.equal(current(after,reclaimed).predecessor.reason,'unavailable');
+  change.run(originalText,before);
+  store.db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)')
+    .run(before,'fixture lineage marker','{}');
+  assert.equal(current(after,reclaimed).predecessor.reason,'unpublished_lineage_withheld');
+  store.db.prepare('DELETE FROM local_attachment_bindings WHERE work=?').run(before);
+  // Replacing the prior claim's registered recipient does not widen a continuing handle.
+  store.db.prepare('UPDATE claims SET connection_id=? WHERE request_id=?').run('different registered route',before);
+  assert.equal(current(after,reclaimed).predecessor.reason,'recipient_unavailable');
+  store.db.prepare('UPDATE claims SET connection_id=? WHERE request_id=?').run(connection,before);
+  store.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(store.stamp(),'fixture relation');
+  assert.equal(current(after,reclaimed).predecessor.reason,'recipient_unavailable');
 });
