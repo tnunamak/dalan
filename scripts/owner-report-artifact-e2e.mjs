@@ -189,7 +189,12 @@ try {
     await call('progress',{request_id:httpId,claim_id:claimed.claim_id,note:part2});
     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
-    assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker archive exclusion after finish');
+    const workerAfter=await call('get',{request_id:httpId});
+    assert.deepEqual(workerAfter.artifacts,[],'worker archive exclusion after finish');
+    assert(!JSON.stringify(workerAfter).includes(canaryToken),'worker display must mask the synthetic report marker');
+    const otherOwner=await admin(`/get?id=${httpId}`,'wrong-owner');
+    assert.notEqual(otherOwner.status,200);
+    assert(!otherOwner.bytes.toString().includes(canaryToken),'wrong owner GET disclosed the report marker');
     const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
