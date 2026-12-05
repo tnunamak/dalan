@@ -1169,6 +1169,15 @@ export class Store {
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         progress_id INTEGER UNIQUE REFERENCES progress(id) ON DELETE SET NULL
       );`);
+      // Additive evidence; legacy projections and ordinary unkeyed withdraw replies remain unchanged.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS offer_withdraw_receipts(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        key_digest TEXT NOT NULL, owner_digest TEXT NOT NULL, receipt TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS offer_start_evidence(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        epoch INTEGER NOT NULL, at TEXT NOT NULL
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS admission_reservations(
         worker TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE,
         subscription_id TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -2542,12 +2551,19 @@ export class Store {
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
   markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
-  recordToolActivity(id,subject,worker,tool,{workspace=false,error=null,connectionId=null}={}) { return this.inTransaction(()=>{
+  recordToolActivity(id,subject,worker,tool,{workspace=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
     if(!claim)return;
     this.assertMutationConnection(id,claim,connectionId);
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
+    if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
+       ['read_file','apply_patch','run_check'].includes(tool)) {
+      this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+        ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
+        WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
+    }
+
   }); }
   static toolActivity(c) { return {acquisition_id:c.acquisition_id??null,tool_calls:c.tool_calls??0,last_tool:c.last_tool??null,last_tool_at:c.last_tool_at??null,last_tool_error:c.last_tool_error??null,first_workspace_tool_at:c.first_workspace_tool_at??null}; }
   // For example: "lease_expired: <calls>, last <tool> at <time>, no workspace tool".
@@ -3963,7 +3979,45 @@ export class Store {
   // Cancel only while the row is still queued, in one transaction, so a claim cannot slip in between a check and the cancel.
   // Returns the resulting state either way: cancelled:true when this call cancelled it, false when it was already claimed,
   // finished or cancelled (the status then says which). A claimed row keeps running; nothing is revoked.
-  cancelIfQueued(id) { return this.transaction(() => {
+  offerView(id) {
+    const row=this.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(id);
+    if(!row||this.isProtocolJob(id)||this.pullQueue.row(id))return null;
+    if(row.status==='queued') {
+      const reservation=this.admissionReservation(row.target_worker);
+      if(reservation?.request_id===id&&this.admissionOpen()&&!this.paused()&&!this.holdingBreak(row.target_worker)&&
+         !this.capacityHoldUntil(row.target_worker)&&!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=?').get(id))
+        return {state:'reserved',reserved_until:reservation.expires_at,started_at:null};
+      return {state:'queued',started_at:null};
+    }
+    if(row.status!=='claimed')return {state:'terminal',status:row.status};
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+    if(!claim||this.leaseExpired(claim)) return {state:'unresolved',status:'claimed',started_at:null};
+    const start=this.db.prepare('SELECT at FROM offer_start_evidence WHERE request_id=? AND epoch=?').get(id,claim.epoch);
+    return {state:start?'started':'accepted',claim_epoch:claim.epoch,accepted_at:claim.claimed_at,
+      started_at:start?.at??null,...(start?{start_source:'successful_fenced_workspace_operation'}:{})};
+  }
+  cancelIfQueued(id,{key,owner}={}) { return this.transaction(() => {
+    if(key===undefined)return this.cancelIfQueuedInTransaction(id);
+    this.owner(id,owner);
+    if(typeof key!=='string'||!key||key.length>128)throw new Error('invalid withdrawal command key');
+    if(this.isProtocolJob(id)||this.pullQueue.row(id))throw new Error('keyed offer withdrawal requires an ordinary assignment');
+    const prior=this.db.prepare('SELECT * FROM offer_withdraw_receipts WHERE request_id=?').get(id);
+    const keyDigest=hash(key), ownerDigest=hash(owner);
+    if(prior) {
+      if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)throw new Error('KEY_CONFLICT: withdrawal key changed');
+      return JSON.parse(prior.receipt);
+    }
+    const view=this.offerView(id), result=this.cancelIfQueuedInTransaction(id);
+    const disposition=result.cancelled?'withdrawn_while_queued':
+      view?.state==='accepted'||view?.state==='started'?'already_accepted':
+      view?.state==='unresolved'?'acceptance_unresolved':'already_terminal';
+    const receipt={...result,disposition,offer_at_decision:view};
+    this.db.prepare('INSERT INTO offer_withdraw_receipts VALUES(?,?,?,?)')
+      .run(id,keyDigest,ownerDigest,JSON.stringify(receipt));
+    return receipt;
+  }); }
+  cancelIfQueuedInTransaction(id) {
+    if(!this.db.isTransaction)throw new Error('transaction_required');
     const pendingWork=this.pullQueue.row(id);
     if(pendingWork&&!pendingWork.child_request_id) {const status=this.pullQueue.project(pendingWork).status;if(status!=='queued')return {request_id:id,status,cancelled:false};return {...this.pullQueue.cancel(id),cancelled:true};}
     this.assertProtocolAvailable(id);
@@ -3977,7 +4031,7 @@ export class Store {
     this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     return {request_id:id,status:'cancelled',cancelled:true};
-  }); }
+  }
   // Lease sweep: a claim whose lease ran out with no claim activity is abandoned (actor system, reason lease_expired) through the
   // same path as `dalan abandon`, so the row is requeued and its lane is free at once. Before this, an expired lease only
   // let another claimant take the item over, and a dead claim held its lane for as long as nobody did. A usage break neither holds

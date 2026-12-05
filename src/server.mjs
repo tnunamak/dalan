@@ -1299,7 +1299,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     try {
       const rid=a?.request_id;
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
-        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
+        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { admittedInFlight--; }
   }
@@ -1930,6 +1930,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
       Object.assign(got,repositoryReadScope(got.assignment));
+      const offer=store.offerView(requestId);
+      if(offer)got.offer=offer;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -2166,7 +2168,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      const result=store.cancelIfQueued(requestId);
+      const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
       return json(res,200,result.cancelled?{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:result);
     }
