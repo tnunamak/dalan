@@ -713,7 +713,11 @@ for(const native of [true]) {
 }
 
 // The get note-seen cursor: only the live holding connection moves it. Anyone else still reads, and nothing changes.
+// The live initial holder's get also proves activity: legacy refreshes the durable idle-activity
+// fields (last_claim_activity_at and the lease deadline), native only last_claim_activity_at.
 const CURSOR_ACTIVITY=['last_seen_note_seq','last_tool','last_tool_at','tool_calls'];
+const cursorActivity=native=>[...CURSOR_ACTIVITY,'last_claim_activity_at',
+  ...(native?[]:['lease_deadline_at','lease_deadline_monotonic_ms'])].sort();
 for(const native of [false,true]) {
   const mode=native?'native':'legacy';
   async function cursorFixture(t,tag) {
@@ -734,9 +738,23 @@ for(const native of [false,true]) {
     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
     const after=f.snapshot(id);
     assert.equal(after.tables.claims[0].last_seen_note_seq,1);
-    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),CURSOR_ACTIVITY);
+    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),cursorActivity(native));
+    assert.notEqual(after.tables.claims[0].last_claim_activity_at,before.tables.claims[0].last_claim_activity_at);
     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
+  });
+  test('later bare get at a stale epoch advances the cursor but renews no activity ('+mode+')',{timeout:60000},async t=>{
+    const {f,a,id}=await cursorFixture(t,'epoch2');
+    const writable=new DatabaseSync(path.join(f.home,'.local/share/dalan/bridge.db'));
+    try { writable.prepare('UPDATE claims SET epoch=2 WHERE request_id=?').run(id); } finally { writable.close(); }
+    const before=f.snapshot(id);
+    const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
+    const after=f.snapshot(id);
+    assert.equal(after.tables.claims[0].last_seen_note_seq,1,'the holder cursor still advances');
+    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),[...CURSOR_ACTIVITY].sort(),
+      'a bare get after reclaim must not renew durable idle activity');
+    assert.equal(after.tables.claims[0].last_claim_activity_at,before.tables.claims[0].last_claim_activity_at);
+    assert.equal(after.tables.claims[0].lease_deadline_at,before.tables.claims[0].lease_deadline_at);
   });
   for(const change of ['revoke','replace']) test('held get after '+change+' reads but leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{
     const {f,a,id}=await cursorFixture(t,change),complete=await f.heldRpc(a,'get',{request_id:id}),before=f.snapshot(id);
