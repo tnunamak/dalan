@@ -252,6 +252,8 @@ try {
     assert.equal(zeroReplay.retry,true);
     assert.deepEqual(zeroReplay.claims,[]);
     assert.deepEqual(zeroReplay.sealed_outcomes,[]);
+    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
+    assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
     // Move the fixture's clock boundary without sleeping or changing the historical receipt.
     const expire=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:5000});
     try {
@@ -267,8 +269,6 @@ try {
     assert.equal(afterCapacity.retry,true);
     assert.deepEqual(afterCapacity.claims,[],'zero replay must not fill newly available slots');
     assert.deepEqual(afterCapacity.sealed_outcomes,[]);
-    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
-    assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
     assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
     assert.equal(parse(await rpc('get',{request_id:cancelled})).status,'cancelled');
     console.log('PASS batch claim: actual MCP catalogue, guidance, capacity, order, exclusions, retries and single replies');
