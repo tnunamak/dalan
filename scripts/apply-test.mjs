@@ -56,6 +56,59 @@ function testAuthoritativeApplyReceipt() {
     assert.equal(store.applyReceipt(released),null);
   } finally { store.db.close(); }
 }
+function testApplyReceiptAcrossStoreRestart() {
+  const fixture=fs.mkdtempSync(path.join(os.tmpdir(),'apply-receipt-restart-'));
+  const database=path.join(fixture,'bridge.db');
+  const ownerToken='synthetic-apply-receipt-owner';
+  const pin={github_repo:'fixture/repo',base_sha:'b'.repeat(40)};
+  const ids={direct:'req_restart_apply_direct',pending:'req_restart_apply_pending',
+    released:'req_restart_apply_released',exact:'req_restart_apply_exact'};
+  let store;
+  const open=()=>{store=new Store(database);};
+  const close=()=>{store.db.close();store=null;};
+  const ownerRead=id=>{store.owner(id,ownerToken); return store.applyReceipt(id);};
+  try {
+    open();
+    const reports={};
+    for (const [role,id] of Object.entries(ids)) {
+      store.submit({schema_version:1,request_id:id,brief:'Synthetic restart apply receipt fixture',inputs:[pin],
+        expected_output:'one report',execution_scope:'read-only'},'none',null,ownerToken);
+      const grant=store.claim(id,'fixture-worker');
+      reports[role]=store.finish(id,grant.claim_id,'completed','fixture report','fixture result');
+    }
+    store.decide(ids.direct,'applied');
+    store.reserveApply(ids.pending);
+    const released=store.reserveApply(ids.released);
+    store.releaseApply(ids.released,{force:true});
+    const authorized=store.reserveApply(ids.exact);
+    // Schema 75 does not have an apply-receipt table. Downgrade only this
+    // disposable fixture, preserving existing decisions, attempts and reports.
+    store.db.exec('DROP TABLE apply_receipts; PRAGMA user_version=75;');
+    close();
+    open();
+    for (const id of Object.values(ids)) assert.equal(ownerRead(id),null);
+    assert.equal(store.latestDecision(ids.direct).decision,'applied');
+    assert.equal(store.get(ids.exact).report.receipt_id,reports.exact.receipt_id);
+    assert.throws(()=>store.confirmApply(ids.released,{attempt:released.attempt}),/no open/);
+    store.owner(ids.exact,ownerToken);
+    const {apply_receipt:receipt,at}=store.confirmApply(ids.exact,{attempt:authorized.attempt});
+    assert.equal(receipt.request_id,ids.exact);
+    assert.equal(receipt.report_receipt_id,reports.exact.receipt_id);
+    assert.deepEqual(receipt.input_pins,[pin]);
+    assert.equal(receipt.confirmed_at,at);
+    assert.ok(Number.isFinite(Date.parse(receipt.confirmed_at)));
+    close();
+    open();
+    assert.deepEqual(ownerRead(ids.exact),receipt);
+    assert.deepEqual(store.confirmApply(ids.exact,{attempt:authorized.attempt}).apply_receipt,receipt);
+    for (const id of [ids.direct,ids.pending,ids.released]) assert.equal(ownerRead(id),null);
+    assert.equal(store.reserveApply(ids.direct).state,'applied','old decisions remain usable without new evidence');
+  } finally {
+    if(store)close();
+    fs.rmSync(fixture,{recursive:true,force:true});
+  }
+}
+testApplyReceiptAcrossStoreRestart();
 testAuthoritativeApplyReceipt();
 
 // A checkout at BASE, and the patch the worker would build there (a.txt one -> uno, plus a new file).
