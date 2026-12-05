@@ -1736,7 +1736,10 @@ const adminServer=http.createServer(async(req,res)=>{
     dryRequested=url.pathname==='/submit-preview';
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
-    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
+    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
+      if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
+      return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
+    }
     if(url.pathname==='/submit'||url.pathname==='/submit-preview') {
       if(typeof body.assignment?.request_id==='string'&&store.pullQueue.row(body.assignment.request_id))throw new Error('request_id reserved for policy work; retry with routing');
       // Set before any check below, so every refusal carries typed reasons, answers a dry run with a verdict and is logged.
@@ -1763,6 +1766,10 @@ const adminServer=http.createServer(async(req,res)=>{
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
+      if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw new Error('subagent_unavailable');
+      store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
+        [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
       let payload=renderAssignment(body.assignment);
       if(!payload||payload.schema_version!==1||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -1893,7 +1900,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         admitWorkerAdapter();
       }
-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting);
+      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
@@ -1907,6 +1914,12 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+    if(url.pathname==='/subagent'&&req.method==='GET') {
+      res.setHeader('Cache-Control','no-store');
+      const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
+        Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
+      return json(res,200,{...history,work:history.work.map(maskedForOwner)});
+    }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});

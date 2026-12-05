@@ -80,6 +80,11 @@ export function localAttachmentAuthority({db,now,ownerHasAuthority,workerHasAuth
       createHash('sha256').update(item.bytes).digest('hex')!==b.patch_sha256) fail('attachment_artifact_mismatch');
     return Buffer.from(item.bytes);
   }
+  function assertLiveWorker(request) {
+    tx();
+    const [r,b]=worker(request,'live');
+    live(r,b,clock());
+  }
   function read(request) {
     tx();
     const [r,b]=worker(request,'live'),t=clock();
@@ -164,5 +169,6 @@ export function localAttachmentAuthority({db,now,ownerHasAuthority,workerHasAuth
     }
     return true;
   }
-  return {seal,admit,read,finish,accept,revoke,reopen,assertStandingPublicationAllowed};
+  return {seal,admit,read,finish,accept,revoke,reopen,assertStandingPublicationAllowed,
+    assertLiveWorker,assertOwner:(work,capability)=>owner(work,capability)};
 }

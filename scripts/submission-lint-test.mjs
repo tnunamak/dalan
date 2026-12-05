@@ -164,3 +164,60 @@ for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],
   refused('Edit src/app.js and read /y.ts',/undeclared instruction path: \/y\.ts/);
   refused('Edit src/app.js and read /web/index.html',/undeclared instruction path: \/web\/index\.html/); }
 console.log('PASS submission lint: bare words warn, bare filenames resolve against the tree, design tokens pass, credentials and explicit out-of-scope paths are refused, router segments ([id], (group), +page) read as one path');
+
+await test('explicit local text is lossless in an ordinary repository-less brief', async()=>{
+  const fs=(await import('node:fs')).default, os=(await import('node:os')).default,
+    path=(await import('node:path')).default;
+  const {captureRequesterLocalContext,withRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
+  const {registerSecret,unregisterSecret}=await import('../src/redaction.mjs');
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'local-context-submission-')));
+  try {
+    fs.mkdirSync(path.join(root,'private-folder'));
+    const selection='private-folder/planning.md', file=path.join(root,selection);
+    const text='\ufeffCoffee ☕\r\n\n  literal spacing\t  \n';
+    fs.writeFileSync(file,text);
+    const args={root,selection,policy:{excludedPaths:[],credentialPathTerms:[]},localRequester:true};
+    const cap=captureRequesterLocalContext(args);
+    assert.deepEqual(captureRequesterLocalContext(args),cap);
+    assert.equal(cap.text,text);
+    assert.equal(cap.manifest.byte_length,Buffer.byteLength(text));
+    assert.equal(cap.manifest.display_name,'planning.md');
+    const original={schema_version:1,request_id:'fixture_context_repo_less',brief:'Summarize these notes.',
+      inputs:[],expected_output:'One short summary',execution_scope:'read-only'};
+    const projected=withRequesterLocalContext(original,cap);
+    assert.deepEqual(projected.inputs,[]);
+    assert.ok(!projected.brief.includes(root)&&!projected.brief.includes('private-folder'));
+    assert.equal(validateSubmission(projected).brief,projected.brief);
+    assert.deepEqual(decodeRequesterLocalContext(projected.brief),cap);
+    assert.throws(()=>decodeRequesterLocalContext(projected.brief+'!'),{code:'context_digest_mismatch'});
+    assert.throws(()=>withRequesterLocalContext({...original,objective:'rewrite'},cap),{code:'context_requires_literal_brief'});
+    assert.throws(()=>captureRequesterLocalContext({...args,root:'/no/such/path',localRequester:false}),{code:'context_local_requester_required'});
+    assert.throws(()=>captureRequesterLocalContext({...args,selection:file}),{code:'context_invalid_selection'});
+    assert.throws(()=>captureRequesterLocalContext({...args,selection:'../planning.md'}),{code:'context_invalid_selection'});
+    assert.throws(()=>captureRequesterLocalContext({...args,policy:{excludedPaths:['private-folder'],credentialPathTerms:[]}}),{code:'context_path_withheld'});
+    assert.throws(()=>captureRequesterLocalContext({...args,policy:null}),{code:'context_policy_unavailable'});
+    fs.symlinkSync(file,path.join(root,'shortcut.md'));
+    fs.symlinkSync(path.dirname(file),path.join(root,'shortcut'));
+    for (const selection of ['shortcut.md','shortcut/planning.md'])
+      assert.throws(()=>captureRequesterLocalContext({...args,selection}),{code:'context_unsupported_file'});
+    for (const value of ['Work starts at /srv/private/report.md','See C:\\Users\\fixture\\report.md','See ~/notes.md']) {
+      fs.writeFileSync(file,value);
+      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_local_path_withheld'});
+    }
+    fs.writeFileSync(file,Buffer.from([255]));
+    assert.throws(()=>captureRequesterLocalContext(args),{code:'context_invalid_utf8'});
+    fs.writeFileSync(file,'a'.repeat(4097));
+    assert.throws(()=>captureRequesterLocalContext(args),{code:'context_too_large'});
+    const marker='fixture protected phrase for local context';
+    registerSecret(marker);
+    try {
+      fs.writeFileSync(file,marker);
+      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_sensitive_content_withheld'});
+    } finally { unregisterSecret?.(marker); }
+    fs.writeFileSync(file,'before');
+    const previous=fs.readSync;
+    fs.readSync=(...readArgs)=>{const count=previous(...readArgs);fs.appendFileSync(file,'x');return count;};
+    try { assert.throws(()=>captureRequesterLocalContext(args),{code:'context_selection_changed'}); }
+    finally { fs.readSync=previous; }
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});

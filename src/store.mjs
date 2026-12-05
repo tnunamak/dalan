@@ -1139,6 +1139,17 @@ export class Store {
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+      // These owner-only projections need no backfill and leave existing job receipts intact.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS continuing_subagents(
+        subagent_id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL,
+        target_worker TEXT NOT NULL, relationship_id TEXT
+      );
+      CREATE TABLE IF NOT EXISTS continuing_subagent_jobs(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        subagent_id TEXT NOT NULL REFERENCES continuing_subagents(subagent_id),
+        request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS continuing_subagent_history ON continuing_subagent_jobs(subagent_id,seq);`);
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
@@ -1763,11 +1774,60 @@ export class Store {
     if(relationship?.ended_at) throw new Error('relationship_ended');
     return relationship;
   }
+  // The first job's owner receipt controls this handle, independently of the shared worker relationship.
+  // Per-job operations still require each job's original owner receipt.
+  subagentOwner(subagentId, credential) {
+    if(typeof subagentId!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(subagentId)||
+       typeof credential!=='string'||!credential||credential.length>128) throw new Error('subagent_unavailable');
+    const row=this.db.prepare('SELECT * FROM continuing_subagents WHERE subagent_id=?').get(subagentId);
+    const expected=Buffer.from(row?.owner_hash??'00'.repeat(32),'hex');
+    const permitted=timingSafeEqual(expected,Buffer.from(hash(credential),'hex'));
+    if(!row||!permitted) throw new Error('subagent_unavailable');
+    return row;
+  }
+  checkSubagentSubmission(requestId, ownerToken, options, links=[]) {
+    const known=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
+    const subagentId=options?.id;
+    if(subagentId===undefined) {
+      if(known||options?.credential!==undefined) throw new Error('subagent_unavailable');
+      return null;
+    }
+    if(typeof subagentId!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(subagentId)||
+       (options.credential!==undefined&&(typeof options.credential!=='string'||!options.credential||options.credential.length>128)))
+      throw new Error('subagent_unavailable');
+    if(known?.subagent_id!==subagentId&&(known||this.hasAssignment(requestId))) throw new Error('subagent_unavailable');
+    const exists=this.db.prepare('SELECT 1 FROM continuing_subagents WHERE subagent_id=?').get(subagentId);
+    // An explicit prior receipt must never create a replacement for a missing handle.
+    const binding=exists||options.credential!==undefined?this.subagentOwner(subagentId,options.credential??ownerToken):null;
+    for(const linked of links.filter(Boolean)) {
+      if(this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(linked)?.subagent_id!==subagentId)
+        throw new Error('subagent_unavailable');
+    }
+    return {id:subagentId,binding};
+  }
+  subagentHistory(subagentId, credential, after=0, limit=30) {
+    this.subagentOwner(subagentId,credential);
+    if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
+      throw new Error('invalid_subagent_page');
+    const rows=this.db.prepare('SELECT seq,request_id FROM continuing_subagent_jobs WHERE subagent_id=? AND seq>? ORDER BY seq LIMIT ?')
+      .all(subagentId,after,limit+1);
+    const work=rows.slice(0,limit).map(({request_id})=>{
+      const item=this.get(request_id), report=item.report;
+      return {request_id,status:item.status,created_at:item.created_at,follows:item.follows??null,
+        revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
+          summary:report.summary,result:report.result,created_at:report.created_at}:null};
+    });
+    return {subagent_id:subagentId,work,next_after:rows.length>limit?rows[limit-1].seq:null};
+  }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
+    if(subagentOptions?.id!==undefined&&(inheritedOwnerHash||Object.hasOwn(payload,'protocol')))
+      throw new Error('subagent_unavailable');
+    const subagent=this.checkSubagentSubmission(payload.request_id,ownerToken,subagentOptions,
+      [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
     const protocol=!this.hasAssignment(payload.request_id)&&Object.hasOwn(payload,'protocol')?validateProtocol(payload.protocol):null;
     if(protocol)identity={...identity,protocol};
     if(targetWorker==='pool') throw new Error('worker \"pool\" is not supported');
@@ -1775,7 +1835,7 @@ export class Store {
     const m=normalizeMeta(meta);
     if(!['normal','background'].includes(priority)) throw new Error('invalid priority');
     const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting);
-    if(retry) return retry;
+    if(retry) return subagent?{...retry,subagent_id:subagent.id}:retry;
     let relationship;
     if(inheritedOwnerHash) {
       const order=this.pullQueue.row(payload.request_id);
@@ -1830,6 +1890,16 @@ export class Store {
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
+    if(subagent) {
+      const worker=targetWorker??'dot', relation=relationship?.relationship_id??null;
+      if(subagent.binding) {
+        if(subagent.binding.target_worker!==worker||subagent.binding.relationship_id!==relation)
+          throw new Error('subagent_unavailable');
+      } else this.db.prepare('INSERT INTO continuing_subagents VALUES(?,?,?,?)')
+        .run(subagent.id,ownerHash,worker,relation);
+      this.db.prepare('INSERT INTO continuing_subagent_jobs(subagent_id,request_id) VALUES(?,?)').run(subagent.id,id);
+    }
+
     if(disclosure)this.db.prepare('INSERT INTO destination_approvals(request_id,revision,snapshot,actor,approved_at) VALUES(?,?,?,?,?)').run(id,disclosure.revision,JSON.stringify(disclosure),JSON.stringify({kind:'owner_capability',id:ownerHash}),this.stamp());
     const requestedValidUntil=validUntilOf(payload);
     const mayUseDefault=priority==='normal'&&!this.paused()&&!this.holdingBreak(targetWorker??'dot');
@@ -1873,7 +1943,7 @@ export class Store {
       if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
       for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
     }
-    const receipt={request_id:id,status,duplicate:false,...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);
