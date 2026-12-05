@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y strace
+      - run: npm ci
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
 
@@ -33,11 +35,12 @@ jobs:
       - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y zsh bubblewrap lsof
+          sudo apt-get install -y zsh bubblewrap lsof strace
       - run: npm ci
       - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
+          DALAN_TEST_VERIFY_DEPENDENCIES: '1'
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$PR_BASE" ]; then
