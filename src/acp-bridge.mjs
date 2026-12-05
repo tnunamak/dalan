@@ -734,7 +734,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
-      grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
+      grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
       download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
     publication=result;
   } catch(error) {
@@ -783,6 +783,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   }
   if (published) {
     lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (publication?.reason === 'report_not_completed') {
+    lines.push(`Next: inspect the worker's outcome and evidence with dalan get ${rid} --json.`);
     return lines.join('\n');
   }
   if (remote) {

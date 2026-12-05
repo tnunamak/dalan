@@ -102,6 +102,27 @@ try {
   assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
   assert.ok(stale.includes('```diff\n'+patch));
+  // A new-path install keeps the policy in the same resolved root as the CLI.
+  fs.unlinkSync(grant);
+  const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
+  fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
+  fs.writeFileSync(currentGrant,JSON.stringify({mode:'standing',grant:['org:example-owner']}),{mode:0o600});
+  const migrated=await answer({...row,request_id:'materialize_acp_newroot'});
+  assert.match(migrated,/Branch: dalan\/materialize_acp_newroot/);
+  assert.match(migrated,/Verified head SHA: [a-f0-9]{40}/);
+
+  const priorPushes=pushCount();
+  assert.match(await answer({...row,request_id:'materialize_acp_newroot'}),/Draft PR:/);
+  assert.equal(pushCount(),priorPushes,'migrated-root replay returns the original draft without repushing');
+  for (const outcome of ['failed','blocked','refused_by_provider']) {
+    const retained=await answer({...row,request_id:'materialize_'+outcome,
+      report:{...row.report,outcome}});
+    assert.match(retained,/Not published: report_not_completed/);
+    assert.doesNotMatch(retained,/Verified head SHA|Or apply it for you/);
+    assert.ok(retained.includes('artifact-test'));
+  }
+  assert.equal(pushCount(),priorPushes,'typed unsuccessful results never publish automatically');
+  assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/main'),base);
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

@@ -115,6 +115,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
+  // Automatic materialization is only for successful, authoritative results.
+  // Explicit owner materialization keeps its existing review/approval policy.
+  if(standingOnly && !completed(got)) {
+    const decision={push:false,draft_pr:false,needs_approval:false,branch:null,reason:'report_not_completed'};
+    return {request_id:id,repo:got.assignment?.inputs?.[0]?.github_repo??null,
+      base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
+  }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
   if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
@@ -147,7 +155,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
             throw new Error('materialize result changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
