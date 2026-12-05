@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.14
+
+- Keep the existing worker tools compatible across routine updates.
+- Let a native Codex subagent request a single 30-minute wait on the original job.
+- Send a reminder when an eligible job stays unclaimed and the worker still has free lanes and a verified wake subscription.
+- Report the serving release for the currently connected worker and report observed owner-requested worker time.
+
 ## 0.9.13
 
 - Use Dalan as a native subagent in Claude Code and Codex. Send a local brief up to 64 KiB, recover the full result, and follow up on the same subagent.
