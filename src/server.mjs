@@ -1,3 +1,4 @@
+import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -523,7 +524,7 @@ function publicWorkerGet(response) {
 function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point && (!readEnv('DALAN_CRASH_REQUEST_ID') || readEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
 const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
-function json(res, status, value, eventStream = null) { if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
+function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
@@ -1724,7 +1725,16 @@ const adminServer=http.createServer(async(req,res)=>{
   const requestStartedAt=Date.now();
   let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false;
   try {
-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
+    const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
+    if(operation){
+      bindOwnerProblemResponse(res);
+      if(operation.status){
+        if(operation.allow)res.setHeader('Allow',operation.allow);
+        return json(res,operation.status,{error:'owner routing refusal'});
+      }
+      url.pathname=operation.legacy;
+    }
+    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
@@ -1931,8 +1941,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
-      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
-      const operatorPeek=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
+      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
+        if(operation)return json(res,404,{error:'not found'});
+        return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+      }
+      const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
       if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);

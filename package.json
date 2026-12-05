@@ -64,7 +64,8 @@
     "acorn": "8.15.0",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
-    "marked": "15.0.12"
+    "marked": "15.0.12",
+    "standardwebhooks": "1.4.2"
   },
   "license": "Apache-2.0",
   "publishConfig": {

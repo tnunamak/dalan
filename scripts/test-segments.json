@@ -181,6 +181,8 @@
   "node scripts/submission-policy-e2e.mjs",
   "node --test scripts/scanner-stderr-test.mjs",
   "node scripts/status-evidence-test.mjs",
+  "node --test src/webhooks-reference.test.mjs src/owner-http-contract.test.mjs",
+  "node --test scripts/owner-http-v1-e2e.test.mjs",
   "node --test scripts/status-running-version-test.mjs",
   "node scripts/db-read-volume-test.mjs",
   "node scripts/loopback-probe-test.mjs",
