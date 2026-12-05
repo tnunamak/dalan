@@ -28,3 +28,18 @@ test('a bounded wait does not imply cancellation or fallback',()=>{
   assert.match(a,/timeout is not cancellation/);
   for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
 });
+
+test('opt-in Haiku hold changes only wait wording and the Dalan MCP timeout',()=>{
+  const regular=claudeFiles(),long=claudeFiles({longHold:true}),agent='agents/dalan.md';
+  assert.equal(long[agent].split('---')[1],regular[agent].split('---')[1]);
+  assert.match(long[agent],/one dalan_wait.*timeout_seconds: 1800/);
+  assert.match(long[agent],/SendMessage/);
+  assert.match(long[agent],/exact decoded report.result/);
+  assert.match(regular[agent],/slices no greater than 120 seconds/);
+  const config=JSON.parse(long['.mcp.json']);
+  assert.equal(config.mcpServers.dalan.timeout,1831000);
+  delete config.mcpServers.dalan.timeout;
+  assert.deepEqual(config,JSON.parse(regular['.mcp.json']));
+  assert.throws(()=>claudeFiles({longHold:true,waitSeconds:300}),/cannot be combined/);
+  assert.throws(()=>claudeFiles({waitSeconds:1800}),/1..300/);
+});
