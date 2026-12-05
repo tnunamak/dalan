@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { request } from 'node:http';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Agent, request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,9 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
   const root=path.join(os.homedir(),'.tmp');
   mkdirSync(root,{recursive:true});
   const home=mkdtempSync(path.join(root,'ideal-c-'));
+  const configDir=path.join(home,'.config','dalan');
+  mkdirSync(configDir,{recursive:true,mode:0o700});
+  writeFileSync(path.join(configDir,'limits.json'),JSON.stringify({max_claimed_outer_assignments:2,worker_lane_capacity:2}),{mode:0o600});
   const child=spawn(process.execPath,['src/server.mjs'],{
     cwd:new URL('..',import.meta.url),
     env:fixtureEnv(home,{DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',DALAN_LOOPBACK_PROBE_MS:'0',DALAN_DEV_ALLOW_UNAUTHENTICATED:'1'}),
@@ -37,9 +40,9 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
   const operator=readFileSync(path.join(config,'operator.key'),'utf8').trim();
   const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(path.join(config,'env'),'utf8'))[1];
   const owner='fixture-owner';
-  const admin=(route,body)=>new Promise((resolve,reject)=>{
-    const req=request({socketPath:socket,path:route,method:body?'POST':'GET',headers:{
-      'content-type':'application/json','x-owner-capability':owner,'x-operator-key':operator,
+  const admin=(route,body,{capability=owner,agent}={})=>new Promise((resolve,reject)=>{
+    const req=request({socketPath:socket,path:route,method:body?'POST':'GET',agent,headers:{
+      'content-type':'application/json','x-owner-capability':capability,'x-operator-key':operator,
     }},res=>{
       let data='';
       res.setEncoding('utf8');
@@ -65,6 +68,52 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',
   }});
 
+
+  await t.test('two exact results survive one requester connection ending',async()=>{
+    const ids=['ideal_c_owner_original_a','ideal_c_owner_original_b'];
+    const text=['first committed fixture result','second committed fixture result'];
+    const before=new Agent({keepAlive:true,maxSockets:1});
+    const after=new Agent({keepAlive:true,maxSockets:1});
+    const foreign=new Agent({keepAlive:true,maxSockets:1});
+    try {
+      // Open one owner connection and submit both assignments under that same capability.
+      for(const request_id of ids) {
+        const response=await admin('/submit',{owner_token:owner,delivery:'none',assignment:{
+          schema_version:1,request_id,brief:'Isolated requester recovery fixture',inputs:[],
+          expected_output:'One result',execution_scope:'read-only',
+        }},{agent:before});
+        assert.equal(response.status,200);
+      }
+      const grants=[];
+      for(const request_id of ids) {
+        const grant=receipt(await tool('claim',{request_id,claimant:'fixture'}));
+        assert.equal(grant.request_id,request_id);
+        assert.ok(grant.claim_id,'both grants established with two lanes before ending owner connection');
+        grants.push(grant);
+      }
+      const original=[];
+      for(let i=0;i<ids.length;i++){
+        const {claim_id}=grants[i];
+        const report=receipt(await tool('finish',{request_id:ids[i],claim_id,outcome:'completed',result:text[i]}));
+        assert.ok(report.receipt_id,'worker must commit the exact receipt before requester reconnect');
+        original.push(report.receipt_id);
+      }
+      assert.notEqual(original[0],original[1]);
+      before.destroy();
+      for(let i=0;i<ids.length;i++){
+        const route='/get?id='+encodeURIComponent(ids[i])+'&peek=1';
+        const unrelated=await admin(route,undefined,{capability:'foreign-fixture-owner',agent:foreign});
+        assert.notEqual(unrelated.status,200,'a foreign owner cannot recover either result');
+        const recovered=await admin(route,undefined,{agent:after});
+        assert.equal(recovered.status,200);
+        assert.equal(recovered.value.request_id,ids[i]);
+        assert.equal(recovered.value.report.receipt_id,original[i]);
+        assert.equal(recovered.value.report.result,text[i]);
+      }
+    } finally {
+      before.destroy(); after.destroy(); foreign.destroy();
+    }
+  });
 
   await t.test('D9: worker-reported run receipts are stored and shown apart from bridge checks',async()=>{
     const request_id='ideal_c_runs';
