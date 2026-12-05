@@ -140,6 +140,22 @@ try {
   box=await inbox('--producer',producer,'--since','all'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id,uncertainOne.request_id].sort());
   assert.equal(via().n,3);
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
+  // Even an explicit request ID must remain inside its selected producer; preflight the entire list first.
+  const scopedForeign=await claim(await submit(other)); await finish(scopedForeign);
+  const scopedReadCount=consumed();
+  for (const requestIds of [[scopedForeign.request_id],[fresh.request_id,scopedForeign.request_id]]) {
+    const refused=await cli('inbox','--producer',producer,'--mark-read',...requestIds,'--json');
+    assert.notEqual(refused.code,0,refused.stdout);
+    assert.match(refused.stderr,/no receipt on this host for producer/);
+    assert.ok(refused.stderr.includes(producer));
+    assert.ok(refused.stderr.includes(scopedForeign.request_id));
+    assert.equal(consumed(),scopedReadCount,'scope refusal recorded a read');
+  }
+  m=await cli('inbox','--producer',other,'--mark-read',scopedForeign.request_id,'--json');
+  assert.equal(m.code,0,m.stderr); assert.equal(json(m).marked,1);
+  m=await cli('inbox','--producer',other,'--mark-read',scopedForeign.request_id,'--json');
+  assert.equal(m.code,0,m.stderr); assert.equal(json(m).marked,0);
+  assert.equal(consumed(),scopedReadCount+1);
   // A cancelled-by-expiry row is marked through owner_read_at.
   const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+1200).toISOString()});
   await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'second expiry');
