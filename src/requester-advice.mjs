@@ -45,6 +45,7 @@ const facts = new Map(Object.entries({
   delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
   delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
+  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
   owner_request_refused:['response','No supported refusal detail was returned.','Inspect the original work from the same owner context before retrying.'],
 }));
@@ -103,3 +104,20 @@ export function requesterErrorFields(error,{mutationSent=false}={}) {
   const item=adviceFor(code);
   return {code,cause_code:code,request_certainty:mutationSent?'unconfirmed':'not_sent',error:item.cause,requester_advice:[item]};
 }
+
+const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+const readAdminPosts = new Set(['/submit-preview', '/owner-states']);
+export function adminRequestContext(route,method,payload) {
+  const url = new URL(route,'http://admin.invalid');
+  const action = url.pathname.slice(1);
+  return {action, requestId:safeId(payload?.assignment?.request_id ?? payload?.id ?? payload?.request_id ?? url.searchParams.get('id')),
+    mutation: !['GET','HEAD'].includes(method) && !readAdminPosts.has(url.pathname)};
+}
+export function requesterTransportFields({action,requestId,mutation}, {mayHaveReachedBridge=true}={}) {
+  const uncertain = mutation && mayHaveReachedBridge;
+  const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
+  const item = adviceFor(reason), id=safeId(requestId);
+  return {error:item.cause,code:reason,cause_code:reason,request_certainty:uncertain?'unconfirmed':'not_sent',
+    ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
+}
+export const publicOwnerDenial = () => requesterErrorFields({owner_access_unavailable:true});

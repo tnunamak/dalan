@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } from '../src/requester-advice.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
@@ -98,7 +98,15 @@ function bridgeNotRunning(error) {
 function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
-    const transportFailure=error=>reject(Object.assign(error.syscall==='connect'&&['ENOENT','ECONNREFUSED'].includes(error.code)?bridgeNotRunning(error):error,{kind:'transport'}));
+    const context=adminRequestContext(route,method,payload);
+    const transportFailure=error=>{
+      const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
+      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
+      const stopped=beforeConnect&&['ENOENT','ECONNREFUSED'].includes(error.code);
+      const diagnosed=stopped?bridgeNotRunning(error):error;
+      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
+        fix:stopped?diagnosed.fix:detail.fix,local_code:detail.code}));
+    };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
       let out = '';
@@ -654,7 +662,9 @@ async function main() {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
+        if(fresh&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
+          !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
+          (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
@@ -1061,6 +1071,10 @@ function humanError(e) {
     if(wrong?.length) message=`the job is not a valid assignment: ${wrong.join('; ')}`;
   }
   const bytes=e.bytes?.limits&&(e.bytes.limits.brief||e.bytes.limits.instructions)?e.bytes:undefined;
+  if(e.request_certainty) {
+    const action=e.action&&e.request_id?` (${e.action}, request ${e.request_id})`:'';
+    if(e.kind==='transport')return `dalan: ${message} [${e.local_code}, ${e.request_certainty}]${action}${(fix??[]).map(line=>'\ndalan: fix: '+line).join('')}`;
+  }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

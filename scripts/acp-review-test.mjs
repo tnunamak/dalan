@@ -715,11 +715,11 @@ registerCase(27, async () => fixture(async f => {
   const rid='review_other_owner';
   f.hook(async ({url,rid:found,res,json}) => {
     if(found!==rid||url.pathname!=='/get') return false;
-    json(res,{error:'invalid owner capability'},400); return true;
+    json(res,{error:'The original work is unavailable to this requester.',requester_advice:[{code:'owner_access_unavailable'}]},400); return true;
   });
   const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
   const result=await bounded(a.prompt(sid,`[dot-decision:${rid}]\nsomeone else's id`));
-  assert.match(result.error?.message ?? '',/exists under another owner/);
+  assert.match(result.error?.message ?? '',/original work is unavailable to this requester/i);
   assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
   assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
 }));

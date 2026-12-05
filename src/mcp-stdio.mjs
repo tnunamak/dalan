@@ -1,3 +1,5 @@
+import { requesterTransportFields } from './requester-advice.mjs';
+import { safeDiagnostic } from './diagnostic.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -8,7 +10,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
-import { safeDiagnostic } from './diagnostic.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
@@ -192,23 +193,23 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
-export function cliError(run, label) {
+export function cliError(run, label, requestId) {
+  const mutation=!RETRYABLE_CLI_READS.has(label);
+  const context={action:label,requestId,mutation};
   if (run.termination === 'deadline') {
-    return { isError: true, value: { code: 'cli_deadline', retryable: RETRYABLE_CLI_READS.has(label),
-      error: `dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s` } };
+    return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', retryable: !mutation } };
   }
   if (run.termination === 'exec_failed') {
-    return { isError: true, value: { code: 'cli_exec_failed', retryable: false, error: `could not start dalan ${label}` } };
+    return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
   const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) {
     const advice=safeRequesterAdvice(body.requester_advice);
     if(advice.some(item=>item.code==='owner_access_unavailable'))
-      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true},{mutationSent:!RETRYABLE_CLI_READS.has(label)})};
+      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true})};
     return { isError: true, value: body };
   }
-  const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
-  return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
+  return { isError: true, value:requesterTransportFields(context) };
 }
 
 function capped(value) {
@@ -276,7 +277,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
-  const error = cliError(run, forecast ? 'forecast' : 'submit');
+  const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }
@@ -285,13 +286,13 @@ async function ownerTransition(command, id, flag, text) {
   if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
   const run = await runCli([command, id, ...(text === undefined ? [] : [flag, text])]);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command));
+  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, id));
 }
 
 async function readCli(command, id, flags = []) {
   const run = await runCli([command, id, ...flags]);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-  return value !== undefined ? { value } : cliError(run, command);
+  return value !== undefined ? { value } : cliError(run, command, id);
 }
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
 const readQuestions = id => readCli('questions', id);
@@ -308,7 +309,7 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
+    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait', args.request_id));
   },
   async dalan_result(args) { return asResult(await readJob(args.request_id)); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
@@ -320,7 +321,7 @@ const handlers = {
     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer'));
+    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
   },
   async dalan_status() {
     const run = await runCli(['status']);

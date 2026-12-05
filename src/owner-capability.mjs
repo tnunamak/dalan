@@ -1,6 +1,6 @@
 // Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
 // derived, not stored, so it is the same after a requester restart.
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -23,3 +23,15 @@ export function readOrCreateSecret(file) {
 }
 
 export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
+
+// A private ACP adapter can ask about the *absence* of a fresh intent only
+// after proving the same derived capability used when it submits that ID.
+export function asFreshAcpIntent({file,requestId,token}) {
+  if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token)||
+    !/^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId))return false;
+  try {
+    if((fs.statSync(file).mode&0o777)!==0o600)return false;
+    const secret=fs.readFileSync(file,'utf8').trim();
+    return secret.length>=32&&timingSafeEqual(Buffer.from(token,'hex'),Buffer.from(ownerToken(secret,requestId),'hex'));
+  } catch {return false;}
+}

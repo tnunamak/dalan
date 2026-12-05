@@ -1,3 +1,4 @@
+import { asFreshAcpIntent } from './owner-capability.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -36,7 +37,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
-import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError } from './requester-advice.mjs';
+import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
@@ -1938,8 +1939,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
-        if(req.headers['x-owner-capability']!==undefined&&!requestId.startsWith('msg_')) throw ownerAccessError('assignment not found');
-        return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+        if(/^msg_/.test(requestId)&&req.headers['x-owner-capability']===undefined) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+        if(url.searchParams.get('peek')==='1'&&url.searchParams.get('admission')==='1'&&
+          asFreshAcpIntent({file:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
+            requestId, token:req.headers['x-owner-capability']})) throw new Error('assignment not found');
+        throw ownerAccessError('assignment not found');
       }
       if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
       else adminOwner(req,requestId);
@@ -2233,6 +2237,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
