@@ -17,9 +17,9 @@ const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'proto
 const ok=r=>{assert.equal(r.error,undefined,JSON.stringify(r));assert.ok(r.value);return r.value;};
 const refused=(r,re)=>assert.match(r.error??'',re,JSON.stringify(r));
 // adapter.admin() sends only the owner capability; this sender also takes the operator key.
-const answer=(body,{owner,operator})=>new Promise((resolve,reject)=>{
+const answer=(body,{owner,operator},route='/answer')=>new Promise((resolve,reject)=>{
   const text=JSON.stringify(body);
-  const req=http.request({socketPath:adapter.socket,method:'POST',path:'/answer',headers:{'content-type':'application/json','content-length':Buffer.byteLength(text),
+  const req=http.request({socketPath:adapter.socket,method:'POST',path:route,headers:{'content-type':'application/json','content-length':Buffer.byteLength(text),
     ...(owner?{'x-owner-capability':owner}:{}),...(operator?{'x-operator-key':operator}:{})}},res=>{
     let out='';res.setEncoding('utf8');res.on('data',c=>out+=c);
     res.on('end',()=>{let j;try{j=JSON.parse(out);}catch{j={raw:out};}resolve(res.statusCode>=400?{error:j.error??out}:{value:j});});
@@ -174,5 +174,36 @@ try {
   // and the original answer is still there for the authorized epoch.
   refused(await adapter.mcp('W1','consume_answer',{request_id:r.id,claim_id:r.grant.claim_id,question_id:'R1',command_key:'consume-R1-old-epoch',expected_revision:r.revision(),epoch:0}),/./);
   assert.equal(ok(await r.consume('R1')).answer,'signed');
+  // An old clarification stays tied to its original grant; reclaiming the job does not transfer the answer right.
+  const continued=await protocolJob('restored-clarification');
+  ok(await continued.ask('RESTORED-OLD','Which old branch?'));
+  ok(await answer({id:continued.id,reason:'disposable test handoff'},{operator:operatorKey},'/abandon'));
+  const claimAgain=()=>adapter.mcp('W1','claim',{request_id:continued.id,claimant:'W1',acquisition_id:'clarification-reclaim',
+    lease_ms:60000,command_key:'clarification-reclaim',expected_revision:continued.revision()});
+  refused(await claimAgain(),/claim_busy: prior lease has not expired/);
+  await adapter.control({op:'advance',to:adapter.leaseUntilOf(continued.grant.lease_expires_at)+1});
+  const live=ok(await claimAgain());
+  assert.equal(live.epoch,continued.grant.epoch+1);
+  const beforeOld=snapshot(continued.id);
+  refused(await answer({id:continued.id,question_id:'RESTORED-OLD',text:'stale',command_key:'old-epoch-answer',
+    expected_revision:continued.revision()},{owner:continued.token}),/STALE_EPOCH|earlier grant|stale/i);
+  assert.equal(snapshot(continued.id),beforeOld,'a stale answer changed stored state');
+  ok(await adapter.mcp('W1','ask_question',{request_id:continued.id,claim_id:live.claim_id,
+    question_id:'RESTORED-LIVE',text:'Which branch now?',command_key:'live-question',expected_revision:continued.revision(),epoch:live.epoch}));
+  const args={id:continued.id,question_id:'RESTORED-LIVE',text:'fixture-main',command_key:'live-answer',expected_revision:continued.revision()};
+  const beforeWrong=snapshot(continued.id);
+  refused(await answer(args,{owner:'wrong-respondent'}),/invalid owner capability/);
+  assert.equal(snapshot(continued.id),beforeWrong,'wrong respondent changed stored state');
+  const acceptedLive=ok(await answer(args,{owner:continued.token}));
+  assert.equal(acceptedLive.answered,true);
+  const afterLive=snapshot(continued.id);
+  const ledgerBefore=adapter.q('SELECT request_id FROM assignments ORDER BY request_id');
+  assert.equal(ok(await answer(args,{owner:continued.token})).answered,true);
+  assert.equal(snapshot(continued.id),afterLive,'exact replay changed the original question or wake');
+  assert.deepEqual(adapter.q('SELECT request_id FROM assignments ORDER BY request_id'),ledgerBefore,'answer replay created replacement work');
+  const consumedLive=ok(await adapter.mcp('W1','consume_answer',{request_id:continued.id,claim_id:live.claim_id,
+    question_id:'RESTORED-LIVE',command_key:'consume-restored-live',expected_revision:continued.revision(),epoch:live.epoch}));
+  assert.equal(consumedLive.answer,'fixture-main');
+
   console.log('PASS purpose enum in the catalog; human_decision, authentication and tool_permission refused for the owner capability alone, accepted with the operator key, wake text has no answer verb; clarification unchanged (protocol and plain jobs, restart)');
 } finally {await adapter.close();}
