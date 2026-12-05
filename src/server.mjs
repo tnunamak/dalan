@@ -1,3 +1,4 @@
+import { createWorkerInstructionRelease, releaseMetadataKey } from './worker-release-instructions.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -1657,7 +1658,9 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal,callId,onOffer) {
+const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
+  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
+async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   const p=message.params??{};
   switch(message.method) {
     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
@@ -1666,7 +1669,32 @@ async function dispatch(message,principal,signal,callId,onOffer) {
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': {
+      try {
+        const claimed=p._meta?.[releaseMetadataKey];
+        const incompatible=workerRelease.refusal(principal,claimed,p.name);
+        if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
+          structuredContent:incompatible,isError:true};
+        const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        if(!signal?.aborted){
+          const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
+            typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
+          workerRelease.observed(principal,claimed,{worked:work});
+          if(['claim','get'].includes(p.name)){
+            const instructions=workerRelease.pending(principal);
+            if(instructions&&onReleaseSent){
+              onReleaseSent(()=>workerRelease.sent(principal));
+              return {content:[{type:'text',text:JSON.stringify(redactOutput({...result,worker_release:instructions}))}],isError:false};
+            }
+          }
+        }
+        return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
+      } catch(e) {
+        const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
+        return error;
+      }
+    }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1713,7 +1741,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)))}},eventStream); }
+    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}))}},eventStream); }
     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
@@ -2027,7 +2055,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse']),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
