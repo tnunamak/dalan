@@ -142,6 +142,21 @@ test('admission and report parity over the bridge', async t => {
     assert.equal(got.failure_type_source,'worker_reported_outcome');
     for(const row of [got,waited]) assert.equal(row.failure_type,'worker_blocked');
 
+
+    const onlyConsumed=row=>row.lifecycle_events.filter(event=>event.type==='consumed');
+    const assertSingle=events=>assert.deepEqual(events.map(({actor})=>actor),['owner']);
+    // Read the same row via passive interfaces around the explicit wait; the typed refusal is retained.
+    assert.deepEqual(onlyConsumed(got),[]);
+    const afterWait=(await admin(`/get?id=${request_id}&peek=1`)).value;
+    assert.deepEqual(onlyConsumed(afterWait),onlyConsumed(got),'peek wait must not consume the result');
+    assert.equal(waited.failure_type_source,'worker_reported_outcome');
+    const ordinary=await admin(`/get?id=${request_id}`);
+    assert.equal(ordinary.status,200);
+    assert.equal(ordinary.value.report.outcome,'refused_by_provider');
+    const afterRead=(await admin(`/get?id=${request_id}&peek=1`)).value;
+    const reads=onlyConsumed(afterRead);
+    assertSingle(reads);
+    assert.throws(()=>assertSingle([...reads,...reads]),{code:'ERR_ASSERTION'});
     const cancelledId='parity_late_refusal';
     assert.equal((await submit(cancelledId)).status,200);
     const cancelledGrant=receipt(await tool('claim',{request_id:cancelledId,claimant:'fixture'}));
