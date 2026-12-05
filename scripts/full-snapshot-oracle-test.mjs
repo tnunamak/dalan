@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {changedColumns,fullSnapshot} from '../src/test-support/full-snapshot.mjs';
+import {Store} from "../src/store.mjs";
+import {createWorkerInstructionRelease} from "../src/worker-release-instructions.mjs";
 
 test('changedColumns distinguishes absent and own undefined values',()=>{
   assert.deepEqual(changedColumns({},{v:undefined}),['v']);
@@ -107,4 +109,40 @@ test('attachment binding and receipts use explicit work scope without ignoring u
   assert.deepEqual(changedColumns(before.local_attachment_receipts[0],after.local_attachment_receipts[0]),['reply']);
   db.exec('CREATE TABLE future_work_table(work TEXT PRIMARY KEY)');
   assert.throws(()=>fullSnapshot(db,'r1'),/full snapshot cannot scope table future_work_table/);
+});
+
+test('worker-wide wake observations are compared, without granting an exclusion to unknown tables',t=>{
+  const db=memory(t);
+  db.exec(`
+    CREATE TABLE ordinary_rewake_capacity(worker TEXT,subject TEXT,connection_id TEXT,
+      observed_at INTEGER,free_lanes INTEGER,PRIMARY KEY(worker,subject,connection_id));
+    INSERT INTO ordinary_rewake_capacity VALUES ('fixture-worker','first','c1',10,2),
+      ('another-worker','second','c2',12,4);
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT);
+    INSERT INTO assignments VALUES ('r1','queued'),('r2','queued');
+  `);
+  const before=fullSnapshot(db,'r1');
+  assert.equal(before.ordinary_rewake_capacity.length,2);
+  assert.deepEqual(before.assignments.map(r=>r.request_id),['r1']);
+  db.exec("UPDATE ordinary_rewake_capacity SET free_lanes=1 WHERE connection_id='c2'");
+  const after=fullSnapshot(db,'r1');
+  assert.deepEqual(changedColumns(before.ordinary_rewake_capacity[1],after.ordinary_rewake_capacity[1]),['free_lanes']);
+  assert.deepEqual(before.assignments,after.assignments);
+  db.exec('CREATE TABLE future_worker_capacity(worker TEXT PRIMARY KEY)');
+  assert.throws(()=>fullSnapshot(db,'r1'),/cannot scope table future_worker_capacity/);
+});
+
+test('synthetic Store plus actual release initialization does not skip worker-wide change evidence',t=>{
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const release=createWorkerInstructionRelease(store.db,{version:'fixture',activation:'fixture-release',
+    tools:[{name:'claim',inputSchema:{type:'object'}}]});
+  const before=fullSnapshot(store.db,'fixture-job');
+  assert.equal(before.worker_instruction_input_shapes.length,1);
+  assert.equal(before.worker_instruction_releases.length,1);
+  assert.equal(before.worker_instruction_receipts.length,0);
+  assert.equal(release.sent({subject:'inert',worker:'fixture-worker',issuer:'fixture',connection_id:'fixture'}),true);
+  const after=fullSnapshot(store.db,'fixture-job');
+  assert.equal(after.worker_instruction_receipts.length,1);
+  assert.deepEqual(after.worker_instruction_tool_shapes,before.worker_instruction_tool_shapes);
 });

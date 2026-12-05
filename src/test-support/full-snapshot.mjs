@@ -13,8 +13,14 @@ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices',
   'learned_limits','lifecycle_daily','lifecycle_retention','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls']);
 // Not scoped to one assignment, but a claim-bound tool call must never write them.
-const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
-  'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions']);
+// The ordinary wake capacity table is written by authenticated list_pending,
+// not by a claim-bound call or the reannounce timer (which only reads it).
+// Release shape tables are populated at startup; release receipt/session
+// writes can follow successful authorized calls/listens, not these refusals.
+const unscopedCompared=new Set(['ordinary_rewake_capacity','relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+  'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
+  'worker_instruction_input_shapes','worker_instruction_receipts','worker_instruction_releases',
+  'worker_instruction_session_events','worker_instruction_tool_shapes']);
 
 // Only these two attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_receipts']);
