@@ -118,8 +118,9 @@ function admin(route,body,headers={}) {
   });
 }
 let call=0,secret;
-async function rpc(name,args={},method='tools/call',{loseAfterCommit=false}={}) {
-  const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method,params:method==='tools/list'?{}:{name,arguments:args}})});
+async function rpc(name,args={},method='tools/call',{loseAfterCommit=false,closeConnection=false}={}) {
+  const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json',...(closeConnection?{connection:'close'}:{})},body:JSON.stringify({jsonrpc:'2.0',id:++call,method,params:method==='tools/list'?{}:{name,arguments:args}})});
+  if(closeConnection) assert.equal(r.headers.get('connection'),'close','fixture request must not reuse the connection');
   if(loseAfterCommit) { assert.equal(r.status,200); await r.body.cancel(); return; }
   const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
@@ -224,8 +225,9 @@ try {
     assert.equal(inconsistent.isError,true);
     assert.match(inconsistent.content[0].text,/exactly one/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
-    await rpc('claim',args,'tools/call',{loseAfterCommit:true});
-    const batch=parse(await rpc('claim',args));
+    await rpc('claim',args,'tools/call',{loseAfterCommit:true,closeConnection:true});
+    const batch=parse(await rpc('claim',args,'tools/call',{closeConnection:true}));
+    assert.ok(batch.claims.length>0&&batch.claims.length<args.next,'fixture must grant only part of the original request');
     assert.equal(batch.retry,true,'first observed reply recovers a committed acquisition');
     assert.ok(Array.isArray(batch.sealed_outcomes),'HTTP must expose immutable slot dispositions');
     assert.equal(batch.sealed_outcomes.length,3);
@@ -256,10 +258,11 @@ try {
       const ended=new Date(Date.now()-1000).toISOString();
       for(const grant of batch.claims) expire.prepare('UPDATE claims SET lease_deadline_at=?,lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL WHERE claim_id=?').run(ended,grant.claim_id);
     } finally { expire.close(); }
-    const afterExpiry=parse(await rpc('claim',args));
+    const afterExpiry=parse(await rpc('claim',args,'tools/call',{closeConnection:true}));
     assert.equal(afterExpiry.retry,true);
     assert.deepEqual(afterExpiry.claims,[],'historical receipt is not live authority');
     assert.deepEqual(afterExpiry.sealed_outcomes,batch.sealed_outcomes);
+    assert.deepEqual(afterExpiry.sealed_outcomes.map(r=>r.lease_expires_at),batch.sealed_outcomes.map(r=>r.lease_expires_at),'historical deadlines survive expiry and reconnect');
     const afterCapacity=parse(await rpc('claim',zeroArgs));
     assert.equal(afterCapacity.retry,true);
     assert.deepEqual(afterCapacity.claims,[],'zero replay must not fill newly available slots');
