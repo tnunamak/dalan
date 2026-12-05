@@ -91,13 +91,19 @@ try {
   check(parse(await rpc('list_pending')),saturated.free_lanes,saturated.ready_queued);
   // Authoritative holder identity is visible on the owner route, not in the public worker view.
   const ownerHeaders={'x-owner-capability':'synthetic-owner-capability'};
-  const ownerSnapshot=async grant=>{
+  const ownerPeek=async grant=>{
     const got=await admin('/get?id='+encodeURIComponent(grant.request_id)+'&peek=1',{},ownerHeaders);
     assert.equal(got.status,200);
-    assert.equal(got.body.claim?.claim_id,grant.claim_id,'the active owner-visible holder changed');
-    assert.equal(got.body.claim?.epoch,grant.epoch,'the holder epoch changed');
     return got.body;
   };
+  const ownerSnapshot=async grant=>{
+    const body=await ownerPeek(grant);
+    assert.equal(body.claim?.claim_id,grant.claim_id,'the active owner-visible holder changed');
+    assert.equal(body.claim?.epoch,grant.epoch,'the holder epoch changed');
+    return body;
+  };
+  const readyIds=view=>view.assignments.filter(row=>row.kind==='assignment').map(row=>row.request_id);
+  const readyBeforeNote=readyIds(saturated);
   assert.equal((await ownerSnapshot(first)).status,'claimed');
   const note='Synthetic owner note while all lanes remain held';
   const posted=await admin('/note',{id:first.request_id,text:note},ownerHeaders);
@@ -111,16 +117,34 @@ try {
   const afterNote=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'still working on the original grant'}));
   assert.equal(afterNote.free_lanes,saturated.free_lanes);
   assert.equal(afterNote.ready_queued,saturated.ready_queued);
-  const finished=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
+  const original=await ownerSnapshot(first);
+  assert.equal(original.status,'claimed');
+  assert.equal(original.report ?? null,null);
+  const beforeFinish=parse(await rpc('list_pending'));
+  check(beforeFinish,0,2);
+  assert.deepEqual(readyIds(beforeFinish),readyBeforeNote,'owner note changed the waiting jobs');
+  const result='Synthetic completion of the original saturated grant';
+  const finished=parse(await rpc('finish',{request_id:first.request_id,claim_id:original.claim.claim_id,outcome:'completed',result}));
   check(finished,1,2);
   const receipt=finished.receipt_id ?? finished.report?.receipt_id;
   assert.equal(typeof receipt,'string');assert.ok(receipt);
-  const observed=parse(await rpc('get',{request_id:first.request_id}));
+  const observed=await ownerPeek(first);
+  assert.equal(observed.status,'finished');
+  assert.equal(observed.report?.result,result);
   const assertReceipt=expected=>assert.equal(observed.report?.receipt_id,expected);
   assert.throws(()=>assertReceipt('deliberately-wrong-fixture-receipt'),{code:'ERR_ASSERTION'});
   assertReceipt(receipt);
+  assert.equal((await ownerPeek(first)).report?.receipt_id,receipt,'the same owner recovers the same result on repeat peek');
+  const siblingAfter=await ownerSnapshot(held[1]);
+  assert.equal(siblingAfter.status,'claimed');
+  assert.equal(siblingAfter.report ?? null,null);
+  const siblingWorkerAfter=parse(await rpc('get',{request_id:held[1].request_id,claim_id:held[1].claim_id}));
+  assert.ok(!siblingWorkerAfter.owner_notes.some(row=>row.text===note),'the completed job note became visible on a sibling');
+  assert.equal(siblingWorkerAfter.report ?? null,null);
   assert.equal(finished.free_lanes-saturated.free_lanes,1);
   const refill=parse(await rpc('list_pending',{free_slots:1}));
+  check(refill,1,2);
+  assert.deepEqual(readyIds(refill),readyBeforeNote,'finish released a lane without replacing the waiting jobs');
   assert.equal(refill.next_action,'claim with next=1 now');
   const replacement=parse(await rpc('claim',{next:refill.recommended_claims,claimant:'fixture',acquisition_id:'declared-finish-cycle'}));
   check(replacement,0,1);
