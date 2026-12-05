@@ -115,6 +115,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
+  // Automatic materialization is only for successful, authoritative results.
+  // Explicit owner materialization keeps its existing review/approval policy.
+  if(standingOnly && !completed(got)) {
+    const decision={push:false,draft_pr:false,needs_approval:false,branch:null,reason:'report_not_completed'};
+    return {request_id:id,repo:got.assignment?.inputs?.[0]?.github_repo??null,
+      base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
+  }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
   if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
@@ -141,13 +149,27 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     }
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
-      const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
+      const introduction='The requester can review the changes a worker made and decide whether to merge them.';
+      const summary=String(got.report?.summary ?? '').trim().slice(0,30000);
+      const evidence=[
+        '## Worker result and evidence',
+        ...summary.split(/\r?\n/u).filter(Boolean).map(line => '> '+line),
+        'Job: `'+id+'`',
+        'Published base: `'+base_sha+'`',
+        'Sealed patch SHA-256: `'+art.sha256+'`',
+      ];
+      if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
+        evidence.push('Result receipt: `'+got.report.receipt_id+'`');
+      }
+      const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
+      if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
+      const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
-        repo,branch:decision.branch,title,summary,fetchBase,budget,
+        repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
             throw new Error('materialize result changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
@@ -178,7 +200,7 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck, fetchBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -217,7 +239,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
     applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
     gitCmd(worktree,['add','-A','--','.'],'stage patch');
-    gitCmd(worktree,['commit','--no-gpg-sign','-m','Materialize '+branch],'commit patch with local identity');
+    gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
     const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch');
     if(tip) {
       const cols=tip.split(/\s+/);
@@ -243,7 +265,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
       draftAttempted = true;
       try {
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-          '--title',title,'--body',summary],'open draft pull request');
+          '--title',title,'--body',description],'open draft pull request');
       } catch(error) {
         // A create call can fail after the draft was opened, and a replay can find the draft
         // the first publication opened. Look for it before reporting failure.

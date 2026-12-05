@@ -262,13 +262,16 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await waitFor(() => a.text('agent_thought_chunk').includes('worker queued'), 'queued heartbeat');
   const c1 = await claim(root1);
   await waitFor(() => a.text('agent_thought_chunk').includes('worker claimed'), 'claimed heartbeat');
-  await rpc('finish',{request_id:root1,claim_id:c1,outcome:'completed',summary:'done',result:'THE RESULT OF 1',...runEvidence});
+  const firstReceipt = await rpc('finish',{request_id:root1,claim_id:c1,outcome:'completed',summary:'done',result:'THE RESULT OF 1',...runEvidence});
   const r1 = await p1;
   assert.equal(r1.result.stopReason, 'end_turn');
   assert.equal(a.text('agent_message_chunk'), [
     'THE RESULT OF 1',
     '',
+    `Result receipt: ${firstReceipt.receipt_id}`,
     'worker runs (worker_reported, not checked by the bridge): node --test fixture.mjs exit 0; node --test failing-fixture.mjs exit 3',
+    '  output 1 (quoted worker data): "one passed"',
+    '  output 2 (quoted worker data): "one failed"',
     'worker run limit (worker_reported): No network needed',
   ].join('\n'));
   assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
@@ -278,6 +281,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const peek = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}&peek=1`, { token: acpOwner });
   assert.deepEqual(peek.worker_runs.map(({command,exit_code,output_tail})=>({command,exit_code,output_tail})),runEvidence.runs);
   assert.equal(peek.worker_run_limit,runEvidence.run_limit);
+  assert.equal(peek.report.receipt_id,firstReceipt.receipt_id);
   assert.deepEqual(lifecycle(root1), [], 'peek reads do not record consumption');
   const normal = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}`, { token: acpOwner });
   assert.deepEqual(normal, peek, 'normal and peek reads return the same assignment data');
@@ -337,8 +341,11 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const sB = (await b.newSession(noGit)).sessionId; // a relaunched T3 child is a new session
   const p4 = b.prompt(sB, brief4);
   await waitFor(() => b.rawText('agent_message_chunk').includes(`re-attached`) || b.rawText('agent_message_chunk').includes(`Work ${root4}`), 'attach 4');
-  await finish(root4, c4, 'RESULT OF 4');
-  assert.equal((await p4).result.stopReason, 'end_turn'); assert.equal(b.text('agent_message_chunk'), 'RESULT OF 4');
+  const original4 = await rpc('finish',{request_id:root4,claim_id:c4,outcome:'failed',summary:'fixture failed',result:'RESULT OF 4',...runEvidence});
+  assert.equal((await p4).result.stopReason, 'end_turn');
+  assert.match(b.text('agent_message_chunk'), /^\[worker outcome: failed\]/m);
+  assert.ok(b.text('agent_message_chunk').includes(`Result receipt: ${original4.receipt_id}`));
+  assert.ok(b.text('agent_message_chunk').includes('output 2 (quoted worker data): "one failed"'));
   assert.equal(rows(`${root4}%`).length, 1, 'exactly one assignment');
   // same session after a restart: session/load restores the pending assignment and T3's continuation prompt re-attaches without a note
   const root4b = 'dec_restart_2', s4b = (await b.newSession(noGit)).sessionId;

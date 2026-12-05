@@ -1,3 +1,4 @@
+import { workerRunEvidenceLines } from './worker-runs.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -7,9 +8,13 @@ export function formatGetSummary(job, { id, cli }) {
   const lines = [`Job ${id}: ${state}`];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+  if (job.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
   if (report?.result) lines.push('', report.result);
+  const workerRuns = workerRunEvidenceLines(job);
+  if (workerRuns.length) lines.push('', ...workerRuns);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
   if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);

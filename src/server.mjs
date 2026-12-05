@@ -1,4 +1,4 @@
-import { createPullPacing, maxBatchPull } from './pull-pacing.mjs';
+import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -196,8 +196,8 @@ function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_M
   return {manifest,refusedPaths,bytes,sha256};
 }
 
-// A normal workspace reader can get the already-verified inputs in one reply. The explicit registry
-// artifact still has its own narrower grant and delivery receipts. This never fetches a missing mirror.
+// Inline pinned inputs require the same assignment-scoped grant as the registry artifact.
+// This never fetches a missing mirror.
 function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_offset:offset=0,input_sha256:expected}) {
   const {worker,subject}=principal;
   const {assignment,request_id:requestId}=row;
@@ -205,6 +205,9 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
       assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
   const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
   if(!grant) return {};
+  const binding={request_id:requestId,claim_id:claimId};
+  const canRead=()=>toolRegistry.hasScopedReadGrant(scopedInputRegistration.name,worker,binding);
+  if(!canRead()) return {};
   if(offset%scopedSourceChunk!==0||(offset!==0&&!expected)) throw new Error('invalid pinned input offset');
   try {
     if(oauth) needScope(principal,scopeFor('read_file'));
@@ -215,12 +218,15 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     if(input.input_patch) return {};
     const mirror=mirrorPath(input.github_repo,{worker});
     const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
+    if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path))) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     if(expected!==undefined&&expected!==sha256) return {pinned_input_error:'bundle_changed'};
     if(offset>=bytes.length) return {pinned_input_error:'offset_out_of_range'};
     const end=Math.min(offset+scopedSourceChunk,bytes.length);
     const bundle={sha256,pin:manifest.pin,encoding:'base64-json',size:bytes.length,offset,
       next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
     if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
+    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
     store.recordScopedInputChunk(requestId,{
       epoch:grant.epoch,worker,sha256,chunk:offset/scopedSourceChunk,chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
       metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},
@@ -976,8 +982,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 function batchRoom(principal,freeSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const desired=freeSlots??pullPacing.free(principal,store.activeClaims(subject,worker).length);
-  return {free_lanes,ready,available,desired,next:Math.min(desired,available,ready.length,maxBatchPull)};
+  const advised=freeSlots===undefined?pullPacing.free(principal,store.activeClaims(subject,worker).length):null;
+  const {next,evidence}=describePullOffer({declared:freeSlots,advised,free:free_lanes,available,ready:ready.length});
+  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
@@ -987,17 +994,19 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,desired,next}=batchRoom(principal,freeSlots);
+  const {free_lanes,ready,available,desired,next,evidence}=batchRoom(principal,freeSlots);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
-    ready_queued>0&&desired===0?['no_worker_slots','Continue held work or poll with free_slots when your executor has capacity.']:
+    ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
+      ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
+      :'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
-  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest};
+  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
@@ -1395,7 +1404,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   sweepExpired();
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
-  if(!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)) store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId);
+  const touchedLease=!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
+    ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
   if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
   // touch above, so this is their only check; legacy jobs get a second, post-await check. It runs synchronously right before
@@ -1490,6 +1500,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+        ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker)};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
@@ -1506,7 +1517,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         catch { /* Telemetry never changes a tool result. */ }
       }
       notifyAttachedWaiter(requestId);
-      return {...receipt,...repaired.marks};
+      return {...receipt,...(!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{}),...repaired.marks};
     }
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
