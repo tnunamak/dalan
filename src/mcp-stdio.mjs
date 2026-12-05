@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
+import { encodeRequesterResult } from './owner-report-return.mjs';
+import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './acp-bridge.mjs';
@@ -205,18 +207,28 @@ export function cliError(run, label) {
   return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
 }
 
-function capped(value) {
-  const text = JSON.stringify(redactOutput(value));
-  if (Buffer.byteLength(text) <= RESULT_CAP_BYTES) return { text, structured: JSON.parse(text) };
+function capped(value,allowOwnerExact=false,ownerHistory=false) {
+  const rowHistory=ownerHistory&&allowOwnerExact&&Array.isArray(value?.work);
+  const ownerExact=allowOwnerExact&&(value?.owner_report_exact===true||
+    rowHistory&&value.work.some(row=>row?.owner_report_exact===true));
+  const text = rowHistory
+    ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
+    : encodeRequesterResult(value,ownerExact);
+  const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
+  if (Buffer.byteLength(text) <= cap) return { text, structured: JSON.parse(text) };
+  if(ownerExact) {
+    const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
+    return {text:JSON.stringify(hint),structured:hint};
+  }
   const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
 
 // The one exit for tool results: every message and value is redacted, success or error.
-const asResult = ({ isError, value, message }) => {
+const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
-  const { text, structured } = capped(value);
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -302,9 +314,9 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
+    return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait'));
   },
-  async dalan_result(args) { return asResult(await readJob(args.request_id)); },
+  async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
@@ -419,13 +431,16 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         }
         return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
       }
-      if(name==='dalan_work_recover'&&args.request_id===undefined) return asResult({value:await history(handle,token,args.after)});
+      if(name==='dalan_work_recover'&&args.request_id===undefined) {
+        const result=await history(handle,token,args.after);
+        return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
+      }
       const work=args.request_id, suffix='?id='+esc(work);
       if(name==='dalan_work_recover') {
         const result=await send('/get'+suffix+'&peek=1',token);
         if(result?.request_id!==work||result.subagent_id!==handle)
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
-        return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','offer','worker_runs','checks','artifacts','owner_report_exact']),
           subagent_id:handle,...receiptStatus(work,token)}});
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});

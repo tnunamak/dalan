@@ -28,6 +28,7 @@ import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
+import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations } from './destinations/index.mjs';
@@ -481,11 +482,9 @@ function repositoryReadScope(assignment) {
     :{scope_paths:assignment.scope_paths};
   return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
 }
-function maskedForOwner(response) {
-  const out={...response};
-  if(out.report) out.report={...out.report,summary:maskText(out.report.summary),result:maskText(out.report.result)};
+function projectedOwnerRead(response,exactOwner=false) {
+  const out=ownerReportProjection(response,exactOwner);
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
-  if(Array.isArray(out.progress)) out.progress=out.progress.map(row=>({...row,note:maskText(row.note)}));
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
   return out;
 }
@@ -823,9 +822,10 @@ function waitSummary(requestId, attention=null) {
   if(body?.break_id) return breakWaitReply(body.break_id,body.request_ids,note);
   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
   const failure=store.failureFields(requestId);
+  // Only /wait registers these response handles, after exact owner auth.
   const refusal=status==='finished'&&row.report?.outcome===PROVIDER_REFUSAL
-    ? {outcome:PROVIDER_REFUSAL,report_result:maskText(row.report.result)}:{};
-  return {status,...refusal,report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+    ? {outcome:PROVIDER_REFUSAL,report_result:row.report.result}:{};
+  return {status,...refusal,owner_report_exact:true,report_summary:row.report?.summary??null,blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1927,17 +1927,18 @@ const adminServer=http.createServer(async(req,res)=>{
       res.setHeader('Cache-Control','no-store');
       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
         Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
-      return json(res,200,{...history,work:history.work.map(maskedForOwner)});
+      return json(res,200,{...history,work:history.work.map(item=>projectedOwnerRead(item,true))});
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
-      if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
+      const operatorOnly=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
+      if(operatorOnly) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
-      const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
+      const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorOnly);
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;
@@ -1962,10 +1963,12 @@ const adminServer=http.createServer(async(req,res)=>{
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
       if(!row) throw new Error('artifact not found');
       adminOwner(req,row.request_id);
-      if(store.get(row.request_id).assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
+      const ownerRow=store.get(row.request_id);
+      if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
       try {
-        guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
+        if(!isExactOwnerArtifact(artifact.row,ownerRow.report,artifact.bytes))
+          guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
       } catch(error) {
         if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message});
         throw error;
