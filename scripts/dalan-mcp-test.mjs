@@ -40,11 +40,15 @@ for (const state of ['live', 'break', 'no_live_subscription']) {
   const admission = projectAdmission({ start: 'queued', worker_state: state, until: 'later', until_source: 'owner_reported',
     ahead: { count: 1, budget: 'budget-sentinel' },
     latency: { claimed: { n: 1, spend: 'spend-sentinel' } },
-    track_record: { worker: 'acme', kind: 'review', n: 2, outcomes: { landed: 1, budget: 'budget-sentinel' }, budget: 'budget-sentinel' },
+    track_record: { worker: 'acme', kind: 'review', n: 2, outcomes: { landed: 1, budget: 'budget-sentinel' },
+      unable_to_run_reasons: { expired: 1, guardian_denied: 2, budget: 'budget-sentinel' }, budget: 'budget-sentinel' },
     spend: 'spend-sentinel', budget: 'budget-sentinel' });
   assert.equal(admission.worker_state, state);
   assert.equal(admission.until_source, 'owner_reported');
   assert.equal(admission.track_record.outcomes.landed, 1);
+  assert.deepEqual(admission.track_record.unable_to_run_reasons, { expired: 1, guardian_denied: 2 });
+  assert.deepEqual(projectAdmission({ track_record: { unable_to_run_reasons: {} } }).track_record.unable_to_run_reasons, {});
+  assert.equal(Object.hasOwn(projectAdmission({ track_record: {} }).track_record, 'unable_to_run_reasons'), false);
   assert.doesNotMatch(JSON.stringify(admission), /spend-sentinel|budget-sentinel/);
 }
 
