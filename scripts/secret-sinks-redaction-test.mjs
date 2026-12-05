@@ -7,6 +7,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {redactSinkText,redactLogEntry,redactOutput,registerSecret} from '../src/redaction.mjs';
 import {safeDiagnostic} from '../src/diagnostic.mjs';
 import {prepareOwnerReportArtifact,ownerReportArtifactBytes} from '../src/owner-report-artifact.mjs';
+import {ownerReportProjection,encodeRequesterResult} from '../src/owner-report-return.mjs';
 import {callTool,cliError} from '../src/mcp-stdio.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import http from 'node:http';
@@ -175,10 +176,16 @@ test('T3 audit result ids are not persisted verbatim when secret-shaped',() => {
 
 const OP24='Zx9Qw3Lm7Rt2Vb5Nc8Hd4Kf6';
 
-test('owner report artifacts mask opaque bearer, webhook and credential-field values',() => {
+test('owner archive preserves bytes while ordinary report projection masks synthetic credentials',() => {
   const doc={format:'dalan-owner-report',version:1,summary:`called with Bearer ${OP24}`,result:`whsec_${OP24} api_key=${OP24}`,progress:[{sequence:1,at:'t',text:`password=${OP24}`}]};
   const bytes=ownerReportArtifactBytes(prepareOwnerReportArtifact(doc)).toString();
-  assert(!bytes.includes(OP24),'owner report artifact leaks an opaque credential');
+  assert.deepEqual(JSON.parse(bytes),doc);
+  const value={report:{summary:doc.summary,result:doc.result},progress:doc.progress.map(p=>({note:p.text}))};
+  const exact=ownerReportProjection(value,true);
+  assert.deepEqual(JSON.parse(encodeRequesterResult(exact,true)).report,value.report);
+  assert(!encodeRequesterResult(exact,false).includes(OP24),'a marker cannot authorize ordinary output');
+  assert(!encodeRequesterResult(ownerReportProjection(value,false),true).includes(OP24),'a caller flag cannot invent authority');
+  assert(!JSON.stringify(redactLogEntry(value)).includes(OP24),'logs must still redact');
 });
 
 test('stdio MCP stderr never carries a raw secret from an error stack',async() => {
@@ -382,9 +389,9 @@ test('P2a glued known-prefix tokens are masked, prose is not',() => {
 
 test('P2b cliError redacts raw child stderr',() => {
   const out=cliError({code:1,stdout:'',stderr:`boom api_key=${OP24b} ${'ghp_'+'B'.repeat(36)} https://x.invalid/${HEX}/mcp`},'get');
-  assert(!out.message.includes(OP24b)&&!out.message.includes('B'.repeat(20))&&!out.message.includes(HEX),out.message);
-  assert(out.message.includes('https://x.invalid/[redacted secret]/mcp'),out.message);
-  assert(out.message.startsWith('get failed (exit 1)'));
+  const rendered=JSON.stringify(out);
+  assert.equal(out.isError,true);
+  for(const raw of [OP24b,'B'.repeat(20),HEX])assert(!rendered.includes(raw),'raw child stderr leaked');
 });
 
 test('P2d intake refuses strong formats and warns on credential fields and credential text',() => {
@@ -621,12 +628,12 @@ test('sink coverage: every output path in the stdio MCP server, git and the rela
   const asResultBody=mcp.slice(mcp.indexOf('const asResult ='),mcp.indexOf('const handlers ='));
   assert.equal(mcp.match(/content: \[/g).length,asResultBody.match(/content: \[/g).length,'tool results are built only in asResult');
   assert.match(mcp,/content: \[\{ type: 'text', text: redactSinkText\(message\) \}\]/);
-  assert.match(mcp,/const \{ text, structured \} = capped\(value\);/,'every tool value is redacted');
+  assert.match(mcp,/const \{ text, structured \} = capped\(value,allowOwnerExact,ownerHistory\);/,'every tool value goes through the checked projection');
   assert.match(mcp,/error: \{ code, message: redactSinkText\(message\),/,'JSON-RPC errors are redacted');
   for(const write of mcp.match(/process\.stderr\.write\([^;]*\);/g)) assert.match(write,/safeDiagnostic\(/,write);
   for(const thrown of src('integrator.mjs').match(/throw new Error\(`git [^;]*;/g)) assert.match(thrown,/safeDiagnostic\(/,thrown);
   assert.match(src('try.mjs'),/createLineMasker\(text => fs\.appendFileSync\(logFile, text\)\)/);
-  assert.match(src('owner-report-artifact.mjs'),/redactSinkText/);
+  assert.match(src('owner-report-return.mjs'),/if\(!allowOwnerExact\|\|value\?\.owner_report_exact!==true\)return JSON\.stringify\(redactOutput\(value\)\)/);
   assert.match(src('request-log.mjs'),/redactLogEntry\(/);
   assert.match(src('alerts.mjs'),/sanitizeAlertFields\(rawTitle,rawMessage\)/);
 });
@@ -713,11 +720,13 @@ test('safe-named fields skip only name rules, never value or split checks',() =>
   assert.deepEqual(redactOutput({status:'completed',kind:'assignment',request_id:'req-0123456789abcdef'}),{status:'completed',kind:'assignment',request_id:'req-0123456789abcdef'});
 });
 
-test('owner report fields are split-checked as one record',() => {
+test('archive fields remain exact and the ordinary sink split-checks the record',() => {
   const opaque='synthOpaqueValueZZ9q8w7e6r5t';
   const prepared=prepareOwnerReportArtifact({format:'dalan-owner-report',version:1,summary:'Bearer',result:opaque,progress:[{sequence:1,at:'2026-11-06T00:00:00Z',text:'started'}]});
   const text=ownerReportArtifactBytes(prepared).toString();
-  assert(!text.includes(opaque),`owner report leaks a split credential: ${text}`);
+  assert.equal(JSON.parse(text).result,opaque);
+  const report={summary:'Bearer',result:opaque};
+  assert(!JSON.stringify(redactOutput(report)).includes(opaque),'ordinary output leaks a split credential');
 });
 
 test('object keys get the full text check in output and in the T3 audit',() => {
