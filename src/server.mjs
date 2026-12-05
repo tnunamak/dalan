@@ -6,7 +6,7 @@ import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
 import { createA2aRequester } from './a2a-requester.mjs';
-import { adminRequest } from './acp-bridge.mjs';
+import { adminRequest } from './admin-request.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
