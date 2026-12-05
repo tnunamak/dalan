@@ -72,6 +72,7 @@ try {
   assert.equal(olderView.owner_notes.length,1); assert.match(olderView.owner_notes[0].text,/revised by req_new_bbbbbbb1/);
   const newerView=(await cli(['get','req_new_bbbbbbb1','--json'])).value;
   assert.equal(newerView.revises.request_id,'req_old_aaaaaaa1'); assert.equal(newerView.revises.input_revision,'r2'); assert.equal(newerView.status,'queued');
+  assert.equal(newerView.report,null,'the correction carries only the new intent, not the old report');
   const retried=await submit('req_new_bbbbbbb1',['--revision','r2','--revises','req_old_aaaaaaa1']);
   assert.equal(retried.value.duplicate,true); assert.equal(read('SELECT * FROM job_revisions').length,1); assert.equal((await cli(['get','req_old_aaaaaaa1','--json'])).value.owner_notes.length,1);
   const retriedBare=await submit('req_new_bbbbbbb1',['--revision','r2']);
@@ -81,9 +82,19 @@ try {
   pass('the correction commits while the prior job runs: it is queued, the prior is claimed and told, the link shows on both, retries replay');
 
   // ---- a restart between the correction and the finish (d), then the old job finishes (a)
-  await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_aaaaaaa1','local-principal'),true);assert.equal(typeof s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result').receipt_id,'string');});
+  const oldFinish=await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_aaaaaaa1','local-principal'),true);return s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result');});
+  assert.equal(typeof oldFinish.receipt_id,'string');
   const afterRestart=(await cli(['get','req_old_aaaaaaa1','--json'])).value;
   assert.equal(afterRestart.status,'finished'); assert.equal(afterRestart.revised_by.request_id,'req_new_bbbbbbb1'); assert.equal(afterRestart.report.summary,'old summary');
+  // Auditable, not applied: the original report receipt stays on the old
+  // request (the revision link is not the report's identity), and a seeded
+  // swapped receipt fails this oracle.
+  assert.equal(afterRestart.report.receipt_id,oldFinish.receipt_id);
+  const swappedReceipt=oldFinish.receipt_id+'-swapped';
+  assert.throws(()=>assert.equal(swappedReceipt,afterRestart.report.receipt_id));
+  const correctionView=(await cli(['get','req_new_bbbbbbb1','--json'])).value;
+  assert.equal(correctionView.status,'queued'); assert.equal(correctionView.report,null,
+    'the late old result is not carried into the correction as its report');
   const decide=await cli(['decide','req_old_aaaaaaa1','accepted','--json']);
   assert.equal(decide.code,1); assert.match(JSON.stringify(decide.value),/stale_revision: req_old_aaaaaaa1 was revised by req_new_bbbbbbb1/);
   const accept=await cli(['accept','req_old_aaaaaaa1','--json']); assert.equal(accept.code,1); assert.match(JSON.stringify(accept.value),/stale_revision/);
@@ -96,8 +107,9 @@ try {
   pass('(a)+(d) correction first, restart, then the old job finishes: the report is kept, decide/accept/apply are refused, stale is recorded once');
 
   // the successor is ordinary work
-  const bGrant=await whileStopped(s=>{const g=s.claim('req_new_bbbbbbb1','W1','local-principal',100);s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return g;});
+  const bGrant=await whileStopped(s=>{const g=s.claim('req_new_bbbbbbb1','W1','local-principal',100);const f=s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return {...g,receipt_id:f.receipt_id};});
   assert.equal(bGrant.request_id,'req_new_bbbbbbb1');
+  assert.notEqual(bGrant.receipt_id,oldFinish.receipt_id,'the successor report has its own receipt');
   assert.equal((await cli(['decide','req_new_bbbbbbb1','accepted','--json'])).code,0);
   pass('the successor is accepted normally');
 
