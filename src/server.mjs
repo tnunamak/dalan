@@ -5,6 +5,8 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+import { createA2aRequester } from './a2a-requester.mjs';
+import { adminRequest } from './acp-bridge.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -24,7 +26,7 @@ import {createProtocolServices} from './protocol-services.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -1747,6 +1749,20 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   }
 }
 const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?createServiceVerifier():null;
+const requesterWorker=readEnv('DALAN_A2A_REQUESTER_WORKER');
+const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
+const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
+let a2aRequester=null;
+if(requesterWorker||requesterConnection||requesterTarget){
+  if(!as||!requesterWorker||!requesterConnection||!requesterTarget||requesterWorker===requesterTarget||
+    !workers.workers.has(requesterWorker)||!workers.workers.has(requesterTarget))
+    throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
+  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',as.publicUrl).href,worker:requesterTarget,
+    authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
+      p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
+    credential:context=>createHmac('sha256',operatorKey).update('a2a-requester-owner:'+context).digest('hex'),
+    admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText});
+}
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
@@ -1760,6 +1776,26 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!as && req.url==='/.well-known/oauth-protected-resource' && oauthMetadata && req.method==='GET') return json(res,200,protectedResource(oauthMetadata));
     // RFC 9728 / MCP auth: clients first try metadata suffixed with the MCP path, whose resource is the exact MCP URL.
     if(req.url===`/.well-known/oauth-protected-resource${publicPath}` && oauthMetadata && req.method==='GET') { if(as)res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(oauthMetadata,new URL(publicPath,oauthMetadata.OAUTH_AUDIENCE).href)); }
+    if(a2aRequester&&(req.url==='/a2a'||req.url==='/a2a/agent-card')){
+      let principal;
+      try{principal=await as.verifyBearer(req.headers.authorization,{});}
+      catch{return res.writeHead(401,{'WWW-Authenticate':'Bearer'}).end();}
+      if(!a2aRequester.allowed(principal))return res.writeHead(403).end();
+      principal.worker=principal.connection.worker;
+      res.setHeader('Cache-Control','no-store');
+      const version=req.headers['a2a-version'];
+      if(version!==undefined&&!['0.3','0.3.0','1.0'].includes(version))return res.writeHead(400).end();
+      if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
+      if(req.method==='POST'&&req.url==='/a2a'){
+        const raw=await readBody(req);
+        let message;
+        try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
+        if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
+          return json(res,200,rpcError(message.id??null,-32601,'Streaming is not enabled'));
+        return json(res,200,await a2aRequester.dispatch(message,principal,version));
+      }
+      return res.writeHead(405).end();
+    }
     if(signal&&signal.handle(req,res)) return;
     if(as&&await as.handle(req,res)) return;
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
