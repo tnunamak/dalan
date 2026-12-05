@@ -135,7 +135,8 @@ try {
     assert.equal(report('patch-cancelled'),undefined);
   }
   {
-    const batchStore=new Store(join(dir,'batch-overlap.sqlite'),{now:()=>now});
+    const batchPath=join(dir,'batch-overlap.sqlite');
+    let batchStore=new Store(batchPath,{now:()=>now});
     try {
       const id='batch-overlap';
       const job={...payload,request_id:id};
@@ -177,9 +178,35 @@ try {
       for(const wrong of [{...args,next:2},{...args,connectionId:'another-connection'}]) {
         await assert.rejects(batchStore.claimBatch(wrong,unexpected),/parameters changed/);
       }
+      const zeroArgs={...args,available:0,acquisitionId:'zero-grant-batch'};
+      const zero=await batchStore.claimBatch(zeroArgs,unexpected);
+      assert.deepEqual(zero.sealed_outcomes,[]);
+      assert.deepEqual(first.sealed_outcomes,[{slot:0,request_id:id,outcome:'granted',
+        claim_id:committed.claim_id,epoch:committed.epoch,lease_expires_at:deadline}]);
       now=Date.parse(deadline);
-      await assert.rejects(batchStore.claimBatch(args,unexpected),/claims have all ended/);
+      batchStore.db.close();batchStore=new Store(batchPath,{now:()=>now});
+      const exhausted=await batchStore.claimBatch(args,unexpected);
+      assert.equal(exhausted.retry,true);
+      assert.deepEqual(exhausted.claims,[],'original receipt is not current authority');
+      assert.deepEqual(exhausted.sealed_outcomes,first.sealed_outcomes);
       assert.equal(held().claim_id,committed.claim_id);
+      const replayZero=await batchStore.claimBatch({...zeroArgs,available:1},unexpected);
+      assert.deepEqual(replayZero,{claims:[],retry:true,sealed_outcomes:[]});
+      const late={...payload,request_id:'batch-late-slot'};
+      batchStore.submit(late,{mode:'none'},null,'offline-owner',false,null,'normal',null,late,null,'dot','worker');
+      const lateArgs={...args,acquisitionId:'sealed-before-admission'}, seen=gate(), resume=gate();
+      const waiting=batchStore.claimBatch(lateArgs,async(jobId,perJob,mode)=>{
+        seen.resolve();await resume.promise;
+        return batchStore.claim(jobId,args.claimant,args.subject,1,null,args.worker,perJob,args.leaseMs,null,args.connectionId,mode);
+      });
+      await seen.promise;
+      const settled=await batchStore.claimBatch(lateArgs,()=>null);
+      assert.deepEqual(settled.sealed_outcomes,[{slot:0,request_id:late.request_id,outcome:'not_granted'}]);
+      resume.resolve();
+      const lateReply=await waiting;
+      assert.deepEqual(lateReply.claims,[]);
+      assert.deepEqual(lateReply.sealed_outcomes,settled.sealed_outcomes);
+      assert.equal(batchStore.db.prepare('SELECT * FROM claims WHERE request_id=?').get(late.request_id),undefined);
       console.log('overlapping same-batch replay recovered one original live grant');
     } finally {batchStore.db.close();}
   }

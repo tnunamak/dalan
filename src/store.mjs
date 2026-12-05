@@ -3081,16 +3081,16 @@ export class Store {
       }
       const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
         .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
-      const fresh={parameters,ids,format:2,granted:false};
+      const fresh={parameters,ids,format:3,granted:false,closed:ids.length===0,slots:ids.map(()=>null)};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
       return {...fresh,retry:false};
     });
     // Old plans did not record completed grants; keep their conservative
     // replay-only behavior rather than possibly reissuing an ended claim.
-    let replayOnly=plan.retry&&(plan.granted||plan.format!==2);
+    let replayOnly=plan.retry&&(plan.granted||plan.closed||![2,3].includes(plan.format));
     const replies=[];
     for(const [slot,id] of plan.ids.entries()) {
-      const perJob=plan.format===2?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
+      const perJob=[2,3].includes(plan.format)?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
       const canRecover=()=>{
         const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
         return held?.worker===worker&&this.isExactClaimRetry(held,claimant,subject,perJob);
@@ -3112,6 +3112,19 @@ export class Store {
       if(!reply?.claim_id||reply.error)break;
       replies.push(reply);
     }
+    if(plan.format===3) {
+      const sealed_outcomes=this.transaction(()=>{
+        const saved=JSON.parse(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
+        if(!saved.closed) {
+          saved.slots=saved.ids.map((id,slot)=>saved.slots[slot]??{slot,request_id:id,outcome:'not_granted'});
+          saved.closed=true;
+          this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(saved),key);
+        }
+        return saved.slots;
+      });
+      // Historic outcomes describe the original decision, never a current lease.
+      return {claims:replies,retry:plan.retry,sealed_outcomes};
+    }
     if(plan.retry&&!replies.length&&(plan.ids.length===0||replayOnly)) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims:replies,retry:plan.retry};
   }
@@ -3121,8 +3134,21 @@ export class Store {
   markBatchGrant(id,acquisitionId) {
     const match=typeof acquisitionId==='string'&&/^batch_([0-9a-f]{64})_([0-7])$/.exec(acquisitionId);
     if(!match)return;
-    this.db.prepare("UPDATE bridge_state SET value=json_set(value,'$.granted',json('true')) WHERE key=? AND json_extract(value,'$.format')=2 AND json_extract(value,?)=?")
-      .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
+    const key='claim_batch_v1_'+match[1],slot=Number(match[2]);
+    const row=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key);
+    const saved=row&&JSON.parse(row.value);
+    if(saved?.format!==3) {
+      this.db.prepare("UPDATE bridge_state SET value=json_set(value,'$.granted',json('true')) WHERE key=? AND json_extract(value,'$.format')=2 AND json_extract(value,?)=?")
+        .run(key,`$.ids[${slot}]`,id);
+      return;
+    }
+    if(saved.closed||saved.ids[slot]!==id||saved.slots[slot]) throw new Error('batch slot already sealed');
+    const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    if(!held||held.acquisition_id!==acquisitionId) throw new Error('batch slot grant missing');
+    saved.granted=true;
+    saved.slots[slot]={slot,request_id:id,outcome:'granted',claim_id:held.claim_id,epoch:held.epoch,
+      lease_expires_at:this.leaseExpiresAt(held)};
+    this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(saved),key);
   }
 
   destinationBlockRecheck() {
