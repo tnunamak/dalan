@@ -185,8 +185,11 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     });
     assert.equal(denied.status, 400);
     const deniedData = JSON.parse(denied.body);
-    assert.match(deniedData.error, /invalid owner capability/i);
-    assert.deepEqual(Object.keys(deniedData), ['error'], 'refusal must not include assignment fields');
+    assert.equal(deniedData.error, 'The original work is unavailable to this requester.');
+    assert.equal(deniedData.code, 'owner_access_unavailable');
+    assert.equal(deniedData.requester_advice?.[0]?.code, 'owner_access_unavailable');
+    assert.deepEqual(Object.keys(deniedData).sort(), ['cause_code','code','error','request_certainty','requester_advice'],
+      'coarse refusal must not include assignment fields');
     assert(!denied.body.includes(requestId), 'refusal must not include the retained request');
     assertOwnedJob(observeOwnedJob());
     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
