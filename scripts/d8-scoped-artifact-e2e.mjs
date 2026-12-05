@@ -169,12 +169,22 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert.equal(response.status, 200, JSON.stringify(response.body));
       return response.body;
     };
+    const grantBody = {name:select,worker:'dot'};
+    const restrict = (binding,expiresAt,key=operator) => admin('/tools/grant',{
+      ...grantBody,scope:{...binding,expires_at:new Date(expiresAt).toISOString()},
+    },key);
     const bundleId='req_pinned_inputs';
     const requestedFiles=[unicodeFile,'src/safe.txt'];
     assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:requestedFiles})).status,200);
     const smallClaim=ok(await call('claim',{request_id:bundleId,claimant:'scoped-worker'}));
     const bundleBinding={request_id:bundleId,claim_id:smallClaim.claim_id};
     assert.equal(ok(await call('get',{request_id:bundleId})).pinned_input_bundle,undefined,'ordinary get must not supply claim-held bytes');
+    assert.equal(ok(await call('get',bundleBinding)).pinned_input_bundle,undefined,'a claim alone does not grant pinned input');
+    assert.deepEqual((await ownerGet(bundleId)).scoped_input_manifests ?? [],[]);
+    assert.equal((await admin('/tools/grant',grantBody,operator)).status,200);
+    assert.equal(ok(await call('get',bundleBinding)).pinned_input_bundle,undefined,'inline input requires an assignment grant');
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+    assert.equal((await restrict(bundleBinding,Date.now()+20_000)).status,200);
     const {pinned_input_bundle:firstPage}=ok(await call('get',bundleBinding));
     assert.equal(firstPage.pin,base);
     assert.ok(firstPage.next_offset,'fixture must exceed one page');
@@ -196,6 +206,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(!foreignGet.ok||!foreignGet.record.pinned_input_bundle,true);
     assert.equal((await admin('/cancel',{id:bundleId})).status,200);
     assert.equal(ok(await call('get',next)).pinned_input_bundle,undefined,'closed work terminates bundle access');
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
 
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';
@@ -209,10 +220,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(scopedClaim.assignment.inputs,peerClaim.assignment.inputs);
     assert.deepEqual(scopedClaim.assignment.scope_paths,peerClaim.assignment.scope_paths);
     const scopedBinding = {request_id:scopedId,claim_id:scopedClaim.claim_id};
-    const grantBody = {name:select,worker:'dot'};
-    const restrict = (binding,expiresAt,key=operator) => admin('/tools/grant',{
-      ...grantBody,scope:{...binding,expires_at:new Date(expiresAt).toISOString()},
-    },key);
+    const peerBinding = {request_id:sameScopeId,claim_id:peerClaim.claim_id};
     for (const [binding,expiresAt] of [
       [scopedBinding,Date.now()-1],
       [scopedBinding,Date.now()+24*3600_000],
@@ -245,11 +253,15 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);
     assert.equal(ok(await fetchArtifact(scopedBinding)).sha256, restrictedFirst.sha256);
     assert.equal((await publishGrant(['repo:'+repoName])).status, 200);
-    denied(await fetchArtifact({request_id:sameScopeId,claim_id:peerClaim.claim_id}),/tool unavailable/);
+    denied(await fetchArtifact(peerBinding),/tool unavailable/);
+    assert.equal(ok(await call('get',peerBinding)).pinned_input_bundle,undefined);
+    assert.deepEqual((await ownerGet(sameScopeId)).scoped_input_manifests ?? [],[]);
     denied(await fetchArtifact({...scopedBinding,claim_id:'wrong-claim'}),/tool unavailable/);
     denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden/i);
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
     denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
+    const inlineTail = {...scopedBinding,input_offset:restrictedFirst.next_offset,input_sha256:restrictedFirst.sha256};
+    assert.equal(ok(await call('get',inlineTail)).pinned_input_bundle,undefined,'revocation also closes inline continuations');
     assert.deepEqual((await ownerGet(scopedId)).publication_authority.publish_grant, ['repo:'+repoName]);
     fs.unlinkSync(installGrantFile);
     const expiresAt = Date.now()+900;
@@ -259,6 +271,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     await delay(Math.max(0,expiresAt-Date.now())+100);
     assert(!ok(await call('list_tools')).tools.some(tool=>tool.name===select));
     denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
+    assert.equal(ok(await call('get',inlineTail)).pinned_input_bundle,undefined,'expiry also closes inline continuations');
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
     for (const id of [scopedId,sameScopeId]) assert.equal((await admin('/cancel',{id})).status,200);
 

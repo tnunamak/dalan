@@ -80,6 +80,18 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const scope = grantScope(grant);
     return scope && Date.parse(scope.expires_at) > now() ? grant : null;
   };
+  const authorizedGrant = (row, worker, args) => {
+    const grant = currentGrant(row, worker);
+    if (!grant) return null;
+    const scope = grant.worker === scopedGrantWorker(worker) ? grantScope(grant) : null;
+    if (scope && !handlerFor(row).authorizeGrant(scope, args)) return null;
+    return { scope };
+  };
+  function hasScopedReadGrant(tool, worker, args) {
+    const row = getTool(tool);
+    return !!row && row.enabled === 1 && toolClass(row) === 'read' &&
+      authorizedGrant(row, worker, args)?.scope != null;
+  }
   const callerHash = (row, worker) => sha256(canonical({
     name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema), class: toolClass(row), handler: JSON.parse(row.handler),
     caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker IN (?,?) ORDER BY tool,worker')
@@ -283,10 +295,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const stale = () => ({ outcome: 'stale_registry', error: new RegistryError('stale_registry', 'call list_tools again') });
     const authorize = (current, previousHash) => {
       if (!current || JSON.parse(current.handler).kind === 't3_control') return unavailable('unknown_tool');
-      const grant = currentGrant(current, name);
+      const grant = authorizedGrant(current, name, args);
       if (!grant) return unavailable('not_granted');
-      const scope = grant.worker === scopedGrantWorker(name) ? grantScope(grant) : null;
-      if (scope && !handlerFor(current).authorizeGrant(scope, args)) return unavailable('not_granted');
+      const { scope } = grant;
       if (current.enabled !== 1) return unavailable('disabled');
       const cls = toolClass(current);
       if (callClass !== cls) return { outcome: 'wrong_class', error: new RegistryError('wrong_class', 'wrong class for this tool; see list_tools') };
@@ -507,7 +518,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
       });
   }
-  return { register, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  return { register, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------
