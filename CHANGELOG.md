@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.5
+
+- Small source edits run the checks that depend on the edited files. Unclear dependencies keep more checks in the run. Release qualification still runs the full suite.
+- Queued reviews end with `pr_head_mismatch` when the pinned pull request head moves. This lets the requester prepare a new review without repeatedly waking a worker for the old request.
+- MCP Tasks can sign and reopen requester task handles without loading the T3 integration.
+
 ## 0.9.4
 
 - Delegate in the background from Claude Code through MCP Tasks or from Codex through a custom agent. Supported host versions can bring the result back when the calling conversation is idle.
