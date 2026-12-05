@@ -566,18 +566,34 @@ try {
     const b=await start('batch-lapsed', { finish_handoff: { wait_ms: 0, idle_lease_ms: 2000 } },
       { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
     const first=await b.claimNew('req_batch_first');
+    const second=await b.claimNew('req_batch_second');
     await b.submit('req_batch_idle');
+    await b.submit('req_batch_missed');
     const handed=(await b.finish(first)).next_job;
     assert.equal(handed?.request_id,'req_batch_idle');
-    await b.awaitRequeue(handed);
-    const next=await b.claimNew('req_batch_next');
+    // Touch the first handed grant so it stays live while the second is missed.
+    await b.ok('progress',{request_id:handed.request_id,claim_id:handed.claim_id,note:'started handed work'});
+    const missed=(await b.finish(second)).next_job;
+    assert.equal(missed?.request_id,'req_batch_missed');
+    await b.awaitRequeue(missed);
     await b.submit('req_batch_fresh');
+    // During the backoff, replaying the first finish returns its still-live
+    // original grant; replaying the missed finish revives nothing. Neither
+    // replay makes a new grant for the fresh queued job.
+    const replay=await b.finish(first);
+    assert.equal(replay.next_job?.request_id,'req_batch_idle','replay returns the still-live original grant during backoff');
+    assert.equal(replay.next_job?.claim_id,handed.claim_id,'replay returns the original claim, not a new grant');
+    const deadReplay=await b.finish(second);
+    assert.equal(deadReplay.next_job,undefined,'replay does not revive the lapsed grant or make a new one');
+    assert.deepEqual(await b.queuedIds(),['req_batch_missed','req_batch_fresh'],'replays took no queued job');
+    const next=await b.claimNew('req_batch_next');
     const reply=await b.finish(next);
     assert.equal(reply.next_job,undefined);
     assert.match(reply.next_action,/claim with next=/);
     const chosen=await b.ok('claim',{request_id:'req_batch_fresh',claimant:'fixture-worker'});
     assert.ok(chosen.claim_id);
-    pass('a missed batch handoff pauses only automatic acquisition');
+    assert.equal((await b.ok('get',{request_id:'req_batch_fresh'})).status,'claimed','explicit claim still works during backoff');
+    pass('a missed batch handoff pauses only automatic acquisition; replay returns a still-live original grant and makes no new grant');
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,
