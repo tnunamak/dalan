@@ -38,3 +38,47 @@ test('explicit native template leaves one second between the child and parent ma
   assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
   assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
 });
+
+test('Codex hold setup starts only the scratch bridge and rejects a wrong service directory before start',async()=>{
+  const {prepareCodexHold}=await import('./hold-runner.mjs');
+  const fs=await import('node:fs');
+  const root=mkdtempSync(join(tmpdir(),'codex-hold-pkg-'));
+  const clean=()=>rmSync(root,{recursive:true,force:true});
+  writeFileSync(join(root,'package.json'),JSON.stringify({name:'@tnunamak/dalan',version:'fixture'}));
+  const exercise=async wrong=>{
+    let starts=0,stops=0,home;
+    const runtime={
+      run(argv,{env,input}){
+        home=env.HOME;
+        if(argv.includes('init')){fs.mkdirSync(home);return '{}';}
+        if(argv.includes('paths'))return JSON.stringify({config_dir:wrong?root:join(home,'config'),
+          data_dir:join(home,'data'),state_dir:join(home,'state'),workspace_root:join(home,'workspace')});
+        if(argv.includes('status'))return '{}';
+        if(argv.includes('mcp')){
+          const id=JSON.parse(input).params.arguments.assignment.request_id;
+          return JSON.stringify({result:{structuredContent:{request_id:id,subagent_id:'fixture-handle',status:'queued'}}});
+        }
+        const generated=argv[1];assert.equal(argv[2],'1831');
+        fs.mkdirSync(join(generated,'.codex/agents'),{recursive:true});fs.mkdirSync(join(generated,'config'));
+        writeFileSync(join(generated,'.codex/agents/dalan.toml'),'name = "dalan"\n');
+        writeFileSync(join(generated,'config/dalan.mcp.toml'),'[mcp_servers.dalan]\ncommand = "dalan"\nargs = ["mcp"]\ntool_timeout_sec = 1831\n');
+      },
+      start(argv,env){starts++;assert.deepEqual(argv,[join(root,'src/server.mjs')]);assert.equal(env.DALAN_HOME,home);return {};},
+      async ready(_child,check){check();},
+      async stop(){stops++;}
+    };
+    if(wrong){
+      await assert.rejects(prepareCodexHold({packageRoot:root,version:'fixture',port:18799,runtime}),/service directory/);
+      assert.equal(starts,0);
+    }else{
+      const result=await prepareCodexHold({packageRoot:root,version:'fixture',port:18799,runtime});
+      try{
+        assert.equal(starts,1);assert.equal(result.metadata.host_budget_seconds,1831);
+        assert.match(readFileSync(join(result.metadata.project,'.codex/config.toml'),'utf8'),/DALAN_HOME = /);
+      }finally{await result.close();}
+      assert.equal(stops,1);
+    }
+    assert.equal(fs.existsSync(home),false);
+  };
+  try{await exercise(false);await exercise(true);}finally{clean();}
+});

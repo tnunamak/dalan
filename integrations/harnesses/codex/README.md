@@ -8,3 +8,20 @@ This adapter uses native `spawn_agent`, `followup_task` and Codex's native wait/
 4. On an authorized host, verify that the native spawn tool sees `dalan`, that the child actually sees the configured Dalan MCP, and that native completion delivers the original report digest; use `followup_task` on the same native handle and confirm one linked Dalan request. This is a host gate. Timeout only leaves a pending job; never start a second job on that evidence.
 
 References: [plugin manifest](https://developers.openai.com/plugins/build/plugins), [custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [MCP timeout and tool filtering](https://learn.chatgpt.com/docs/config-file/config-reference). The deterministic fixture checks generation and TOML syntax, not real activation, timing or exact output transport.
+
+### Prepare a queued hold without starting Codex
+
+`node integrations/harnesses/codex/hold-runner.mjs /absolute/pinned/dalan VERSION UNUSED_PORT`
+starts only a private scratch loopback bridge and leaves one repository-free
+job queued. It writes one JSON setup line, streams the scratch bridge log
+to the parent terminal, and stages an isolated project with explicit MCP
+environment and the host wait budget. Ctrl-C stops only that bridge and
+removes its scratch root. Do not pair a worker.
+
+In a different terminal, an authorized operator opens their approved test
+client in the printed project, launches one native `dalan` child with the
+printed durable IDs, and directs it to wait once for 1800 seconds on the
+original request instead of making a new offer. Check the project is trusted
+only for this fixture and that it sees the isolated MCP server. The runner
+never starts Codex, edits a global profile, copies sign-in state, or claims
+native telemetry. This setup alone does not prove the installed 30-minute hold.
