@@ -277,12 +277,22 @@ try {
   // the transferred brief and the patch input inside it.
   {
     fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['custom.txt', 'mixed/owner-only'], exceptions: [] }), { mode: 0o600 });
+    const {repositoryContext: beforeMixed} = await prepareAssignmentWithContext(request, options);
+    const withheldCount=summary=>Number(/\b(\d+) untracked files?:/.exec(summary)?.[1]??0);
     const exact = 'export const exact = "keep  spaces";\n// trailing space \n';
     write('mixed/allowed.mjs', exact);
     write('mixed/.env', 'MIXED_DO_NOT_INLINE_ENV\n');
     write('mixed/owner-only/inherited.txt', 'MIXED_DO_NOT_INLINE_INHERITED\n');
     write('mixed/known.txt', `ghp_${'Y'.repeat(30)}\n`);
-    const mixed = await pack(), mixedDiff = extractDiff(mixed.brief);
+    const {assignment:mixed,repositoryContext:mixedVisibility}=await prepareAssignmentWithContext(request, options);
+    const mixedDiff=extractDiff(mixed.brief);
+    assert.ok(mixedDiff.includes('+++ b/mixed/allowed.mjs'),'ordinary source belongs to the patch, not just the brief');
+    assert.doesNotMatch(mixed.brief,/omitted: mixed\/allowed\.mjs/);
+    assert.doesNotMatch(mixedVisibility,/mixed\/allowed\.mjs/);
+    const withheld=['mixed/.env','mixed/known.txt','mixed/owner-only/inherited.txt'];
+    for(const name of withheld) assert.ok(mixedVisibility.includes(JSON.stringify(name)),name);
+    assert.equal(withheldCount(mixedVisibility)-withheldCount(beforeMixed),withheld.length,
+      'only the three intentionally withheld additions increase the untracked omitted count');
     assert.ok(mixedDiff.includes('+export const exact = "keep  spaces";\n+// trailing space \n'),
       'allowed source survives with exact bytes');
     for (const file of ['mixed/.env', 'mixed/owner-only/inherited.txt', 'mixed/known.txt']) {
