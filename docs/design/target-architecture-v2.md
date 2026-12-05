@@ -57,7 +57,7 @@ Reference: a Claude Code `Agent` subagent or a Codex `spawn_agent` child. Gap ki
 | `assignments.thread_id`, `environment_id` NOT NULL; delivery string only `none` or `t3:` | **Changes** | Delivery becomes `{adapter, address, adapter_version}`, with T3 columns moved into the T3 adapter's own table. The core names no host. |
 | Worker catalog `read_file`, `apply_patch`, `run_check` | **Changes**: kept for workers without a computer | A worker with its own computer gets the work as repo, base and task, and returns a branch or patch with evidence. |
 | Host `run_check` allowlist and `scope_paths_read_isolation_unavailable` | **Changes**: becomes acceptance evidence, not the worker's only test route | Owner-side checks still run on the returned branch when configured. They label their evidence `bridge_observed`; the worker's own runs are labeled `worker_reported`. |
-| Name-based refusals (`auth`, `sign*`, `token`, `*secret*` soft names) | **Changes**: soft names stop refusing | Safety is "no secrets, tokens or keys reach a worker". Soft-name matches inside a directory scope are dropped from what ships and noted; they no longer refuse the job. A hard secret path that the caller names explicitly (as a scope, output, diff or patch path) still refuses the job (`inspectPath`, `src/submission-policy.mjs`): the caller asked for a secret file. A soft-name file the caller names explicitly also still refuses, because the content scan misses secrets in formats it does not know; the refusal names the file and the rule it matched, and says to rename or redact the file. The exclusion, symlink and patch-authorization boundary stays (`src/submission-policy.mjs#validateSubmission`, `src/submission-policy.mjs#inspectPath`). Content scanning (`hasSecretContent`) stays as defense in depth, not as proof. |
+| Name-based refusals (`auth`, `sign*`, `token`, `*secret*` soft names) | **Changes**: withhold files from the delivered inputs | A repository build retains implementation scope when it contains a known credential path. Dalan omits that file, records the exclusion, and enforces it on reads, writes and returned patches. A request for the excluded bytes or a patch to modify them is refused at that operation. Secrets in the brief or patch remain inadmissible. Content scanning is defense in depth. |
 | `status.dispatch` scoped to `dot` | **Changes**: per worker | It stays as a simple dispatch diagnostic, keyed by worker name. The admission answer (section 6) does not replace it. |
 | `dalan wait` loops as the wake for non-T3 callers (`docs/local-agent-requester.md`) | **Goes** as the documented wake | It stays as a tool for scripts. Section 4.3 gives native wakes. |
 
@@ -76,7 +76,7 @@ Operations, the same on every route: `delegate`, `forecast`, `status`, `result`,
 
 ## 4. Requester routes (versioned, disposable adapters)
 
-The rule: **the caller uses the subagent call its host already has.** Dalan supplies an adapter per host. Each adapter states which capabilities it actually delivers (design for the expected capabilities; advertise only the delivered ones).
+The rule: **the caller uses the subagent call its host already has.** Dalan supplies an adapter per host. Each adapter states which capabilities it actually delivers (design for the expected capabilities; advertise only the delivered ones). When a compatible authorized worker is available, use this route first for any coding task a caller would give a local child, including full features. Pick the worker by the tools the job needs and current availability. Use a local child when the work depends on unpublished files or local tools. Callers supply real demand through these routes.
 
 ### 4.1 T3 Code child task (primary; covers Claude and Codex threads in T3)
 
@@ -130,6 +130,21 @@ When a peer speaks A2A, Dalan maps A2A task, message and artifact to work, quest
 - `status.dispatch` stays as a simple diagnostic beside this answer (section 2).
 - No delegated-agent product shows a reliable ETA (see the prior-art list). Dalan reports only measured values with their basis, so a caller can judge them.
 
+### 6.1 Worker capacity and pacing
+
+A caller gives the worker a task and a pushed repository anchor. Dalan tells the caller when that job can start, offers the worker exactly the work it can claim, and delivers pinned inputs through the same live claim. The worker uses its own tools and returns its result through the caller's native child route.
+
+| Decision | Dalan parity rows from §1.1 | Acceptance |
+|---|---|---|
+| Full-feature delegation is the default. A build marker selects implementation of the whole authorized repository. Old file hints describe focus. Exclude known secret paths mechanically. | D1 call, D8 repository access, D9 execution, D16 pushed anchor | The native caller submits one build spanning multiple directories on a pushed commit. The worker can edit across the repository and return a patch. Known secret inputs and writes are withheld. No file-count rule. |
+| Each worker gets its own capacity reading. Base a configured ceiling on observed simultaneous claims and genuine provider limits. Use eligible ready work and usable lanes after reservations and holds to compute the one `next_action` on list, claim, progress and finish. | D2 admission, D12 breaks, D14 session length, D17 worker state | Four usable lanes and four ready jobs offer four. Four lanes and one ready job offer one. A hold or reservation reduces the offer with its reason. Recorded claim and session evidence make it possible to verify and revise the ceiling. Silence alone does not establish a provider limit. |
+| Activity on the live claim refreshes its idle lease within the worker's configured limit. Publish the effective duration and deadline. Where a negotiated protocol uses explicit renewal, use its renewal command. | D2 admission, D7 progress, D11 recovery | The current holder's activity moves the deadline. Earlier epochs, expired claims and foreign connections cannot renew it. A queue listing or other work cannot extend the lease. |
+| Authorized scoped reads get one pinned file bundle and manifest, with a hash per path and a digest for the whole bundle. Deliver it inline if it fits; page the same verified bytes by digest when it does not. | D8 repository access, D11 recovery, D16 pushed anchor | A worker reads several pinned files without per-file forge requests. Retrying the bundle returns the same digest or an explicit discrepancy. The worker needs the live read authority throughout delivery. The owner can distinguish a complete set from omitted inputs. |
+| Known blocked work stays visible with its reason and stays out of ready counts, admission forecasts, dispatch and wakes until verified eligible again or retired. | D2 admission, D12 breaks, D17 worker state | A blocked queue head cannot remove an eligible job from an offer or generate a wake. On reopen, the same rules apply to the persisted block. |
+| Count unsuccessful runs by observed reason, alongside the cohort size. Keep rate-limit evidence distinct from worker-reported inability to run. | D13 policy refusals, D15 output quality, D17 track record | Compare live intervals by worker, kind and release. A reason breakdown sums to the displayed count. An inferred reason never becomes a confirmed provider refusal. |
+
+The D-numbers here are the caller's parity rows. Section 14 names its separate taxonomy and protocol packet identifiers. Fixtures prove the relevant decisions in isolation. Update the deployment parity evidence after the corresponding live requester and worker journeys.
+
 ## 7. Worker capability (full native ability)
 
 ### 7.1 Inputs
@@ -152,7 +167,7 @@ Authority to push is a **standing grant** on the relationship (the C2 #33 author
 
 ### 7.4 What a worker may receive
 
-Anything in the repos and data the relationship grants, including other people's data where the owner allows it, within the scoped paths of the work. The one hard line: no secrets, tokens or keys. Whole-job refusals by path name go away; the hard secret-file list removes those files from what Dalan ships. Content scanning stays as defense in depth; it is not proof that nothing secret left.
+A repository build can work across the whole authorized repository at the pushed anchor. A declared read-only set remains limited to its authorized paths. Dalan withholds known secret, token and credential files from the delivered inputs and prevents changes to those files through the bridge. File-name and path hints in a build marker describe the job's focus without changing repository authority. Content scanning stays as defense in depth.
 
 ## 8. What Dalan reports
 
@@ -222,6 +237,8 @@ Where the line is crossed today, and where each piece moves:
 | The worker capability vocabulary admits only `t3` (`src/workers.mjs#parseWorkers`) | Host in core | A capability registry owned by adapters. |
 | Patch landing (turning a worker patch into a branch and draft PR) done by operator tooling | Tooling doing bridge work | Dalan's materialize step, under the owner's standing grant (section 7.3). Tooling keeps only its own merge policy. |
 | Admission decisions in an operator gate (deny, then override on repeat) | Tooling doing bridge work | Dalan's admission answer at the call (section 6). An operator gate may still apply its own routing policy on top. |
+
+Operator filler and campaign queues use the public API. Dalan works with zero filler: ordinary callers hand coding jobs to their compatible remote child by default (section 4). Measure that requester demand outside the bridge. Dalan owns only which admitted work is eligible, when a worker can claim it, and what the caller sees (D1, D2 and D17).
 
 Test for the rule: a second operator with no fleet could install Dalan, use every requester route, and see no name or rule from this operator. And this operator's tooling keeps working across a Dalan schema change.
 
