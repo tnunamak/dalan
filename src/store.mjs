@@ -3999,6 +3999,8 @@ export class Store {
     const row=this.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(id);
     if(!row||this.isProtocolJob(id)||this.pullQueue.row(id))return null;
     if(row.status==='queued') {
+      const prior=this.db.prepare('SELECT claimed_at FROM claims WHERE request_id=?').get(id);
+      if(prior)return {state:'queued',started_at:null,previous_acceptance_at:prior.claimed_at};
       const reservation=this.admissionReservation(row.target_worker);
       if(reservation?.request_id===id&&this.admissionOpen()&&!this.paused()&&!this.holdingBreak(row.target_worker)&&
          !this.capacityHoldUntil(row.target_worker)&&!this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=?').get(id))
@@ -4023,9 +4025,14 @@ export class Store {
       if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)throw new Error('KEY_CONFLICT: withdrawal key changed');
       return JSON.parse(prior.receipt);
     }
-    const view=this.offerView(id), result=this.cancelIfQueuedInTransaction(id);
+    const view=this.offerView(id);
+    // A claim can end and release its lane without proving the worker stopped.
+    const requeuedAfterAcceptance=view?.previous_acceptance_at!=null;
+    const result=requeuedAfterAcceptance
+      ?{request_id:id,status:'queued',cancelled:false}
+      :this.cancelIfQueuedInTransaction(id);
     const disposition=result.cancelled?'withdrawn_while_queued':
-      view?.state==='accepted'||view?.state==='started'?'already_accepted':
+      view?.state==='accepted'||view?.state==='started'||requeuedAfterAcceptance?'already_accepted':
       view?.state==='unresolved'?'acceptance_unresolved':'already_terminal';
     const receipt={...result,disposition,offer_at_decision:view};
     this.db.prepare('INSERT INTO offer_withdraw_receipts VALUES(?,?,?,?)')

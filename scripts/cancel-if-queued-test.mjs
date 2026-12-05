@@ -42,6 +42,7 @@ try {
   assert.deepEqual(store.cancelIfQueued('req_ciq_race',{key:'race-claim-first',owner:'owner'}),claimWins[1].result);
   assert.throws(()=>store.cancelIfQueued('req_ciq_race',{key:'race-claim-first',owner:'unrelated'}),/invalid owner capability/);
   assert.equal(store.get('req_ciq_race').cancelled_at,null);
+  store.finish('req_ciq_race',claimWins[0].result.claim_id,'completed','done','done');
   // Reverse the lock winner: the claimant must observe committed cancellation and get no authority.
   store.submit(payload('req_ciq_cancel_wins'),none,'env','owner',false,null,'normal',meta);
   const cancelWins=await competingWrites(join(dir,'bridge.db'),[
@@ -54,6 +55,20 @@ try {
   assert.throws(()=>store.cancelIfQueued('req_ciq_cancel_wins',{key:'different',owner:'owner'}),/KEY_CONFLICT/);
   assert.match(cancelWins[1].error,/assignment cancelled/);
   assert.ok(!store.get('req_ciq_cancel_wins').claim);
+
+  // Requeue releases the lane. It does not prove the first claimant stopped.
+  const requeued='req_ciq_accepted_requeued';
+  store.submit(payload(requeued),none,'env','owner',false,null,'normal',meta);
+  store.claim(requeued,'dot');
+  const previousAcceptance=store.offerView(requeued).accepted_at;
+  assert.equal(store.abandon(requeued,{actor:'system',reason:'lease_expired'}).status,'queued');
+  const attempt={key:'requeued-is-not-new',owner:'owner'};
+  const afterRequeue=store.cancelIfQueued(requeued,attempt);
+  assert.equal(afterRequeue.disposition,'already_accepted');
+  assert.equal(afterRequeue.cancelled,false);
+  assert.equal(afterRequeue.offer_at_decision.previous_acceptance_at,previousAcceptance);
+  assert.equal(store.get(requeued).status,'queued');
+  assert.deepEqual(store.cancelIfQueued(requeued,attempt),afterRequeue);
 
   // stable owner token: HMAC(secret, request_id) re-derives the same capability after any process restart
   const secret='adapter-secret', token=id=>createHmac('sha256',secret).update(id).digest('hex');
