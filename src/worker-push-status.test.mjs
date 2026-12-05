@@ -55,3 +55,17 @@ test('unmanaged route labels the observation without naming a provider failure',
   assert.equal(s.alert,'queued_without_known_live_push');
   assert.equal(s.last_verified_at,null);
 });
+
+test('owner worker adapter status does not fabricate negotiation or expose private route fields',async()=>{
+  const {workerAdapterStatus}=await import('./worker-adapter-status.mjs');
+  assert.deepEqual(workerAdapterStatus(),{adapter:null,registered:false,negotiated_version:null,qualification_readiness:'unknown'});
+  assert.deepEqual(workerAdapterStatus({adapter:'mcp'}),{adapter:'mcp',registered:false,negotiated_version:null,qualification_readiness:'unknown'});
+  const registration={adapter:'mcp',registered:true,negotiated_version:'1.0',qualification_readiness:'ready',
+    destination:'https://private.invalid',connection_id:'not for display',secret:'not for display'};
+  assert.deepEqual(workerAdapterStatus({adapter:'mcp',registration}),
+    {adapter:'mcp',registered:true,negotiated_version:'1.0',qualification_readiness:'ready'});
+  assert.equal(workerAdapterStatus({adapter:'registry-questions-v1',registration}).qualification_readiness,'unknown');
+  assert.equal(workerAdapterStatus({adapter:'mcp',registration:{...registration,negotiated_version:null}}).qualification_readiness,'unknown');
+  assert.equal(workerAdapterStatus({adapter:'mcp',registration:{...registration,qualification_readiness:'unqualified'}}).qualification_readiness,'unqualified');
+  assert.equal(workerAdapterStatus({adapter:'unregistered',registration}).adapter,null);
+});

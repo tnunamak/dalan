@@ -116,6 +116,7 @@ export function withEvidence(row) {
 
 // Committed adapter qualification is independent of per-worker authority grants.
 export const ADAPTER_QUALIFICATIONS = Object.freeze({
+  'a2a-owner-step-v1': Object.freeze({capabilities: Object.freeze({})}),
   mcp: Object.freeze({capabilities: Object.freeze({})}),
   'registry-questions-v1': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
   'protocol-v0': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
