@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { Store } from '../src/store.mjs';
 import { parsePrompt } from '../src/acp-bridge.mjs';
+import { safeRequesterAdvice } from '../src/requester-advice.mjs';
 
 const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function readRowOrThrow(', start);
@@ -43,6 +44,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
       now += after;
       return { status };
     },
+    safeRequesterAdvice,
     refuse: (message, details) => Object.assign(new Error(message), details),
     readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
   });
@@ -157,11 +159,38 @@ clearInterval(keepAlive);
 console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
 
 
+// The VM exercises the production helpers, not a parallel cancellation rule.
+const withdrawalAt=source.indexOf('\nconst isKeyedWithdrawal = ');
+const withdrawalEnd=source.indexOf('\n// Find the assignment',withdrawalAt);
+assert(withdrawalAt>=0&&withdrawalEnd>withdrawalAt);
+const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
+
 // Run the production cancellation functions in isolation using saved session state.
 {
   const a=source.indexOf('\nasync function cancelYieldedSession('),b=source.indexOf('\n}',source.indexOf('\nasync function cancelPending(',a));
   assert(a>=0&&b>a);
   const replayAt=source.indexOf('\nfunction completedReplay(');
+  const acquireAt=source.indexOf('\nasync function acquire(');
+  const beforeSubmit=source.indexOf('\n  const briefHash =',acquireAt);
+  assert(acquireAt>=0&&beforeSubmit>acquireAt);
+  // Continued ordinary work reconstructed from the exact owner row lacks an
+  // old root alias. Neither a missing row nor absent alias is a keyed receipt.
+  const parsed={brief:'original assignment',requestRoot:'original_saved_request'};
+  let lookedUp=[];
+  const guard=new Function('readRow','attemptId','explicitReadIntent',`
+    ${withdrawalHelpers}
+    ${source.slice(acquireAt,beforeSubmit)}
+      return parsed;
+    }
+    return {acquire,isKeyedWithdrawal};
+  `)(async rid=>{lookedUp.push(rid);return null;},(id,n)=>n===1?id:id+'_r'+n,()=>null);
+  assert.equal(guard.isKeyedWithdrawal(null,undefined),false);
+  assert.equal(guard.isKeyedWithdrawal({request_id:'fixture_job',status:'cancelled',cancelled_reason:'expired'},'fixture_job'),false);
+  assert.equal(guard.isKeyedWithdrawal({request_id:'fixture_job',status:'cancelled',
+    offer:{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'}},'fixture_job'),true);
+  assert.equal(await guard.acquire({},parsed,{pending:null}),parsed);
+  assert.deepEqual(lookedUp,[],'ordinary Continue must not probe an absent legacy root');
+
   const sourceSlice=source.slice(replayAt>=0?replayAt:a,b+2);
   for (const stale of [false,true]) {
   const saved={pending:{rid:'live',work_id:'live',notes:[]},completed:[],builds:[]};
@@ -171,6 +200,7 @@ console.log('worker-break-wait-test: PASS (held-break, worker isolation and canc
     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
       currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
+    ${withdrawalHelpers}
     ${sourceSlice}
     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
   `)({
@@ -202,7 +232,7 @@ for (const failFirst of [false, true]) {
   const ctl={pending:saved.pending};
   const session={id:'test',ctl,cancelledRid:null};
   let intent=null, requests=0, retries=0;
-  const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
+  const run=runInNewContext(withdrawalHelpers+source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
     currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
     cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
     readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},

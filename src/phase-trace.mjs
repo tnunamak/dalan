@@ -11,9 +11,10 @@ const OFFER_ALERT_INTERVAL_MS=30*60_000;
 const HANDOFF_BACKOFF_MS=5*60_000;
 const iso=ms=>new Date(ms).toISOString();
 const gap=(from,to)=>from==null||to==null?null:Math.round(to-from);
-export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
+export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null}) {
   // Telemetry only: a failing log write (full disk, missing directory) must never change a tool result or a wake delivery.
   const log=entry=>{try{write(entry);}catch{}};
+  const trace=(event,...fields)=>{try{telemetry?.[event]?.(...fields);}catch{}};
   const listed=new Map(),woke=new Map(),fresh=new Map(),active=new Map(),offers=new Map(),lastOfferAlert=new Map(),handoffBackoff=new Map();
   const remember=(map,key,value)=>{map.set(key,value);while(map.size>max)map.delete(map.keys().next().value);};
   // Measurement only: how long a claim goes quiet between the holder's calls. A claim that ends by cancel or lease expiry
@@ -78,6 +79,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
     // One wake webhook attempt. `attemptAt` is when the send began; `ackMs` is how long the receiver took to answer (null on a transport error).
     wake({item,worker,attemptAt,ackMs,status,state}) {
       const created=Date.parse(item.created_at);
+      trace('delivery',{requestId:item.request_id,eventId:item.id,attemptAt,endAt:now(),outcome:state==='delivered'?'delivered':'failed'});
       log({kind:'wake_delivery',event_id:item.id,request_id:item.request_id??null,worker,wake_kind:item.wake_kind??null,state,http_status:status??null,
         enqueued_at:item.created_at,attempt_at:iso(attemptAt),queued_to_attempt_ms:gap(created,attemptAt),ack_ms:ackMs==null?null:Math.round(ackMs)});
       if(item.request_id&&state==='delivered'&&!woke.has(item.request_id)) remember(woke,item.request_id,{attemptAt,ackAt:ackMs==null?null:attemptAt+ackMs});
@@ -87,6 +89,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
       // A handoff claim has no wake and no listing of its own: whatever an earlier failed or lapsed attempt left behind is not its timing.
       const at=now(),seen=handoff?null:listed.get(requestId)??null,wake=handoff?null:woke.get(requestId)??null,created=Date.parse(createdAt);
       listed.delete(requestId);woke.delete(requestId);
+      trace('claim',{requestId,claimId,createdAt});
       // Send, answer and listing are separate stamps. A row listed before the answer came back (or before the send) has no known order: null, never a negative gap.
       const wakeToListed=wake&&wake.ackAt!=null&&seen!=null&&seen>=wake.ackAt?gap(wake.ackAt,seen):null;
       remember(fresh,requestId,{claimId,subject,worker,at,handoff});
@@ -98,6 +101,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
     },
     handoffBackingOff(worker) { return now()<(handoffBackoff.get(worker)??0); },
     expired(requestId) {
+      trace('expire',requestId);
       const claim=fresh.get(requestId);
       if(claim) {
         fresh.delete(requestId);

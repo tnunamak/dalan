@@ -1,3 +1,7 @@
+import { asFreshAcpIntent } from './owner-capability.mjs';
+import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
+import { createWorkerInstructionRelease, releaseMetadataKey } from './worker-release-instructions.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -6,6 +10,7 @@ import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
 import { createPhaseTrace } from './phase-trace.mjs';
+import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import http from 'node:http';
@@ -36,6 +41,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
@@ -246,7 +252,9 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     return {};
   }
 }
-const phaseTrace = createPhaseTrace({ log });
+const bridgeTelemetry=createBridgeTelemetry();
+const traceBridge=(event,...args)=>{try{bridgeTelemetry[event](...args);}catch{}};
+const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry});
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
@@ -489,6 +497,8 @@ function maskedForOwner(response) {
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
   if(Array.isArray(out.progress)) out.progress=out.progress.map(row=>({...row,note:maskText(row.note)}));
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
+  const advice=lifecycleAdvice(out);
+  if(advice.length)out.requester_advice=advice;
   return out;
 }
 const publicClaimFields=['request_id','claimant','subject','claimed_at','last_progress_at','last_claim_activity_at','worker','epoch','state','abandoned_at','abandon_reason','lease_expires_at','run_deadline_at','heartbeat_interval_ms','activity','destination_revision'];
@@ -525,7 +535,7 @@ function publicWorkerGet(response) {
 function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point && (!readEnv('DALAN_CRASH_REQUEST_ID') || readEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
 const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
-function json(res, status, value, eventStream = null) { if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
+function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
@@ -810,7 +820,7 @@ function artifactIdsFor(requestId, report) {
   return [...ids];
 }
 function breakWaitReply(breakId,requestIds,note) {
-  return {status:'worker_break',break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
+  return {status:'worker_break',requester_advice:[adviceFor('worker_break')],break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
     request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
 }
 function activeBreakWait(row) {
@@ -827,7 +837,8 @@ function waitSummary(requestId, attention=null) {
   const failure=store.failureFields(requestId);
   const refusal=status==='finished'&&row.report?.outcome===PROVIDER_REFUSAL
     ? {outcome:PROVIDER_REFUSAL,report_result:maskText(row.report.result)}:{};
-  return {status,...refusal,report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const advice=lifecycleAdvice({...row,...failure,status});
+  return {status,...refusal,...(advice.length?{requester_advice:advice}:{}),report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1176,8 +1187,10 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
 // hourly sweep retries. A repeated finish finds no row and does nothing.
 function cleanupFinishedWorkspace(requestId) {
   if(!workspace) return;
+  const startedAt=Date.now();
   void workspace.removeTerminalWorkspace(requestId)
-    .catch(error=>log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message}));
+    .then(changed=>{if(changed)traceBridge('cleanup',{requestId,startedAt,outcome:'cleaned'});})
+    .catch(error=>{traceBridge('cleanup',{requestId,startedAt,outcome:'cleanup_failed'});log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message});});
 }
 // A loader failure carries host paths or quotes the file. Every caller of this policy gets the Store's fixed error instead.
 function repoPolicyFor(assignment) {
@@ -1588,6 +1601,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           };
         }
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
           if(a.outcome==='completed') pullPacing.observe(principal,'completed');
@@ -1659,16 +1673,45 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
-async function dispatch(message,principal,signal,callId,onOffer) {
+const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
+  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
+const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
+async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   const p=message.params??{};
   switch(message.method) {
-    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:{},events:{}},params:p});
+    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:oauth&&!principal.local&&principal.scopes.has('dalan.read')?{listChanged:true}:{},events:{}},params:p});
     case 'initialize': return {protocolVersion:['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(p.protocolVersion)?p.protocolVersion:'2025-11-25',capabilities:{tools:{},events:{}},serverInfo};
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+    case 'tools/call': {
+      try {
+        const claimed=p._meta?.[releaseMetadataKey];
+        const incompatible=workerRelease.refusal(principal,claimed,p.name);
+        if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
+          structuredContent:incompatible,isError:true};
+        const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        if(!signal?.aborted){
+          const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
+            typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
+          workerRelease.observed(principal,claimed,{worked:work});
+          if(['claim','get'].includes(p.name)){
+            const instructions=workerRelease.pending(principal);
+            if(instructions&&onReleaseSent){
+              onReleaseSent(()=>workerRelease.sent(principal));
+              return {content:[{type:'text',text:JSON.stringify(redactOutput({...result,worker_release:instructions}))}],isError:false};
+            }
+          }
+        }
+        return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
+      } catch(e) {
+        traceBridge('refuse',p.arguments?.request_id,p.name);
+        const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
+        return error;
+      }
+    }
     case 'events/list': return {events:[event]};
     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
@@ -1712,6 +1755,20 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
     if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
     outcome.state.phase='dispatch';
+    if(rpc.method==='subscriptions/listen'){
+      if(!oauth||principal.local||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
+      if(!isWorkerListen(rpc,req.headers))return json(res,400,rpcError(rpc.id,-32022,'Unsupported listener protocol version'));
+      const listenerGone=new AbortController();
+      res.once('close',()=>listenerGone.abort());
+      const stillAuthorized=async()=>{try{
+        if(listenerGone.signal.aborted)return false;
+        const fresh=as?await as.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
+        return fresh.issuer===principal.issuer&&fresh.subject===principal.subject&&(fresh.client_id??null)===(principal.client_id??null)&&(fresh.connection_id??null)===(principal.connection_id??null)&&
+          resolveWorker(workers,fresh)===principal.worker&&fresh.scopes.has('dalan.read');
+      }catch{return false;}};
+      const exchange=await workerListen({rpc,headers:req.headers,principal,signal:listenerGone.signal,stillAuthorized});
+      return await writeWorkerListen(res,exchange,listenerGone.signal);
+    }
     const stream=readEnv('DALAN_TRIAL_SSE')==='1'&&acceptsMcpEventStream(req.headers.accept);
     // Finish handoff must stop at disconnect. The SDK handles stream framing;
     // Dalan retains authorization, dispatch, receipt accounting and abort fencing.
@@ -1721,7 +1778,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       onFrame:frame=>{terminal=frame;},
       dispatch:async message=>{
         try {
-          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)));
+          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}));
           return {jsonrpc:'2.0',id:message.id,result:message.method==='initialize'?result:{resultType:'complete',...result}};
         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
@@ -1733,9 +1790,18 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false;
+  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false;
   try {
-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
+    const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
+    if(operation){
+      bindOwnerProblemResponse(res);
+      if(operation.status){
+        if(operation.allow)res.setHeader('Allow',operation.allow);
+        return json(res,operation.status,{error:'owner routing refusal'});
+      }
+      url.pathname=operation.legacy;
+    }
+    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
     if(url.pathname.startsWith('/protocol/service/')) {
       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
@@ -1787,7 +1853,7 @@ const adminServer=http.createServer(async(req,res)=>{
         validateProtocol(body.assignment.protocol);
       }
       const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
-      if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw new Error('subagent_unavailable');
+      if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
       const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
@@ -1907,7 +1973,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
         log({kind:'submit_deferred',...rejected,reason_codes:order.reasons.map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
-        return json(res,409,{error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds});
+        return json(res,409,{error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
+          request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
       }
       const submissionWarnings=order?.warnings??[];
       const readiness=order?.check_readiness??null;
@@ -1922,6 +1989,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         admitWorkerAdapter();
       }
+      mutationMayHaveCommitted=true;
       const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
@@ -1936,6 +2004,17 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+    if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
+      const requestId=id(url.searchParams.get('id')), owner=req.headers['x-owner-capability'];
+      res.setHeader('Cache-Control','no-store');
+      if(url.pathname==='/continuing/questions')return json(res,200,{request_id:requestId,questions:store.continuingQuestions(requestId,owner)});
+      return json(res,200,store.continuingEvents(requestId,owner,{after:Number(url.searchParams.get('after')??0),
+        limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')}));
+    }
+    if(req.method==='POST'&&url.pathname==='/continuing/decline') {
+      const requestId=id(body.id), questionId=str(body.question_id,'question_id',128);
+      return json(res,200,store.declineContinuingQuestion(requestId,req.headers['x-owner-capability'],questionId));
+    }
     if(url.pathname==='/subagent'&&req.method==='GET') {
       res.setHeader('Cache-Control','no-store');
       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
@@ -1944,8 +2023,15 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
-      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
-      const operatorPeek=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
+      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
+        if(operation)throw ownerAccessError('assignment not found');
+        if(/^msg_/.test(requestId)&&req.headers['x-owner-capability']===undefined) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+        if(url.searchParams.get('peek')==='1'&&url.searchParams.get('admission')==='1'&&
+          asFreshAcpIntent({file:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
+            requestId, token:req.headers['x-owner-capability']})) throw new Error('assignment not found');
+        throw ownerAccessError('assignment not found');
+      }
+      const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
       if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
@@ -2040,7 +2126,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse']),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -2238,6 +2324,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
@@ -2254,7 +2341,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:e.message.slice(0,300),...(reasons?{verdict,reason_codes:reasons.map(r=>r.code)}:{}),bytes:e.bytes??null,attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
     const shown=publicErrorText(e,'admin request');
-    json(res,infrastructure?503:400,{error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
+    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),
+      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   }
 });
 

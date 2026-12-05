@@ -54,7 +54,7 @@ export class TaskError extends Error {
 function checkRead(reply) {
   if (!reply.isError) return reply.value;
   const { value } = reply;
-  if (value?.code === 'unknown_request' || value?.http_status === 404 ||
+  if (['unknown_request','owner_access_unavailable'].includes(value?.code) || value?.http_status === 404 ||
       ['assignment not found', 'message not found', 'invalid owner capability'].includes(value?.error)) {
     throw new TaskError(-32602, 'Unknown Dalan task');
   }
