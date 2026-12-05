@@ -235,6 +235,17 @@ async function main() {
       assert.equal((await harness.sends()).filter(line=>line.includes('Request '+f.id+':')).length,1);
       return rows[0];
     }
+    async function recoverFromFreshOwnerRead(harness,f,committed,delivery) {
+      // Use a fresh owner request after confirmed delivery, separate from the
+      // discarded wire response and the worker's exact finish replay.
+      const read=await harness.admin('/get?id='+encodeURIComponent(f.id)+'&peek=1',null,
+        {'x-owner-capability':f.owner,connection:'close'});
+      assert.equal(read.status,200);
+      const recovered=read.body;
+      assert.equal(recovered.request_id,f.id);
+      assert.deepEqual(recovered.report,committed.report);
+      assert.deepEqual(await exactDelivery(harness,f),delivery,'a passive owner read cannot add a delivery');
+    }
     function exactEffects(harness,f,grant) {
       harness.inspect(s=>{
         for(const table of ['assignments','claims','reports'])
@@ -260,6 +271,7 @@ async function main() {
       assert.equal(committed.report?.result,finish.result);
       assert.ok(committed.report?.receipt_id);
       const delivery=await exactDelivery(h,f);
+      await recoverFromFreshOwnerRead(h,f,committed,delivery);
       const retry=await h.rpc('tools/call',{name:'finish',arguments:finish},{streamableAccept:true});
       const replay=JSON.parse(retry.content[0].text);
       assert.equal(replay.result_authority,committed.report.result_authority);
@@ -295,6 +307,7 @@ async function main() {
       assert.equal(committed.compute_stopped,false);
       assert.equal((await streamed.cancel(f)).status,400);
       const delivery=await exactDelivery(streamed,f);
+      await recoverFromFreshOwnerRead(streamed,f,committed,delivery);
       const replay=await streamed.rpc('tools/call',{name:'finish',arguments:finish},{streamableAccept:true});
       const receipt=JSON.parse(replay.content[0].text);
       assert.equal(receipt.receipt_id,committed.report.receipt_id);
