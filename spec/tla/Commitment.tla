@@ -260,6 +260,12 @@ Finish(i) ==
   /\ s' = [s EXCEPT !.phase = "finished", !.awaiting = FALSE,
                    !.report = i, !.firstReport = IF @=0 THEN i ELSE @,
                    !.unauthorizedReport = @ \/ ~Authorized(i)]
+LoseBothResultCopies ==
+  /\ Fault = "lose-both-result-copies"
+  /\ s.phase = "finished"
+  /\ s.report # 0 /\ s.report = s.firstReport
+  /\ s' = [s EXCEPT !.report = 0, !.firstReport = 0]
+
 AuditLate(i) ==
   /\ i \in s.started
   /\ ~Authorized(i)
@@ -274,6 +280,8 @@ AuthoritativeResult ==
   /\ ~s.unauthorizedReport
   /\ s.report = s.firstReport
   /\ (s.report # 0 => s.phase = "finished" /\ s.report = s.epoch)
+
+FinishedHasResult == s.phase = "finished" => s.report # 0
 
 \* T16. 2024 uses a shared event stream and 2025 allows SSE resumption;
 \* those disconnects are separate from an explicit cancel notification.
@@ -336,5 +344,6 @@ Next ==
       \/ (\E i \in Epochs: Finish(i) \/ AuditLate(i))
     [] Scenario = "services" -> Grant \/ Ask \/ Answer \/ RequestStop \/ Revoke \/ PeerFillsLane \/ ReadResult
       \/ (\E i \in Epochs: Finish(i))
+      \/ LoseBothResultCopies
     [] OTHER -> FALSE
 =============================================================================

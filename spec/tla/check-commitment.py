@@ -17,9 +17,9 @@ spec = Path(__file__).resolve().with_name("Commitment.tla")
 specs = {
     "submit": ["SubmitOnce"],
     "acquire": ["CapacityBound", "WithdrawalWins", "StableAcquisition"],
-    "effects": ["MediatedFence", "EffectOnce", "TruthfulStop", "AuthoritativeResult"],
-    "transport": ["WireEra", "WireLeavesWork", "AuthoritativeResult"],
-    "services": ["FullLaneControl", "TruthfulStop", "AuthoritativeResult"],
+    "effects": ["MediatedFence", "EffectOnce", "TruthfulStop", "AuthoritativeResult", "FinishedHasResult"],
+    "transport": ["WireEra", "WireLeavesWork", "AuthoritativeResult", "FinishedHasResult"],
+    "services": ["FullLaneControl", "TruthfulStop", "AuthoritativeResult", "FinishedHasResult"],
 }
 mutants = {
     "submit": {"duplicate-submit":"SubmitOnce", "original-ignores-retry":"SubmitOnce",
@@ -35,7 +35,8 @@ mutants = {
                   "ignore-request-close":"WireEra", "ignore-explicit-cancel":"WireEra",
                   "cancel-work-on-close":"WireLeavesWork"},
     "services": {"block-existing":"FullLaneControl", "block-stop-revoke":"FullLaneControl",
-                 "stale-finish":"AuthoritativeResult", "stop-overwrites-finish":"AuthoritativeResult"},
+                 "stale-finish":"AuthoritativeResult", "stop-overwrites-finish":"AuthoritativeResult",
+                 "lose-both-result-copies":"FinishedHasResult"},
 }
 
 def run(root, scenario, fault, expected, lanes=1):
