@@ -110,6 +110,24 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
         assert.equal(recovered.value.report.receipt_id,original[i]);
         assert.equal(recovered.value.report.result,text[i]);
       }
+      // Passive peeks and a wrong-owner attempt change no use state; one consuming
+      // read consumes only its own outcome, never the sibling's.
+      const consumed=async()=>{
+        const states=await admin('/owner-states',{items:ids.map(id=>({id,capability:owner}))},{agent:after});
+        assert.equal(states.status,200);
+        return states.value.states.map(state=>state.inbox.consumed);
+      };
+      assert.deepEqual(await consumed(),[false,false],'peek reads are passive');
+      assert.notEqual((await admin('/get?id='+encodeURIComponent(ids[0]),undefined,{capability:'foreign-fixture-owner',agent:foreign})).status,200);
+      assert.deepEqual(await consumed(),[false,false],'a wrong owner cannot consume');
+      const used=await admin('/get?id='+encodeURIComponent(ids[0]),undefined,{agent:after});
+      assert.equal(used.status,200);
+      assert.equal(used.value.report.receipt_id,original[0]);
+      assert.deepEqual(await consumed(),[true,false],'consuming one result leaves its sibling unconsumed');
+      const sibling=await admin('/get?id='+encodeURIComponent(ids[1])+'&peek=1',undefined,{agent:after});
+      assert.equal(sibling.value.report.receipt_id,original[1]);
+      assert.equal(sibling.value.report.result,text[1]);
+      assert.deepEqual(await consumed(),[true,false]);
     } finally {
       before.destroy(); after.destroy(); foreign.destroy();
     }
