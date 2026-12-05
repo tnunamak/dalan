@@ -115,3 +115,39 @@ test('terminal owner receipt can return before the long deadline',async t=>{
   assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
   assert.deepEqual(kills,[]);
 });
+
+test('two exact owner waits keep their job identity across timeout and interruption',async t=>{
+  const waits=new Map(), prior=childProcess.spawn;
+  childProcess.spawn=(_file,args)=>{
+    const child=new EventEmitter();
+    child.stdin=new EventEmitter();child.stdin.end=()=>{};
+    child.stdout=new EventEmitter();child.stderr=new EventEmitter();
+    child.kill=s=>{child.emit('close',null,s);return true;};
+    assert.equal(args[1],'wait');
+    waits.set(args[2],child);
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=prior;syncBuiltinESMExports();});
+  const wait=(id,key,signal)=>handleFrame({jsonrpc:'2.0',id:key,method:'tools/call',
+    params:{name:'dalan_wait',arguments:{request_id:id,timeout_seconds:1}}},{signal});
+  const a='req_first_fixture',b='req_other_fixture', abort=new AbortController();
+  const pa=wait(a,1),pb=wait(b,2,abort.signal);
+  waits.get(a).stdout.emit('data','{"status":"timeout"}\n');
+  waits.get(a).emit('close',124,null);
+  abort.abort();
+  assert.deepEqual((await pa).result.structuredContent,{status:'timeout',request_id:a});
+  const interrupted=(await pb).result.structuredContent;
+  assert.equal(interrupted.request_id,b);assert.equal(interrupted.cancellation_requested,false);
+  const after=wait(a,3);
+  waits.get(a).stdout.emit('data','{"status":"question","blocker_text":"Pick one."}\n');
+  waits.get(a).emit('close',3,null);
+  assert.equal((await after).result.structuredContent.request_id,a);
+  const wrong=wait(a,4);
+  waits.get(a).stdout.emit('data',JSON.stringify({status:'finished',request_id:b,report_result:'must not escape'}));
+  waits.get(a).emit('close',0,null);
+  const wrongReply=(await wrong).result;
+  assert.equal(wrongReply.isError,true);
+  assert.equal(wrongReply.structuredContent.code,'wait_identity_mismatch');
+  assert(!JSON.stringify(wrongReply).includes('must not escape'));
+});

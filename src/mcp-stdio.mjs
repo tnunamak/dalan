@@ -220,6 +220,7 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 
+const OWNER_WAIT_EXIT={finished:0,question:3,blocker:3,cancelled:4,worker_break:5,timeout:124};
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
 export function cliError(run, label, requestId) {
   const mutation=!RETRYABLE_CLI_READS.has(label);
@@ -349,7 +350,12 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait', args.request_id));
+    if(!value||!Object.hasOwn(OWNER_WAIT_EXIT,value.status)||OWNER_WAIT_EXIT[value.status]!==run.code)
+      return asResult(cliError(run,'wait',args.request_id));
+    if(Object.hasOwn(value,'request_id')&&value.request_id!==args.request_id)
+      return asResult({isError:true,value:{code:'wait_identity_mismatch',error:'The wait reply did not match the requested job. Recover the original job separately.'}});
+    // Older trusted local owner CLI replies may omit the ID after an exact scoped wait.
+    return asResult({value:{...value,request_id:args.request_id},allowOwnerExact:true});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
