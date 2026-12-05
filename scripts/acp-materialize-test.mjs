@@ -43,7 +43,7 @@ try {
     else if(a[1]==='create') {
       const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
       if(fs.existsSync(marker)) process.exit(1);
-      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1]}));
+      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1],body:a[a.indexOf('--body')+1]}));
       fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
     else if(a[0]==='api' && a[1]==='repos/example-owner/example-repo/pulls/1') {
@@ -55,7 +55,7 @@ try {
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
-    report:{outcome:'completed',summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
@@ -65,6 +65,13 @@ try {
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
   assert.ok(published.includes('Verified head SHA: '+tip));
+  const introduction='The requester can review the changes a worker made and decide whether to merge them.';
+  const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
+  assert.equal(body.split('\n\n')[0],introduction);
+  assert.ok(body.includes(row.report.workspace_evidence.patch_artifact.sha256));
+  assert.ok(body.includes('Result receipt: `receipt_fixture`'));
+  assert.ok(body.includes('Worker-reported exit codes: 0.'));
+  assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
