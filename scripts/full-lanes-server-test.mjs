@@ -135,6 +135,33 @@ try {
   assert.throws(()=>assertReceipt('deliberately-wrong-fixture-receipt'),{code:'ERR_ASSERTION'});
   assertReceipt(receipt);
   assert.equal((await ownerPeek(first)).report?.receipt_id,receipt,'the same owner recovers the same result on repeat peek');
+  // Use a fresh transport request to replay the identical finish after the
+  // owner has already observed the terminal result on the passive route.
+  const reconnect=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{
+    method:'POST',headers:{'content-type':'application/json',connection:'close'},
+    body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'finish',
+      arguments:{request_id:first.request_id,claim_id:original.claim.claim_id,outcome:'completed',result}}})
+  });
+  assert.equal(reconnect.status,200);
+  assert.equal(reconnect.headers.get('connection'),'close');
+  const reconnectedFinish=parse((await reconnect.json()).result);
+  assert.equal(reconnectedFinish.duplicate,true,'reconnect must replay rather than finish again');
+  assert.equal(reconnectedFinish.receipt_id,receipt);
+  assert.equal(reconnectedFinish.deferred??false,false);
+  assert.ok(!(reconnectedFinish.owner_notes??[]).some(row=>row.text===note),'finish replay must not return the already-read note');
+  assert.ok(!reconnectedFinish.next_job,'finish replay must not grant another job');
+  const recovered=await ownerSnapshot(first);
+  assert.equal(recovered.status,'finished');
+  assert.equal(recovered.report?.receipt_id,receipt);
+  assert.equal(recovered.report?.result,result);
+  const ownerNotes=body=>body.owner_notes.filter(row=>row.text===note).map(row=>row.id);
+  assert.equal(ownerNotes(observed).length,1);
+  assert.deepEqual(ownerNotes(recovered),ownerNotes(observed),'passive owner recovery must not duplicate note delivery');
+  assert.deepEqual(recovered.lifecycle_events.filter(row=>row.type==='completed'),
+    observed.lifecycle_events.filter(row=>row.type==='completed'),'the original completion must remain the only completion');
+  const afterReplay=parse(await rpc('list_pending'));
+  check(afterReplay,1,2);
+  assert.deepEqual(readyIds(afterReplay),readyBeforeNote,'replay must not change ready work or grant the freed lane');
   const siblingAfter=await ownerSnapshot(held[1]);
   assert.equal(siblingAfter.status,'claimed');
   assert.equal(siblingAfter.report ?? null,null);
