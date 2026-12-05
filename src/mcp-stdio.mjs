@@ -10,6 +10,7 @@ import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { failureTypes } from './failure-type.mjs';
+import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './acp-bridge.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
@@ -200,7 +201,12 @@ export function cliError(run, label) {
     return { isError: true, value: { code: 'cli_exec_failed', retryable: false, error: `could not start dalan ${label}` } };
   }
   const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
-  if (body) return { isError: true, value: body };
+  if (body) {
+    const advice=safeRequesterAdvice(body.requester_advice);
+    if(advice.some(item=>item.code==='owner_access_unavailable'))
+      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true},{mutationSent:!RETRYABLE_CLI_READS.has(label)})};
+    return { isError: true, value: body };
+  }
   const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
   return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
 }
@@ -376,14 +382,17 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       return result;
     } catch(e) {
       if(e?.http_status===404) throw ownerUnsupported();
-      if(e?.message==='subagent_unavailable') {
+      // A legacy marker means only that discovery could not prove the link.
+      // A new submission still goes through the server's owner fence.
+      if(e?.owner_access_unavailable===true||e?.message==='subagent_unavailable') {
         if(allowMissing)return null;
-        throw unavailable('work_handle_unavailable','The continuing work handle does not exist or is not owned here.');
+        throw Object.assign(e,{owner_access_unavailable:true});
       }
       throw e;
     }
   }
   return async (name,args) => {
+    let mutationSent=false;
     try {
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
@@ -413,6 +422,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+        mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
@@ -425,17 +435,21 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         const result=await send('/get'+suffix+'&peek=1',token);
         if(result?.request_id!==work||result.subagent_id!==handle)
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+        const advice=safeRequesterAdvice(result.requester_advice);
+        const readable=advice.length?advice:lifecycleAdvice(result);
         return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
-          subagent_id:handle,...receiptStatus(work,token)}});
+          subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+        mutationSent=true;
         return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
       }
       if(name==='dalan_work_withdraw') {
         const view=await send('/get'+suffix+'&peek=1',token);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        mutationSent=true;
         const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
           throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
@@ -443,11 +457,11 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
-      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message}});
+      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message,
+        request_certainty:mutationSent?'unconfirmed':'not_sent',
+        ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
       if(e instanceof SafeError)throw e;
-      if(e?.http_status===404)return asResult({isError:true,value:{code:'owner_work_capability_unavailable',error:'The local owner route is unavailable. No fallback was used.'}});
-      return asResult({isError:true,value:{code:e?.kind==='http'?'owner_request_refused':'owner_result_unconfirmed',
-        error:e?.kind==='http'?'The local bridge refused this owner request. Check its authority and state.':'The local owner reply could not be confirmed. Recover the original request before repeating any action.'}});
+      return asResult({isError:true,value:requesterErrorFields(e,{mutationSent})});
     }
   };
 }

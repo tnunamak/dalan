@@ -12,6 +12,7 @@ import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
+import { ownerAccessError } from './requester-advice.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
@@ -1593,10 +1594,10 @@ export class Store {
   }
   owner(id, token) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
-    if (!row) throw new Error('assignment not found');
-    if (!row.owner_hash) throw new Error('legacy request requires operator adoption');
+    if (!row) throw ownerAccessError('assignment not found');
+    if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
-    if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw new Error('invalid owner capability');
+    if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw ownerAccessError('invalid owner capability');
     this.assertProtocolAvailable(id);
   }
   destinationConfigurationError(id,error) {
@@ -1789,30 +1790,30 @@ export class Store {
   // Per-job operations still require each job's original owner receipt.
   subagentOwner(subagentId, credential) {
     if(typeof subagentId!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(subagentId)||
-       typeof credential!=='string'||!credential||credential.length>128) throw new Error('subagent_unavailable');
+       typeof credential!=='string'||!credential||credential.length>128) throw ownerAccessError('subagent_unavailable');
     const row=this.db.prepare('SELECT * FROM continuing_subagents WHERE subagent_id=?').get(subagentId);
     const expected=Buffer.from(row?.owner_hash??'00'.repeat(32),'hex');
     const permitted=timingSafeEqual(expected,Buffer.from(hash(credential),'hex'));
-    if(!row||!permitted) throw new Error('subagent_unavailable');
+    if(!row||!permitted) throw ownerAccessError('subagent_unavailable');
     return row;
   }
   checkSubagentSubmission(requestId, ownerToken, options, links=[]) {
     const known=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
     const subagentId=options?.id;
     if(subagentId===undefined) {
-      if(known||options?.credential!==undefined) throw new Error('subagent_unavailable');
+      if(known||options?.credential!==undefined) throw ownerAccessError('subagent_unavailable');
       return null;
     }
     if(typeof subagentId!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(subagentId)||
        (options.credential!==undefined&&(typeof options.credential!=='string'||!options.credential||options.credential.length>128)))
-      throw new Error('subagent_unavailable');
-    if(known?.subagent_id!==subagentId&&(known||this.hasAssignment(requestId))) throw new Error('subagent_unavailable');
+      throw ownerAccessError('subagent_unavailable');
+    if(known?.subagent_id!==subagentId&&(known||this.hasAssignment(requestId))) throw ownerAccessError('subagent_unavailable');
     const exists=this.db.prepare('SELECT 1 FROM continuing_subagents WHERE subagent_id=?').get(subagentId);
     // An explicit prior receipt must never create a replacement for a missing handle.
     const binding=exists||options.credential!==undefined?this.subagentOwner(subagentId,options.credential??ownerToken):null;
     for(const linked of links.filter(Boolean)) {
       if(this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(linked)?.subagent_id!==subagentId)
-        throw new Error('subagent_unavailable');
+        throw ownerAccessError('subagent_unavailable');
     }
     return {id:subagentId,binding};
   }
@@ -1836,7 +1837,7 @@ export class Store {
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
     if(subagentOptions?.id!==undefined&&(inheritedOwnerHash||Object.hasOwn(payload,'protocol')))
-      throw new Error('subagent_unavailable');
+      throw ownerAccessError('subagent_unavailable');
     const subagent=this.checkSubagentSubmission(payload.request_id,ownerToken,subagentOptions,
       [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
     const protocol=!this.hasAssignment(payload.request_id)&&Object.hasOwn(payload,'protocol')?validateProtocol(payload.protocol):null;
@@ -1905,7 +1906,7 @@ export class Store {
       const worker=targetWorker??'dot', relation=relationship?.relationship_id??null;
       if(subagent.binding) {
         if(subagent.binding.target_worker!==worker||subagent.binding.relationship_id!==relation)
-          throw new Error('subagent_unavailable');
+          throw ownerAccessError('subagent_unavailable');
       } else this.db.prepare('INSERT INTO continuing_subagents VALUES(?,?,?,?)')
         .run(subagent.id,ownerHash,worker,relation);
       this.db.prepare('INSERT INTO continuing_subagent_jobs(subagent_id,request_id) VALUES(?,?)').run(subagent.id,id);

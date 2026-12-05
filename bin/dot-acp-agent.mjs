@@ -2,6 +2,7 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
+import { safeRequesterAdvice, requesterErrorFields } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
@@ -120,7 +121,8 @@ async function readRow(rid, signal, admission = false, matchingWorkerOnly = fals
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
     // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
-    if (e.message === 'invalid owner capability') throw new Refusal(`request ${rid} exists under another owner`,'adapter_error',{failure_type_source:'dot_acp_bridge_response'});
+    if (e.owner_access_unavailable===true||e.message === 'invalid owner capability') throw new Refusal('The original work is unavailable to this requester. Recover from the original owner context.','adapter_error',
+      {failure_type_source:'dot_acp_bridge_response',requester_advice:safeRequesterAdvice(e.requester_advice)});
     throw e;
   }
 }
@@ -311,7 +313,7 @@ async function acquire(s, parsed, ctl) {
         else submitRetries++;
         attempt--; continue;
       }
-      if(e.verdict) {
+      if(e.verdict&&e.request_certainty!=='unconfirmed') {
         // A first explicit admission refusal did not create work. After an ambiguous
         // send, even a later refusal cannot prove the original submit did not land.
         if (submitRetries === 0 && currentTurn(s, ctl) && ctl.pending === intent) {
@@ -325,6 +327,11 @@ async function acquire(s, parsed, ctl) {
       if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
       const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
       if (size) throw new Refusal(size);
+      const info=requesterErrorFields(e,{mutationSent:true});
+      if(info.code==='owner_result_unconfirmed')
+        throw new Refusal(info.requester_advice.at(-1).fix,'transport_error',{
+          request_certainty:info.request_certainty,requester_advice:info.requester_advice,
+          failure_type_source:'dot_acp_transport'});
       throw e;
     }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
@@ -688,7 +695,9 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'finished') {
-      const text = await resultText(row, s, !!ctl.pending.decisionAttachment?.handle);
+      const advice=safeRequesterAdvice(row.requester_advice);
+      const text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
+        + advice.map(item=>`\n\n${item.cause} Next: ${item.fix}`).join('');
       if (ctl.cancelled) return { cancelled: true };
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
@@ -954,7 +963,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (ctl.cancelled) outcome = { cancelled: true };
         else if (e instanceof Refusal) {
           const data={};
-          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes']) if(e[key]!==undefined) data[key]=e[key];
+          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty']) if(e[key]!==undefined) data[key]=e[key];
           throw refuse(`worker refused: ${e.message}`,data);
         }
         else if (e instanceof acp.RequestError) throw e;
