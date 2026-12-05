@@ -67,6 +67,43 @@ try {
   }
   console.log('PASS stale named claim keeps its refusal and a fresh batch acquires only after a re-list');
 
+  // Fill the compact inventory with messages, not work, without occupying lanes.
+  const messages=[];
+  for(let i=0;i<50;i++) {
+    const told=await admin('/tell',{text:`Synthetic compact inventory entry ${i}`});
+    assert.equal(told.status,200);
+    assert.equal(typeof told.body.message_id,'string');
+    messages.push(told.body.message_id);
+  }
+  const hidden='req_outside_compact_inventory';
+  assert.equal((await submit(hidden)).status,200);
+  const logPath=path.join(home,'.local/state/dalan/requests.jsonl');
+  const readLog=()=>fs.readFileSync(logPath,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  const before=new Set(readLog().flatMap(row=>row.call_id?[row.call_id]:[]));
+  const compact=parse(await rpc('list_pending'));
+  assert.equal(compact.assignments.length,50);
+  assert(compact.assignments.every(item=>item.kind==='message'));
+  assert.equal(compact.ready_queued,1);
+  assert.equal(compact.recommended_claims,1);
+  const freshLog=readLog().filter(row=>row.call_id&&!before.has(row.call_id));
+  const inbound=freshLog.filter(row=>row.kind==='mcp_inbound'&&row.tool==='list_pending');
+  assert.equal(inbound.length,1);
+  const listRecords=freshLog.filter(row=>row.kind==='list_pending_result'&&row.call_id===inbound[0].call_id);
+  assert.equal(listRecords.length,1);
+  const receipt=listRecords[0];
+  assert.equal(receipt.worker,'dot');
+  assert.equal(receipt.subject,'local-principal');
+  assert.equal(receipt.ready_queued,compact.ready_queued);
+  assert.equal(receipt.recommended_claims,compact.recommended_claims);
+  const assertReadyHead=row=>assert.deepEqual(row.ready_head_ids,[hidden]);
+  assert(!receipt.request_ids.includes(hidden));
+  assert.throws(()=>assertReadyHead({...receipt,ready_head_ids:receipt.request_ids}),{code:'ERR_ASSERTION'});
+  assertReadyHead(receipt);
+  const selected=parse(await rpc('claim',{next:1,claimant:'fixture-buried',acquisition_id:'compact-inventory-witness'})).claims;
+  assert.deepEqual(selected.map(grant=>grant.request_id),[hidden]);
+  parse(await rpc('finish',{request_id:hidden,claim_id:selected[0].claim_id,outcome:'completed',result:'done'}));
+  for(const message_id of messages)assert.equal((await admin('/untell',{message_id})).status,200);
+
   for(let i=0;i<10;i++) assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment('req_full_'+i)})).status,200);
   const listed=parse(await rpc('list_pending'));
   assert.equal(listed.free_lanes,8);
