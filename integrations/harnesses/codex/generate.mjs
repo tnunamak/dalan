@@ -1,16 +1,17 @@
+import {requesterWaitMaxSec,requesterWaitHostMarginSec,requesterWaitHostMaxSec} from '../../../src/requester-wait-budget.mjs';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const here=import.meta.dirname;
 export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared')}={}){
-  if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>600)throw Error('toolTimeoutSec must be 32..600');
+  if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>requesterWaitHostMaxSec)throw Error('toolTimeoutSec must be 32..'+requesterWaitHostMaxSec);
   const c=JSON.parse(readFileSync(join(sharedDir,'contract.json'),'utf8'));
   const skill=readFileSync(join(sharedDir,'SKILL.md'),'utf8');
   if(c.type!=='dalan'||c.version!==1||c.native.codex.start!=='spawn_agent'||c.native.codex.continue!=='followup_task')throw Error('unsupported Dalan shared contract');
   if(c.tools.some(x=>!/^dalan_[a-z_]+$/.test(x))||new Set(c.tools).size!==c.tools.length
     ||!c.tools.includes('dalan_work_offer')||!c.tools.includes('dalan_work_recover')||!c.tools.includes('dalan_work_follow'))throw Error('invalid tools');
   const json=x=>JSON.stringify(x,null,2)+'\n';
-  const budget=Math.min(300,toolTimeoutSec-31);
+  const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
   const server={command:'dalan',args:['mcp'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
   const settings=`[mcp_servers.dalan]
 command = "dalan"

@@ -30,4 +30,11 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
     assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
   } finally{rmSync(root,{recursive:true,force:true});}
 });
-test('bad timeout fails closed',()=>{for(const n of [0,31,601,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.600/);});
+test('bad timeout fails closed',()=>{for(const n of [0,31,1832,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.1831/);});
+
+test('explicit native template leaves one second between the child and parent maximum',()=>{
+  const files=codexFiles({toolTimeoutSec:1831,sharedDir});
+  assert.equal(JSON.parse(files['.mcp.json']).mcpServers.dalan.tool_timeout_sec,1831);
+  assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
+  assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
+});
