@@ -325,17 +325,27 @@ const handlers = {
 
 // Leave the existing CLI a private receipt for a confirmed assignment. Only
 // the bridge's matching reply authorizes recording it under this request ID.
-function rememberContinuingReceipt(directory, requestId, token) {
+export function rememberContinuingReceipt(directory, requestId, token) {
   const file=ownerReceiptFile(directory,requestId);
   fs.mkdirSync(directory,{recursive:true,mode:0o700});
   try {
     writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery:'none'})+'\n',{createOnly:true});
   } catch(error) {
     if(error.code!=='EEXIST')throw error;
-    const stat=fs.lstatSync(file);
-    if(!stat.isFile()||(stat.mode&0o777)!==0o600)throw new Error('unsafe owner receipt');
-    const saved=JSON.parse(fs.readFileSync(file,'utf8'));
-    if(saved.request_id!==requestId||saved.token!==token)throw new Error('different owner receipt');
+    const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const stat=fs.fstatSync(fd);
+      if(!stat.isFile()||(stat.mode&0o777)!==0o600||stat.size>4096||
+         (typeof process.getuid==='function'&&stat.uid!==process.getuid()))throw new Error('unsafe owner receipt');
+      const saved=JSON.parse(fs.readFileSync(fd,'utf8'));
+      if(saved.request_id!==requestId||saved.token!==token)throw new Error('different owner receipt');
+      // The matching writer may have died after linking but before persisting
+      // that directory entry. Do not advertise saved until this writer syncs it.
+      const parent=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+      try {fs.fsyncSync(parent);} finally {fs.closeSync(parent);}
+      const linked=fs.lstatSync(file);
+      if(linked.dev!==stat.dev||linked.ino!==stat.ino)throw new Error('owner receipt replaced during verification');
+    } finally {fs.closeSync(fd);}
   }
 }
 
@@ -413,7 +423,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
-        const reply=await send('/submit',token,'POST',payload);
+        const reply=await send('/subagent/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }

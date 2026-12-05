@@ -127,3 +127,58 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
   } finally { await h.close(); }
 });
+
+test('matching concurrent receipt writers durably recover after a killed first publisher', {timeout:10_000}, async()=>{
+  const {mkdtemp,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const root=await mkdtemp(join(tmpdir(),'continuing-receipt-race-'));
+  const request='fixture_caller_receipt';
+  const library=new URL('../src/mcp-stdio.mjs',import.meta.url).href;
+  const child=(mode)=>spawn(process.execPath,['--input-type=module','-e',`
+    import fs from 'node:fs';
+    import {rememberContinuingReceipt} from ${JSON.stringify(library)};
+    const [mode,root,id]=process.argv.slice(1);
+    const originalLink=fs.linkSync;
+    const originalSync=fs.fsyncSync;
+    let syncedDirectories=0;
+    fs.fsyncSync=function(fd){
+      const result=originalSync.call(fs,fd);
+      if(fs.fstatSync(fd).isDirectory())syncedDirectories++;
+      return result;
+    };
+    if(mode==='crash'){
+      fs.linkSync=function(...args){
+        const value=originalLink.apply(fs,args);
+        fs.writeSync(1,'linked\\n');
+        process.kill(process.pid,'SIGSTOP');
+        return value;
+      };
+    }
+    rememberContinuingReceipt(root,id,'inert receipt fixture material');
+    console.log(JSON.stringify({saved:true,syncedDirectories}));
+  `,mode,root,request],{stdio:['ignore','pipe','pipe']});
+  const first=child('crash');
+  const exited=once(first,'exit');
+  try {
+    const [line]=await once(first.stdout,'data');
+    assert.equal(line.toString().trim(),'linked');
+    first.kill('SIGKILL');
+    const [,signal]=await exited;
+    assert.equal(signal,'SIGKILL');
+    const same=child('retry');
+    let stdout='';
+    same.stdout.on('data',part=>stdout+=part);
+    const [exit]=await once(same,'close');
+    assert.equal(exit,0);
+    assert.deepEqual(JSON.parse(stdout),{saved:true,syncedDirectories:1});
+    const receiptFile=ownerReceiptFile(root,request);
+    assert.equal(JSON.parse(await readFile(receiptFile,'utf8')).request_id,request);
+    const original=await readFile(receiptFile);
+    const {rememberContinuingReceipt}=await import('../src/mcp-stdio.mjs');
+    assert.throws(()=>rememberContinuingReceipt(root,request,'other inert fixture'),/different owner receipt/);
+    assert.deepEqual(await readFile(receiptFile),original);
+  } finally {
+    if(first.exitCode===null&&first.signalCode===null)first.kill('SIGKILL');
+    await rm(root,{recursive:true,force:true});
+  }
+});

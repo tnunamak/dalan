@@ -242,7 +242,7 @@ async function acquire(s, parsed, ctl) {
     const {body,validUntil,continuing,subagentOwner}=prepared;
     try {
       let preview;
-      try { preview=await call('/submit-preview',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}); }
+      try { preview=await call(continuing?'/subagent/submit-preview':'/submit-preview',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}); }
       catch(error) {
         if(error.http_status===404) throw new Refusal('bridge does not support safe /submit-preview; no assignment was submitted','adapter_error',{failure_type_source:'bridge_compatibility'});
         throw error;
@@ -271,7 +271,7 @@ async function acquire(s, parsed, ctl) {
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try {
-      const admitted=await call('/submit',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS});
+      const admitted=await call(continuing?'/subagent/submit':'/submit',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS});
       if(continuing) {
         if(admitted.subagent_id!==continuing.id||admitted.request_id!==rid)
           throw new Refusal('The bridge did not confirm the work binding. Recover the original work before retrying.');
@@ -835,6 +835,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.continuing = saved?.continuing ?? null;
       s.completed = saved?.completed ?? s.completed ?? [];
       const text = promptText(params.prompt);
+      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
+      if(recovery&&ctl.pending&&ctl.pending.rid!==recovery)
+        throw refuse('A different job is pending. The named recovery did not change that job or submit another.',{failure_type:'adapter_error'});
+
       s.cancelledRid = saved?.cancelledRid ?? null;
       s.cancelledAt = saved?.cancelledAt ?? null;
       s.cancelledByGrace = saved?.cancelledByGrace === true;
@@ -883,7 +887,6 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         s.cancelledRid = null;
         saveSession(s);
       }
-      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       const replay = completedReplay(s, text, recovery);
       if(recovery&&!replay&&ctl.pending?.rid!==recovery)
         throw refuse('This child cannot recover the named work. No new job was submitted.',{failure_type:'adapter_error'});

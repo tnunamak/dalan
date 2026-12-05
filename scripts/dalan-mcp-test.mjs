@@ -21,7 +21,7 @@ import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
   const postCalls=[], ownerJobs=new Map();
-  let legacy=false, offer=true, native=false;
+  let legacy=false, offer=true, native=false, bridgeSwapped=false;
   const credential=()=> 'fixture qualification';
   const call=async(route,{method,token,payload})=>{
     assert.equal(token,'fixture qualification');
@@ -32,7 +32,8 @@ if(process.argv.includes('--continuing-fixture-only')) {
       if(!ownerJobs.size)throw Object.assign(new Error('subagent_unavailable'),{http_status:400});
       return {subagent_id:ids.subagent,work:[...ownerJobs.values()]};
     }
-    if(url.pathname==='/submit') {
+    if(url.pathname==='/submit'||url.pathname==='/subagent/submit') {
+      if(bridgeSwapped&&url.pathname==='/subagent/submit')throw Object.assign(new Error('not found'),{http_status:404});
       const job={request_id:payload.assignment.request_id,status:'queued',subagent_id:payload.subagent_id};
       assert.equal(payload.owner_token,token);
       if(ownerJobs.has(job.request_id))return {...job,duplicate:true};
@@ -97,6 +98,12 @@ if(process.argv.includes('--continuing-fixture-only')) {
   offer=true;
   assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.disposition,'already_accepted');
   assert.equal(postCalls[3][1].command_key,'fixture-withdraw');
+  bridgeSwapped=true;
+  const beforeSwap=ownerJobs.size;
+  const swap=await rpc('dalan_work_offer',{...initial,assignment:{...assignment,request_id:'fixture_after_bridge_swap'}});
+  assert.equal(swap.result.structuredContent.code,'owner_work_capability_unavailable');
+  assert.equal(ownerJobs.size,beforeSwap,'a legacy submit after the capability probe must not create orphan work');
+  assert.equal(postCalls.at(-1)[0],'/subagent/submit');
   const tools=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools;
   assert.equal(tools.filter(t=>t.name.startsWith('dalan_work_')).length,6);
   console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');

@@ -103,8 +103,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
         const out = Buffer.concat(chunks).toString('utf8');
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
-        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
-        const previewSuccess = url.pathname === '/submit-preview' && res.statusCode >= 200 && res.statusCode < 300;
+        const admission = ['/submit','/submit-preview','/subagent/submit','/subagent/submit-preview'].includes(url.pathname);
+        const previewSuccess = ['/submit-preview','/subagent/submit-preview'].includes(url.pathname) && res.statusCode >= 200 && res.statusCode < 300;
         if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
           return fail(new Error('invalid admin response'));
         }

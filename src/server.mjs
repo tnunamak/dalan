@@ -1742,6 +1742,16 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1});
     }
+    const continuingSubmit=url.pathname==='/subagent/submit'||url.pathname==='/subagent/submit-preview';
+    if(continuingSubmit) {
+      // A server without this wire version returns 404, rather than treating
+      // the continuation fields as ignorable extras on an ordinary submit.
+      if(req.method!=='POST')return json(res,405,{error:'continuing_submit_requires_post'});
+      if(typeof body.subagent_id!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(body.subagent_id)||
+        body.routing!==undefined||Object.hasOwn(body.assignment??{},'protocol'))
+        return json(res,400,{error:'continuing_submit_requires_ordinary_handle'});
+      url.pathname=url.pathname.slice('/subagent'.length);
+    }
     dryRequested=url.pathname==='/submit-preview';
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
