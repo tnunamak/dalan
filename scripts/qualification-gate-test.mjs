@@ -11,7 +11,13 @@ const root=new URL('..',import.meta.url);
 const ajv=new Ajv({allErrors:true});addFormats(ajv);
 const validate=ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json',root),'utf8')));
 const names=[...CAPABILITY_NAMES,...ADAPTER_CAPABILITY_NAMES].sort();
+const liveBindingFields=['mode','release','scenario','issuer','original_work_id'];
+function matchesLiveBinding(observed,expected) {
+  return observed!==null&&typeof observed==='object'&&liveBindingFields.every(field=>
+    typeof observed[field]==='string'&&observed[field].trim()&&observed[field]===expected[field]);
+}
 function gate(record,observations) {
+  const live=record.qualification.evidence_level==='live_host';
   assert(validate(record),JSON.stringify(validate.errors));
   assert.deepEqual(record.capabilities.map(c=>c.name).sort(),names,'capability vocabulary must be exact and unique');
   for(const capability of record.capabilities) {
@@ -20,7 +26,12 @@ function gate(record,observations) {
       continue;
     }
     assert.equal(capability.observed,'passed',`${record.adapter_id}/${capability.name}: no passing observation`);
-    const measured=observations.find(o=>o.adapter===record.adapter_id&&o.name===capability.name);
+    if (live) {
+      assert.equal(capability.live_binding.release,record.pins.worker_host_ref,
+        'live observation must name the pinned worker release');
+    }
+    const measured=observations.find(o=>o.adapter===record.adapter_id&&o.name===capability.name&&
+      (live ? matchesLiveBinding(o.live_binding,capability.live_binding) : o.live_binding===undefined));
     assert(measured,`${record.adapter_id}/${capability.name}: no passing observation`);
     assert.equal(measured.status,0,'probe suite must pass');
     assert.equal(measured.declared,capability.declared,'declaration differs from observation');
@@ -33,7 +44,7 @@ function gate(record,observations) {
     assert.equal(record.qualification.state,'passed_for_declared_scope');
   }
   // No native session or activation is qualified by a protocol fixture.
-  assert.equal(record.continuity,'unknown');assert.equal(record.activation,'unknown');
+  if (!live) {assert.equal(record.continuity,'unknown');assert.equal(record.activation,'unknown');}
 }
 const records=Object.keys(ADAPTER_QUALIFICATIONS).map(id=>{
   const record=JSON.parse(fs.readFileSync(new URL(`qualification/${id}.json`,root),'utf8'));
@@ -54,6 +65,21 @@ assert.throws(()=>gate(protocol,[]),/no passing observation/);
 assert.throws(()=>gate(protocol,[{...observation,status:1}]),/probe suite must pass/);
 assert.throws(()=>gate(protocol,[{...observation,declared:'no'}]),/declaration differs/);
 assert.throws(()=>gate(protocol,[{...observation,adapter:'mcp'}]),/no passing observation/);
+const live=structuredClone(protocol);
+live.qualification.evidence_level='live_host';
+const cap=live.capabilities.find(c=>c.name==='identified_questions');
+assert.throws(()=>gate(live,[observation]),/live_binding/,'declaration cannot substitute for live evidence');
+const binding={mode:'live-host-fixture-control',release:live.pins.worker_host_ref,scenario:'identified-questions',
+  issuer:'fixture-bridge-observer',original_work_id:'work-bound-1'};
+cap.live_binding=binding;
+const witnessed={...observation,live_binding:binding};
+gate(live,[witnessed]);
+assert.throws(()=>gate(live,[observation]),/no passing observation/);
+for (const field of liveBindingFields) {
+  assert.throws(()=>gate(live,[{...witnessed,live_binding:{...binding,[field]:'another-'+field}}]),
+    /no passing observation/,`wrong live ${field} cannot qualify the capability`);
+}
+assert.throws(()=>gate(protocol,[witnessed]),/no passing observation/,'local fixtures remain independent of live claims');
 const duplicate=structuredClone(protocol);duplicate.capabilities.push(duplicate.capabilities[0]);
 assert.throws(()=>gate(duplicate,[observation]),/exact and unique/);
 for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:[]}]) {

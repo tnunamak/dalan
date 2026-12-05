@@ -145,6 +145,44 @@
             "items": {
               "type": "string"
             }
+          },
+          "live_binding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode",
+              "release",
+              "scenario",
+              "issuer",
+              "original_work_id"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "release": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "scenario": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "issuer": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "original_work_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            }
           }
         }
       }
@@ -247,6 +285,58 @@
             "properties": {
               "run_refs": {
                 "minItems": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "qualification": {
+            "properties": {
+              "evidence_level": {
+                "const": "live_host"
+              }
+            },
+            "required": [
+              "evidence_level"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "capabilities": {
+            "items": {
+              "if": {
+                "properties": {
+                  "declared": {
+                    "enum": [
+                      "yes",
+                      "no"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "live_binding"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "capabilities": {
+            "items": {
+              "not": {
+                "required": [
+                  "live_binding"
+                ]
               }
             }
           }
