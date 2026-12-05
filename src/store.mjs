@@ -1,3 +1,4 @@
+import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -1140,6 +1141,7 @@ export class Store {
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+      setupContinuingEvents(this.db);
       // These owner-only projections need no backfill and leave existing job receipts intact.
       this.db.exec(`CREATE TABLE IF NOT EXISTS continuing_subagents(
         subagent_id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL,
@@ -1506,6 +1508,7 @@ export class Store {
       request_id=excluded.request_id,subscription_id=excluded.subscription_id,issued_at=excluded.issued_at,
       expires_at=excluded.expires_at,boot_id=excluded.boot_id,monotonic_deadline_ms=excluded.monotonic_deadline_ms`)
       .run(worker,id,sub.id,iso(now),iso(expires),this.leaseBootId,this.monotonicDeadlineFor(expires));
+    continuingEvent(this.db,id,'reserved',iso(now),null);
   }
   // D14: a hosted worker's own account of one session. A later job in the same session only extends it.
   recordWorkerSession(worker,subject,session) {
@@ -1815,6 +1818,14 @@ export class Store {
         throw new Error('subagent_unavailable');
     }
     return {id:subagentId,binding};
+  }
+  continuingEvents(id,ownerToken,options) {
+    this.owner(id,ownerToken);
+    this.assertProtocolAvailable(id);
+    const page=continuingPage(this.db,id,options);
+    const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
+    return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
+      offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
   }
   subagentHistory(subagentId, credential, after=0, limit=30) {
     this.subagentOwner(subagentId,credential);
@@ -2561,9 +2572,10 @@ export class Store {
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
        ['read_file','apply_patch','run_check'].includes(tool)) {
-      this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+      const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
         ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
         WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
+      if(first.changes)continuingEvent(this.db,id,'started',at,claim);
     }
 
   }); }
@@ -2905,7 +2917,37 @@ export class Store {
   hasAssignment(id) { return !!this.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id); }
   ownerNotes(id) { return this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? ORDER BY sequence').all(id); }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
-  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid').all(id).map(({purpose,...row})=>purpose==='clarification'?row:{...row,purpose}); }
+  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
+  continuingQuestions(id,ownerToken) {
+    this.owner(id,ownerToken);
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    const job=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    return this.questions(id).map(q=>{
+      const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,q.question_id);
+      const same=claim&&claim.epoch===q.epoch&&claim.claim_id===q.claim_id;
+      return {question_id:q.question_id,epoch:q.epoch,attempt_id:attemptRef(id,q.epoch,q.claim_id),
+        purpose:q.purpose??'clarification',state:declined?'declined':q.answered_at?'answered':job?.status!=='claimed'?'closed':!same?'superseded':
+          this.leaseExpired(claim)?'timed_out':claim.state==='active'?'open':'superseded',consumed:!!q.consumed_at};
+    });
+  }
+  declineContinuingQuestion(id,ownerToken,questionId) { return this.inTransaction(()=>{
+    this.owner(id,ownerToken);
+    if(this.isProtocolJob(id)||this.pullQueue.row(id))throw questionError('UNSUPPORTED','use the negotiated protocol question route');
+    validateQuestion(questionId);
+    const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(!question||(question.purpose??'clarification')!=='clarification')throw questionError('NO_QUESTION','no ordinary clarification for this request');
+    const old=this.db.prepare('SELECT decided_at FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(old)return {request_id:id,question_id:questionId,disposition:'declined',at:old.decided_at};
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id))throw questionError('TERMINAL','assignment is terminal');
+    const claim=this.assertQuestionGrant(id,question);
+    if(question.answered_at!==null)throw questionError('ALREADY_ANSWERED','question already has an answer');
+    const at=this.stamp();
+    this.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,questionId,question.epoch,at);
+    continuingEvent(this.db,id,'question_declined',at,claim,'question:decline:'+questionId);
+    this.notifyQuestionDecision(id,questionId,claim,true);
+    return {request_id:id,question_id:questionId,disposition:'declined',at};
+  }); }
+
   questionPurpose(id,questionId) { return this.db.prepare('SELECT purpose FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId)?.purpose??null; }
   askQuestion(id,claimId,questionId,text,subject='local-principal',worker='dot',ctx=null,connectionId=null,purpose='clarification') {
     validateQuestion(questionId,text);
@@ -2935,6 +2977,7 @@ export class Store {
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) throw questionError('NO_QUESTION','question does not exist');
     const claim=this.assertQuestionGrant(id,question);
+    if(this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId))throw questionError('ALREADY_ANSWERED','question was declined');
     if(question.answered_at!==null) {
       // Replay the same receipt without updating the answer, lifecycle or wake queue.
       // Keyed protocol commands keep their stricter command-ledger path.
@@ -2943,17 +2986,20 @@ export class Store {
     }
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
+    this.notifyQuestionDecision(id,questionId,claim,false);
+    return {request_id:id,question_id:questionId,answered:true};
+  }
+  notifyQuestionDecision(id,questionId,claim,declined) {
     this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='structured question answered'
       WHERE request_id=? AND kind IN ('blocker','wait') AND state IN ('pending','failed','waiting')
       AND CASE WHEN json_valid(body) THEN json_extract(body,'$.question_id') END=?
       AND CASE WHEN json_valid(body) THEN json_extract(body,'$.epoch') END=?`).run(id,questionId,claim.epoch);
     for(const sub of this.activeSubscriptions().filter(sub=>sub.worker===claim.worker&&this.mayAct(sub.worker,id))) {
       const eventId=`evt_${randomUUID()}`;
-      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`Answer available for question ${questionId}`},cursor:null});
+      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`${declined?'Decision':'Answer'} available for question ${questionId}`},cursor:null});
       this.db.prepare("INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,'event',?,?,?,?,'owner_note')").run(eventId,id,sub.id,body,this.stamp());
       this.db.prepare('INSERT INTO question_answer_wakes(notification_id,request_id,question_id,epoch) VALUES(?,?,?,?)').run(eventId,id,questionId,claim.epoch);
     }
-    return {request_id:id,question_id:questionId,answered:true};
   }
   consumeAnswer(id,claimId,questionId,subject='local-principal',worker='dot',ctx=null,connectionId=null) { return this.transaction(()=>{
     if(!this.isProtocolJob(id)) {
@@ -2977,13 +3023,14 @@ export class Store {
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) throw questionError('NO_QUESTION','question does not exist');
     if(question.claim_id!==claim.claim_id||question.epoch!==claim.epoch) throw questionError('STALE_EPOCH','question belongs to an earlier grant');
-    if(question.answered_at===null) throw questionError('NO_ANSWER','question has not been answered');
+    const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(question.answered_at===null&&!declined) throw questionError('NO_ANSWER','question has not been answered');
     const duplicate=question.consumed_at!==null;
     if(!duplicate) {
       this.db.prepare('UPDATE job_questions SET consumed_at=? WHERE request_id=? AND question_id=?').run(this.stamp(),id,questionId);
       this.lifecycle(id,'working',`worker:${subject}`,`question:consume:${questionId}`,claim);
     }
-    return {question_id:questionId,answer:question.answer,duplicate};
+    return {question_id:questionId,answer:question.answer,duplicate,...(declined?{disposition:'declined'}:{})};
   }
   assertQuestionsResolved(id,claimId,outcome='completed') {
     if(['blocked','failed',PROVIDER_REFUSAL].includes(outcome)) return true;
@@ -2999,7 +3046,8 @@ export class Store {
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(wake.request_id);
     if(assignment?.status!=='claimed') return false;
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(wake.request_id,wake.question_id);
-    if(!question||question.answered_at===null||question.consumed_at!==null||question.epoch!==wake.epoch) return false;
+    if(!question||question.consumed_at!==null||question.epoch!==wake.epoch) return false;
+    if(question.answered_at===null&&!this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(wake.request_id,wake.question_id))return false;
     try { this.assertQuestionGrant(row.request_id,question);return true; } catch { return false; }
   }
   note(id,text) { return this.transaction(() => this.noteInTransaction(id,text)); }

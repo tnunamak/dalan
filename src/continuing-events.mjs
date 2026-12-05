@@ -1,0 +1,59 @@
+import {createHash} from 'node:crypto';
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
+const mapped=row=>{
+  const q=/^question:(ask|answer|consume|decline):([\w.:-]{1,128})$/.exec(row.reason??'');
+  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined'}[q[1]],question_id:q[2]};
+  return {kind:{claimed:'accepted',working:'progress'}[row.kind]??row.kind};
+};
+export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
+  'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
+
+export function setupContinuingEvents(db){
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS continuing_events(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
+      claim_id TEXT, epoch INTEGER, kind TEXT NOT NULL, at TEXT NOT NULL,
+      source TEXT NOT NULL, reason TEXT, lifecycle_id INTEGER UNIQUE
+    );
+    CREATE INDEX IF NOT EXISTS continuing_events_by_request ON continuing_events(request_id,seq);
+    CREATE TABLE IF NOT EXISTS continuing_question_declines(
+      request_id TEXT NOT NULL, question_id TEXT NOT NULL, epoch INTEGER NOT NULL, decided_at TEXT NOT NULL,
+      PRIMARY KEY(request_id,question_id),
+      FOREIGN KEY(request_id,question_id) REFERENCES job_questions(request_id,question_id) ON DELETE CASCADE
+    );
+    CREATE TRIGGER IF NOT EXISTS continuing_events_follow_lifecycle AFTER INSERT ON lifecycle_events BEGIN
+      INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason,lifecycle_id)
+        VALUES(NEW.request_id,NEW.claim_id,NEW.epoch,NEW.type,NEW.at,NEW.source,
+          CASE WHEN NEW.reason GLOB 'question:*:*' THEN substr(NEW.reason,1,160) END,NEW.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS continuing_events_prune_lifecycle AFTER DELETE ON lifecycle_events BEGIN
+      DELETE FROM continuing_events WHERE lifecycle_id=OLD.id;
+    END;`);
+  // Older progress records establish no substantive start or authority.
+  if(!db.prepare("SELECT 1 FROM bridge_state WHERE key='continuing-events-backfill-v1'").get()){
+    db.exec(`
+      INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason,lifecycle_id)
+        SELECT request_id,claim_id,epoch,type,at,'backfill',CASE WHEN reason GLOB 'question:*:*' THEN substr(reason,1,160) END,id FROM lifecycle_events ORDER BY id;
+      INSERT INTO bridge_state(key,value) VALUES('continuing-events-backfill-v1','1');`);
+  }
+}
+
+export function continuingEvent(db,id,kind,at,claim,reason=null){
+  if(!eventKinds.includes(kind))throw Error('invalid continuing event kind');
+  db.prepare("INSERT INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason) VALUES(?,?,?,?,?,'live',?)")
+    .run(id,claim?.claim_id??null,claim?.epoch??null,kind,at,reason);
+}
+
+export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
+  if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
+      (kind!==null&&!eventKinds.includes(kind)))throw Error('invalid_continuing_cursor');
+  const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
+  const scanned=rows.slice(0,limit), has_more=rows.length>limit;
+  const events=scanned.flatMap(row=>{
+    const projected=mapped(row);
+    if(!eventKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
+    return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
+      source:row.source,...projected}];
+  });
+  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more};
+}

@@ -1923,6 +1923,17 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+    if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
+      const requestId=id(url.searchParams.get('id')), owner=req.headers['x-owner-capability'];
+      res.setHeader('Cache-Control','no-store');
+      if(url.pathname==='/continuing/questions')return json(res,200,{request_id:requestId,questions:store.continuingQuestions(requestId,owner)});
+      return json(res,200,store.continuingEvents(requestId,owner,{after:Number(url.searchParams.get('after')??0),
+        limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')}));
+    }
+    if(req.method==='POST'&&url.pathname==='/continuing/decline') {
+      const requestId=id(body.id), questionId=str(body.question_id,'question_id',128);
+      return json(res,200,store.declineContinuingQuestion(requestId,req.headers['x-owner-capability'],questionId));
+    }
     if(url.pathname==='/subagent'&&req.method==='GET') {
       res.setHeader('Cache-Control','no-store');
       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
