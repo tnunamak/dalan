@@ -1,3 +1,4 @@
+import {workerPushStatus} from './worker-push-status.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -4548,7 +4549,8 @@ export class Store {
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
     const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
-    const active=this.activeSubscriptions().filter(sub=>sub.worker==='dot');
+    const allActive=this.activeSubscriptions();
+    const active=allActive.filter(sub=>sub.worker==='dot');
     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
     const lastClaim=this.db.prepare("SELECT max(claimed_at) last_claim FROM claims WHERE worker='dot'").get().last_claim;
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
@@ -4577,15 +4579,33 @@ export class Store {
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
     const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims').all().map(r=>r.worker)]);
+    // Queue eligibility here is independent of current lane capacity; it
+    // excludes named/known blockers, not callers merely waiting for a lane.
+    const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
+    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,
+        EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_blocked
+        FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
+          AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
+          AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+          AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
+      if(row.destination_blocked&&blocked(row.request_id))continue;
+      eligibleByWorker.set(row.target_worker,(eligibleByWorker.get(row.target_worker)??0)+1);
+    }
+    const history=this.db.prepare('SELECT verified_at,expires_at,state,rotation_blocked,auth_failures,last_event_2xx_at FROM subscriptions WHERE worker=? ORDER BY verified_at DESC,id DESC LIMIT 1');
+    const expiry=this.db.prepare("SELECT max(expires_at) at FROM subscriptions WHERE worker=? AND state='active' AND expires_at<=?");
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
-      const workerSubscriptions=worker==='dot'?active:this.activeSubscriptions().filter(row=>row.worker===worker);
+      const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
       const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR ${live(this.nowMs())}) GROUP BY status`).all(worker).filter(row=>row.count>0);
       const liveQueued=this.queuedRows().filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
-      return [worker,{scope:'worker',...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      const push=workerPushStatus({eligible:eligibleByWorker.get(worker)??0,
+        liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
+        last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
+        lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker)});
+      return [worker,{scope:'worker',event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
