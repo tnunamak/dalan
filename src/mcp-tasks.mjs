@@ -110,6 +110,9 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
     },
 
     async request(method, params, capabilities) {
+      if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+        throw new TaskError(-32602, 'Task params must be an object');
+      }
       const requestId = requestIdFor(params.taskId);
       if (method === 'tasks/get') {
         const row = checkRead(await readJob(requestId));

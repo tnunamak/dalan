@@ -320,6 +320,10 @@ export async function handleFrame(message) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return rpcError(message?.id ?? null, -32600, 'invalid request');
   const { id, method, params } = message;
   if (id === undefined) return null; // notification
+  // Validate task parameters before negotiating from metadata that a malformed frame cannot carry.
+  if ((taskMethods.has(method) || method === 'tasks/result') && !isRecord(params)) {
+    return rpcError(id, -32602, 'Task params must be an object');
+  }
   const meta = params?._meta;
   const modern = method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES)));
   const capabilities = meta?.[CLIENT_CAPABILITIES];
