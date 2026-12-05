@@ -13,6 +13,19 @@ export const installedWorkerInstructions=[
   'If supported, echo this release stamp in dev.dalan/worker-release in the metadata of a later successful tool call.',
 ].join('\n');
 
+// Only successful compatible replies can be evidence of instruction uptake.
+export function compatibleReleaseReply(result,aborted=false) {
+  return !aborted&&result!==null&&typeof result==='object'&&result.isError!==true&&result.error==null&&
+    result.ok!==false&&result.accepted!==false&&result.denied!==true;
+}
+
+export function builtinReleaseTargets(db,{issuer,subject,resource,now}) {
+  return db.prepare(`SELECT c.worker,c.connection_id,c.client_id FROM connections c
+    JOIN oidc o ON o.model='Grant' AND o.id=c.grant_id
+    WHERE c.revoked_at IS NULL AND c.resource=? AND (o.expires_at IS NULL OR o.expires_at>?)`)
+    .all(resource,now).map(row=>({...row,issuer,subject}));
+}
+
 export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
   const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
   const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));
@@ -79,14 +92,21 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
       return true;
     }finally{sending.delete(sendKey);}
   }
-  function status(workers){
+  function status(workers,{currentPrincipals=[]}={}){
     const statusWorkers=[...new Set(workers)].sort().map(worker=>{
-      const evidence=db.prepare(`SELECT sent_at,acknowledged_at,work_observed_at FROM worker_instruction_receipts
-        WHERE release_id=? AND worker=? ORDER BY acknowledged_at IS NOT NULL DESC, acknowledged_at DESC, sent_at DESC LIMIT 1`).get(release_id,worker);
-      return {worker,sent_at:null,acknowledged_at:null,work_observed_at:null,...evidence};
+      const candidates=new Map(currentPrincipals.filter(p=>p.worker===worker&&verified(p)&&
+        [p.issuer,p.client_id,p.connection_id].every(value=>typeof value==='string'&&value.length>0)).map(p=>[key(p),p]));
+      const selected=candidates.size===1?candidates.keys().next().value:null;
+      const query=db.prepare(`SELECT sent_at,acknowledged_at,work_observed_at FROM worker_instruction_receipts
+        WHERE release_id=? AND worker=? AND principal_key=?`);
+      const evidence=selected===null?undefined:query.get(release_id,worker,selected);
+      const historical=db.prepare(`SELECT COUNT(*) n FROM worker_instruction_receipts
+        WHERE release_id=? AND worker=? AND (? IS NULL OR principal_key<>?)`).get(release_id,worker,selected,selected).n;
+      return {worker,identity_binding:selected===null?'unknown':'current',historical_receipt_count:historical,
+        sent_at:null,acknowledged_at:null,work_observed_at:null,...evidence};
     });
     return {...metadata,activation_bound:qualifiedActivation,workers:statusWorkers,
-      canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.acknowledged_at!==null)};
+      canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.identity_binding==='current'&&w.acknowledged_at!==null)};
   }
   return {metadata,pending,sent,observed,refusal,replayCatalogEvent,status};
 }
