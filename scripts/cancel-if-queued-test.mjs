@@ -57,6 +57,22 @@ try {
   assert.throws(()=>store.cancelIfQueued('req_ciq_cancel_wins',{key:'different',owner:'owner'}),/KEY_CONFLICT/);
   assert.match(cancelWins[1].error,/assignment cancelled/);
   assert.ok(!store.get('req_ciq_cancel_wins').claim);
+  const replayId='req_ciq_cancel_wins';
+  const countCancelled=s=>s.db.prepare(
+    "SELECT count(*) AS n FROM lifecycle_events WHERE request_id=? AND type='cancelled'"
+  ).get(replayId).n;
+  assert.equal(countCancelled(store),1,'the queued withdrawal writes one cancellation event');
+  assert.deepEqual(store.cancelIfQueued(replayId),{request_id:replayId,status:'cancelled',cancelled:false});
+  assert.equal(countCancelled(store),1,'an exact retry adds no cancellation event');
+  const afterRace=new Store(join(dir,'bridge.db'));
+  try {
+    assert.equal(afterRace.get(replayId).status,'cancelled');
+    assert.ok(!afterRace.get(replayId).claim,'the losing claimant left no durable grant');
+    assert.deepEqual(afterRace.cancelIfQueued(replayId),{request_id:replayId,status:'cancelled',cancelled:false});
+    assert.equal(countCancelled(afterRace),1,'a retry after reopen adds no cancellation event');
+  } finally {afterRace.db.close();}
+  store.finish('req_ciq_race',claimWins[0].result.claim_id,'completed','done','done');
+  assert.equal(store.get('req_ciq_race').status,'finished');
 
   // Requeue releases the lane. It does not prove the first claimant stopped.
   const requeued='req_ciq_accepted_requeued';
