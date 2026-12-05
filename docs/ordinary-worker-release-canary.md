@@ -1,8 +1,8 @@
 # Post-cutover receipt probes without optional connector metadata
 
-Use after an explicitly authorized release activation only. Do not let the installer automatically create work. Both Dot and Muse must remain enabled for this two-worker release gate. A single healthy route, an old release, an unclaimed probe, or timeout is not qualified.
+Use after an explicitly authorized release activation only. Do not let the installer automatically create work. Both built-in workers must remain enabled for this two-worker release gate. A single healthy route, an old release, an unclaimed probe, or timeout is not qualified.
 
-Put the exact current serving release ID from trusted private owner status and the independently recorded activation UTC time in a private local JSON file. Provide principals.dot.subject and principals.muse.subject from each worker's verified authenticated registration, and connection_id where known. These are identity references, not credentials. Never substitute the local principal or copy an expected subject from an untrusted result.
+Put the exact current serving release ID from trusted private owner status and the independently recorded activation UTC time in a private local JSON file. Under `principals`, use the exact built-in keys `dot` and `muse`; each entry takes `subject` from that worker's verified authenticated registration and `connection_id` where known. These are identity references, not credentials. Never substitute the local principal or copy an expected subject from an untrusted result.
 
     node scripts/worker-probe-canary.mjs submit-authorized PRIVATE_PLAN.json
     node scripts/worker-probe-canary.mjs verify PRIVATE_PLAN.json

@@ -9,29 +9,29 @@ import {DatabaseSync} from 'node:sqlite';
 import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply} from './worker-release-instructions.mjs';
 import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
 const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
-const dot={subject:'observed-dot',client_id:'client-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
-  muse={subject:'observed-muse',client_id:'client-muse',issuer:'fixture-issuer',worker:'muse',connection_id:'muse-original'};
+const firstWorker={subject:'observed-first',client_id:'client-first',issuer:'fixture-issuer',worker:'dot',connection_id:'first-original'},
+  secondWorker={subject:'observed-second',client_id:'client-second',issuer:'fixture-issuer',worker:'muse',connection_id:'second-original'};
 const create=(db,extra={})=>createWorkerInstructionRelease(db,{version:'0.9.12',activation:'install-fixture-a',tools,...extra});
 test('same release restarts; receipt and later work are different evidence',()=>{
   const root=mkdtempSync(join(tmpdir(),'worker-release-fixture-')),file=join(root,'status.db');
   let db=new DatabaseSync(file),old=create(db);
   try{
-    assert(old.pending(dot).instructions);
-    assert.equal(old.observed(dot,old.metadata),false);
-    assert.equal(old.sent(dot),true);
-    assert.equal(old.observed({...dot,connection_id:'other'},old.metadata),false);
-    assert.equal(old.observed(dot,old.metadata),true);
-    assert.equal(old.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].work_observed_at,null);
+    assert(old.pending(firstWorker).instructions);
+    assert.equal(old.observed(firstWorker,old.metadata),false);
+    assert.equal(old.sent(firstWorker),true);
+    assert.equal(old.observed({...firstWorker,connection_id:'other'},old.metadata),false);
+    assert.equal(old.observed(firstWorker,old.metadata),true);
+    assert.equal(old.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).workers[0].work_observed_at,null);
     db.close();db=new DatabaseSync(file);
     const restored=create(db);
     assert.deepEqual(restored.metadata,old.metadata);
-    assert.equal(restored.observed(dot,restored.metadata,{worked:true}),true);
-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,false);
-    restored.sent(muse);restored.observed(muse,restored.metadata);
-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,true);
+    assert.equal(restored.observed(firstWorker,restored.metadata,{worked:true}),true);
+    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]})},restored.metadata.release_id).pass,false);
+    restored.sent(secondWorker);restored.observed(secondWorker,restored.metadata);
+    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]})},restored.metadata.release_id).pass,true);
     const fresh=create(db,{activation:'install-fixture-b'});
     assert.notEqual(fresh.metadata.release_id,restored.metadata.release_id);
-    assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[dot,muse]}).canary_pass,false);
+    assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).canary_pass,false);
   }finally{db.close();rmSync(root,{recursive:true,force:true});}
 });
 test('only a known incompatible exact schema is refused; absent/unknown legacy metadata still works',()=>{
@@ -39,12 +39,12 @@ test('only a known incompatible exact schema is refused; absent/unknown legacy m
   try{
     const old=create(db);
     const next=create(db,{tools:[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]]});
-    assert.equal(next.refusal(dot,undefined,'claim'),null);
-    assert.equal(next.refusal(dot,{release_id:'0'.repeat(64)},'claim'),null);
-    assert.equal(next.refusal(dot,old.metadata,'finish'),null);
-    assert.equal(next.refusal(dot,old.metadata,'claim').code,'refresh_your_tools');
-    assert.equal(next.refusal(dot,old.metadata,'claim').accepted,false);
-    assert.equal(next.pending({...dot,local:true}),null);
+    assert.equal(next.refusal(firstWorker,undefined,'claim'),null);
+    assert.equal(next.refusal(firstWorker,{release_id:'0'.repeat(64)},'claim'),null);
+    assert.equal(next.refusal(firstWorker,old.metadata,'finish'),null);
+    assert.equal(next.refusal(firstWorker,old.metadata,'claim').code,'refresh_your_tools');
+    assert.equal(next.refusal(firstWorker,old.metadata,'claim').accepted,false);
+    assert.equal(next.pending({...firstWorker,local:true}),null);
   }finally{db.close();}
 });
 test('routine instruction or activation evolution does not invalidate a pinned catalog',async()=>{
@@ -53,22 +53,22 @@ test('routine instruction or activation evolution does not invalidate a pinned c
     const a=create(db), b=create(db,{activation:'install-fixture-b',instructions:'New guidance'});
     assert.notEqual(a.metadata.release_id,b.metadata.release_id);
     assert.equal(a.metadata.schema_sha256,b.metadata.schema_sha256);
-    assert.equal(b.refusal(dot,a.metadata,'claim'),null);
+    assert.equal(b.refusal(firstWorker,a.metadata,'claim'),null);
     const never=async()=>{throw Error('unexpected invalidation')};
-    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata},never),false);
-    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},never),false);
+    assert.equal(await b.replayCatalogEvent(firstWorker,{sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata},never),false);
+    assert.equal(await b.replayCatalogEvent(firstWorker,{sessionId:'session001',toolsListChanged:true},never),false);
     const changedTools=[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]];
     const c=create(db,{tools:changedTools}), d=create(db,{tools:changedTools,instructions:'Different instructions'});
     const seen=[], send=async frame=>{seen.push(frame);};
     const options={sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata};
-    await assert.rejects(c.replayCatalogEvent(dot,options,async()=>{throw Error('closed');}));
-    assert.equal(await c.replayCatalogEvent(dot,options,send),true);
-    assert.equal(await d.replayCatalogEvent(dot,options,send),false);
-    assert.equal(await d.replayCatalogEvent(dot,{...options,sessionId:'session002'},send),true);
+    await assert.rejects(c.replayCatalogEvent(firstWorker,options,async()=>{throw Error('closed');}));
+    assert.equal(await c.replayCatalogEvent(firstWorker,options,send),true);
+    assert.equal(await d.replayCatalogEvent(firstWorker,options,send),false);
+    assert.equal(await d.replayCatalogEvent(firstWorker,{...options,sessionId:'session002'},send),true);
     assert.equal(seen[0].params._meta['dev.dalan/worker-release'].event_id,seen[1].params._meta['dev.dalan/worker-release'].event_id);
-    assert.equal(c.status(['dot']).workers[0].acknowledged_at,null);
+    assert.equal(c.status([firstWorker.worker]).workers[0].acknowledged_at,null);
     const docsOnly=create(db,{tools:[{...tools[0],description:'Different tool description',inputSchema:{...tools[0].inputSchema,description:'Different input documentation'}},tools[1]]});
-    assert.equal(docsOnly.refusal(dot,a.metadata,'claim'),null);
+    assert.equal(docsOnly.refusal(firstWorker,a.metadata,'claim'),null);
   }finally{db.close();}
 });
 
@@ -76,21 +76,21 @@ test('rotated/revoked connection loses credit; stale/wrong or ambiguous identiti
   const db=new DatabaseSync(':memory:');
   try{
     const release=create(db);
-    for(const p of [dot,muse]){release.sent(p);assert.equal(release.observed(p,release.metadata),true);}
+    for(const p of [firstWorker,secondWorker]){release.sent(p);assert.equal(release.observed(p,release.metadata),true);}
     const status=targets=>release.status(['dot','muse'],{currentPrincipals:targets});
-    assert.equal(status([dot,muse]).canary_pass,true);
-    const rotated={...dot,connection_id:'dot-rotated'};
-    assert.equal(status([rotated,muse]).workers[0].identity_binding,'current');
-    assert.equal(status([rotated,muse]).workers[0].historical_receipt_count,1);
-    assert.equal(status([rotated,muse]).workers[0].acknowledged_at,null);
-    assert.equal(status([rotated,muse]).canary_pass,false);
-    assert.equal(status([dot,rotated,muse]).workers[0].identity_binding,'unknown');
-    assert.equal(status([{...dot,connection_id:null},muse]).canary_pass,false);
+    assert.equal(status([firstWorker,secondWorker]).canary_pass,true);
+    const rotated={...firstWorker,connection_id:'first-rotated'};
+    assert.equal(status([rotated,secondWorker]).workers[0].identity_binding,'current');
+    assert.equal(status([rotated,secondWorker]).workers[0].historical_receipt_count,1);
+    assert.equal(status([rotated,secondWorker]).workers[0].acknowledged_at,null);
+    assert.equal(status([rotated,secondWorker]).canary_pass,false);
+    assert.equal(status([firstWorker,rotated,secondWorker]).workers[0].identity_binding,'unknown');
+    assert.equal(status([{...firstWorker,connection_id:null},secondWorker]).canary_pass,false);
     assert.equal(release.observed(rotated,release.metadata),false);
     release.sent(rotated);
     assert.equal(release.observed({...rotated,client_id:'wrong'},release.metadata),false);
     assert.equal(release.observed(rotated,release.metadata),true);
-    assert.equal(status([rotated,muse]).canary_pass,true);
+    assert.equal(status([rotated,secondWorker]).canary_pass,true);
   }finally{db.close();}
 });
 test('encrypted built-in storage projects exact serving resource, expires and rotates verified targets',()=>{
