@@ -19,15 +19,16 @@ SlotMap == [Jobs -> [kind : SlotKinds, grantId : GrantIds \cup {<<>>}, deadline 
 
 Init ==
   \E e \in (IF Scenario = "transport" THEN Era ELSE {"2024-11-05"}):
-    s = [submits |-> 0, submitCall |-> "idle", submitEvidence |-> "none",
+    s = [submits |-> 0, originalSubmit |-> "idle", submitReply |-> "attached", submitEvidence |-> "none",
          offered |-> Jobs, withdrawn |-> {}, claimObservedByWithdraw |-> {},
          plans |-> NoJobs, planned |-> {},
          preflight |-> NoJobs, grants |-> NoJobs, live |-> NoJobs, ended |-> NoJobs,
          closed |-> {}, sealed |-> NoOutcomes, lostAcqReply |-> {},
          replayed |-> {}, replay |-> NoOutcomes, replayCrossedConnection |-> FALSE,
          phase |-> "queued", epoch |-> 0, started |-> {},
-         workerWire |-> "attached", awaiting |-> FALSE, controlStops |-> FALSE,
+         workerWire |-> "attached", awaiting |-> FALSE, stopRequest |-> 0,
          began |-> {}, effects |-> {}, external |-> {}, effectAtRevocation |-> {},
+         lostEffectReply |-> FALSE, replayedEffect |-> 0,
          badEffect |-> FALSE, claimedStopped |-> FALSE,
          firstReport |-> 0, report |-> 0, auditedLate |-> {}, unauthorizedReport |-> FALSE,
          era |-> e, disconnect |-> FALSE, explicitCancel |-> FALSE, requestCancelled |-> FALSE,
@@ -35,7 +36,8 @@ Init ==
 
 TypeOK ==
   /\ s.submits \in 0..2
-  /\ s.submitCall \in {"idle", "pending", "committed", "lost", "reconciled"}
+  /\ s.originalSubmit \in {"idle", "pending", "settled", "aborted"}
+  /\ s.submitReply \in {"attached", "lost", "reconciled"}
   /\ s.submitEvidence \in {"none", "original", "unresolved"}
   /\ s.offered \in SUBSET Jobs
   /\ s.withdrawn \in SUBSET Jobs
@@ -57,11 +59,13 @@ TypeOK ==
   /\ s.started \in SUBSET Epochs
   /\ s.workerWire \in {"attached", "timedout"}
   /\ s.awaiting \in BOOLEAN
-  /\ s.controlStops \in BOOLEAN
+  /\ s.stopRequest \in 0..2
   /\ s.began \in SUBSET Epochs
   /\ s.effects \in SUBSET Epochs
   /\ s.external \in SUBSET Epochs
   /\ s.effectAtRevocation \in SUBSET Epochs
+  /\ s.lostEffectReply \in BOOLEAN
+  /\ s.replayedEffect \in 0..2
   /\ s.badEffect \in BOOLEAN
   /\ s.claimedStopped \in BOOLEAN
   /\ s.firstReport \in 0..2
@@ -76,22 +80,30 @@ TypeOK ==
   /\ s.peerTakesLane \in BOOLEAN
   /\ s.resultRead \in BOOLEAN
 
-\* T1. Represents a single owner/key/payload tuple. Lost response is after
-\* commit. The replay is allowed to state unresolved if lookup is unavailable.
+\* T1. One owner/key/payload tuple. Losing the reply leaves the original
+\* attempt in flight or settled. Both writers use the same admission key.
 SendSubmit ==
-  /\ s.submitCall = "idle"
-  /\ s' = [s EXCEPT !.submitCall = "pending"]
+  /\ s.originalSubmit = "idle"
+  /\ s' = [s EXCEPT !.originalSubmit = "pending"]
 CommitSubmit ==
-  /\ s.submitCall = "pending"
-  /\ s' = [s EXCEPT !.submitCall = "committed", !.submits = 1]
+  /\ s.originalSubmit = "pending"
+  /\ s' = [s EXCEPT !.originalSubmit = "settled",
+                   !.submits = IF Fault = "original-ignores-retry" THEN @+1 ELSE 1]
 LoseSubmitReply ==
-  /\ s.submitCall = "committed"
-  /\ s' = [s EXCEPT !.submitCall = "lost"]
+  /\ s.originalSubmit # "idle"
+  /\ s.submitReply = "attached"
+  /\ s' = [s EXCEPT !.submitReply = "lost"]
+AbortSubmit ==
+  /\ s.originalSubmit = "pending"
+  /\ s.submitReply # "attached"
+  /\ s' = [s EXCEPT !.originalSubmit = "aborted"]
 RetrySubmit ==
-  /\ s.submitCall = "lost"
+  /\ s.submitReply = "lost"
   /\ \E answer \in {"original", "unresolved"}:
-     s' = [s EXCEPT !.submitCall = "reconciled", !.submitEvidence = answer,
-                   !.submits = IF Fault = "duplicate-submit" THEN 2 ELSE @]
+     s' = [s EXCEPT !.submitReply = "reconciled", !.submitEvidence = answer,
+                   !.submits = IF answer = "unresolved" THEN @
+                               ELSE IF Fault = "duplicate-submit" /\ @=1 THEN 2
+                               ELSE IF Fault = "claim-missing-submit" THEN @ ELSE 1]
 SubmitOnce ==
   /\ s.submits <= 1
   /\ (s.submitEvidence = "original" => s.submits = 1)
@@ -187,11 +199,13 @@ StableAcquisition ==
     /\ (a \in s.replayed => s.replay[a] = s.sealed[a])
 
 \* T4/T8. A worker RPC can cross an await between validation and the
-\* authoritative effect. The epoch at the final transaction is the fence.
+\* authoritative effect. Authorization is fenced by epoch. The effects set
+\* records the epochs that committed the same single mediated effect key.
 Grant ==
   /\ s.phase \in {"queued", "revoked"}
   /\ s.epoch < 2
   /\ ~s.peerTakesLane
+  /\ s.stopRequest = 0
   /\ s' = [s EXCEPT !.phase = "active", !.epoch = @+1,
                    !.started = @ \cup {s.epoch+1}, !.awaiting = FALSE]
 
@@ -200,8 +214,13 @@ TimeoutWorkerCall ==
   /\ s.workerWire = "attached"
   /\ s' = [s EXCEPT !.workerWire = "timedout"]
 
+\* T17. This abstraction has one service lane, held by this job or a peer.
+Full == s.phase = "active" \/ s.peerTakesLane
+CanService == ~Full \/ Fault # "block-existing"
 Revoke ==
-  /\ s.phase = "active"
+  /\ s.phase = "active" \/ (s.phase = "finished" /\ Fault = "stop-overwrites-finish")
+  /\ Scenario # "services" \/
+     (s.stopRequest = s.epoch /\ CanService /\ (~Full \/ Fault # "block-stop-revoke"))
   /\ s' = [s EXCEPT !.phase = "revoked", !.awaiting = FALSE,
                    !.effectAtRevocation = s.effects,
                    !.effects = IF Fault = "undo-effect" THEN {} ELSE @,
@@ -217,17 +236,23 @@ Authorized(i) == s.phase = "active" /\ i = s.epoch
 CommitEffect(i) ==
   /\ i \in s.began \ s.effects
   /\ Authorized(i) \/ Fault = "skip-fence"
+  /\ s.effects = {} \/ (Fault = "effect-key-is-epoch" /\ s.lostEffectReply)
   /\ s' = [s EXCEPT !.effects = @ \cup {i}, !.badEffect = @ \/ ~Authorized(i)]
+
+LoseEffectReply ==
+  /\ s.effects # {} /\ ~s.lostEffectReply
+  /\ s' = [s EXCEPT !.lostEffectReply = TRUE]
+RecoverEffect(i) ==
+  /\ Authorized(i) /\ i \in s.began
+  /\ s.lostEffectReply /\ s.replayedEffect = 0
+  /\ \E original \in s.effects:
+    s' = [s EXCEPT !.replayedEffect = IF Fault = "rebind-effect-receipt" THEN i ELSE original]
 
 \* Outside effects can occur after bridge revocation; the bridge cannot undo them.
 IndependentEffect(i) ==
   /\ i \in s.started \ s.external
   /\ s' = [s EXCEPT !.external = @ \cup {i}]
 
-\* T17 names the service-lane restriction once; capacity applies only to new
-\* work. Actual host restrictions are outside this abstraction.
-Full == s.phase = "active" \/ s.peerTakesLane
-CanService == ~Full \/ Fault # "block-existing"
 Finish(i) ==
   /\ i \in s.started
   /\ (Authorized(i) /\ ~s.awaiting /\ CanService)
@@ -243,6 +268,7 @@ AuditLate(i) ==
   /\ s' = [s EXCEPT !.auditedLate = @ \cup {i}]
 
 MediatedFence == ~s.badEffect
+EffectOnce == Cardinality(s.effects) <= 1 /\ (s.replayedEffect = 0 \/ s.replayedEffect \in s.effects)
 TruthfulStop == ~s.claimedStopped /\ s.effectAtRevocation \subseteq s.effects
 AuthoritativeResult ==
   /\ ~s.unauthorizedReport
@@ -278,9 +304,9 @@ Ask ==
 Answer ==
   /\ s.phase = "active" /\ s.awaiting /\ CanService
   /\ s' = [s EXCEPT !.awaiting = FALSE]
-AcknowledgeStop ==
-  /\ s.phase = "active" /\ ~s.controlStops /\ CanService
-  /\ s' = [s EXCEPT !.controlStops = TRUE]
+RequestStop ==
+  /\ s.phase = "active" /\ s.stopRequest = 0 /\ CanService
+  /\ s' = [s EXCEPT !.stopRequest = s.epoch]
 PeerFillsLane ==
   /\ s.phase = "finished" /\ ~s.peerTakesLane
   /\ s' = [s EXCEPT !.peerTakesLane = TRUE]
@@ -290,11 +316,12 @@ ReadResult ==
 FullLaneControl ==
   /\ (Full /\ s.phase = "active" /\ ~s.awaiting => ENABLED Finish(s.epoch))
   /\ (Full /\ s.phase = "active" /\ s.awaiting => ENABLED Answer)
-  /\ (Full /\ s.phase = "active" /\ ~s.controlStops => ENABLED AcknowledgeStop)
+  /\ (Full /\ s.phase = "active" /\ s.stopRequest = 0 => ENABLED RequestStop)
+  /\ (Full /\ s.phase = "active" /\ s.stopRequest = s.epoch => ENABLED Revoke)
   /\ (Full /\ s.report # 0 /\ ~s.resultRead => ENABLED ReadResult)
 
 Next ==
-  CASE Scenario = "submit" -> SendSubmit \/ CommitSubmit \/ LoseSubmitReply \/ RetrySubmit
+  CASE Scenario = "submit" -> SendSubmit \/ CommitSubmit \/ LoseSubmitReply \/ AbortSubmit \/ RetrySubmit
     [] Scenario = "acquire" ->
       (\E a \in Operations, ids \in SUBSET Jobs: SavePlan(a,ids))
       \/ (\E j \in Jobs: WithdrawQueued(j) \/ WithdrawLoses(j))
@@ -302,11 +329,12 @@ Next ==
             StartPreflight(a,j) \/ CommitAcquire(a,j) \/ EndGrant(a,j))
       \/ (\E a \in Operations: Finalize(a) \/ LoseAcquisitionReply(a))
       \/ (\E acquisition, connection \in Operations: ReadReplay(acquisition,connection))
-    [] Scenario = "effects" -> Grant \/ TimeoutWorkerCall \/ Revoke \/ ReadResult
-      \/ (\E i \in Epochs: BeginEffect(i) \/ CommitEffect(i) \/ IndependentEffect(i) \/ Finish(i) \/ AuditLate(i))
+    [] Scenario = "effects" -> Grant \/ TimeoutWorkerCall \/ Revoke \/ ReadResult \/ LoseEffectReply
+      \/ (\E i \in Epochs: BeginEffect(i) \/ CommitEffect(i) \/ RecoverEffect(i)
+                          \/ IndependentEffect(i) \/ Finish(i) \/ AuditLate(i))
     [] Scenario = "transport" -> Grant \/ LoseTransport \/ ExplicitCancel \/ TimeoutWorkerCall \/ Revoke \/ ReadResult
       \/ (\E i \in Epochs: Finish(i) \/ AuditLate(i))
-    [] Scenario = "services" -> Grant \/ Ask \/ Answer \/ AcknowledgeStop \/ PeerFillsLane \/ ReadResult
+    [] Scenario = "services" -> Grant \/ Ask \/ Answer \/ RequestStop \/ Revoke \/ PeerFillsLane \/ ReadResult
       \/ (\E i \in Epochs: Finish(i))
     [] OTHER -> FALSE
 =============================================================================

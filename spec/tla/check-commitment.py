@@ -17,22 +17,25 @@ spec = Path(__file__).resolve().with_name("Commitment.tla")
 specs = {
     "submit": ["SubmitOnce"],
     "acquire": ["CapacityBound", "WithdrawalWins", "StableAcquisition"],
-    "effects": ["MediatedFence", "TruthfulStop", "AuthoritativeResult"],
+    "effects": ["MediatedFence", "EffectOnce", "TruthfulStop", "AuthoritativeResult"],
     "transport": ["WireEra", "WireLeavesWork", "AuthoritativeResult"],
-    "services": ["FullLaneControl", "AuthoritativeResult"],
+    "services": ["FullLaneControl", "TruthfulStop", "AuthoritativeResult"],
 }
 mutants = {
-    "submit": {"duplicate-submit":"SubmitOnce"},
+    "submit": {"duplicate-submit":"SubmitOnce", "original-ignores-retry":"SubmitOnce",
+               "claim-missing-submit":"SubmitOnce"},
     "acquire": {"ignore-quota":"CapacityBound", "withdraw-race":"WithdrawalWins", "top-up":"StableAcquisition",
                 "replay-to-peer":"StableAcquisition", "omit-denied-slot":"StableAcquisition",
                 "drop-ended-grant":"StableAcquisition", "slide-replay-deadline":"StableAcquisition",
                 "revive-ended-on-replay":"StableAcquisition"},
-    "effects": {"skip-fence":"MediatedFence", "undo-effect":"TruthfulStop",
+    "effects": {"skip-fence":"MediatedFence", "effect-key-is-epoch":"EffectOnce",
+                "rebind-effect-receipt":"EffectOnce", "undo-effect":"TruthfulStop",
                 "invent-stop":"TruthfulStop", "stale-finish":"AuthoritativeResult"},
     "transport": {"cancel-legacy-on-close":"WireEra", "cancel-resumable-on-close":"WireEra",
                   "ignore-request-close":"WireEra", "ignore-explicit-cancel":"WireEra",
                   "cancel-work-on-close":"WireLeavesWork"},
-    "services": {"block-existing":"FullLaneControl"},
+    "services": {"block-existing":"FullLaneControl", "block-stop-revoke":"FullLaneControl",
+                 "stale-finish":"AuthoritativeResult", "stop-overwrites-finish":"AuthoritativeResult"},
 }
 
 def run(root, scenario, fault, expected, lanes=1):
