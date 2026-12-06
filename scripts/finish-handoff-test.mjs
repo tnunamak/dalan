@@ -473,7 +473,7 @@ try {
   // first, next_jobs lists all), never more than the free lanes or the queued jobs, and a repeated finish gets the same jobs.
   {
     const b = await start('fan', { finish_handoff: { wait_ms: WAIT_MS, max_jobs: 3 } },
-      { max_claimed_outer_assignments: 8 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+      { max_claimed_outer_assignments: 8 });
     const first = await b.claimNew('req_fan_first');
     for (let i = 1; i <= 5; i++) await b.submit(`req_fan_q${i}`);
     const done = await b.finish(first);
@@ -485,9 +485,6 @@ try {
       ({request_id,claim_id,lease_expires_at})));
     assert.ok(Object.keys(done).indexOf('handoff_claims')<Object.keys(done).indexOf('next_job'));
     assert.match(done.guidance,/every handed job.*before a long check/);
-    assert.match(done.next_action,/^Start the 3 jobs already granted in handoff_claims/);
-    assert.equal(done.ready_queued,2,'report ready jobs beyond the existing grants');
-    assert.ok(done.recommended_claims<=done.ready_queued,'never recommend already handed work again');
     assert.deepEqual(await b.queuedIds(), ['req_fan_q4', 'req_fan_q5'], 'only three left the queue');
     for (const id of ids) assert.equal((await b.ok('get', { request_id: id })).status, 'claimed');
     const again = await b.finish(first);
@@ -499,6 +496,22 @@ try {
     assert.deepEqual(second.next_jobs.map(j => j.request_id), ['req_fan_q4', 'req_fan_q5']);
     for (const j of [...done.next_jobs.slice(1), ...second.next_jobs]) await b.finish(j);
     pass('max_jobs 3: one finish hands up to three claimed jobs, a repeat gets the same ones, a short queue hands fewer');
+  }
+
+  // Batch clients declare their own capacity. A finish may return queued work to take,
+  // while only a worker claim creates the next grant.
+  {
+    const b = await start('batch-credit', {finish_handoff: {wait_ms: 0, max_jobs: 3}},
+      {max_claimed_outer_assignments: 8}, {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+    const held = await b.claimNew('req_batch_first');
+    await b.submit('req_batch_after');
+    const finished = await b.finish(held);
+    assert.equal(finished.next_job,undefined);
+    assert.deepEqual(await b.queuedIds(),['req_batch_after']);
+    assert.equal(finished.claim_command.arguments.next,1);
+    const claimed = await b.ok('claim',{next:1,claimant:'fixture',acquisition_id:'batch-credit-fixture'});
+    assert.deepEqual(claimed.claims.map(job=>job.request_id),['req_batch_after']);
+    assert.equal((await b.finish(held)).next_job,undefined,'finish replay must not create a new grant');
   }
 
   // 7. Free lanes bound the refill: with a cap of 3 claimed jobs and two still held, a finish frees one lane and gets one job.
@@ -568,24 +581,27 @@ try {
     assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
-  // A batch worker with an untouched expired handoff is offered work without
-  // having another lane occupied on its behalf. Its explicit claim still works.
+  // A batch client can recover a live handoff after another handoff expires.
+  // A replay must leave the expired and fresh jobs available for explicit acquisition.
   {
-    const b=await start('batch-lapsed', { finish_handoff: { wait_ms: 0, idle_lease_ms: 2000 } },
-      { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
-    const first=await b.claimNew('req_batch_first');
-    await b.submit('req_batch_idle');
-    const handed=(await b.finish(first)).next_job;
-    assert.equal(handed?.request_id,'req_batch_idle');
-    await b.awaitRequeue(handed);
-    const next=await b.claimNew('req_batch_next');
-    await b.submit('req_batch_fresh');
-    const reply=await b.finish(next);
-    assert.equal(reply.next_job,undefined);
-    assert.match(reply.next_action,/claim with next=/);
-    const chosen=await b.ok('claim',{request_id:'req_batch_fresh',claimant:'fixture-worker'});
-    assert.ok(chosen.claim_id);
-    pass('a missed batch handoff pauses only automatic acquisition');
+    const b=await start('batch-replay', {finish_handoff:{wait_ms:0,max_jobs:2}},
+      {max_claimed_outer_assignments:4}, {DALAN_CATALOG_PROFILE:'batch-claim-v1'});
+    const first=await b.claimNew('req_replayed_finish');
+    await b.submit('req_replay_held');
+    const done=await b.finish(first);
+    assert.equal(done.next_job,undefined);
+    const existing=await b.ok('claim',{request_id:'req_replay_held',claimant:'fixture-worker',
+      acquisition_id:`handoff-${first.claim_id}`});
+    await b.submit('req_replay_expired');
+    const expiring=await b.ok('claim',{request_id:'req_replay_expired',claimant:'fixture-worker',
+      acquisition_id:`handoff-${first.claim_id}-n1`,lease_ms:1000});
+    await b.submit('req_replay_fresh');
+    await b.awaitRequeue(expiring);
+    const replay=await b.finish(first);
+    assert.equal(replay.receipt_id,done.receipt_id);
+    assert.deepEqual(replay.handoff_claims?.map(job=>job.claim_id),[existing.claim_id]);
+    assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
+    pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,

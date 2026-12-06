@@ -4,6 +4,30 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.26
+
+- Stop offering a queued job when its worker loses destination permission. The original job can become available again when its approved destination returns.
+- Recover an already accepted offer while the bridge drains for a restart.
+
+## 0.9.25
+
+- Review ordinary source in dynamic route directories and other paths that mention credentials. Environment files and known credential stores stay out of the approved file list.
+- Show when a worker polls for jobs. A worker with a polling route can accept work without subscribing to push notifications.
+
+## 0.9.24
+
+- Wake distinct eligible jobs when a worker that claims one job per run has several available lanes.
+- See both eligible waiting jobs and the jobs the worker can claim on its next poll.
+- Reuse a waiting lane when a job loses access to its input or destination. An authorized worker gets an explanation when its source bundle cannot be delivered.
+- Let workers continue and finish held jobs during restart drain. Seal the bridge before taking its backup.
+
+## 0.9.23
+
+- Queue background work within the caller's queue policy. Workers take it when lanes are available, with waiting callers first.
+- Give workers one batch call for the jobs they can start. Recover the original outcome of each slot after a lost reply.
+- Prepare the exact Git revision in the worker's bridge mirror before offering repository work. Verify that the worker's own checkout is complete before crediting a worker check.
+- Keep pending work available until its explicit deadline. Show which jobs on an offer remain unclaimed and why an authorized source bundle is unavailable.
+
 ## 0.9.22
 
 - Keep named credential stores out of worker inputs even when the files have environment prefixes or backup suffixes.

@@ -74,6 +74,13 @@ an eligible claim and hand back the bridge's check receipt. For a job submitted
 with `--execution none` or `--execution worker`, the bridge lists repository
 check names for reference and those host checks remain unavailable on that job.
 
+Dalan prepares the exact Git revision in the mirror for the selected worker
+before making a repository job available. A job stays off the worker's offer
+list if the mirror loses the pin or any required object. Restore the mirror or
+submit a new request to prepare it again. This prepares the bridge's source
+for scoped transfer and host checks. A hosted worker still needs an authorized
+checkout in its own environment to run a check there.
+
 For a job with `--execution worker`, the worker can verify a clean checkout it
 already has permission to use. Run the helper from the installed Dalan package
 before running the check:

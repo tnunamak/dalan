@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Store} from './store.mjs';
 import {formatStatusSummary} from './status-summary.mjs';
-import {parseWorkers} from './workers.mjs';
+import {destinationDisclosure,parseWorkers} from './workers.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 const assignment=request_id=>({schema_version:1,request_id,brief:'Inert status input',inputs:[],execution_scope:'read-only',expected_output:'one observation'});
 const at=ms=>new Date(ms).toISOString();
@@ -49,9 +49,47 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
     assert.equal(store.get('fixture_expired').status,'queued');
   }finally{store.db.close();rmSync(dir,{recursive:true,force:true});}
 });
+test('push status counts only queued work with a current approved destination',()=>{
+  const worker='dot',now=Date.parse('2026-12-05T00:00:00.000Z');
+  const profile=provider=>parseWorkers({workers:{[worker]:{
+    connections:[{issuer:'inert',subject:'fixture subject',client_id:'fixture'}],
+    destination:{operator:'fixture',provider,data_categories:['assignment'],retention:null,training:null,terms:null}
+  }},default_execution:'none'});
+  let current=profile('Provider A');
+  const store=new Store(':memory:',{workers:current,now:()=>now,destinationProfile:()=>current});
+  const work=assignment('fixture_stale_destination'),delivery={mode:'none'};
+  const revision=destinationDisclosure(current,worker,'none',work).revision;
+  const push=()=>store.status().by_worker[worker].event_subscription;
+  try {
+    store.submit(work,delivery,null,'fixture owner',false,null,'normal',null,work,null,worker,
+      'none','none',null,null,null,null,revision);
+    assert.equal(push().eligible_queued,1);
+    assert.equal(push().alert,'queued_without_known_live_push');
+    current=profile('Provider B');
+    assert.equal(push().eligible_queued,0);
+    assert.equal(push().alert,null);
+    assert.equal(store.get(work.request_id).status,'queued');
+    assert.equal(store.get(work.request_id).destination_changed,undefined);
+    current=profile('Provider A');
+    assert.equal(push().eligible_queued,1);
+  } finally { store.db.close(); }
+});
+
 test('unmanaged route labels the observation without naming a provider failure',()=>{
   const s=workerPushStatus({eligible:1,liveCount:0,last:null,lastPoll:null,lastExpiry:null,now:0,routeManaged:false});
   assert.equal(s.state,'unmanaged');
   assert.equal(s.alert,'queued_without_known_live_push');
   assert.equal(s.last_verified_at,null);
+});
+
+test('a configured signal route suppresses missing-push alerts only when push was never enrolled',()=>{
+  const observation={eligible:1,liveCount:0,last:null,lastPoll:null,lastExpiry:null,now:60_000,routeManaged:true,signalPoll:true};
+  const poll=workerPushStatus(observation);
+  assert.equal(poll.state,'signal_poll');
+  assert.equal(poll.alert,null);
+  assert.equal(poll.verified_live_subscriptions,0);
+  assert.equal(poll.last_poll_at,null);
+  const stopped=workerPushStatus({...observation,last:{state:'active',verified_at:at(0),expires_at:at(1)}});
+  assert.equal(stopped.state,'expired');
+  assert.equal(stopped.alert,'queued_without_previously_verified_push');
 });

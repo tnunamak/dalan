@@ -84,7 +84,12 @@ for(const changed of [false,true]) test('learned expiry requeue preserves approv
   const learned=f.store.defaultValidUntil('alpha','read-only');
   assert.equal(learned.source,'queue_p90');
   assert.equal(learned.window_ms,15*MIN);
-  const first=submit(f,id,{deadline:learned.valid_until}),before=snapshot(f,id);
+  const first=submit(f,id,{deadline:learned.valid_until});
+  assert.equal(snapshot(f,id).valid_until,null,'a new job must not acquire a forecast expiry');
+  // Preserve the recovery contract for rows admitted by a historical bridge.
+  f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='queue_p90' WHERE request_id=?")
+    .run(learned.valid_until,id);
+  const before=snapshot(f,id);
   assert.equal(before.valid_until_source,'queue_p90');
   assert.equal(before.expiry_requeues,0);
   assert.ok(!before.claim);
