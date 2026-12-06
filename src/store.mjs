@@ -1605,7 +1605,51 @@ export class Store {
     const min_samples=QUEUE_WINDOW.minSamples;
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days)};
+    const couldNotCheck=this.couldNotCheckRecord(worker,kind,days);
+    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
+      ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {})};
+  }
+  // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
+  couldNotCheckRecord(worker,kind,days=7) {
+    const since=iso(this.nowMs()-days*86400000);
+    const rows=this.db.prepare(`SELECT
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
+        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_passed') bridge_pass,
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
+        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_failed'
+        AND (e.reason IS NULL OR (e.reason NOT LIKE '%;blocker=%' AND e.reason NOT LIKE '%;error%'
+          AND e.reason NOT LIKE '%;interrupted%' AND e.reason NOT LIKE '%;timed_out%'
+          AND e.reason NOT LIKE '%;cancelled%' AND (e.reason NOT LIKE '%;phase=%' OR e.reason LIKE '%;phase=check;%')))) bridge_fail,
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
+        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL)
+        AND ((e.type='check_failed' AND (e.reason LIKE '%;blocker=%' OR e.reason LIKE '%;error%'
+          OR e.reason LIKE '%;interrupted%' OR e.reason LIKE '%;timed_out%' OR e.reason LIKE '%;cancelled%'
+          OR (e.reason LIKE '%;phase=%' AND e.reason NOT LIKE '%;phase=check;%')))
+        OR (e.type='check_skipped' AND e.reason NOT IN ('no_changes','auto_check_already_attempted')))) bridge_unavailable,
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=0) worker_pass,
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code NOT IN (0,77)) worker_fail,
+      (EXISTS(SELECT 1 FROM worker_run_limits w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id) OR
+       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=77)) worker_unavailable
+      FROM assignments a JOIN reports r USING(request_id)
+      WHERE a.status='finished' AND r.late=0 AND r.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
+        AND json_extract(a.payload,'$.execution_scope')='implementation'`).all(since,worker,kind);
+    const outcomes={no_check_run:0,check_failed:0,check_unavailable:0};
+    const passing={bridge_verified_only:0,worker_attested_only:0,both:0};
+    const evidence={[TRUST.bridge]:0,[TRUST.worker]:0};
+    let count=0;
+    for(const row of rows) {
+      if(row.bridge_pass||row.bridge_fail||row.bridge_unavailable) evidence[TRUST.bridge]++;
+      if(row.worker_pass||row.worker_fail||row.worker_unavailable) evidence[TRUST.worker]++;
+      if(row.bridge_pass||row.worker_pass) {
+        passing[row.bridge_pass?(row.worker_pass?'both':'bridge_verified_only'):'worker_attested_only']++;
+      } else {
+        count++;
+        if(row.bridge_fail||row.worker_fail) outcomes.check_failed++;
+        else if(row.bridge_unavailable||row.worker_unavailable) outcomes.check_unavailable++;
+        else outcomes.no_check_run++;
+      }
+    }
+    return {n:rows.length,window_days:days,count,outcomes,passing,evidence};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {

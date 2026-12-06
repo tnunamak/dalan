@@ -281,6 +281,12 @@ const claimDurationProjection = value => pick(value, ['source', 'n', 'min_sample
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
 const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
+  ...(record.could_not_check ? { could_not_check: {
+    ...pick(record.could_not_check,['n','window_days','count']),
+    outcomes:pick(record.could_not_check.outcomes,['no_check_run','check_failed','check_unavailable']),
+    passing:pick(record.could_not_check.passing,['bridge_verified_only','worker_attested_only','both']),
+    evidence:pick(record.could_not_check.evidence,['bridge_verified','worker_attested']),
+  } } : {}),
   ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
   ...(isRecord(record.unable_to_run_reasons) ? { unable_to_run_reasons: pick(record.unable_to_run_reasons, failureTypes) } : {}),
   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
