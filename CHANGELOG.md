@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.17
+
+- Offer all eligible queued jobs that fit an owned worker’s available slots. Workers can still report how many jobs they can take.
+- See the queued job count and the last offer in worker status.
+
 ## 0.9.16
 
 - Get a next action when Dalan cannot use the worker you selected or needs you to choose one.
