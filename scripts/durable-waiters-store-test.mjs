@@ -169,7 +169,7 @@ try {
   const breakEnd=src.indexOf('function waitSummary(',breakBegin);
   assert.ok(breakBegin>=0&&breakEnd>breakBegin);
   const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
-  const replies=[], timers=[];
+  const replies=[], timers=[], attributed=[];
   const waiters=new Map();
   let status='claimed', failRecord=false, failBreakRead=false, now=0, activeBreak=null;
   let enteredDestination=false, resumeDestination;
@@ -179,6 +179,7 @@ try {
     holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
     recordConsumed(){},
+    continuingAttribution(id){attributed.push(id);return {};},
   };
   const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
     store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,
@@ -222,5 +223,6 @@ try {
   assert.deepEqual(replies.shift(),[200,'timeout',null]);
   assert.equal(faultReq.listenerCount('aborted'),0);
   assert.equal(faultRes.listenerCount('close'),0);
+  assert.deepEqual(attributed,['storage-fault','break-at-deadline','break-read-fault']);
 }
 await import('./protocol-delivery-driver-test.mjs');

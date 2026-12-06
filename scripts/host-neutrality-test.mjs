@@ -5,6 +5,7 @@
 // Budget note: src/tool-registry.mjs counts 21 t3 tokens and is byte-identical to the version the stale baseline (4)
 // was taken from; the baseline simply predates it. It is a budget exception, not a T3-free file. The import and
 // no-T3-execution controls and the per-file ceiling still apply to it, so any new reference fails the gate.
+// Requester advice recognizes the legacy delivery label within owner receipts. Its allowance covers that label and its fixtures, with no connector import.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

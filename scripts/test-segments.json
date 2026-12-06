@@ -488,5 +488,5 @@
   "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
   "node --test src/owner-pull-advice.test.mjs src/owner-wait-identity.test.mjs scripts/acp-selection-refusal.test.mjs integrations/harnesses/request-id-contract.test.mjs",
   "node --test src/test-support/full-snapshot-rewake.test.mjs",
-  "node --test scripts/result-delivery-evidence.test.mjs"
+  "node --test scripts/result-delivery-evidence.test.mjs src/legacy-result-ack.test.mjs"
 ]

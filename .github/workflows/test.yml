@@ -77,6 +77,7 @@ jobs:
           DALAN_HOST_CHECKS: '0'
           DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
           DALAN_TEST_VERIFY_DEPENDENCIES: '1'
+          DALAN_TEST_DEPENDENCY_PR_BASE: ${{ github.event.pull_request.base.sha }}
           TEST_ORDINALS: ${{ matrix.ordinals }}
           MANIFEST_SHA256: ${{ needs.test-plan.outputs.manifest_sha256 }}
         run: |

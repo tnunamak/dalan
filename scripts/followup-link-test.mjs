@@ -58,7 +58,7 @@ test('real CLI follows only an owned finished request and preserves the new brie
       fs.writeFileSync(receipt,JSON.stringify({...JSON.parse(original),token:'synthetic-wrong-owner'}));
       const forbidden=submit('req_follows_wrong_owner',prior);
       assert.notEqual(forbidden.status,0);
-      assert.match(forbidden.stdout+forbidden.stderr,/invalid owner capability/);
+      assert.equal(JSON.parse(forbidden.stderr).requester_advice[0].code,'owner_access_unavailable');
     } finally { fs.writeFileSync(receipt,original); }
   } finally {
     if(server.exitCode===null)server.kill('SIGTERM');

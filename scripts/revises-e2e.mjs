@@ -54,7 +54,7 @@ try {
   const noValue=await submit('req_new_aaaaaaa3',['--revision','r2','--revises']);
   assert.equal(noValue.code,1); assert.match(JSON.stringify(noValue.value),/--revises requires the request ID/);
   const forged=await admin('/submit',{assignment:job('req_new_aaaaaaa4'),owner_token:'n'.repeat(64),delivery:'none',meta:{objective_key:'ctx:e2e',revision:'r2'},revises:{prior_id:'req_old_aaaaaaa1',prior_token:'f'.repeat(64)}});
-  assert.equal(forged.status,400); assert.match(forged.value.error,/invalid owner capability/);
+  assert.equal(forged.status,400); assert.equal(forged.value.code,'owner_access_unavailable');
   const malformed=await admin('/submit',{assignment:job('req_new_aaaaaaa5'),owner_token:'n'.repeat(64),delivery:'none',revises:'req_old_aaaaaaa1'});
   assert.equal(malformed.status,400); assert.match(malformed.value.error,/invalid revises/);
   assert.deepEqual(read("SELECT request_id FROM assignments WHERE request_id LIKE 'req_new_%'"),[],'a refused revises stores no job');

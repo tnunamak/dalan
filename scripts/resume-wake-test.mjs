@@ -261,15 +261,16 @@ try {
   assert.equal(s.hasWakeFor('lark'),true);
   pass('wake bit: expired own claim only, per worker, off at 0');
 
-  // ---- signal endpoint: one bit, same cache
+  // ---- signal endpoint: resume wake remains distinct from queued work
   {
     const dir=fs.mkdtempSync(path.join(home,'sig-'));
     const sig=createSignal({dir,store:s,workerNames:()=>['lark','other'],publicUrl:'http://127.0.0.1:1',log:()=>{},now:()=>now});
     const token=sig.tokenUrl({worker:'lark'}).url.split('/signal/')[1];
     const ask=()=>{ now+=11000; let status,body; sig.handle({url:`/signal/${token}`,method:'GET',socket:{remoteAddress:'1.2.3.4'}},{writeHead:c=>{status=c;},end:b=>{body=b;}}); return [status,JSON.parse(body)]; };
-    assert.deepEqual(ask(),[200,{work:true}],'the signal answers work:true for an expired claim');
-    now+=IDLE; assert.deepEqual(ask(),[200,{work:true}]);
-    now+=LEASE-IDLE; assert.deepEqual(ask(),[200,{work:true}]);
+    const expiredClaimWake=[200,{work:true,ready_queued:0}];
+    assert.deepEqual(ask(),expiredClaimWake,'the signal wakes for an expired claim without counting it as queued');
+    now+=IDLE; assert.deepEqual(ask(),expiredClaimWake);
+    now+=LEASE-IDLE; assert.deepEqual(ask(),expiredClaimWake);
     pass('signal: work:true for an idle own claim');
   }
 

@@ -1,0 +1,114 @@
+import http from 'node:http';
+import { adminSocketPathError } from './admin-socket.mjs';
+import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
+
+export class BridgeError extends Error {
+  constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
+}
+export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
+
+const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function validAdminVerdict(value) {
+  return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
+    Array.isArray(value.reasons) && value.reasons.every(reason =>
+      isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
+      (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
+        reason.candidates.every(candidate => typeof candidate === 'string'))));
+}
+
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
+  const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
+  const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
+  const url = new URL(route, 'http://localhost');
+  const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
+  const deadlineMs = timeoutMs ?? (pollMs ? pollMs + graceMs : baseMs);
+  return new Promise((resolve, reject) => {
+    const socketPathError = adminSocketPathError(socket);
+    if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
+    const bytes = payload ? JSON.stringify(payload) : '';
+    let timer;
+    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
+    // A response intrinsically over the cap will be over it on every retry, so it is a
+    // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
+    // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
+    // An interrupted response (error/aborted/deadline) remains transport and retryable.
+    const capBytes = positive(maxResponseBytes ?? process.env.DOT_ACP_ADMIN_RESPONSE_CAP_BYTES, 16 * 1024 * 1024);
+    const tooLarge = status => Object.assign(
+      new BridgeError(`admin response too large: ${method} ${url.pathname} exceeds the ${capBytes}-byte response cap (HTTP ${status}); not retrying`, 'local', status),
+      { code: 'admin_response_too_large', retryable: false, cap_bytes: capBytes });
+    const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
+      const chunks = [];
+      let received = 0, capped = false;
+      const declared = Number(res.headers['content-length']);
+      if (Number.isFinite(declared) && declared > capBytes) {
+        capped = true;
+        res.destroy();
+        req.destroy();
+        return fail(tooLarge(res.statusCode));
+      }
+      res.on('data', b => {
+        if (capped) return;
+        received += b.length;
+        if (received > capBytes) {
+          capped = true;
+          chunks.length = 0;
+          res.destroy();
+          req.destroy();
+          fail(tooLarge(res.statusCode));
+          return;
+        }
+        chunks.push(b);
+      });
+      res.on('error', error => { if (!capped) fail(error); });
+      res.on('aborted', () => { if (!capped) fail(new Error('admin response aborted')); });
+      res.on('end', () => {
+        if (capped) return;
+        clearTimeout(timer);
+        const out = Buffer.concat(chunks).toString('utf8');
+        let value;
+        try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
+        const previewSuccess = url.pathname === '/submit-preview' && res.statusCode >= 200 && res.statusCode < 300;
+        if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
+          return fail(new Error('invalid admin response'));
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const advice=safeRequesterAdvice(value.requester_advice);
+          reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+            ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+            isContinuingSelectionCode(value.code)?{code:value.code,...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
+            advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+        }
+        else resolve(value);
+      });
+    });
+    req.on('error', fail);
+    timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
+    req.end(bytes);
+  });
+}
+
+// A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
+// Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
+// listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
+// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
+// sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
+export async function adminRequestThroughRestart(socket, route, options = {}) {
+  const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
+  const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
+  const until = Date.now() + budgetMs;
+  const read = (options.method ?? 'GET') === 'GET';
+  for (;;) {
+    try { return await adminRequest(socket, route, options); }
+    catch (e) {
+      const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
+      const quiescing = /bridge_quiescing/.test(e.message ?? '');
+      const retry = e.retryable !== false && e.code !== 'admin_response_too_large' && (unsent || quiescing || (read && e.kind === 'transport'));
+      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+  }
+}
