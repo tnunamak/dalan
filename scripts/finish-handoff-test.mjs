@@ -498,6 +498,32 @@ try {
     pass('max_jobs 3: one finish hands up to three claimed jobs, a repeat gets the same ones, a short queue hands fewer');
   }
 
+  // An explicit serial handoff keeps a batch-profile worker running when more work is ready.
+  {
+    const b = await startBridge('batch-serial-refill', {finish_handoff: {wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000}},
+      {max_claimed_outer_assignments: 8, worker_lane_capacity: 8}, {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+    try {
+      const held = await b.claimNew('req_serial_first');
+      await b.submit('req_serial_second');
+      await b.submit('req_serial_third');
+      const first = await b.finish(held);
+      assert.equal(first.next_job?.request_id,'req_serial_second');
+      assert.ok(first.next_job.claim_id);
+      const replay = await b.finish(held);
+      assert.equal(replay.next_job.claim_id,first.next_job.claim_id);
+      assert.deepEqual(await b.queuedIds(),['req_serial_third']);
+      const second = await b.finish(first.next_job);
+      assert.equal(second.next_job?.request_id,'req_serial_third');
+      assert.ok(second.next_job.claim_id);
+      const empty = await b.finish(second.next_job);
+      assert.equal(empty.next_job,undefined);
+      await b.submit('req_serial_after_empty');
+      assert.equal((await b.finish(second.next_job)).next_job,undefined);
+      assert.deepEqual(await b.queuedIds(),['req_serial_after_empty']);
+    } finally { await b.stop(); }
+    pass('a batch-profile serial worker refills one job per finish and replay never grants fresh work');
+  }
+
   // Batch clients declare their own capacity. A finish may return queued work to take,
   // while only a worker claim creates the next grant.
   {
