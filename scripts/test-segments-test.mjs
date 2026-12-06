@@ -273,6 +273,31 @@ require('node:module').syncBuiltinESMExports();
     assert.ok(slowest.indexOf('#1/3') < slowest.indexOf('#3/3') && slowest.indexOf('#3/3') < slowest.indexOf('#2/3'), slowest);
   });
 
+  await check('a timed-out segment is stopped and the next command runs', async () => {
+    const pidFile = path.join(root, 'timeout-pid');
+    const program = 'require("node:fs").writeFileSync('+JSON.stringify(pidFile)+',String(process.pid));'+
+      'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)';
+    const f = await fixture('segment-timeout', [
+      `${node} -e ${quote(program)}`, `${node} -e 'console.log("AFTER_SEGMENT_TIMEOUT")'`,
+    ], {DALAN_TEST_SEGMENT_TIMEOUT_MS:'600'});
+    const pid = Number(await waitForFile(pidFile));
+    let timer;
+    try {
+      const outcome = await Promise.race([f.ended,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('segment timeout never finished')),12000);
+      })]);
+      assert.equal(outcome.code,1,outcome.output);
+      assert.match(outcome.output,/FAIL #1\/2 exit=124:.*segment timed out after 600ms/);
+      assert.match(outcome.output,/AFTER_SEGMENT_TIMEOUT/);
+      assert.equal(await isRunning(pid),false,'timed-out process survived');
+    } finally {
+      clearTimeout(timer);
+      await killIfAlive(pid,'SIGKILL');
+      f.child.kill('SIGTERM');
+      await f.ended;
+    }
+  });
+
   await check('a segment spawn error is reported and does not skip the next command', async () => {
     const preload = path.join(root, 'spawn-error.cjs');
     await fs.writeFile(preload, `const cp=require('node:child_process'); const real=cp.spawn; cp.spawn=(file,args,options)=>args?.[1]==='INJECT_SPAWN_ERROR'?real('/nonexistent-segment-runner-shell',[],options):real(file,args,options); require('node:module').syncBuiltinESMExports();`);

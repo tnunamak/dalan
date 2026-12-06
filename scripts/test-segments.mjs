@@ -19,6 +19,10 @@ const packageFile = path.join(root, 'package.json');
 const shellOverride = process.env.npm_config_script_shell;
 const shell = shellOverride ?? '/bin/sh';
 const profilePath = process.env.DALAN_TEST_PROFILE_JSONL;
+// Leave room for the longest explicitly timed manifest command (six minutes).
+const segmentTimeoutMs = Number(process.env.DALAN_TEST_SEGMENT_TIMEOUT_MS ?? 420_000);
+if (invoked && (!Number.isSafeInteger(segmentTimeoutMs) || segmentTimeoutMs < 1 || segmentTimeoutMs > 2_147_483_647))
+  throw new Error('DALAN_TEST_SEGMENT_TIMEOUT_MS must be a positive timer interval');
 const timingTool = '/usr/bin/time';
 const canProfileCpu = profilePath && process.platform === 'linux' && existsSync(timingTool);
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -192,12 +196,18 @@ async function runCommand(command, { cwd = root, env = process.env, quiet = fals
   const run = { child, cleanup: null };
   activeRun = run;
   if (interrupted) interruptRun(run, interrupted);
+  let timeout;
   try {
     return await new Promise(resolve => {
       child.once('error', error => resolve({ code: null, signal: null, error }));
       child.once('close', (code, signal) => resolve({ code, signal }));
+      timeout = setTimeout(() => {
+        interruptRun(run, 'SIGTERM');
+        resolve({ code: 124, signal: null, error: new Error(`segment timed out after ${segmentTimeoutMs}ms`) });
+      }, segmentTimeoutMs);
     });
   } finally {
+    clearTimeout(timeout);
     // Shell close only settles the leader. A signal during this probe can start
     // cleanup, which must then provide the final observation before ownership is released.
     try {
