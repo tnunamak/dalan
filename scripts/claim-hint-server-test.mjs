@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { workerProbePlan } from './worker-probe-canary.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 
@@ -399,6 +400,34 @@ if(!batchFixture&&!plainFixture) {
     now+=2000;
     assert.equal(store.laneState('local-principal','dot').queued,1,'waiting count excludes an idle claim after its requester deadline');
     assert.equal(store.listPending('dot').some(row=>row.request_id===id),false);
+  } finally {store.db.close();}
+}
+
+if(!batchFixture&&!plainFixture) {
+  const store=new Store(':memory:');
+  try {
+    const activated_at='2026-12-06T12:00:00Z', principals={dot:{subject:'diagnostic-owner-fixture'}};
+    const probes=['1','2'].map(n=>workerProbePlan({release_id:n.repeat(64),activated_at,principals},'dot'));
+    for(const probe of probes)store.submit(probe,{mode:'none'},null,'owner',false,null,'normal',null,probe,null,'dot','none');
+    assert.deepEqual(store.listPending('dot'),[]);
+    assert.equal(store.laneState('local-principal','dot').queued,0);
+    assert.equal(store.signalPendingCount('dot'),0);
+    assert.equal(store.hasWakeFor('dot'),false);
+    assert.equal(store.nextQueued(2).next_queued,undefined);
+    // A caller's real job with a matching ID prefix is still ordinary work.
+    const ready='release_probe_'+'a'.repeat(44);
+    const real=assignment(ready);
+    store.submit(real,{mode:'none'},null,'owner',false,null,'normal',null,real,null,'dot','none');
+    assert.equal(store.signalPendingCount('dot'),1);
+    assert.equal(store.hasWakeFor('dot'),true);
+    assert.deepEqual(store.listPending('dot',{batch:true}).map(r=>r.request_id),[ready]);
+    assert.deepEqual(store.nextQueued(2).next_queued.map(r=>r.request_id),[ready]);
+    const subject='local-principal',worker='dot',claimant='probe-fixture';
+    const batch=await store.claimBatch({next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'probe-filter-batch'},
+      async (id,acquisitionId,mode)=>store.claim(id,claimant,subject,6,null,worker,acquisitionId,undefined,undefined,null,mode));
+    assert.deepEqual(batch.claims.map(r=>r.request_id),[ready]);
+    const explicit=store.claim(probes[0].request_id,claimant,subject,6,null,worker,'explicit-probe');
+    assert.equal(store.get(probes[0].request_id).claim.claim_id,explicit.claim_id);
   } finally {store.db.close();}
 }
 
