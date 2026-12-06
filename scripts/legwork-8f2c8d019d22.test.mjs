@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
+const imp=f=>import(path.join(root,f));
+const src=f=>fs.readFileSync(path.join(root,f),'utf8');
+const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
+const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
+const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
+const {formatGetSummary}=await imp('src/get-summary.mjs');const id='req_fixture',artifact_id='art_fixture1';const job={status:'finished',report:{outcome:'blocked',workspace_evidence:{patch_artifact:{artifact_id,size:21}}}};assert.match(formatGetSummary(job,{id,cli:'dalan'}),/dalan artifact art_fixture1 --output/);
+console.log('PASS H-8f2c8d019d22');
