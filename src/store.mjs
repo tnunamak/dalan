@@ -2247,8 +2247,7 @@ export class Store {
     return eventId;
   }
   admissionQueueCounts(worker,priority,callerWaiting,excludeId=null) {
-    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,
-      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_block
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.execution,a.target_worker
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
       AND ${noPrClaimBlock('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
@@ -2256,7 +2255,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck();
     let queued=0,queued_same_priority=0;
     for(const row of rows) {
-      if((row.destination_block&&blocked(row.request_id))||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
       queued++;
       if(row.priority===priority&&(!callerWaiting||row.caller_waiting===1)) queued_same_priority++;
     }
@@ -3516,7 +3515,7 @@ export class Store {
   }
 
   destinationBlockRecheck() {
-    // Recheck recorded blocks against one lazy profile snapshot without granting approval.
+    // Check readiness against one lazy profile snapshot without granting approval.
     let loaded=false,failed=false,profile,loadError;
     const fail=error=>{ failed=true; loadError=error??new Error('destination configuration could not be loaded'); };
     const resolve=()=>{
@@ -3531,9 +3530,9 @@ export class Store {
       if(failed)throw loadError;
       return profile;
     };
-    return id=>{
+    return (id,row=null)=>{
       if(failed)return true; // a failed load is reported once per listing, whatever it threw or returned
-      const row=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
+      row??=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
       const approval=this.destinationApproval(id);
       try {
         const current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),{required:!!approval,resolve});
@@ -3908,8 +3907,7 @@ export class Store {
   activeCallerReserve(worker) {
     const reserve=this.callerReserve(worker);
     if(!(reserve>0)) return 0;
-    const rows=this.db.prepare(`SELECT a.request_id,a.payload,
-      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_block
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.execution,a.target_worker
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.caller_waiting=1 AND ${live(this.nowMs())}
         AND ${noPrClaimBlock('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
@@ -3917,7 +3915,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck();
     let waiting=0;
     for(const row of rows) {
-      if((row.destination_block&&blocked(row.request_id))||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
       if(++waiting===reserve) return reserve;
     }
     return waiting;
