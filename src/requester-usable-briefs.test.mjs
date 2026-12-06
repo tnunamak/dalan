@@ -12,9 +12,9 @@ import {accountBytes} from './work-order.mjs';
 
 const base={schema_version:1,request_id:'fixture-long-context',brief:'The note mentions /home/example/paper.md and .env as prose.',inputs:[],
   execution_scope:'read-only',expected_output:'one finding'};
-test('256 KiB exact selection and inert filename references preserve authorized owner work',()=>{
+test('256 KiB exact selection and inert filename references preserve authorized owner work',async()=>{
   const root=mkdtempSync(join(tmpdir(),'dalan-inert-brief-'));
-  const make=selection=>captureRequesterLocalContext({root,selection,localRequester:true,
+  const make=(selection,maxBytes)=>captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
     policy:{excludedPaths:[],credentialPathTerms:[]}});
   try{
     const seed='This is a note about /home/example/example.md and .env, not files to open.\r\n';
@@ -46,10 +46,14 @@ test('256 KiB exact selection and inert filename references preserve authorized 
       assert.deepEqual(decodeRequesterLocalContext(reply.assignment.brief),snap);
       assert.deepEqual(decodeRequesterLocalContext(restarted.get(validated.request_id).assignment.brief),snap);
     }finally{restarted.db.close();}
-    let calls=0;
-    const requester=createRequesterWorkRoute({call:()=>{calls++;throw Error('wire should not open');},credential:()=>{throw Error('owner should not resolve');},capture:make});
-    return requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true})
-      .then(r=>{assert.equal(r.structuredContent.code,'context_too_large');assert.match(r.structuredContent.error,/262,144/);assert.equal(calls,0);});
+    const requester=createRequesterWorkRoute({
+      call:route=>{assert.equal(route,'/requester-capabilities');return {selected_context_max_bytes:262144};},
+      credential:()=>{throw Error('owner should not resolve');},
+      capture:make,
+    });
+    const refusal=await requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true});
+    assert.equal(refusal.structuredContent.code,'context_too_large');
+    assert.match(refusal.structuredContent.error,/262,144/);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
