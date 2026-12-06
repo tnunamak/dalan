@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.27
+
+- Give a worker with free lanes another chance to pick up ready jobs, even if a different job was just announced.
+- Keep other jobs in a batch available when one job can no longer be claimed.
+
 ## 0.9.26
 
 - Stop offering a queued job when its worker loses destination permission. The original job can become available again when its approved destination returns.

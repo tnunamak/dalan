@@ -168,6 +168,27 @@ test('an unresolved old queue-head alias fences only its named job',t=>{
   assert.equal(f.list(second).at(-1).wake_kind,'rewake');
 });
 
+test('a recent wake for another job leaves room for an older ready job',t=>{
+  const f=fixture(t),later='fixture_recent_wake_job';
+  const deliver=id=>{
+    const initial=f.list(id)[0],sent=f.store.startAttempt(initial.id,null);
+    assert(sent);
+    f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  };
+  deliver(request);
+  f.advance(100_000);
+  f.submit(later);
+  deliver(later);
+  f.observe(2);
+  assert.equal(f.tick(),1);
+  const retry=f.list(request).at(-1);
+  assert.equal(retry.wake_kind,'rewake');
+  const started=f.store.startAttempt(retry.id,null);
+  assert(started);
+  f.store.finishAttempt(retry.id,started.attempt_id,'delivered');
+  assert.equal(f.tick(),0,'the two delivered jobs occupy both wake opportunities');
+});
+
 test('a current zero prevents an initial callback without discarding it',t=>{
   const f=fixture(t), initial=f.list()[0];
   f.observe(0);

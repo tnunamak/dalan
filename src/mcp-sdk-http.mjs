@@ -72,14 +72,26 @@ export async function writeSdkHttpExchange(res,exchange,{signal,stream=false,bef
       timer=setInterval(heartbeat,20_000);timer.unref?.();
     }
     reader=response.body?.getReader();
+    // SDK validation failures can be serialized without invoking onmessage.
+    // Keep only a bounded numeric observation. The response text may contain caller data.
+    const errorChunks=!response.ok&&headers['content-type']?.startsWith('application/json')?[]:null;
+    const maxErrorBytes=4096;
     if(reader){
       for(;;){
         const {done,value}=await reader.read();
         if(done||signal?.aborted||res.destroyed)break;
+        if(errorChunks&&bytes+value.byteLength<=maxErrorBytes) errorChunks.push(Buffer.from(value));
         await write(value);
       }
     }
-    beforeEnd(bytes);
+    let sdkErrorCode;
+    if(errorChunks?.length&&bytes<=maxErrorBytes) {
+      try {
+        const frame=JSON.parse(Buffer.concat(errorChunks).toString('utf8'));
+        if(frame?.jsonrpc==='2.0'&&Number.isSafeInteger(frame.error?.code)) sdkErrorCode=frame.error.code;
+      } catch { /* an incomplete or non-RPC body has no code */ }
+    }
+    beforeEnd(bytes,sdkErrorCode);
     if(!res.destroyed&&!signal?.aborted)res.end();
   } finally{
     clearInterval(timer);

@@ -93,6 +93,27 @@ test('a lost partial reply and concurrent retry recover the original IDs and dea
   assert.equal(reopened.get(secondId).status,'queued');
 });
 
+test('a refusal before the first grant does not stop the remaining planned slots',async t=>{
+  const refusedId='batch_refused_fixture',readyId='batch_still_ready_fixture',spareId='batch_never_planned_fixture';
+  const {store,open}=fixture(t,[refusedId,readyId,spareId]);
+  const grant=take(store);
+  const reply=await store.claimBatch(options,async(id,perJob,mode)=>{
+    if(id===refusedId) throw new Error('pinned revision moved just before claim');
+    return grant(id,perJob,mode);
+  });
+  assert.deepEqual(reply.claims.map(row=>row.request_id),[readyId]);
+  assert.deepEqual(reply.acquisition_receipt.slots[0],noGrant(0,'claim_refused',refusedId));
+  assert.equal(reply.acquisition_receipt.slots[1].request_id,readyId);
+  assert.equal(reply.acquisition_receipt.slots[1].status,'granted');
+  assert.equal(store.get(spareId).status,'queued');
+  const reopened=open();
+  const replay=await reopened.claimBatch(options,take(reopened));
+  assert.deepEqual(replay.acquisition_receipt,reply.acquisition_receipt);
+  assert.equal(replay.claims[0].claim_id,reply.claims[0].claim_id);
+  assert.equal(reopened.get(refusedId).status,'queued');
+  assert.equal(reopened.get(spareId).status,'queued');
+});
+
 test('recovery on another bridge handle seals a pending slot before a late grant can commit',async t=>{
   const id='batch_interrupted_fixture';
   const {store,open}=fixture(t,[id]);

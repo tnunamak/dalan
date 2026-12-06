@@ -1106,7 +1106,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const acquisition_id=callId?`offer_${callId}`:null;
   const claim_command=recommended_claims>0?{tool:'claim',
     arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
-    guidance:'Before opening an individual job, use this batch claim with next set to the number you can start now. Use a fresh acquisition_id for a new batch and the same arguments for an exact retry. Do not send request_id in this batch call.'}:null;
+    guidance:'When you can run several jobs, use this single batch claim with next set to the number you can start now. Start every granted job independently and in parallel with its own claim ID before finishing any one of them. Use the same arguments and acquisition_id if the reply is uncertain. Use a fresh acquisition_id only for a new batch. Do not send request_id in a batch claim.'}:null;
   const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
@@ -1967,7 +1967,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
-    await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:bytes=>recordMcpResponse(res,terminal,bytes)});
+    await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
+      if(!terminal&&sdkErrorCode!==undefined) {
+        outcome.state.error_type='sdk_transport';
+        terminal={error:{code:sdkErrorCode}};
+      }
+      recordMcpResponse(res,terminal,bytes);
+    }});
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
