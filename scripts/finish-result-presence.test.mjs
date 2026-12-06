@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {Store} from '../src/store.mjs';
+const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
+function fixture(t){
+ const s=new Store(':memory:'), id='finish-output-fixture';
+ t.after(()=>s.db.close());
+ s.submit({schema_version:1,request_id:id,brief:'Fixture job'},{mode:'none'},null,'fixture-owner');
+ return {s,id,c:s.claim(id,'fixture worker').claim_id};
+}
+test('missing or malformed report keeps its live grant and accepts a concrete retry',t=>{
+ const {s,id,c}=fixture(t);
+ for(const result of [placeholder,undefined,null,42,'','  \n  ']) {
+  assert.throws(()=>s.finish(id,c,'completed','undefined',result),/finish_result_required|invalid_finish_result/);
+  assert.equal(s.get(id).status,'claimed');
+  assert.equal(s.get(id).report,null);
+ }
+ const actual='Exact owner prose\n\nIncludes the word undefined as data.';
+ const receipt=s.finish(id,c,'completed','Exact owner prose',actual);
+ assert.equal(s.get(id).report.result,actual);
+ assert.deepEqual(s.finish(id,c,'completed','Exact owner prose',actual),{...receipt,duplicate:true});
+});
+test('intentional text, explicit blocked legacy output and exact historical receipt replay remain valid',t=>{
+ const a=fixture(t);
+ const receipt=a.s.finish(a.id,a.c,'completed','Observed JavaScript return value','undefined');
+ assert.equal(a.s.get(a.id).report.result,'undefined');
+ const b=fixture(t);
+ b.s.finish(b.id,b.c,'blocked','BLOCKED: fixture dependency unavailable','');
+ assert.equal(b.s.get(b.id).report.outcome,'blocked');
+ // Represent a legacy persisted report; no new finish can write this placeholder shape.
+ a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
+ assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);
+});

@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.50
+
+- Ask a worker to send a usable result when it tries to finish without one. The worker can retry the same claim and the empty finish creates no completed report.
+
 ## 0.9.49
 
 - Correct an active delegated job from MCP or the CLI. Dalan withdraws the earlier job authority when it accepts the linked replacement.
