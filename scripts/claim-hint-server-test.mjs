@@ -254,12 +254,15 @@ try {
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');
     assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
-    // No lane is free now: a new id gets an empty first batch, and reusing that id is an error, never a silent empty batch.
+    // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
     const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
     assert.deepEqual(empty.claims,[]);
-    const reused=await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'});
-    assert.equal(reused.isError,true);
-    assert.match(reused.content[0].text,/fresh acquisition_id/);
+    const reused=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
+    assert.equal(reused.retry,true);
+    assert.deepEqual(reused.claims,[]);
+    assert.deepEqual(reused.acquisition_receipt,empty.acquisition_receipt);
+    assert.equal(empty.acquisition_receipt.slots.length,2);
+    assert.ok(empty.acquisition_receipt.slots.every(slot=>slot.status==='not_granted'));
     const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
     assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
     assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
@@ -332,22 +335,25 @@ if(!batchFixture&&!plainFixture) {
     const calls=[];
     const grant=async (id,perJob,kind)=>{
       calls.push({id,kind});
-      return store.claim(id,claimant,subject,1,null,worker,perJob);
+      return store.claim(id,claimant,subject,1,null,worker,perJob,undefined,undefined,null,kind);
     };
     const options={next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'capacity-retry',leaseMs:undefined};
-    assert.deepEqual(await store.claimBatch(options,grant),{claims:[],retry:false});
+    const empty=await store.claimBatch(options,grant);
+    assert.deepEqual(empty.claims,[]);
+    assert.equal(empty.retry,false);
+    assert.deepEqual(empty.acquisition_receipt.slots.map(slot=>slot.status),['not_granted','not_granted']);
     assert.deepEqual(calls,[{id:ready,kind:'queued'}]);
     assert.equal(store.get(ready).status,'queued');
     store.finish(held,occupy.claim_id,'completed','done','done',subject,null,worker);
-    const resumed=await store.claimBatch(options,grant);
-    assert.equal(resumed.retry,true);
+    assert.deepEqual(await store.claimBatch(options,grant),{...empty,retry:true});
+    assert.deepEqual(calls,[{id:ready,kind:'queued'}],'a retry cannot fill a denied slot');
+    const resumed=await store.claimBatch({...options,acquisitionId:'fresh-after-capacity'},grant);
     assert.deepEqual(resumed.claims.map(row=>row.request_id),[ready]);
-    assert.deepEqual(calls,[{id:ready,kind:'queued'},{id:ready,kind:'queued'}]);
-    const recovered=await store.claimBatch(options,grant);
-    assert.deepEqual(recovered.claims.map(row=>row.claim_id),resumed.claims.map(row=>row.claim_id));
     store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
-    await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
-    console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+    assert.deepEqual(await store.claimBatch({...options,acquisitionId:'fresh-after-capacity'},grant),{
+      claims:[],retry:true,acquisition_receipt:resumed.acquisition_receipt,
+    });
+    console.log('PASS a persisted nonempty batch with zero grants replays its original closed slots');
   } finally {store.db.close();}
 }
 
