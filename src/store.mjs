@@ -3334,10 +3334,10 @@ export class Store {
     if(remaining>0)throw new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`);
   }
   // Owner messages first (oldest first), then assignments in LIST_ORDER: waiting normal before other normal, then background; skipped items last in each class.
-  // One bit for the public wake signal: a queued, live, uncancelled assignment targets one of these workers.
+  // One bit for the public wake signal: eligible queued work targets one of these workers.
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
-    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')}) LIMIT 1`).get(...workerNames);
+    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')}) LIMIT 1`).get(...workerNames);
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) { return this.hasQueuedFor([worker])||this.idleClaims(worker).length>0; }
@@ -4774,7 +4774,7 @@ export class Store {
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
-      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR ${live(this.nowMs())}) GROUP BY status`).all(worker).filter(row=>row.count>0);
+      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})) GROUP BY status`).all(worker).filter(row=>row.count>0);
       const liveQueued=this.queuedRows().filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
