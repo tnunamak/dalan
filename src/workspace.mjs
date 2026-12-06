@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
@@ -663,8 +663,7 @@ export class Workspace {
     const input=assignmentInput(a.assignment);
     const saved=this.store.db.prepare('SELECT claim_id,path FROM workspaces WHERE request_id=?').get(requestId);
     let mirror=saved?.claim_id===claimId?savedWorkspaceMirror(saved.path,requestId):null;
-    if(!mirror) mirror=mirrorPath(input.github_repo,{worker});
-    if(!fs.existsSync(mirror)) mirror=prepareGithubRepo(input,{worker});
+    if(!mirror) mirror=this.mirrorFor(input,worker);
     touch(path.join(mirror,'dot-last-used'));
     const actual=git(['-C',mirror,'rev-parse','--verify',`${input.base_sha}^{commit}`]).trim();
     if(actual!==input.base_sha) throw new Error('base SHA missing from local mirror');
@@ -845,12 +844,24 @@ export class Workspace {
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
   // (oldest first, until space is back). The clock starts when the first sweep sees a mirror without a marker.
   async sweepMirrors(pressure,minFree) {
-    const db=this.store.db,inUse=new Set();
-    for(const row of db.prepare("SELECT request_id,payload,target_worker FROM assignments WHERE status IN ('queued','claimed')").all()) { try{inUse.add(mirrorPath(payloadRepo(row.payload),{worker:row.target_worker||'dot'}));}catch{} }
-    let unknownWorkspaceMirror=false;
-    for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) { const common=savedWorkspaceMirror(row.path,row.request_id);if(common) inUse.add(common);else unknownWorkspaceMirror=true; }
-    // A workspace whose .git pointer could not be read may still depend on any mirror.
-    if(unknownWorkspaceMirror) return 0;
+    const db=this.store.db;
+    const mirrorsInUse=()=>{
+      const paths=new Set();
+      const jobs=db.prepare(`SELECT payload,target_worker FROM assignments WHERE status IN ('queued','claimed')
+        UNION ALL SELECT w.payload,a.value FROM policy_work_orders w,json_each(w.routing,'$.allowed_workers') a WHERE w.state='queued'`).all();
+      for(const row of jobs) {
+        try { paths.add(mirrorPath(payloadRepo(row.payload),{worker:row.target_worker??'dot'})); } catch {}
+      }
+      for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) {
+        const common=savedWorkspaceMirror(row.path,row.request_id);
+        // An unreadable .git pointer could depend on any mirror.
+        if(!common)return null;
+        paths.add(common);
+      }
+      return paths;
+    };
+    const inUse=mirrorsInUse();
+    if(!inUse)return 0;
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
@@ -870,6 +881,10 @@ export class Workspace {
       if(inUse.has(dir)) continue;
       const stale=Date.now()-used>=MIRROR_IDLE_MS;
       if(!stale) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) break; }
+      // Admission can publish a new queue row during traversal or the free-space probe.
+      // The fresh check and rename have no await between them.
+      const current=mirrorsInUse();
+      if(!current||current.has(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
       try{await evictDir(dir);removed++;}catch(error){console.error(`mirror cleanup failed for ${dir}: ${error.message}`);}
     }
     return removed;
@@ -1019,7 +1034,9 @@ export class Workspace {
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
   }
   mirrorFor(input,worker='dot') {
-    return fs.existsSync(mirrorPath(input.github_repo,{worker}))?mirrorPath(input.github_repo,{worker}):prepareGithubRepo(input,{worker});
+    const mirror=mirrorPath(input.github_repo,{worker});
+    if(!fs.existsSync(mirror)) throw coded('pinned_source_unavailable','The exact revision is unavailable in this worker mirror.');
+    return mirror;
   }
   availableChecksFor(assignment,worker='dot') {
     const input=assignmentInput(assignment),mirror=this.mirrorFor(input,worker);
