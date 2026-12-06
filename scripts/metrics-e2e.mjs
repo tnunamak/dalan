@@ -55,6 +55,8 @@ try {
   const refused=await tool('run_check',{request_id:id,claim_id:claim.claim_id,check_id:'missing'});
   assert.equal(refused.status,'capability_not_available'); assert.match(refused.reason,/execution=none/);
   assert.equal(db.prepare('SELECT count(*) n FROM check_jobs WHERE request_id=?').get(id).n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n,0,
+    'a capability refusal does not count as a substantive start');
   assert.equal((await cli('accept',id,'--json')).value,null,'accept before finish succeeded');
   assert.match((await cli('accept',id,'--json')).err,/only a finished assignment/);
   const waiting=cli('wait',id,'--timeout','30','--json');

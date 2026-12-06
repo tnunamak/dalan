@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A worker that finishes with a good result must not lose it to a fixable summary or note problem.
 // Workers often do not retry after a validation error, so these cases are accepted and marked instead of refused.
-import http from 'node:http';
+import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { spawn } from 'node:child_process';
@@ -15,7 +15,6 @@ let port;
 const children = new Set();
 const env = { ...fixtureEnv(home), HOME: home, DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
   DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0' };
-const assert = (condition, message) => { if (!condition) throw new Error(message); };
 
 function run(argv, input) {
   return new Promise(done => {
@@ -50,7 +49,7 @@ async function call(name, args) {
     body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
   const body = await response.json();
   const text = body.result.content[0].text;
-  return { isError: !!body.result.isError, text, data: body.result.isError ? null : JSON.parse(text) };
+  return { isError: !!body.result.isError, text, structured: body.result.structuredContent, data: body.result.isError ? null : JSON.parse(text) };
 }
 async function newClaim(label) {
   const requestId = `req_${randomUUID()}`;
@@ -152,12 +151,14 @@ async function main() {
       assert.equal(refused.data?.terminal,false,label);
       assert.equal(refused.data?.retry_same_claim,true,label);
       assert.match(refused.data?.action,/call finish again with the same claim_id/);
-      assert.equal(refused.data?.receipt_id,undefined,label);
-      assert(!await reportOf(job.requestId),label);
+      assert.equal(Object.hasOwn(refused.data,'receipt_id'),false,label);
+      assert.deepEqual(refused.structured,refused.data,label);
     }
+    const current=await stored(job.requestId);
+    assert.equal(current.report,null,label);
+    assert.equal(current.status,'claimed',label);
+    assert.equal(current.claim?.claim_id,job.claimId,label);
   }
-  const noReport = await reportOf(job.requestId);
-  assert(!noReport, 'refused finishes must not store a report');
   const emptyNote = await call('progress', { request_id: job.requestId, claim_id: job.claimId, note: '' });
   assert(emptyNote.isError && /note.*call progress again/is.test(emptyNote.text), `empty note: ${emptyNote.text}`);
   // The claim is still good: the same worker can finish after the refusals above.
