@@ -94,15 +94,25 @@ function warnOutputDirectoryMentions(outputs,text,warn) {
   }
 }
 const outputBlock=list=>`${outputPathsHeading}\n${list.join('\n')}`;
+// An explicitly chosen pinned repository is a read request, not a write grant.
+function omittedPinnedReadScope(assignment) {
+  const input=assignment.inputs?.length===1?assignment.inputs[0]:null;
+  return assignment.execution_scope==='read-only'&&assignment.scope_paths===undefined&&assignment.read_paths===undefined&&
+    assignment.read_list===undefined&&assignment.scope_text===undefined&&assignment.protocol===undefined&&
+    (assignment.output_paths===undefined||assignment.output_paths.length===0)&&
+    typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
+    (input.head_sha===undefined||input.head_sha===input.base_sha)&&input.input_patch===undefined;
+}
 export function renderAssignment(assignment) {
   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
   if(assignment.objective===undefined&&assignment.stop_rule===undefined) return assignment;
   if(typeof assignment.objective!=='string'||!assignment.objective.trim()||typeof assignment.stop_rule!=='string'||!assignment.stop_rule.trim()) throw new Error('structured assignment requires objective and stop_rule');
   const scope=assignment.scope_paths===undefined||assignment.scope_paths?.length===0?[]:paths(assignment.scope_paths,'scope_paths');
-  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length) throw new Error('structured repository assignment requires scope_paths');
+  const defaultsToRepository=omittedPinnedReadScope(assignment);
+  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length&&!defaultsToRepository) throw new Error('structured repository assignment requires scope_paths');
   const revisions=(assignment.inputs||[]).map(i=>i.github_repo?`${i.github_repo} at ${i.head_sha||i.base_sha}`:JSON.stringify(i)).join('\n')||'No repository inputs';
   const outs=Array.isArray(assignment.output_paths)&&assignment.output_paths.length&&assignment.output_paths.every(p=>typeof p==='string')?`\n\n${outputBlock(assignment.output_paths)}`:'';
-  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\nRead allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
+  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
 }
 function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
@@ -490,7 +500,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   }
   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
-  const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
+  const defaultsToRepository=!!input&&!pagedReadPrior&&inheritedExclusions.length===0&&sensitiveScopeOverride===null&&omittedPinnedReadScope(rendered);
+  const scope=defaultsToRepository?['.']:rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
+  const narrowSensitive=excludeSensitive||defaultsToRepository;
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
@@ -535,7 +547,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     }
   }
   const outputSet=new Set(outputs);
-  const canPage=allowPagedReadScope&&excludeSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
+  const canPage=allowPagedReadScope&&narrowSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
     !outputs.length&&input&&input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha);
   if(pagedReadPrior) {
     const prior=assignmentInput(pagedReadPrior),priorFiles=new Set(pagedReadPrior.scope_paths);
@@ -746,7 +758,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
       }
-      if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
+      if((withholdImplementation||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }
       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
@@ -755,7 +767,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       try { inspectPath(file); }
       catch(error) {
         if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
-        if(!excludeSensitive) throw error;
+        if(!narrowSensitive) throw error;
         dropped.push({path:file,reason:sensitiveReason(file)});
       }
     }
@@ -766,7 +778,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     for(const file of scan.symlinks||[]) {
       if(!within(file,scope)) continue;
       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
-      if(withholdImplementation||(excludeSensitive&&rendered.execution_scope!=='implementation')) {
+      if(withholdImplementation||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
       }
     }
@@ -815,12 +827,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // Persist exactly the normalized scope used above, including the no-growth path.
   if(pagedReadPrior) return paged(scope);
   const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
-  const normalized=!same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
+  const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
+    !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;
-  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
+  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   warn(`${dropped.length} sensitive file(s) dropped from the directory scope (reasons in scope_excluded): ${dropped.slice(0,5).map(d=>d.path).join(', ')}${dropped.length>5?', ...':''}`);

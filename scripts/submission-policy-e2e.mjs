@@ -154,7 +154,19 @@ try {
   await denied(scoped({scope_paths:['host-module.mjs']}),/sensitive scope/);
   assert.equal((await submit(scoped({scope_paths:['host-module.mjs']}),{sensitive_scope_override:'inert-host-module'})).code,200);
   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:sensitiveHead}]}),/hard sensitive/);
-  await denied(scoped({scope_paths:undefined}),/unknown repository scope/);
+  {
+    const broad=scoped({scope_paths:undefined,execution_scope:'read-only'});
+    const preview=await admin('/submit-preview',{delivery:'none',assignment:broad,owner_token:'policy-test-owner'});
+    assert.equal(preview.body.verdict,'admissible',JSON.stringify(preview.body.reasons));
+    assert.equal(preview.body.repository_scope.scope_paths.includes('safe.txt'),true);
+    assert.equal(preview.body.repository_scope.scope_paths.includes('.env.fixture'),false);
+    const accepted=await submit(broad);
+    assert.equal(accepted.code,200,JSON.stringify(accepted.body));
+    assert.deepEqual(accepted.body.repository_scope,preview.body.repository_scope);
+    const recovered=await admin(`/get?id=${broad.request_id}&peek=1`,undefined,{'x-owner-capability':'policy-test-owner'});
+    assert.deepEqual(recovered.body.repository_scope,preview.body.repository_scope);
+    await denied(scoped({scope_paths:undefined,execution_scope:'implementation'}),/unknown repository scope/);
+  }
   await denied(scoped({read_list:['auth-config.json']}),/contradictory/);
   {
     const a=scoped({read_paths:['safe.txt']});
