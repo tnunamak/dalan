@@ -54,7 +54,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath, pinnedMirrorReady } from './projects.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -167,7 +167,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,admissionOpen:()=>!quiescing,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing,repositoryReady:pinnedMirrorReady,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -1262,7 +1262,10 @@ function queuedRepositoryBlocker(row) {
   if(!repo) return null;
   const worker=row.target_worker??'dot';
   try {
-    if(repoPolicyFor(row.assignment).allowsRepo(worker,repo)) return null;
+    if(repoPolicyFor(row.assignment).allowsRepo(worker,repo)) {
+      return store.repositoryReady(row.assignment,worker)?null:{code:'pinned_source_unavailable',
+        message:'The exact revision is unavailable in this worker mirror. Restore the mirror, or submit a new request to prepare the pin again.'};
+    }
   } catch {
     return {code:'repository_policy_unavailable',message:'Repository access policy is unavailable. Check the bridge worker configuration.'};
   }
@@ -1283,6 +1286,7 @@ function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
   assertRepoAllowed(worker,assignment);
   const snapshot=store.destinationSnapshot(worker,execution,assignment);
   if((snapshot?.revision??null)!==(approvedRevision??null)||snapshot&&!snapshot.policy.allowed||snapshot?.connections_digest==='sha256:'+createHash('sha256').update('[]').digest('hex')) throw new Error('policy destination approval changed or unavailable');
+  store.requireRepositoryReady(assignment,worker);
 }
 const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWorker,cursor);
 async function submitPolicy(body,req,dryRun) {
@@ -1534,6 +1538,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const admission=!store.paused()&&(row.status==='queued'||row.status==='claimed'&&held&&!(held.claimant===claimant&&held.subject===subject)&&store.leaseExpired(held));
       let preflight=null;
       if(admission) {
+        if(!retry) store.requireRepositoryReady(row.assignment,worker);
         try {
           preflight=await preflightPR(row.assignment);
           if(preflight) store.clearPrClaimMismatch(requestId,preflight);
@@ -1574,8 +1579,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'get': {
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
-      store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const row=store.get(requestId);
+      if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
+      store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
