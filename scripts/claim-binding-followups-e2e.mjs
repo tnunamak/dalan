@@ -772,8 +772,21 @@ for(const native of [false,true]) {
     assert.equal(f.claimRow(id).connection_id!==b.connection_id,true,'the claim stays bound to the replaced connection');
     const got=await f.rpc(b,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
     assert.equal(got.request_id??got.assignment?.request_id,id);
+    const current=(await f.ownerPost('/status',{})).worker_instruction_release.workers.find(row=>row.worker==='dot');
     const after=f.snapshot(id);
-    assert.deepEqual(after,before);assert.equal(after.tables.claims[0].last_seen_note_seq,0);
+    // A successful read sends release instructions to the live caller. This is per connection and leaves the job unchanged.
+    const original=before.tables.worker_instruction_receipts, observed=after.tables.worker_instruction_receipts;
+    const added=observed.filter(row=>!original.some(prior=>prior.principal_key===row.principal_key&&prior.release_id===row.release_id&&prior.worker===row.worker));
+    assert.equal(added.length,1,JSON.stringify({original:original.length,observed:observed.length,released:!!got.worker_release,current}));
+    const [receipt]=added;
+    assert.equal(receipt.worker,'dot');
+    assert.equal(receipt.release_id,got.worker_release.release_id);
+    assert.ok(Number.isFinite(Date.parse(receipt.sent_at)));
+    assert.equal(receipt.acknowledged_at,null);
+    assert.equal(receipt.work_observed_at,null);
+    assert.equal(current.identity_binding,'current');    assert.equal(current.sent_at,receipt.sent_at);
+    assert.deepEqual({...after,tables:{...after.tables,worker_instruction_receipts:observed.filter(row=>row!==receipt)}},before);
+    assert.equal(after.tables.claims[0].last_seen_note_seq,0);
   });
   test('get with no claim advances nothing and creates no claim ('+mode+')',{timeout:60000},async t=>{
     const f=await fixture(t,{workers:noDestination(),native}),a=f.connect('cursor-a'),id='req_cursor_noclaim_'+mode;

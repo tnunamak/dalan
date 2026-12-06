@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 import './update-probe-unsettled-scratch-test.mjs';
 
 const unresponsiveChild = new EventEmitter();
@@ -245,28 +247,29 @@ try {
     const walk = dir => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) { const file = path.join(dir, entry.name); entry.isDirectory() ? walk(file) : scratchReadable.push(fs.readFileSync(file)); } };
     walk(home);
   };
-  let unauthorizedStatus = null, unauthorizedError = null, unauthorizedCheck = Promise.resolve(), candidateStarts = 0;
+  let unauthorizedStatus = null, unauthorizedError = null, candidateStarts = 0;
   const candidateSpawn = (command, args, options) => {
     candidateStarts++;
     recordScratch(options.env.HOME);
-    const child = spawn(command, args, options);
-    if (candidateStarts === 1) return child;
-    unauthorizedCheck = (async () => {
-      const socket = path.join(options.env.HOME, '.local', 'share', 'dalan', 'admin.sock');
-      for (let i = 0; i < 160 && !fs.existsSync(socket); i++) await new Promise(resolve => setTimeout(resolve, 50));
-      if (!fs.existsSync(socket)) { unauthorizedError = new Error('candidate admin socket did not appear'); return; }
-      await new Promise(resolve => {
-        const req = http.request({ socketPath: socket, path: '/service-check', method: 'GET', headers: { 'x-operator-key': 'wrong-key' }, timeout: 1500 }, res => {
-          unauthorizedStatus = res.statusCode; res.resume(); res.on('end', resolve);
-        });
-        req.on('timeout', () => req.destroy(new Error('unauthorized check timed out')));
-        req.on('error', error => { unauthorizedError = error; resolve(); }); req.end();
-      });
-    })().catch(error => { unauthorizedError = error; });
-    return child;
+    return spawn(command, args, options);
   };
-  const probe = await probeCandidate(isolated, { node: process.execPath, enable_workspace: true, enable_t3: true }, fileURLToPath(new URL('..', import.meta.url)), { spawn: candidateSpawn });
-  await unauthorizedCheck;
+  const checkedProbe = async (scratchHome, receipt) => {
+    const result = await probeService(scratchHome, receipt);
+    const socket = adminSocketPath(defaultPath(scratchHome, '.local/share/dot-bridge'));
+    // The accepted probe proves readiness. Complete the negative probe on the
+    // same service before returning and allowing the candidate to shut down.
+    await new Promise(resolve => {
+      const req = http.request({ socketPath: socket, path: '/service-check', method: 'GET', headers: { 'x-operator-key': 'wrong-key' }, timeout: 1500 }, res => {
+        unauthorizedStatus = res.statusCode; res.resume(); res.on('end', resolve);
+      });
+      req.on('timeout', () => req.destroy(new Error('unauthorized check timed out')));
+      req.on('error', error => { unauthorizedError = error; resolve(); }); req.end();
+    });
+    return result;
+  };
+  const probe = await probeCandidate(isolated, { node: process.execPath, enable_workspace: true, enable_t3: true }, fileURLToPath(new URL('..', import.meta.url)), {
+    spawn: candidateSpawn, probeService: checkedProbe, scratchBase: path.join(tmp, 'long-' + 'x'.repeat(100)),
+  });
   assert.equal(probe.self_check, true);
   assert.ok(candidateStarts >= 2 && scratchReadable.length > 0, 'the candidate scratch HOME was inspected at every spawn');
   // Compare distinguishing material (key ids, private values, whole raw keys), not the JSON framing that every key file shares.

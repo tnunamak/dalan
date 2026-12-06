@@ -213,11 +213,11 @@ try {
   // An admitted native task can lose its facade before a result exists.
   // Recovery reads the existing private requester state and uses the same owner authority.
   {
-    const nativeId='req_native_inbox_fixture';
+    const nativeId='dec_native_inbox_fixture';
     const nativeHome=join(home,'native-owner'),stateDir=join(nativeHome,'sessions');
     await mkdir(nativeHome);
     const nativeEnv={...env,DOT_ACP_SOCKET:join(home,'.local/share/dot-bridge/admin.sock'),
-      DOT_ACP_SECRET_FILE:join(nativeHome,'capability'),DOT_ACP_STATE_DIR:stateDir,DOT_ACP_WORKER:'dot'};
+      DOT_ACP_SECRET_FILE:join(home,'.config/dot-bridge/acp-secret'),DOT_ACP_STATE_DIR:stateDir,DOT_ACP_WORKER:'dot'};
     const adapter=startAdapter(nativeEnv,nativeHome);
     try {
       assert.ok(await adapter.init());

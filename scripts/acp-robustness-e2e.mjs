@@ -14,6 +14,7 @@ import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
 import { explicitReadIntent, parseNativeFollow } from '../src/acp-bridge.mjs';
+import { safeRequesterAdvice } from '../src/requester-advice.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -75,7 +76,7 @@ import { explicitReadIntent, parseNativeFollow } from '../src/acp-bridge.mjs';
     const waitLoop = runInNewContext(source.slice(from, to) + '\nwaitLoop', {
       Date: { now: () => now }, HEARTBEAT_MS: 5000, OUTAGE_MS: 1500,
       acp: { RequestError: class extends Error {} }, Refusal: class extends Error {},
-      transient: () => false,
+      transient: () => false, safeRequesterAdvice,
       call: async () => {
         attempts++;
         if (mode === 'recovered' && attempts === 2) return { status: 'finished' };
@@ -273,7 +274,7 @@ async function closeAdapters(list) {
 }
 
 async function concurrency(processCount, cap) {
-  const prefix = `load_${processCount}_${cap ?? 'default'}_`;
+  const prefix = `dec_load_${processCount}_${cap ?? 'default'}_`;
   // Start all processes before any prompt; no sleeps between the 20 prompt writes.
   const pool = await Promise.all(Array.from({ length: processCount }, () => adapter(cap)));
   const children = await Promise.all(Array.from({ length: 20 }, async (_, i) => {
@@ -300,13 +301,26 @@ async function concurrency(processCount, cap) {
     assert.equal(rows(prefix).length, admitted.length);
     assert.ok(!existsSync(stateFile(extra)));
   }
+  const uncertain = [];
   for (const c of refused) {
-    assert.equal(c.turn.reply.error?.code, -32000);
-    assert.match(c.turn.reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
+    const error=c.turn.reply.error;
+    assert.equal(error?.code, -32000);
     assert.deepEqual(messages(c.a, c.id), []);
-    assert.ok(!existsSync(stateFile(c.id)));
+    if(error.data?.request_certainty==='unconfirmed') {
+      assert.equal(error.data.code,'owner_result_unconfirmed');
+      assert.equal(error.data.action,'submit');
+      const intent=JSON.parse(readFileSync(stateFile(c.id),'utf8')).pending;
+      assert.equal(intent?.rid,c.rid,'uncertain submit retains the original request');
+      assert.equal(intent.submission_pending,true);
+      uncertain.push(c);
+    } else {
+      assert.match(error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
+      assert.ok(!existsSync(stateFile(c.id)));
+    }
   }
-  assert.equal((await stateFiles()).length, admitted.length, 'exactly one state file per admitted session');
+  const activeForBatch=async()=> (await stateFiles()).filter(file=>children.some(c=>file===c.id+'.json')).sort();
+  assert.deepEqual(await activeForBatch(),[...admitted,...uncertain].map(c=>c.id+'.json').sort(),
+    'only queued work and unconfirmed original submits retain pending state');
   for (const c of admitted) {
     const row = queued.find(r => r.request_id === c.rid);
     assert.equal(row.status, 'queued');
@@ -325,7 +339,7 @@ async function concurrency(processCount, cap) {
   }
   assert.equal(rows(prefix).length, admitted.length, 'no duplicate assignments');
   assert.ok(rows(prefix).every(r => r.status === 'finished'));
-  assert.deepEqual(await stateFiles(), [], 'no active work remains after delivery');
+  assert.deepEqual(await activeForBatch(), uncertain.map(c=>c.id+'.json').sort(), 'no admitted work remains pending after delivery');
   await closeAdapters(pool);
   console.log(`PASS concurrency: 20 sessions / ${processCount} processes, cap ${cap ?? 'default 10'}: ${admitted.length} admitted, ${refused.length} refused; isolated results and terminal retention`);
 }
@@ -339,7 +353,7 @@ try {
   await startBridge();
   for (const cap of [undefined, 25]) for (const processes of [1, 20]) await concurrency(processes, cap);
 
-  const a = await adapter(), id = await newSession(a), rid = 'outage_queued_01';
+  const a = await adapter(), id = await newSession(a), rid = 'dec_outage_queued_01';
   const turn = prompt(a, id, rid, 'Survive a bridge restart');
   await waitFor(() => thoughts(a, id).includes('worker queued'), 'queued heartbeat before outage');
   const before = rows(), savedState = readFileSync(stateFile(id), 'utf8');
@@ -359,7 +373,7 @@ try {
   assert.equal(JSON.parse(readFileSync(stateFile(id),'utf8')).pending,null,'completed work keeps its terminal receipt');
   console.log('PASS outage: queued prompt waits through 5 seconds down, then delivers once from the same assignment');
 
-  const offlineId = await newSession(a), offlineRid = 'outage_submit_01';
+  const offlineId = await newSession(a), offlineRid = 'dec_outage_submit_01';
   const beforeOffline = rows();
   await stopBridge();
   const offlineAt = Date.now();
@@ -373,7 +387,7 @@ try {
   assert.deepEqual(rows(), beforeOffline, 'failed submit leaves no queued assignment');
   console.log('PASS outage at submit: clear error within 5 seconds, no assignment or session state left behind');
 
-  const steerId = await newSession(a), steerRid = 'steer_claimed_01';
+  const steerId = await newSession(a), steerRid = 'dec_steer_claimed_01';
   const first = prompt(a, steerId, steerRid, 'Original immutable brief');
   await waitFor(() => rows(steerRid)[0]?.status === 'queued' && existsSync(stateFile(steerId)), 'steer assignment queued');
   await claim(steerRid);

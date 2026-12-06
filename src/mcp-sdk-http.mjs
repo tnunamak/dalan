@@ -62,6 +62,8 @@ export async function writeSdkHttpExchange(res,exchange,{signal,stream=false,bef
     if(signal?.aborted||res.destroyed)return;
     const streaming=stream&&response.headers.get('content-type')?.startsWith('text/event-stream');
     const headers=Object.fromEntries(response.headers);
+    // The SDK's in-memory stream cannot choose this HTTP socket's lifetime.
+    delete headers.connection;
     if(streaming)headers['cache-control']='no-cache, no-transform';
     res.writeHead(response.status,headers);
     if(streaming){

@@ -213,7 +213,7 @@ async function main() {
   assert(!afterAck.assignments.some(entry => entry.message_id === queued.message_id), 'acknowledged message still pending');
 
   // Real bridge and two real requester sessions sharing a worker.
-  const workIds = ['req_bound_ack', 'req_peer_ack'];
+  const workIds = ['dec_bound_ack', 'dec_peer_ack'];
   const worker = 'dot';
   const bridgeSocket = adminSocketPath(join(home, '.local/share/dot-bridge'));
   const clients = workIds.map((requestId, i) => startAdapter({

@@ -76,6 +76,7 @@ export function preWorkerFixture(store) {
   if(db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_deadline_monotonic_ms'").get())
     db.prepare('UPDATE claims SET lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL').run();
   dropEmptyPost54FixtureState(db);
+  db.prepare("DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1'").run();
   db.exec('DROP TRIGGER IF EXISTS subscriptions_encrypted_insert; DROP TRIGGER IF EXISTS subscriptions_encrypted_update');
   for(const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE '%_immutable' OR name='claims_lane_key_epoch')").all()) db.exec(`DROP TRIGGER ${row.name}`);
   db.exec(`DROP INDEX artifacts_alias;

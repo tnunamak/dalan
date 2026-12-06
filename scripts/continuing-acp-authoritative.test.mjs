@@ -23,7 +23,7 @@ test('native follow-up has an anchored directive and a session-derived handle',(
 test('real ACP reopen and exact linked follow-up use the owner socket', {timeout:60_000}, async()=>{
   const h=await harness('native-continuing',{legacyHome:true});
   const socket=adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge'));
-  const secretFile=join(h.home,'fixture-owner-seed');
+  const secretFile=defaultPath(h.home,'.config/dot-bridge/acp-secret');
   const env={HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
     DOT_ACP_STATE_DIR:join(h.home,'acp'),DOT_ACP_WORKER:'dot',DOT_ACP_HEARTBEAT_MS:'300'};
   const apps=[];
@@ -120,7 +120,7 @@ test('owner projection distinguishes keyed queued withdrawal from other cancelle
 
 test('native ACP restart reports a lost queued withdrawal receipt without making _r2', {timeout:60_000},async()=>{
   const h=await harness('native-queued-withdrawal',{legacyHome:true});
-  const secretFile=join(h.home,'fixture-owner-seed');
+  const secretFile=defaultPath(h.home,'.config/dot-bridge/acp-secret');
   const env={HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SOCKET:adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge')),
     DOT_ACP_SECRET_FILE:secretFile,DOT_ACP_STATE_DIR:join(h.home,'acp'),DOT_ACP_WORKER:'dot',DOT_ACP_HEARTBEAT_MS:'300'};
   const apps=[];

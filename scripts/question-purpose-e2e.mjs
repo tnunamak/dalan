@@ -22,7 +22,7 @@ const answer=(body,{owner,operator})=>new Promise((resolve,reject)=>{
   const req=http.request({socketPath:adapter.socket,method:'POST',path:'/answer',headers:{'content-type':'application/json','content-length':Buffer.byteLength(text),
     ...(owner?{'x-owner-capability':owner}:{}),...(operator?{'x-operator-key':operator}:{})}},res=>{
     let out='';res.setEncoding('utf8');res.on('data',c=>out+=c);
-    res.on('end',()=>{let j;try{j=JSON.parse(out);}catch{j={raw:out};}resolve(res.statusCode>=400?{error:j.error??out}:{value:j});});
+    res.on('end',()=>{let j;try{j=JSON.parse(out);}catch{j={raw:out};}resolve(res.statusCode>=400?{error:j.error??out,errorCode:j.code}:{value:j});});
   });
   req.on('error',reject);req.end(text);
 });
@@ -95,8 +95,8 @@ try {
     refused(await answer({id:h.id,question_id:'H1',text:'model consent',command_key:'a1',expected_revision:h.revision()},{owner:h.token}),/FORBIDDEN.*operator key/);
     // A wrong operator key is refused too, and so is an operator key without the owner capability.
     refused(await answer({id:h.id,question_id:'H1',text:'model consent',command_key:'a2',expected_revision:h.revision()},{owner:h.token,operator:'0'.repeat(operatorKey.length)}),/FORBIDDEN/);
-    refused(await answer({id:h.id,question_id:'H1',text:'no capability',command_key:'a3',expected_revision:h.revision()},{operator:operatorKey}),/invalid owner capability/);
-    refused(await answer({id:h.id,question_id:'H1',text:'wrong capability',command_key:'a4',expected_revision:h.revision()},{owner:'wrong',operator:operatorKey}),/invalid owner capability/);
+    assert.equal((await answer({id:h.id,question_id:'H1',text:'no capability',command_key:'a3',expected_revision:h.revision()},{operator:operatorKey})).errorCode,'owner_access_unavailable');
+    assert.equal((await answer({id:h.id,question_id:'H1',text:'wrong capability',command_key:'a4',expected_revision:h.revision()},{owner:'wrong',operator:operatorKey})).errorCode,'owner_access_unavailable');
     assert.equal(snapshot(h.id),before,'a refused answer changed state');
     refused(await h.consume('H1'),/NO_ANSWER/);
 

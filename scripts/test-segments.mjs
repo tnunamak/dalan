@@ -531,16 +531,21 @@ async function main() {
   let graph, verifyReads;
   const full = args.length === 1 && args[0] === '--full';
   const pr = args.length === 2 && args[0] === '--pr-base';
+  const exactOrdinals = args[0] === '--ordinals';
+  const hostedShard = exactOrdinals && !profilePath;
+  const hostedBase = hostedShard ? process.env.DALAN_TEST_DEPENDENCY_PR_BASE : undefined;
+  let traceOrdinals;
   if (!full && !pr && args.length) {
     assert(args.length === 4 && args[0] === '--ordinals' && args[2] === '--manifest-sha256' &&
       /^[1-9]\d*(?:,[1-9]\d*)*$/.test(args[1]),
     'use --full, --pr-base SHA, --ordinals N,N --manifest-sha256 SHA or --qualification-plan FILE');
     assert.equal(args[3],digest(manifest),'ordinal manifest mismatch');
     ordinals = selectedOrdinals(args[1].split(',').map(Number),segments.length);
-  } else if (!full && !profilePath) {
+  }
+  if ((!full && !profilePath && !exactOrdinals) || hostedBase) {
     if (existsSync(path.join(root, '.git')) && existsSync(path.join(root, 'scripts/test-affected.mjs'))) {
       const { planAffectedOrdinals, readTestChanges } = await import('./test-affected.mjs');
-      const changes = readTestChanges(root, pr ? args[1] : undefined);
+      const changes = readTestChanges(root, hostedBase || (pr ? args[1] : undefined));
       const {manifest_sha256: manifestSha256} = JSON.parse(await readFile(path.join(root,'scripts/test-qualification-policy.json'),'utf8'));
       const reviewedFixtures = JSON.parse(await readFile(path.join(root,'scripts/test-affected.json'),'utf8'));
       const canTrace = process.platform === 'linux' && !shellOverride &&
@@ -549,16 +554,20 @@ async function main() {
         manifest, manifestSha256, changes, reviewedFixtures, root: canTrace ? root : undefined,
       });
       if (canTrace) graph = plan.graph;
-      ordinals = plan.ordinals;
-      console.log(`TEST SELECTION: ${plan.selection} (${plan.reason}), ${ordinals.length}/${segments.length} segments`);
+      if (exactOrdinals) {
+        if (graph) traceOrdinals = new Set(plan.ordinals);
+        console.log(`SHARD READ DIAGNOSTICS: ${plan.reason}, ${traceOrdinals?.size ?? 0} traced candidates`);
+      } else {
+        ordinals = plan.ordinals;
+        console.log(`TEST SELECTION: ${plan.selection} (${plan.reason}), ${ordinals.length}/${segments.length} segments`);
+      }
     } else {
       console.log(`TEST SELECTION: full (no-verifiable-checkout), ${segments.length}/${segments.length} segments`);
     }
   }
-  // Hosted shards audit reads against the same dependency graph as a full run.
-  // The exact ordinal workers started by qualification use a separate profile.
-  const hostedShard = args[0] === '--ordinals' && !profilePath;
-  if ((full || hostedShard) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
+  // Explicit full audits keep their dependency checks. PR shards use the
+  // same graph eligibility as the prior affected/full PR path.
+  if ((full || (hostedShard && !hostedBase)) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
     const {buildTestDependencies} = await import('./test-dependencies.mjs');
     graph ??= buildTestDependencies(root, segments);
   }
@@ -573,7 +582,8 @@ async function main() {
       break;
     }
     const segmentStart = performance.now();
-    const reachable = graph?.unresolved.includes(index) ? null : graph?.bySegment.get(index);
+    const reachable = traceOrdinals && !traceOrdinals.has(index) || graph?.unresolved.includes(index)
+      ? null : graph?.bySegment.get(index);
     const result = await runSegment(command,
       reachable ? trace => verifyReads(trace, root, reachable) : undefined);
     const exitCode = exitStatus(result);

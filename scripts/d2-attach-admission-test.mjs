@@ -145,7 +145,7 @@ try {
   const route=`/get?id=${target}&peek=1`;
   const denied=await rawGet(socket,route+'&admission=1',ownerToken(secret,'admission_wrong_owner_fixture'));
   assert.equal(denied.status,400);
-  assert.match(denied.body.error,/invalid owner capability/);
+  assert.equal(denied.body.code,'owner_access_unavailable');
   assert.equal(denied.body.admission,undefined,'wrong-owner refusal must not include an admission estimate');
   const plain=await adminRequest(socket,route,{token});
   assert.equal(plain.admission,undefined,'ordinary GET must retain its original shape');
