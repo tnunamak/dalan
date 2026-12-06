@@ -23,7 +23,7 @@ enabled_tools = ${JSON.stringify(c.tools)}
     '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description:'Run authorized background work and continue the original result with one Dalan agent.',skills:'./skills/',mcpServers:'./.mcp.json'}),
     '.mcp.json':json({mcpServers:{dalan:server}}),
     '.codex/agents/dalan.toml':`name = "dalan"
-description = "Offer approved Dalan work, retain its handle, and recover and continue the original result."
+description = "Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later."
 sandbox_mode = "read-only"
 developer_instructions = """
 Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.

@@ -16,7 +16,7 @@ export function claudeFiles({waitSeconds=120}={}){
     'skills/dalan/SKILL.md':read('SKILL.md'),
     'agents/dalan.md':`---
 name: ${t}
-description: Delegate one permitted work order over Dalan and resume its exact result on the same handle.
+description: Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
 model: haiku
 background: true
 tools: ${tools}
