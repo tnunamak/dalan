@@ -408,6 +408,10 @@ if(!batchFixture&&!plainFixture) {
   try {
     const activated_at='2026-12-06T12:00:00Z', principals={dot:{subject:'diagnostic-owner-fixture'}};
     const probes=['1','2'].map(n=>workerProbePlan({release_id:n.repeat(64),activated_at,principals},'dot'));
+    // Older installers wrote a slightly different prompt and output label.
+    probes[1].brief=probes[1].brief.replace('finish blocked; do not infer values. Do not start other work or change settings.',
+      'finish blocked. Do not infer values or change settings.');
+    probes[1].expected_output='The observed release stamp JSON';
     for(const probe of probes)store.submit(probe,{mode:'none'},null,'owner',false,null,'normal',null,probe,null,'dot','none');
     assert.deepEqual(store.listPending('dot'),[]);
     assert.equal(store.laneState('local-principal','dot').queued,0);
