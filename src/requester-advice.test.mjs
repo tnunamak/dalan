@@ -161,3 +161,21 @@ test('a selection-shaped transport interruption is still unconfirmed',async()=>{
   assert.equal(refused.request_certainty,'unconfirmed');
   assert.deepEqual(refused.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
 });
+
+test('ACP selection decline preserves its safe advice, including when a verdict is attached', async () => {
+  const { nativeSelectionDisposition } = await import('./requester-advice.mjs');
+  for (const verdict of [{}, {verdict:'reject',reasons:[{code:'no_eligible_worker',fix:'private field'}]}]) {
+    const reply=http(400,{...verdict,request_certainty:'declined',code:'no_eligible_worker',action:'submit'});
+    const definite=nativeSelectionDisposition(reply,{priorSubmitUncertain:false});
+    assert.equal(definite.clearPending,true);
+    assert.equal(definite.info.code,'no_eligible_worker');
+    assert.equal(definite.info.action,'submit');
+    assert.equal(definite.info.request_certainty,'declined');
+    assert.match(definite.info.requester_advice[0].fix,/approved workers/);
+    const uncertain=nativeSelectionDisposition(reply,{priorSubmitUncertain:true});
+    assert.equal(uncertain.clearPending,false);
+    assert.equal(uncertain.info.code,'owner_result_unconfirmed');
+    assert.equal(uncertain.info.request_certainty,'unconfirmed');
+    assert.doesNotMatch(JSON.stringify([definite,uncertain]),/private field|untrusted/);
+  }
+});
