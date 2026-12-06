@@ -88,7 +88,11 @@ try {
   const metrics=await cli('metrics','--json');
   assert.equal(metrics.code,0,metrics.err);
   const m=metrics.value, n=x=>({value:x,unit:'count'});
-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
+  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window']);
+  assert.deepEqual(m.uncertain_deliveries.counts,{receipt_observed:0,uncertain:1,evidence_missing:0});
+  assert.equal(m.uncertain_deliveries.rows[0].work_id,id);
+  assert.equal(m.uncertain_deliveries.rows[0].route,'inbox');
+  assert.doesNotMatch(JSON.stringify(m.uncertain_deliveries),/changed hello.txt|patch attached/);
   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
   assert.ok(m.time.claimed.value>0&&m.time.working.value===m.time.claimed.value,'a short claim with steady activity should be all working time');
