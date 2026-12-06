@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.18
+
+- Correct a definite native offer refusal or recover the same job when an offer reply is lost.
+- Read the exact original receipt with the completed wait result.
+- Use the supplied offer and follow-up examples with Claude Code and Codex.
+
 ## 0.9.17
 
 - Offer all eligible queued jobs that fit an owned worker’s available slots. Workers can still report how many jobs they can take.
