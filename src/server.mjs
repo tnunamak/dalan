@@ -61,7 +61,7 @@ import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
-import { ADVERTISED_SCOPES, legacyScopeNames, wireScope } from './scopes.mjs';
+import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
@@ -1983,7 +1983,7 @@ const adminServer=http.createServer(async(req,res)=>{
           if(jobExecution==='host'&&(payload.execution_scope==='implementation'||requiredCapabilities))
             admitHostExecution(requiredCapabilities?.filter(x=>!ADAPTER_CAPABILITY_NAMES.includes(x)));
           const principals=as
-            ? releaseTargets().filter(x=>x.worker===name&&as.store.activeConnection(name)?.scopes?.split(/\s+/).includes('dalan.work'))
+            ? releaseTargets().filter(x=>x.worker===name&&canonicalScopes(as.store.activeConnection(name)?.scopes?.split(/\s+/)??[]).has('dalan.work'))
             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
           // A no-OAuth single local worker needs no remote OAuth registration.
           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
