@@ -64,6 +64,11 @@ test('typed ownership denials have one wire shape; only a genuine local ACP inte
     const token=ownerToken(secret,requestId);
     assert.equal(asFreshAcpIntent({file,requestId,token}),true);
     assert.equal(asFreshAcpIntent({file,requestId:requestId+'_r2',token}),false);
+    const explicit='dec_roundtrip_1';
+    assert.equal(asFreshAcpIntent({file,requestId:explicit,token:ownerToken(secret,explicit)}),true);
+    assert.equal(asFreshAcpIntent({file,requestId:explicit,token}),false);
+    const unrelated='ordinary_job_ref';
+    assert.equal(asFreshAcpIntent({file,requestId:unrelated,token:ownerToken(secret,unrelated)}),false);
     assert.equal(asFreshAcpIntent({file,requestId,token:'b'.repeat(64)}),false);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });

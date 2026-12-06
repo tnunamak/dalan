@@ -12,6 +12,7 @@ import { runInNewContext } from 'node:vm';
 import { gitEnv } from '../src/git-env.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startAdapter } from './acp-client.mjs';
@@ -20,6 +21,7 @@ import { acquireLock } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import * as bridge from '../src/acp-bridge.mjs';
 const { prepareAssignment, repoInputs, promptText, parsePrompt, withoutNote, sizeRefusal, NO_REPO_NOTE, UNTRACKED_NOTE, Refusal, adminRequest, ownerToken, readOrCreateSecret } = bridge;
+const fixtureRequest = label => 'acp-' + bridge.sha256(label).slice(0, 24);
 import { submissionLimits } from '../src/submission-policy.mjs';
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-fixture-')), originalHome = process.env.HOME;
@@ -35,7 +37,8 @@ const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@examp
 const write = (file, text) => { fs.mkdirSync(join(work, file, '..'), { recursive: true }); fs.writeFileSync(join(work, file), text); };
 const options = { repoOf: () => 'example-org/example-repo' };
 const prep = brief => prepareAssignment({ cwd: work, requestId: 'fixture_test_1', brief, validUntil: '2099-01-01T00:00:00Z' }, options);
-let service, adapter, proxy;
+let service, adapter, proxy, serviceClosed;
+const httpAdapters = new Set();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 20000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 
@@ -234,6 +237,7 @@ try {
   fs.mkdirSync(join(home, '.config', 'dot-bridge'), { recursive: true });
   let ready = false, output='';
   service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  serviceClosed = once(service,'close');
   service.stdout.on('data', b => { output+=String(b);port=portFromListeningBanner(output);if(port)ready=true; }); service.stderr.on('data', b => process.stderr.write(b));
   await waitFor(() => ready, 'bridge');
   const adminSock = join(home, '.local/share/dot-bridge/admin.sock'), proxySock = join(root, 'proxy.sock');
@@ -273,7 +277,11 @@ try {
     });
   });
   await new Promise(r => proxy.listen(proxySock, r));
-  const startAgent = extra => startAdapter({ HOME: home, DOT_ACP_SOCKET: proxySock, DOT_ACP_HEARTBEAT_MS: '1000', ...extra }, work);
+  const startAgent = extra => {
+    const client=startAdapter({ HOME: home, DOT_ACP_SOCKET: proxySock, DOT_ACP_HEARTBEAT_MS: '1000', ...extra }, work);
+    httpAdapters.add(client);
+    return client;
+  };
   const finishJob = async rid => { await waitFor(() => rows().some(r => r.request_id === rid && r.status === 'queued'), `${rid} queued`); const c = (await rpc('claim', { request_id: rid, claimant: 'fake-worker' })).claim_id; await rpc('finish', { request_id: rid, claim_id: c, outcome: 'completed', summary: 'done', result: 'RESULT ' + rid }); };
 
   await step('a 6 s submit succeeds within the submit deadline', async () => {
@@ -281,11 +289,12 @@ try {
     delays.holdRequest = 6000; submits = 0;
     adapter = startAgent({}); await adapter.init();
     const s1 = (await adapter.newSession(work)).sessionId;
-    const t0 = Date.now(), p1 = adapter.prompt(s1, '[dot-decision:fixture_slow_1]\nslow submit');
-    await finishJob('fixture_slow_1');
+    const rid = fixtureRequest('slow-submit');
+    const t0 = Date.now(), p1 = adapter.prompt(s1, `[dot-decision:${rid}]\nslow submit`);
+    await finishJob(rid);
     const r1 = await p1;
     assert.equal(r1.result?.stopReason, 'end_turn', JSON.stringify(r1)); assert.ok(Date.now() - t0 > 5500, 'the submit really took longer than 5 s');
-    assert.equal(adapter.text('agent_message_chunk'), 'RESULT fixture_slow_1'); assert.equal(rows().length, 1);
+    assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid); assert.equal(rows().length, 1);
     adapter.kill('SIGKILL');
   });
 
@@ -293,10 +302,11 @@ try {
     // a submit that times out after the bridge stored the job: the retry attaches to the same row (one job, one receipt)
     delays.holdRequest = 0; delays.holdReply = 6000; submits = 0;
     adapter = startAgent({ DOT_ACP_SUBMIT_DEADLINE_MS: '1000' }); await adapter.init();
-    const s2 = (await adapter.newSession(work)).sessionId, p2 = adapter.prompt(s2, '[dot-decision:fixture_retry_1]\nretry me');
-    await finishJob('fixture_retry_1');
+    const rid = fixtureRequest('retry-submit');
+    const s2 = (await adapter.newSession(work)).sessionId, p2 = adapter.prompt(s2, `[dot-decision:${rid}]\nretry me`);
+    await finishJob(rid);
     const r2 = await p2;
-    assert.equal(r2.result?.stopReason, 'end_turn', JSON.stringify(r2)); assert.equal(rows().filter(r => r.request_id.startsWith('fixture_retry_1')).length, 1, 'exactly one job after a timed-out submit and its retry');
+    assert.equal(r2.result?.stopReason, 'end_turn', JSON.stringify(r2)); assert.equal(rows().filter(r => r.request_id.startsWith(rid)).length, 1, 'exactly one job after a timed-out submit and its retry');
     assert.equal(submits, 1, 'the retry attached to the stored row and did not submit again');
     adapter.kill('SIGKILL');
   });
@@ -316,9 +326,9 @@ try {
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
-      const rid = 'fixture_worker_break_1';
+      const rid = fixtureRequest('worker-break');
       let result;
-      const prompt = adapter.prompt(sid, '[dot-decision:fixture_worker_break_1]\nwait for the worker');
+      const prompt = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for the worker`);
       prompt.then(value => { result = value; }, error => { result = { error: String(error) }; });
       await waitFor(() => (adapter.rawText('agent_message_chunk').match(/child turn remains held/g) || []).length >= 2, 'break stays held past queue bound', 4000);
       assert.equal(result, undefined, JSON.stringify(result));
@@ -343,8 +353,8 @@ try {
     adapter = startAgent();
     try {
       await adapter.init();
-      const sid = (await adapter.newSession(work)).sessionId, rid = 'fixture_worker_break_cancel';
-      const waiting = adapter.prompt(sid, '[dot-decision:fixture_worker_break_cancel]\nwait for the worker');
+      const sid = (await adapter.newSession(work)).sessionId, rid = fixtureRequest('withdraw-paused');
+      const waiting = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for the worker`);
       await waitFor(() => adapter.rawText('agent_thought_chunk').includes('worker queued'), 'held queue wait');
       adapter.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
       const paused = await waiting;
@@ -372,12 +382,12 @@ try {
     fixtureQueued = true;
     const env = { DOT_ACP_CANCEL_BUDGET_MS: '500' };
     adapter = startAgent(env);
-    const rid = 'fixture_restart_withdrawal';
+    const rid = fixtureRequest('restart-withdrawal');
     let rival;
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
-      const waiting = adapter.prompt(sid, '[dot-decision:fixture_restart_withdrawal]\nwait for the worker');
+      const waiting = adapter.prompt(sid, `[dot-decision:${rid}]\nwait for the worker`);
       await waitFor(() => adapter.rawText('agent_thought_chunk').includes('worker queued'), 'held queue wait');
       adapter.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
       const paused = await waiting;
@@ -415,7 +425,7 @@ try {
   });
   await step('a typed registry refusal reaches the ACP child verbatim', async () => {
     adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
-    const rid = 'fixture_provider_refusal';
+    const rid = fixtureRequest('provider-refusal');
     try {
       await adapter.init();
       const sid = (await adapter.newSession(work)).sessionId;
@@ -429,14 +439,17 @@ try {
       const result = '  Provider policy refuses this request.\r\nPlease revise it.  \n';
       await rpc('call_tool_write', { tool: refusal.name, schema_hash: refusal.schema_hash, idempotency_key: 'fixture-refusal', arguments: { request_id: rid, claim_id, result } });
       assert.equal((await turn).result?.stopReason, 'end_turn');
-      assert.equal(adapter.text('agent_message_chunk'), `[worker outcome: refused_by_provider]\n${result}`);
+      const got=adapter.text('agent_message_chunk');
+      const exact=`[worker outcome: refused_by_provider]\n${result}`;
+      assert.equal(got.slice(0,exact.length),exact);
+      assert.match(got.slice(exact.length),/^\n\nThe worker reported being blocked[\s\S]+The execution provider refused the work\./);
     } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
     await step(`a heartbeat distinguishes ${mode} failure`, async () => {
       delays.holdRequest = delays.holdReply = 0;
       ownerStatesFailure = mode;
-      const rid = `fixture_owner_states_${mode}`;
+      const rid = fixtureRequest(`owner-status-${mode}`);
       adapter = startAgent({ DOT_ACP_HEARTBEAT_MS: '50' });
       try {
         await adapter.init();
@@ -454,8 +467,9 @@ try {
   }
   if (failures.length) { console.log(`${failures.length} step(s) failed`); process.exitCode = 1; }
 } finally {
-  adapter?.child.kill('SIGKILL'); proxy?.close();
-  service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));
+  for (const client of httpAdapters) client.kill('SIGKILL');
+  if (proxy) { proxy.close(); proxy.closeAllConnections(); }
+  if (service) { service.kill('SIGTERM'); await serviceClosed; }
   if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
   fs.rmSync(root, { recursive: true, force: true });
 }

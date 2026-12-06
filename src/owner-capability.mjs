@@ -26,9 +26,11 @@ export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id
 
 // A private ACP adapter can ask about the *absence* of a fresh intent only
 // after proving the same derived capability used when it submits that ID.
+// The native adapter also accepts router-owned dec_ identities. This
+// recognizes that bounded namespace only, not arbitrary ordinary job IDs.
 export function asFreshAcpIntent({file,requestId,token}) {
   if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token)||
-    !/^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId))return false;
+    !/^(?:acp-[a-f0-9]{24}(?:_r[2-6])?|dec_[A-Za-z0-9_-]{4,124})$/.test(requestId))return false;
   try {
     if((fs.statSync(file).mode&0o777)!==0o600)return false;
     const secret=fs.readFileSync(file,'utf8').trim();

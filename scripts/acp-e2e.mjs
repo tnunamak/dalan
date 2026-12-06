@@ -709,14 +709,20 @@ exec "$FIXTURE_REAL_GIT" "$@"
       ['dec_revise_missing',priorToken,'dot','revises_prior_not_found'],
       [id,priorToken,'lark','revises_prior_not_active'],
     ]) {
-      const preview=await adminRequest(socket,'/submit-preview',{method:'POST',payload:{
+      const probe=adminRequest(socket,'/submit-preview',{method:'POST',payload:{
         worker,owner_token:ownerTokenValue,command_key:`acp-correct:${proposal}`,
         assignment:{...assignment,request_id:proposal,brief:'Summarize only a.txt.'},
         revises:{prior_id,prior_token,withdraw_prior:true,require_active_prior:true},
       }});
-      assert.notEqual(preview.verdict,'admissible');
-      assert.ok(preview.reasons.some(item=>item.message.includes(reason)),JSON.stringify(preview.reasons));
-      assert.ok(!JSON.stringify(preview).includes(excluded[0].path),'denied preview never includes prior exclusions');
+      if(reason==='invalid owner capability') {
+        await assert.rejects(probe,err=>err.owner_access_unavailable===true
+          && !JSON.stringify(err).includes(excluded[0].path));
+      } else {
+        const preview=await probe;
+        assert.notEqual(preview.verdict,'admissible');
+        assert.ok(preview.reasons.some(item=>item.message.includes(reason)),JSON.stringify(preview.reasons));
+        assert.ok(!JSON.stringify(preview).includes(excluded[0].path),'denied preview never includes prior exclusions');
+      }
       assert.equal(status(proposal),undefined);
       assert.equal(status(id),'queued');
     }
@@ -811,7 +817,7 @@ exec "$FIXTURE_REAL_GIT" "$@"
     assert.equal((await pending).result?.stopReason, 'cancelled');
     assert.match(child.rawText('agent_message_chunk'), /worker_state: withdrawal_scheduled/);
     await assert.rejects(adminRequest(socket,'/cancel-grace',{method:'POST',
-      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),/invalid owner capability/);
+      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),err=>err.owner_access_unavailable===true);
     const denied=await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`,{
       method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',
@@ -921,7 +927,7 @@ exec "$FIXTURE_REAL_GIT" "$@"
     await writeFile(operatorFile,'wrong-operator-key',{mode:0o600});
     assert.notEqual(operator('get',facadeId,'--json').status,0,'invalid operator key cannot read the work');
   } finally {await writeFile(operatorFile,operatorBytes,{mode:0o600});}
-  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),/invalid owner capability/);
+  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),err=>err.owner_access_unavailable===true);
   const localReceipt=join(home,'.local/share/dot-bridge/receipts',sha256(facadeId)+'.json');
   await mkdir(join(localReceipt,'..'),{recursive:true});
   await writeFile(localReceipt,JSON.stringify({request_id:facadeId,token:'wrong-owner-capability',body:'{}'}),{mode:0o600});
