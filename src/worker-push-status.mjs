@@ -11,7 +11,7 @@ export function workerPushStatus({eligible,oldestEligibleAt,liveCount,last,lastP
   let state='never_verified';
   if(liveCount>0)state='live_verified';
   else if(!routeManaged)state='unmanaged';
-  else if(!last&&signalPoll)state='signal_poll';
+  else if(signalPoll)state='signal_poll';
   else if(last?.state==='revoked')state='revoked';
   else if(last?.expires_at&&Date.parse(last.expires_at)<=now)state='expired';
   else if(last?.rotation_blocked)state='rotation_blocked';

@@ -82,7 +82,7 @@ test('unmanaged route labels the observation without naming a provider failure',
   assert.equal(s.last_verified_at,null);
 });
 
-test('a configured signal route suppresses missing-push alerts only when push was never enrolled',()=>{
+test('a configured signal route remains available after a push subscription expires',()=>{
   const observation={eligible:1,liveCount:0,last:null,lastPoll:null,lastExpiry:null,now:60_000,routeManaged:true,signalPoll:true};
   const poll=workerPushStatus(observation);
   assert.equal(poll.state,'signal_poll');
@@ -90,8 +90,12 @@ test('a configured signal route suppresses missing-push alerts only when push wa
   assert.equal(poll.verified_live_subscriptions,0);
   assert.equal(poll.last_poll_at,null);
   const stopped=workerPushStatus({...observation,last:{state:'active',verified_at:at(0),expires_at:at(1)}});
-  assert.equal(stopped.state,'expired');
-  assert.equal(stopped.alert,'queued_without_previously_verified_push');
+  assert.equal(stopped.state,'signal_poll');
+  assert.equal(stopped.alert,null);
+  assert.equal(stopped.queued_without_verified_subscription,false);
+  assert.equal(stopped.verified_live_subscriptions,0);
+  assert.equal(stopped.last_verified_at,at(0));
+  assert.equal(stopped.last_expiry_boundary_at,at(1));
 });
 
 test('signal pickup status distinguishes a quiet hook from a queue still awaiting its first poll',()=>{

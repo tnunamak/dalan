@@ -23,7 +23,7 @@ const countOf = (counts, status) => (counts ?? []).find(c => c.status === status
 function workerLine(name, w, { now, oldestMs }) {
   const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
   const push=w.event_subscription;
-  const pickup=(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : push?.state==='signal_poll' ? 'signal poll' : null;
+  const pickup=push?.state==='signal_poll' ? 'signal poll' : (w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null;
   const connection = [pickup, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
