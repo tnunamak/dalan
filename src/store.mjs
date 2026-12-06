@@ -421,7 +421,6 @@ export class Store {
     }
     this.capacity=options.capacity??6;
     this.reserveIdleMinutesCache=new Map();
-    this.backgroundMaxInFlight=options.backgroundMaxInFlight??4;
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.skipExpireMs=options.skipExpireMs??6*3600000;
     this.connectionIsLive=options.connectionIsLive??null;
@@ -1452,7 +1451,7 @@ export class Store {
         this.db.prepare('SELECT 1 FROM facade_withdrawals WHERE request_id=?').get(requestId)) return admission;
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
     if(!sub||this.subscriptionFreeLanes(sub,undefined,undefined,requestId)<=0) return admission;
-    return {...admission,start:'now',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
+    return {...admission,start:this.workers.legacy?'now':'queued',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
   admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false}={}) {
@@ -1503,7 +1502,7 @@ export class Store {
     if(!this.db.isTransaction)protocolError('transaction_required');
     if(!this.admissionOpen()||this.workers.laneScope!=='worker'||this.paused()||this.holdingBreak(worker)||this.capacityHoldUntil(worker)||
         this.admissionReservation(worker)) return;
-    const hint=this.claimHint(worker);
+    const hint=this.workers.legacy?this.claimHint(worker):null;
     if(hint!==null&&this.recentClaimCount(worker)>=hint) return;
     const sub=this.activeSubscriptions().find(candidate=>candidate.worker===worker&&this.admissionSubscriptionReady(candidate)&&
       this.subscriptionFreeLanes(candidate)>0);
@@ -1943,7 +1942,6 @@ export class Store {
       const queued=this.admissionQueueCounts(targetWorker??'dot',priority,callerWaiting,supersededId).queued_same_priority;
       if(queued>=maxQueued) throw new Error(`worker queue is full (${queued} queued, in-flight cap ${maxQueued})`);
     }
-    if(priority==='background'&&this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority='background' AND target_worker=? AND request_id IS NOT ? AND (status='claimed' OR status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})`).get(targetWorker??'dot',supersededId).n>=this.backgroundMaxInFlight) throw new Error('background_capacity_full');
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
@@ -1960,7 +1958,7 @@ export class Store {
 
     if(disclosure)this.db.prepare('INSERT INTO destination_approvals(request_id,revision,snapshot,actor,approved_at) VALUES(?,?,?,?,?)').run(id,disclosure.revision,JSON.stringify(disclosure),JSON.stringify({kind:'owner_capability',id:ownerHash}),this.stamp());
     const requestedValidUntil=validUntilOf(payload);
-    const mayUseDefault=priority==='normal'&&!this.paused()&&!this.holdingBreak(targetWorker??'dot');
+    const mayUseDefault=this.workers.legacy&&priority==='normal'&&!this.paused()&&!this.holdingBreak(targetWorker??'dot');
     const effectiveValidUntil=requestedValidUntil??(mayUseDefault&&typeof defaultValidUntil==='string'?defaultValidUntil:null);
     this.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(effectiveValidUntil,requestedValidUntil?'requester':effectiveValidUntil?'queue_p90':null,id);
     this.recordPrPreflight(id,'submit',payload,preflight);
@@ -2281,7 +2279,7 @@ export class Store {
     }).filter(c=>c.idle_ms>=idleThresholdMs).sort((a,b)=>b.idle_ms-a.idle_ms||a.request_id.localeCompare(b.request_id));
     const liveSubs=this.activeSubscriptions().filter(sub=>sub.worker===worker);
     const liveClaims=liveSubs.flatMap(sub=>this.activeClaims(sub.principal,sub.worker));
-    const hasLiveClaim=liveClaims.some(c=>now-Date.parse(c.last_claim_activity_at??c.claimed_at)<this.claimLeaseMs(c));
+    const hasLiveClaim=liveClaims.some(c=>!this.leaseExpired(c));
     const atCapacity=liveSubs.length>0&&liveSubs.every(sub=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,capacity)===0);
     const hasSubscription=liveSubs.length>0;
     const items=this.db.prepare(`SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')} ORDER BY created_at`).all(worker).map(row=>{
@@ -2867,7 +2865,7 @@ export class Store {
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(subscriptionId);
     if(!sub||!this.subscriptionVisible(sub)) return [];
     const breaks=this.breakIntervals(sub.worker);
-    const denied=new Set(this.deniedQueued(sub.worker).map(d=>d.request_id));
+    const denied=new Set(this.workers.legacy?this.deniedQueued(sub.worker).map(d=>d.request_id):[]);
     const reservedId=this.admissionReservation(sub.worker)?.request_id;
     return this.queuedRows().filter(row=>{
       if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
@@ -3306,7 +3304,7 @@ export class Store {
     if(claimId===undefined) return {claim_lease:{mode:'request_only',
       guidance:'Use progress with your current claim ID. After reacquisition, a get without claim_id cannot renew the new claim.'}};
     const c=this.liveHeldClaim(id,claimId,subject,worker);
-    if(!c) return {claim_lease:{mode:'not_current',renewed:false,
+    if(!c||this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='claimed') return {claim_lease:{mode:'not_current',renewed:false,
       guidance:'This claim is not a current live grant. Stop using it; do not borrow another claim ID from get.'}};
     this.assertMutationConnection(id,c,connectionId);
     const explicit=this.isProtocolJob(id);
@@ -3324,15 +3322,18 @@ export class Store {
     const heartbeat=this.workerHeartbeatMs(worker);
     return heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`;
   }
-  assertClaimGap(id,subject,worker,active) {
+  claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
-    if(!gap)return;
+    if(!gap)return 0;
     const now=this.nowMs();
-    const remaining=(active??this.activeClaims(subject,worker,id)).reduce((max,claim)=>{
+    return (active??this.activeClaims(subject,worker,id)).reduce((max,claim)=>{
       if(claim.subject!==subject||this.leaseExpired(claim))return max;
       const age=now-Date.parse(claim.claimed_at);
       return Number.isFinite(age)?Math.max(max,gap-Math.max(0,age)):max;
     },0);
+  }
+  assertClaimGap(id,subject,worker,active) {
+    const remaining=this.claimGapRemainingMs(id,subject,worker,active);
     if(remaining>0)throw new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`);
   }
   // Owner messages first (oldest first), then assignments in LIST_ORDER: waiting normal before other normal, then background; skipped items last in each class.
@@ -3434,7 +3435,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${LIST_ORDER}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${LIST_ORDER}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0);
@@ -3730,7 +3731,10 @@ export class Store {
     const ready=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
-    return {ready,free_lanes,available:free_lanes+Number(!!reservedId),reservedId};
+    const laneCredit=free_lanes+Number(!!reservedId);
+    const gap_wait_ms=this.claimGapRemainingMs(null,subject,worker);
+    const available=gap_wait_ms>0?0:this.workerClaimGapMs(worker)>0?Math.min(laneCredit,1):laneCredit;
+    return {ready,free_lanes,available,reservedId,gap_wait_ms};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
   laneFreed() { this.dispatchWake=true; }
@@ -3774,7 +3778,7 @@ export class Store {
       throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
-    return this.workerMaxClaims(worker,limits)??Math.min(limits.laneCapacity??6,capacity);
+    return Math.min(limits.laneCapacity??6,capacity,this.workerMaxClaims(worker,limits)??Infinity);
   }
   callerReserve(worker,limits=this.limits,capacity=this.capacity) {
     const reserve=limits.workerCallerReserve??{};
@@ -3787,8 +3791,19 @@ export class Store {
   activeCallerReserve(worker) {
     const reserve=this.callerReserve(worker);
     if(!(reserve>0)) return 0;
-    const waiting=this.db.prepare(`SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker=? AND caller_waiting=1 AND ${live(this.nowMs())}`).get(worker).n;
-    return Math.min(reserve,waiting);
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_block
+      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.caller_waiting=1 AND ${live(this.nowMs())}
+        AND ${noPrClaimBlock('a')}
+        AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
+    const blocked=this.destinationBlockRecheck();
+    let waiting=0;
+    for(const row of rows) {
+      if((row.destination_block&&blocked(row.request_id))||this.repositoryReady&&!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(++waiting===reserve) return reserve;
+    }
+    return waiting;
   }
   fillerRoom(worker,exceptId=null) {
     // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
@@ -3893,6 +3908,7 @@ export class Store {
   // Until when a capacity-overrun denial holds every re-wake: until a claimed assignment completes, is abandoned or cancelled
   // (a slot frees), at most capacityHoldMaxMs. null when no such hold applies.
   capacityHoldUntil(worker='dot') {
+    if(!this.workers.legacy) return null;
     const at=this.db.prepare('SELECT max(at) at FROM claim_denials WHERE capacity=1 AND worker=?').get(worker).at;
     if(!at||this.nowMs()>=Date.parse(at)+capacityHoldMaxMs) return null;
     // Only a claimed assignment ending frees a slot; cancelling or expiring queued work does not.
@@ -4316,7 +4332,9 @@ export class Store {
   // at least SKIP_AFTER_PASSED times is cancelled with cancelled_reason 'skipped_by_worker', so its sender sees the cancellation.
   // Queued rows for target_worker 'dot' only; claimed rows are never touched. This maintenance runs while delivery is paused.
   // Returns the ids.
-  sweepSkipped(limit=100) { return this.transaction(() => {
+  sweepSkipped(limit=100) {
+    if(!this.workers.legacy) return [];
+    return this.transaction(() => {
     const at=this.stamp(), due=iso(this.nowMs()-this.skipExpireMs);
     const ids=this.db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot' AND skipped_at IS NOT NULL AND skipped_at<=? AND passed_over>=? ORDER BY skipped_at LIMIT ?").all(due,SKIP_AFTER_PASSED,limit).map(r=>r.request_id);
     for(const id of ids) {
@@ -4722,7 +4740,7 @@ export class Store {
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
-  status({limits=this.limits,capacity=this.capacity,backgroundMaxInFlight=this.backgroundMaxInFlight}={}) {
+  status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
@@ -4791,7 +4809,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',background_max_in_flight:backgroundMaxInFlight,skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
+    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

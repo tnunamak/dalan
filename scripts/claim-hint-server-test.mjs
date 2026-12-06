@@ -37,12 +37,13 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
   assert.match(capacity(3,0),/declared zero free slots/);
   assert.equal(capacity(0,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(4,4),'claim with next=4 now');
+  assert.equal(capacity(4,undefined),'claim with next=4 now','absent demand stays advisory without inferred pacing');
   assert.equal(capacity(4,4,1),'claim with next=1 now');
   assert.equal(capacity(0,1,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,0),/No ready queued work/);
@@ -81,6 +82,9 @@ test_H0338();
   assert.equal(reply.recommended_claims,2);
   assert.equal(reply.dispatch_reason,'ready');
   assert.equal(reply.next_action,'claim with next=2 now');
+  assert.equal(reply.claim_command.tool,'claim');
+  assert.equal(reply.claim_command.arguments.next,2);
+  assert.match(reply.claim_command.guidance,/fresh acquisition_id/);
   assert.equal(logged.length,1);
   const assertOffer=({callId,evidence})=>{
     assert.equal(callId,'fixture-list');
@@ -285,7 +289,7 @@ try {
   const listed=parse(await rpc('list_pending'));
   assert.ok(listed.free_lanes>1,'free_lanes stays the bridge limit: '+listed.free_lanes);
   assert.match(listed.guidance,/Hold at most 1 claims at once/);
-  assert.match(listed.guidance,/progress at least every 3 minutes/);
+  assert.match(listed.guidance,/progress before your actual lease deadline/i);
   assert.doesNotMatch(listed.guidance,/up to free_lanes/);
   assert.equal(listed.next_queued.length,1);
   assert.equal(listed.next_queued[0].request_id,ids[0]);

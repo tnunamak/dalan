@@ -473,7 +473,7 @@ try {
   // first, next_jobs lists all), never more than the free lanes or the queued jobs, and a repeated finish gets the same jobs.
   {
     const b = await start('fan', { finish_handoff: { wait_ms: WAIT_MS, max_jobs: 3 } },
-      { max_claimed_outer_assignments: 8 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+      { max_claimed_outer_assignments: 8 });
     const first = await b.claimNew('req_fan_first');
     for (let i = 1; i <= 5; i++) await b.submit(`req_fan_q${i}`);
     const done = await b.finish(first);
@@ -485,9 +485,6 @@ try {
       ({request_id,claim_id,lease_expires_at})));
     assert.ok(Object.keys(done).indexOf('handoff_claims')<Object.keys(done).indexOf('next_job'));
     assert.match(done.guidance,/every handed job.*before a long check/);
-    assert.match(done.next_action,/^Start the 3 jobs already granted in handoff_claims/);
-    assert.equal(done.ready_queued,2,'report ready jobs beyond the existing grants');
-    assert.ok(done.recommended_claims<=done.ready_queued,'never recommend already handed work again');
     assert.deepEqual(await b.queuedIds(), ['req_fan_q4', 'req_fan_q5'], 'only three left the queue');
     for (const id of ids) assert.equal((await b.ok('get', { request_id: id })).status, 'claimed');
     const again = await b.finish(first);
@@ -499,6 +496,22 @@ try {
     assert.deepEqual(second.next_jobs.map(j => j.request_id), ['req_fan_q4', 'req_fan_q5']);
     for (const j of [...done.next_jobs.slice(1), ...second.next_jobs]) await b.finish(j);
     pass('max_jobs 3: one finish hands up to three claimed jobs, a repeat gets the same ones, a short queue hands fewer');
+  }
+
+  // Batch clients declare their own capacity. A finish may return queued work to take,
+  // while only a worker claim creates the next grant.
+  {
+    const b = await start('batch-credit', {finish_handoff: {wait_ms: 0, max_jobs: 3}},
+      {max_claimed_outer_assignments: 8}, {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+    const held = await b.claimNew('req_batch_first');
+    await b.submit('req_batch_after');
+    const finished = await b.finish(held);
+    assert.equal(finished.next_job,undefined);
+    assert.deepEqual(await b.queuedIds(),['req_batch_after']);
+    assert.equal(finished.claim_command.arguments.next,1);
+    const claimed = await b.ok('claim',{next:1,claimant:'fixture',acquisition_id:'batch-credit-fixture'});
+    assert.deepEqual(claimed.claims.map(job=>job.request_id),['req_batch_after']);
+    assert.equal((await b.finish(held)).next_job,undefined,'finish replay must not create a new grant');
   }
 
   // 7. Free lanes bound the refill: with a cap of 3 claimed jobs and two still held, a finish frees one lane and gets one job.
