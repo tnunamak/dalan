@@ -2769,22 +2769,31 @@ export class Store {
       .run(worker,subject,connectionId,now,accepting?freeLanes:0);
     this.db.prepare('DELETE FROM ordinary_rewake_capacity WHERE observed_at<?').run(now-300_000);
   }
-  // Only original authorized requester/worker relationships use this strict
-  // evidence fence; preserve legacy and non-caller availability semantics.
-  ordinaryRewake(sub,id) {
-    return sub?.worker==='dot'&&!!sub.connection&&
-      this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND caller_waiting=1 AND priority='normal' AND owner_hash IS NOT NULL").get(id)&&!this.isProtocolJob(id);
+  // This built-in callback route may start one run per named assignment.
+  namedWakeSubscription(sub) {
+    return !this.workers.legacy&&sub?.worker==='dot'&&this.subscriptionConnection(sub)?.builtin===true;
   }
-  ordinaryRewakeEligible(sub,id,limits=this.limits,{eventId=null}={}) {
-    if(!this.subscriptionActive(sub)||!this.subscriptionVisible(sub)||this.holdingBreak(sub.worker))return false;
+  ordinaryRewake(sub,id) {
+    return sub?.worker==='dot'&&!!sub.connection&&!this.isProtocolJob(id)&&
+      this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND owner_hash IS NOT NULL AND (? OR (caller_waiting=1 AND priority='normal'))")
+        .get(id,Number(this.namedWakeSubscription(sub)));
+  }
+  ordinaryWakeCredit(sub,id,limits) {
     const connection=this.subscriptionConnection(sub);
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const observed=this.db.prepare('SELECT observed_at,free_lanes FROM ordinary_rewake_capacity WHERE worker=? AND subject=? AND connection_id=?')
       .get(sub.worker,sub.principal,connection?.connection_id??'');
-    if(!connection?.connection_id||observed?.observed_at>now)return false;
+    if(!connection?.connection_id||observed?.observed_at>now)return 0;
     const recent=observed&&now-observed.observed_at<=Math.min(300_000,cadence+60_000);
-    // Fresh negative feedback vetoes this wake. Silence does not veto verified capacity on the exact live connection.
-    if((recent&&observed.free_lanes<1)||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)<=0)return false;
+    if(this.claimGapRemainingMs(id,sub.principal,sub.worker)>0)return 0;
+    const lanes=this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id);
+    const service=this.workerClaimGapMs(sub.worker)>0?Math.min(lanes,1):lanes;
+    // A current worker declaration and service allowance are independent ceilings.
+    return recent?Math.min(observed.free_lanes,service):service;
+  }
+  ordinaryRewakeEligible(sub,id,limits=this.limits,{eventId=null}={}) {
+    if(!this.subscriptionActive(sub)||this.holdingBreak(sub.worker)||this.ordinaryWakeCredit(sub,id,limits)<=0)return false;
+    const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
     if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
     const approved=this.destinationApproval(id);
@@ -2796,8 +2805,13 @@ export class Store {
     const earlier=this.db.prepare(`SELECT state,attempt_started_at,created_at FROM notifications
       WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
       ORDER BY rowid DESC LIMIT 1`).get(id,sub.id,eventId);
-    // No bypass of a pending/sending/uncertain delivery, and a new
-    // generation only follows positively reconciled transport delivery.
+    // Older submit notifications could name a different job. An unresolved
+    // callback still fences that named job after upgrading.
+    if(this.namedWakeSubscription(sub)&&this.db.prepare(`SELECT 1 FROM notifications
+      WHERE subscription_id=? AND request_id<>? AND wake_kind IN ('submit','rewake')
+        AND state IN ('pending','sending','failed','uncertain','uncertain_terminal')
+        AND CASE WHEN json_valid(body) THEN json_extract(body,'$.data.request_id') END=? LIMIT 1`).get(sub.id,id,id))return false;
+    // New generations require a positive result for the earlier transport.
     const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??'');
     if(earlier?.state!=='delivered'||!Number.isFinite(previous)||now-previous<cadence)return false;
     if(!eventId){
@@ -2824,13 +2838,10 @@ export class Store {
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
   }
-  // Flat queue re-wake. Per active subscription, each tick queues at most one ordinary availability event (wake_kind
-  // 'rewake'), and only when the subscription's principal has a free lane, no assignment wake (submit or rewake) for the
-  // subscription is pending, sending or failed (a failed one is being retried, at most a minute apart, and that retry is the
-  // wake), the last wake that went out to it (submit, rewake or owner note; delivered or sending; a suppressed one woke
-  // nobody) is at least rewakeMs old, and some queued item is eligible (rewakeCandidates). Message events and owner notes
-  // never hold it back through pending or failed rows. The event names the first eligible item in list_pending order (the
-  // oldest, normal work first) and says how many lanes are free; it marks nothing else delivered and touches no other row. startAttempt checks it again before it is sent.
+  // Each cadence can offer one distinct job per free lane on a named callback
+  // route, or one queue-head notification on other routes. In-flight sends
+  // count toward the wave. Re-wakes still require each job's prior delivery
+  // evidence and startAttempt checks current eligibility again before sending.
   reannounceQueued(limits=this.limits) { return this.transaction(() => {
     for(const {worker} of this.db.prepare('SELECT worker FROM admission_reservations').all()) {
       if(!this.admissionReservation(worker)) {
@@ -2846,7 +2857,7 @@ export class Store {
     // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
-    const outstanding=this.db.prepare("SELECT 1 FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake') LIMIT 1");
+    const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");
     const lastWake=this.db.prepare(`SELECT max(at) at FROM (SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE subscription_id=?1 AND state='delivered' AND wake_kind IN ('submit','rewake','owner_note')
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
@@ -2854,26 +2865,37 @@ export class Store {
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
       const brk=this.holdingBreak(sub.worker);
       if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
-      if(outstanding.get(sub.id)) continue;
+      const named=this.namedWakeSubscription(sub)&&!brk;
+      let issued=outstanding.get(sub.id).n;
+      const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
+      const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
+      if(issued>=waveCredit)continue;
       const last=lastWake.get(sub.id).at;
       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
       const eligible=this.rewakeCandidates(sub.id,limits);
-      const selected=eligible.find(({request_id:id})=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)>0&&
-        (!this.ordinaryRewake(sub,id)||this.ordinaryRewakeEligible(sub,id,limits)));
-      if(!selected)continue;
-      const id=selected.request_id,strict=this.ordinaryRewake(sub,id);
-      const ordered=selected===eligible[0]?eligible:[selected,...eligible.filter(row=>row!==selected)];
-      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(ordered,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
-      if(!eventId)continue;
-      if(strict)this.db.prepare(`INSERT INTO assignment_reannouncements(request_id,subscription_id,count,last_announced_at,next_due_at)
-        VALUES(?,?,1,?,?) ON CONFLICT(request_id,subscription_id) DO UPDATE SET
-        count=count+1,last_announced_at=excluded.last_announced_at,next_due_at=excluded.next_due_at`)
-        .run(id,sub.id,this.stamp(),now+Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs));
-      announced++;
-      if(brk) {
-        const table=brk.id<0?'scoped_worker_breaks':'worker_breaks';
-        this.db.prepare(`UPDATE ${table} SET last_probe_at=? WHERE id=?`).run(this.stamp(),Math.abs(brk.id));
-        probed.add(sub.worker); probe=true;
+      for(const selected of eligible) {
+        if(issued>=waveCredit)break;
+        const id=selected.request_id,strict=this.ordinaryRewake(sub,id);
+        const credit=named&&strict?this.ordinaryWakeCredit(sub,id,limits):1;
+        if(issued>=credit||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)<=0||
+            (strict&&!this.ordinaryRewakeEligible(sub,id,limits)))continue;
+        const title=named&&strict?null:this.queueHeadTitle(
+          selected===eligible[0]?eligible:[selected,...eligible.filter(row=>row!==selected)],
+          this.subscriptionFreeLanes(sub,limits.laneCapacity??6));
+        const eventId=this.queueEvent(id,sub,true,title,'rewake');
+        if(!eventId)continue;
+        if(strict)this.db.prepare(`INSERT INTO assignment_reannouncements(request_id,subscription_id,count,last_announced_at,next_due_at)
+          VALUES(?,?,1,?,?) ON CONFLICT(request_id,subscription_id) DO UPDATE SET
+          count=count+1,last_announced_at=excluded.last_announced_at,next_due_at=excluded.next_due_at`)
+          .run(id,sub.id,this.stamp(),now+Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs));
+        issued++;
+        announced++;
+        if(brk) {
+          const table=brk.id<0?'scoped_worker_breaks':'worker_breaks';
+          this.db.prepare(`UPDATE ${table} SET last_probe_at=? WHERE id=?`).run(this.stamp(),Math.abs(brk.id));
+          probed.add(sub.worker); probe=true;
+        }
+        if(!named||!strict)break;
       }
     }
     return {announced,...(probe?{probe:true}:{}),...(!announced&&heldBreak?{worker_break:true}:{}),...(!announced&&heldCapacity?{capacity_denied:true}:{})};
@@ -4793,9 +4815,14 @@ export class Store {
   }); }
   workerWakeSourceReady(row) {
     if(row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind))return true;
-    const offered=this.db.prepare(`SELECT payload,target_worker FROM assignments WHERE request_id=COALESCE(
+    const offered=this.db.prepare(`SELECT request_id,payload,target_worker FROM assignments WHERE request_id=COALESCE(
       CASE WHEN json_valid(?1) THEN json_extract(?1,'$.data.request_id') END,?2)`).get(row.body,row.request_id);
-    return !offered||this.repositoryReady(JSON.parse(offered.payload),offered.target_worker);
+    if(!offered)return true;
+    if(row.wake_kind==='submit'){
+      const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id);
+      if(this.subscriptionActive(sub)&&this.namedWakeSubscription(sub)&&this.ordinaryWakeCredit(sub,offered.request_id,this.limits)<=0)return false;
+    }
+    return this.repositoryReady(JSON.parse(offered.payload),offered.target_worker);
   }
   due() {
     return this.db.prepare("SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? ORDER BY next_at,created_at,id")
