@@ -128,3 +128,23 @@ test('an inconsistent wait status returns only the requested job and a diagnosti
   assert.equal(result.structuredContent.request_id,'req_transport_fixture');
   assert.equal(result.structuredContent.status,undefined);
 });
+
+test('only a finished wait can return a receipt',async t=>{
+  const {child,pending}=startWait(t);
+  child.stdout.emit('data','{"status":"timeout","request_id":"req_transport_fixture","receipt_id":"fixture"}\n');
+  child.emit('close',124,null);
+  const {result}=await pending;
+  assert.equal(result.isError,true);
+  assert.equal(result.structuredContent.code,'wait_reply_invalid');
+  assert.equal(result.structuredContent.receipt_id,undefined);
+});
+
+test('a CLI diagnostic is taken from stderr when stdout is not a wait reply',async t=>{
+  const {child,pending}=startWait(t);
+  child.stdout.emit('data','diagnostic noise\n');
+  child.stderr.emit('data','{"code":"fixture_wait_error","error":"Cannot wait on the fixture."}\n');
+  child.emit('close',1,null);
+  const {result}=await pending;
+  assert.equal(result.isError,true);
+  assert.equal(result.structuredContent.code,'fixture_wait_error');
+});

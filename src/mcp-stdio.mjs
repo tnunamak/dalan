@@ -219,6 +219,7 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
 const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
+const hasWaitReport = value => !!value && (Object.hasOwn(value,'receipt_id')||Object.hasOwn(value,'report_result')||value.report_summary!=null);
 
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
 export function cliError(run, label, requestId) {
@@ -347,13 +348,19 @@ const handlers = {
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
+    const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:'The wait reply was inconsistent. Recover the original job.'}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    if(value===undefined) return asResult(cliError(run, 'wait', args.request_id));
+    if(value===undefined) {
+      // The CLI writes diagnostics to stderr. Unparsed stdout is never a diagnostic.
+      const diagnostic=cliError({...run,stdout:''}, 'wait', args.request_id);
+      if(hasWaitReport(diagnostic.value)) return invalidReply();
+      return asResult(diagnostic);
+    }
     if(value && (Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
       return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
-    if(!value||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code)
-      return asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:'The wait reply did not match the process status. Recover the original job.'}});
+    if(!value||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code||
+      (value.status!=='finished'&&hasWaitReport(value))) return invalidReply();
     return asResult({value,allowOwnerExact:true});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
