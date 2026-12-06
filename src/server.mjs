@@ -203,7 +203,7 @@ const hasUnqualifiedLocalAttachment = work => !!store.db.prepare(
 const scopedSourceChunk=18*1024;
 function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_MAX_BYTES,pin) {
   const {manifest,blobs,refusedPaths}=pinnedScopedSource(mirror,assignment,maxBytes,pin);
-  if(!manifest.files.length) throw new Error('no approved scoped input files');
+  if(!manifest.files.length) throw Object.assign(new Error('no approved scoped input files'),{scopeUnavailable:true});
   const files=manifest.files.map(file=>{
     const bytes=blobs.get(file.path);
     guardArtifactDownload({bytes,sha256:file.sha256,id:'scoped-input-file',requestId});
@@ -225,43 +225,56 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
   const {assignment,request_id:requestId}=row;
   if(!claimId||!workspaceEnabled||row.status!=='claimed'||row.cancelled_at||assignment.execution_scope!=='read-only'||
       assignment.paged_read_scope||!assignment.scope_paths?.length||assignment.scope_paths.includes('.')) return {};
-  const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
-  if(!grant) return {};
   const binding={request_id:requestId,claim_id:claimId};
-  const canRead=()=>toolRegistry.hasScopedReadGrant(scopedInputRegistration.name,worker,binding);
-  if(!canRead()) return {};
+  const authorized=()=>{
+    try {
+      if(oauth) needScope(principal,scopeFor('read_file'));
+      const grant=store.liveHeldClaim(requestId,claimId,subject,worker);
+      if(!grant||!toolRegistry.hasScopedReadGrant(scopedInputRegistration.name,worker,binding)) return null;
+      store.assertMutationConnection(requestId,grant,connectionId);
+      return grant;
+    } catch { return null; }
+  };
+  const refuse=(code,fix,detail={})=>authorized()?{pinned_input_error:code,pinned_input_fix:fix,...detail}:{};
+  const grant=authorized();
+  if(!grant) return {};
   if(offset%scopedSourceChunk!==0||(offset!==0&&!expected)) throw new Error('invalid pinned input offset');
   try {
-    if(oauth) needScope(principal,scopeFor('read_file'));
-    if(!workerWorkspaceAllowed(worker,requestId)) return {};
-    assertRepoAllowed(worker,assignment);
-    store.assertMutationConnection(requestId,grant,connectionId);
-    if(hasUnqualifiedLocalAttachment(requestId))return {pinned_input_error:'attachment_recipient_unavailable'};
+    if(!workerWorkspaceAllowed(worker,requestId)) return refuse('workspace_unavailable','Ask the owner to enable workspace reads for this worker.');
+    try { assertRepoAllowed(worker,assignment); }
+    catch(error) {
+      if(error.destination) throw error;
+      return refuse('repository_policy_denied','Ask the owner to check repository access for this worker.');
+    }
+    if(hasUnqualifiedLocalAttachment(requestId)) return refuse('attachment_recipient_unavailable','Ask the owner to choose a supported recipient route.');
     const input=assignmentInput(assignment);
-    if(input.input_patch) return {};
-    if(!store.repositoryReady(assignment,worker)) return {pinned_input_error:'pinned_source_unavailable'};
+    if(input.input_patch) return refuse('scope_not_exact','Ask the owner to use the attachment route for unpublished inputs.');
+    if(!store.repositoryReady(assignment,worker))
+      return refuse('pinned_source_unavailable','Ask the owner to restore the exact revision in this worker mirror.');
     const mirror=mirrorPath(input.github_repo,{worker});
     const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
-    if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path))) return {};
-    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
-    if(expected!==undefined&&expected!==sha256) return {pinned_input_error:'bundle_changed'};
-    if(offset>=bytes.length) return {pinned_input_error:'offset_out_of_range'};
+    if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path)))
+      return refuse('scope_not_exact','Ask the owner to grant an explicit set of files.');
+    if(expected!==undefined&&expected!==sha256) return refuse('bundle_changed','Start again with the first page of the current bundle.');
+    if(offset>=bytes.length) return refuse('offset_out_of_range','Use next_offset from the preceding page.');
     const end=Math.min(offset+scopedSourceChunk,bytes.length);
     const bundle={sha256,pin:manifest.pin,encoding:'base64-json',size:bytes.length,offset,
       next_offset:end===bytes.length?null:end,data_base64:bytes.subarray(offset,end).toString('base64')};
-    if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle)) return {};
-    if(!canRead()||!store.liveHeldClaim(requestId,claimId,subject,worker)) return {};
+    if(JSON.stringify(redactOutput(bundle))!==JSON.stringify(bundle))
+      return refuse('pinned_input_unavailable','Ask the owner to review the scoped input.');
+    if(!authorized()) return {};
     store.recordScopedInputChunk(requestId,{
       epoch:grant.epoch,worker,sha256,chunk:offset/scopedSourceChunk,chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
       metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},
     });
     return {pinned_input_bundle:bundle};
   } catch(error) {
-    // Report a size constraint only for a currently authorized scoped read.
-    // A failed snapshot never discards a claim or prevents reading its receipt.
-    if(error.pinned_input_limit&&canRead()&&store.liveHeldClaim(requestId,claimId,subject,worker))
-      return {pinned_input_error:'too_large',pinned_input_limit:error.pinned_input_limit};
-    return {};
+    // A failed snapshot leaves the claim and ordinary status available.
+    if(error.pinned_input_limit)
+      return refuse('too_large','Ask the owner for a smaller set of files.',{pinned_input_limit:error.pinned_input_limit});
+    if(error.scopeUnavailable) return refuse('scope_not_exact','Ask the owner to review the allowed files.');
+    if(error.destination) return refuse('repository_policy_unavailable','Ask the owner to restore the worker repository policy.');
+    return refuse('pinned_input_unavailable','Ask the owner to check the stored input and its exact revision.');
   }
 }
 const bridgeTelemetry=createBridgeTelemetry();

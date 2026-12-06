@@ -74,7 +74,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   await once(jwks, 'listening');
   const issuer = `http://127.0.0.1:${jwks.address().port}/realm`;
   const audience = 'https://dot-bridge.test';
-  fs.writeFileSync(join(config, 'workers.json'), JSON.stringify({ workers: { dot: {
+  const workersFile=join(config,'workers.json');
+  fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
   } } }), { mode: 0o600 });
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
@@ -223,7 +224,24 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(refusedLarge.pinned_input_limit.maximum,512*1024);
     assert.equal(refusedLarge.pinned_input_limit.unit,'bytes');
     assert.ok(refusedLarge.pinned_input_limit.observed>refusedLarge.pinned_input_limit.maximum);
-    assert.equal((await admin('/cancel',{id:largeId})).status,200);
+    assert.equal(refusedLarge.pinned_input_fix,'Ask the owner for a smaller set of files.');
+    const configuredWorkers=fs.readFileSync(workersFile,'utf8');
+    const deniedWorkers=JSON.parse(configuredWorkers);
+    deniedWorkers.workers.dot.repos=['example-owner/other'];
+    fs.writeFileSync(workersFile,JSON.stringify(deniedWorkers),{mode:0o600});
+    const repoDenied=ok(await call('get',largeBinding));
+    assert.equal(repoDenied.pinned_input_error,'repository_policy_denied');
+    assert.equal(repoDenied.pinned_input_bundle,undefined);
+    const other=await call('get',largeBinding,'wrong-subject');
+    assert.equal(other.record?.pinned_input_error,undefined);
+    fs.writeFileSync(workersFile,configuredWorkers,{mode:0o600});
+    writePolicy(exceptions,[...ownerPaths,'large-approved.txt']);
+    const scopeUnavailable=ok(await call('get',largeBinding));
+    assert.equal(scopeUnavailable.pinned_input_error,'scope_not_exact');
+    assert.equal(scopeUnavailable.pinned_input_bundle,undefined);
+    writePolicy(exceptions,ownerPaths);
+    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'Fixture cannot read a large bundle.',result:'No source bytes returned.'}));
+    assert.equal((await ownerGet(largeId)).status,'finished');
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
 
     const scopedId = 'req_assignment_scope_granted';
