@@ -133,6 +133,10 @@ async function main() {
     ['oversize result', { outcome: 'completed', summary: 's', result: 'r'.repeat(262145) }, /262144.*call finish again/is],
     ['bad outcome', { outcome: 'done', summary: 's', result: 'r' }, /outcome.*completed.*blocked.*failed.*call finish again/is],
     ['missing result', { outcome: 'completed', summary: 's' }, /result.*call finish again/is],
+    ['null result', { outcome: 'completed', summary: 's', result: null }, /invalid_finish_result.*call finish again/is],
+    ['placeholder report', { outcome: 'completed', summary: 'undefined', result: 'undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.' }, /finish_result_required.*call finish again/is],
+    ['blank result despite summary', { outcome: 'completed', summary: 's', result: '  ' }, /finish_result_required.*call finish again/is],
+
   ];
   job = await newClaim('refusals');
   for (const [label, args, pattern] of refusals) {
@@ -146,6 +150,7 @@ async function main() {
   // The claim is still good: the same worker can finish after the refusals above.
   finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: 'second try' });
   assert(!finish.isError, `finish after refusals: ${finish.text}`);
+  assert.equal((await reportOf(job.requestId)).result, 'second try');
   console.log('PASS kept refusals name the next call');
 
   // 8. Authority is unchanged: a wrong claim is refused and nothing is stored.

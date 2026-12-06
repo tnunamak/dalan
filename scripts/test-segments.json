@@ -487,6 +487,7 @@
   "node --test src/owner-recovery-pin.test.mjs",
   "node --test scripts/mcp-work-artifact.test.mjs",
   "node --test scripts/requester-evidence-offer.test.mjs",
+  "node --test scripts/finish-result-presence.test.mjs",
   "node --test scripts/mcp-active-correction.test.mjs",
   "node --test scripts/requester-evidence-follow.test.mjs",
   "node --test src/filtered-host-read.test.mjs",

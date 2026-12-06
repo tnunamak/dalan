@@ -1,3 +1,4 @@
+import {checkFinishResult} from './finish-result.mjs';
 import { asFreshAcpIntent } from './owner-capability.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
@@ -845,6 +846,7 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   };
   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
   const s=definition.inputSchema;
+  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true});
   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) throw new Error(name==='run_check'?`unknown field ${field}: ${argumentFixes.run_check.check_id}`:`unknown field ${field}`);
   for(const field of s.required) if(!Object.hasOwn(args,field)) throw refuse('missing',field);
   if(name==='claim'&&batchClaimProfile) {
@@ -1810,9 +1812,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.assertFinishClaim(requestId,claimId,subject,worker);
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
-        store.applyFacadeWithdrawal(requestId);
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
-        const existing=findExisting(),request=existing?null:store.get(requestId);
+        const existing=findExisting();
+        // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
+        // Historical exact repeats still take the stored-result comparator in Store.finish.
+        if(!existing) checkFinishResult(a.result,a.summary);
+        store.applyFacadeWithdrawal(requestId);
+        const request=existing?null:store.get(requestId);
         let captureEvidence=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
