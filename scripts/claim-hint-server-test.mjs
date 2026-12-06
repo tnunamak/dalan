@@ -171,8 +171,8 @@ try {
     assert.equal(one.assignment.request_id,occupied[0]);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
-    assertBatchInstruction(one,1,{expectsWork:false});
-    assertBatchInstruction(two,2,{expectsWork:false});
+    assertBatchInstruction(one,1);
+    assertBatchInstruction(two,2);
     const listed=parse(await rpc('list_pending',{free_slots:1}));
     assertBatchInstruction(listed,2);
     assert.match(listed.guidance,/next_action/);

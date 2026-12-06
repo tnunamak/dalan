@@ -210,7 +210,9 @@ function encodePinnedSource(mirror,assignment,requestId,maxBytes=SCOPED_SOURCE_M
     return {...file,data_base64:bytes.toString('base64')};
   });
   const bytes=Buffer.from(JSON.stringify({...manifest,files}));
-  if(bytes.length>maxBytes) throw new Error('scoped input exceeds the download limit; use a smaller scope');
+  if(bytes.length>maxBytes) throw Object.assign(new Error('scoped input exceeds the download limit; use a smaller scope'),{
+    pinned_input_limit:{unit:'bytes',maximum:maxBytes,observed:bytes.length},
+  });
   const sha256=createHash('sha256').update(bytes).digest('hex');
   guardArtifactDownload({bytes,sha256,id:'scoped-input',requestId});
   return {manifest,refusedPaths,bytes,sha256};
@@ -237,6 +239,7 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     if(hasUnqualifiedLocalAttachment(requestId))return {pinned_input_error:'attachment_recipient_unavailable'};
     const input=assignmentInput(assignment);
     if(input.input_patch) return {};
+    if(!store.repositoryReady(assignment,worker)) return {pinned_input_error:'pinned_source_unavailable'};
     const mirror=mirrorPath(input.github_repo,{worker});
     const {manifest,refusedPaths,bytes,sha256}=encodePinnedSource(mirror,assignment,requestId,SCOPED_SOURCE_MAX_BYTES,input.head_sha??input.base_sha);
     if(manifest.files.some(file=>!assignment.scope_paths.includes(file.path))) return {};
@@ -253,8 +256,11 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
       metadata:{...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})},
     });
     return {pinned_input_bundle:bundle};
-  } catch {
-    // An unavailable snapshot must not discard a valid claim or deny ordinary workspace reads.
+  } catch(error) {
+    // Report a size constraint only for a currently authorized scoped read.
+    // A failed snapshot never discards a claim or prevents reading its receipt.
+    if(error.pinned_input_limit&&canRead()&&store.liveHeldClaim(requestId,claimId,subject,worker))
+      return {pinned_input_error:'too_large',pinned_input_limit:error.pinned_input_limit};
     return {};
   }
 }
@@ -1102,7 +1108,7 @@ const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].
 // finish gets the same job back, and a second finish by the same claimant name, which would otherwise count as an
 // exact retry of the first claim, is refused that job and takes the next one.
 // The claim starts on a short idle lease: the worker's finish_handoff.idle_lease_ms (workers.mjs, at most 2 minutes).
-const HANDOFF_POLL_MS=500,HANDOFF_MAX_ATTEMPTS=5,HANDOFF_PICK_WINDOW=64;
+const HANDOFF_POLL_MS=500,HANDOFF_MAX_ATTEMPTS=5;
 const nap=(ms,signal)=>new Promise(resolve=>{
   const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve();};
   const timer=setTimeout(done,ms);
@@ -1523,9 +1529,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const claimant=str(a.claimant,'claimant',128);
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
         const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-        const {claims,retry}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
+        const {claims,retry,acquisition_receipt}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
           (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode));
-        return {claims,...(retry?{retry:true}:{}),free_lanes:lanes()};
+        return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
       }
       const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128),ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
       if(!retry)assertRepoAllowed(worker,row.assignment);
