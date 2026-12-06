@@ -280,8 +280,9 @@ try {
   const scopedMentionScan=()=>({files:['safe.txt','src/a.ts','@scope/pkg/a.ts'],diffFiles:[],diff:'',symlinks:[]});
   assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:['src'],brief:'Inspect @src/a.ts'}),{scanInput:scopedMentionScan}));
   assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:['@scope/pkg'],brief:'Inspect @scope/pkg/a.ts'}),{scanInput:scopedMentionScan}),'exact @scope package preserved');
-  const directoryScan=()=>({files:['safe.txt','secrets/prod.txt'],diffFiles:[],diff:'',symlinks:[]});
-  assert.throws(()=>validateSubmission(scoped({brief:'Inspect secrets/'}),{scanInput:directoryScan}),/hard sensitive/);
+  const directoryScan=()=>({files:['safe.txt','secrets/handler.ts','secrets/.env'],diffFiles:[],diff:'',symlinks:[]});
+  assert.doesNotThrow(()=>validateSubmission(scoped({brief:'Inspect secrets/'}),{scanInput:directoryScan}));
+  assert.throws(()=>validateSubmission(scoped({brief:'Inspect secrets/.env'}),{scanInput:directoryScan}),/hard sensitive/);
   for(const reference of ['/home/example-user/credentials','~/credentials','$HOME/credentials','_secrets.yaml_','**_secrets.yaml_**']) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);
   const absoluteScan=()=>({files:['README.md'],diffFiles:[],diff:'',symlinks:[]});
   assert.throws(()=>validateSubmission(scoped({scope_paths:['README.md'],brief:'Inspect /README.md'}),{scanInput:absoluteScan}),/undeclared/,'absolute path never inherits relative scope');
