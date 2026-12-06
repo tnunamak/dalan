@@ -6,7 +6,7 @@ const workerName=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const requestId=/^\w[-\w]{7,127}$/;
 const subagentId=/^sg_[A-Za-z0-9_-]{22,80}$/;
 const codeId=/^[a-z][a-z0-9_]{0,79}$/;
-const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json';
+const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json';
 
 export function parseEvidenceOffer(argv) {
   const options=new Map();
@@ -20,8 +20,8 @@ export function parseEvidenceOffer(argv) {
     options.set(flag,value);
   }
   if(!options.has('--json')||[...valueFlags].some(flag=>!options.has(flag))||
-    options.get('--execution')!=='none'||!workerName.test(options.get('--worker')))return null;
-  return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:'none'};
+    !['none','worker'].includes(options.get('--execution'))||!workerName.test(options.get('--worker')))return null;
+  return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:options.get('--execution')};
 }
 const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json';
 export function parseEvidenceFollow(argv) {
@@ -76,6 +76,8 @@ export async function requesterEvidenceOffer(argv, {
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
+    if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
+      return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
   } catch {
     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
   }
