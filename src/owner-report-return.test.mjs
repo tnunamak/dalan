@@ -46,3 +46,31 @@ test('archive exemption binds owner-generated artifact to the authoritative requ
   assert.equal(isExactOwnerArtifact(row,{...report,request_id:'other job'},bytes),false);
   assert.equal(isExactOwnerArtifact(row,report,Buffer.alloc(bytes.length)),false);
 });
+
+import {createRequesterWorkRoute} from './mcp-stdio.mjs';
+import {Store} from './store.mjs';
+test('owner MCP recovery keeps the stored receipt and exact inert text in both scopes',async()=>{
+  const owner='paired-test-owner',handle='sg_'+'P'.repeat(26);
+  const body='First ordinary sentence.\r\n'+['-----BEGIN','PRIVATE KEY-----'].join(' ')+'\nNOT_A_KEY\n'+
+    ['-----END','PRIVATE KEY-----'].join(' ')+'\r\nLast ordinary sentence.\n';
+  const store=new Store(':memory:');
+  try {
+    for(const scope of ['read-only','implementation']) {
+      const id='fixture_exact_owner_'+scope;
+      const a={schema_version:1,request_id:id,brief:'Inert report fixture.',inputs:[],expected_output:'Exact fixture.',execution_scope:scope};
+      store.submit(a,{mode:'none'},null,owner,false);
+      const claim=store.claim(id,'fixture-research-worker','fixture-subject',20);
+      const done=store.finish(id,claim.claim_id,'completed','Inert report',body,'fixture-subject',null,'dot');
+      const route=token=>createRequesterWorkRoute({credential:()=>token,call:async()=>{
+        store.owner(id,token);
+        return {...ownerReportProjection(store.get(id),true),request_id:id,subagent_id:handle};
+      }});
+      const result=await route(owner)('dalan_work_recover',{request_id:id,subagent_id:handle});
+      assert.equal(result.structuredContent.report.receipt_id,done.receipt_id);
+      assert.deepEqual(Buffer.from(result.structuredContent.report.result),Buffer.from(body));
+      const denied=await route('unrelated-owner')('dalan_work_recover',{request_id:id,subagent_id:handle});
+      assert.equal(denied.structuredContent.code,'owner_access_unavailable');
+      assert.ok(!JSON.stringify(denied).includes('NOT_A_KEY'));
+    }
+  } finally {store.db.close();}
+});

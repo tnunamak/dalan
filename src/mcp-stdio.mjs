@@ -522,7 +522,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
       if(e instanceof SafeError)throw e;
-      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent})}});
+      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined})}});
     }
   };
 }

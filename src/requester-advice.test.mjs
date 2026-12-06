@@ -123,3 +123,41 @@ test('shared native HTTP client carries typed advice alongside response certaint
     e.verdict==='defer'&&e.request_certainty==='unconfirmed'&&e.requester_advice[0].stage==='runner'&&
     !JSON.stringify(e.requester_advice).includes('private'));
 });
+
+test('definitive continuing selection refusals carry actionable advice and create no work',async()=>{
+  for(const code of ['worker_pin_required','no_eligible_worker','continuing_worker_conflict']) {
+    const admitted=new Map(), follow={...assignment,request_id:'fixture_corrected_follow'};
+    const work=route(async(path,{payload})=>{
+      if(path.startsWith('/subagent'))return {subagent_id:handle,work:[{request_id:id,selected_worker:'bound'}]};
+      assert.equal(path,'/submit');
+      if(payload.worker!=='bound')throw http(400,{code,request_certainty:'declined'});
+      admitted.set(payload.assignment.request_id,payload);
+      return {request_id:payload.assignment.request_id,subagent_id:handle,selected_worker:'bound',status:'queued'};
+    });
+    const args={subagent_id:handle,prior_request_id:id,assignment:follow,worker:'other'};
+    const refused=(await work('dalan_work_follow',args)).structuredContent;
+    assert.equal(refused.code,code);
+    assert.equal(refused.request_certainty,'declined');
+    assert.equal(refused.action,'submit');
+    assert.equal(refused.requester_advice[0].code,code);
+    assert.ok(refused.requester_advice[0].fix);
+    assert.doesNotMatch(JSON.stringify(refused),/untrusted private detail/);
+    assert.equal(admitted.size,0);
+    const corrected=(await work('dalan_work_follow',{...args,worker:'bound'})).structuredContent;
+    assert.equal(corrected.request_id,follow.request_id);
+    assert.equal(admitted.size,1);
+  }
+});
+
+test('a selection-shaped transport interruption is still unconfirmed',async()=>{
+  let sends=0;
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    sends++;
+    throw Object.assign(new Error('untrusted private detail'),{kind:'transport',code:'worker_pin_required',request_certainty:'declined'});
+  });
+  const refused=(await work('dalan_work_offer',offer)).structuredContent;
+  assert.equal(sends,1);
+  assert.equal(refused.request_certainty,'unconfirmed');
+  assert.deepEqual(refused.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
+});

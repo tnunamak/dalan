@@ -2,7 +2,7 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
-import { safeRequesterAdvice, requesterErrorFields } from '../src/requester-advice.mjs';
+import { safeRequesterAdvice, requesterErrorFields, isContinuingSelectionCode } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
@@ -353,7 +353,12 @@ async function acquire(s, parsed, ctl) {
       if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
       const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
       if (size) throw new Refusal(size);
-      const info=requesterErrorFields(e,{mutationSent:true});
+      // A refusal after an uncertain transport attempt cannot prove the first submit did not land.
+      const info=requesterErrorFields(submitRetries>0&&e.request_certainty==='declined'&&isContinuingSelectionCode(e.code)?null:e,{mutationSent:true});
+      if(info.request_certainty==='declined'&&info.requester_advice?.[0]?.code===info.code)
+        throw new Refusal(info.error,'admission_refused',{code:info.code,action:info.action,
+          request_certainty:info.request_certainty,requester_advice:info.requester_advice,
+          failure_type_source:'bridge_work_order_verdict'});
       if(info.code==='owner_result_unconfirmed')
         throw new Refusal(info.requester_advice.at(-1).fix,'transport_error',{
           request_certainty:info.request_certainty,requester_advice:info.requester_advice,
@@ -1007,7 +1012,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (ctl.cancelled) outcome = { cancelled: true };
         else if (e instanceof Refusal) {
           const data={};
-          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty']) if(e[key]!==undefined) data[key]=e[key];
+          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty','code','action']) if(e[key]!==undefined) data[key]=e[key];
           throw refuse(`worker refused: ${e.message}`,data);
         }
         else if (e instanceof acp.RequestError) throw e;
