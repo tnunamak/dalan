@@ -47,6 +47,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
+    const hint = offer.last_observed_hint?.recommended_claims;
+    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
+  }
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);

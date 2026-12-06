@@ -31,6 +31,20 @@ export function createPullPacing({ now, log }) {
   };
 }
 
+
+// Only a verified built-in principal with a current, owner-established grant
+// qualifies. A worker label, external identity or copied id alone cannot opt in.
+export function ownerBoundPullWorker(principal, targets) {
+  return principal?.builtin===true&&!principal.local&&principal.scopes?.has('dalan.work')===true&&
+    !!principal.connection_id&&targets.some(pin=>['worker','subject','issuer','client_id','connection_id']
+      .every(key=>typeof pin[key]==='string'&&pin[key].length>0&&pin[key]===principal[key]));
+}
+
+export function pullAdvice({declared, available, ownerBound, pacing}) {
+  if(declared!==undefined)return null;
+  return ownerBound?available:pacing();
+}
+
 // Evidence is descriptive only. It uses the same intersection as the live offer; absent demand uses advice, not the service limit.
 export function describePullOffer({declared,advised,free,available,ready}) {
   const chosen=declared??advised, next=Math.min(chosen,available,ready,maxBatchPull);

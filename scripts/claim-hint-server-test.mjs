@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
-import { createPullPacing, describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
+import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 
 function test_H0338() {
@@ -37,7 +37,7 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
   assert.match(capacity(3,0),/declared zero free slots/);
@@ -70,7 +70,7 @@ test_H0338();
   const logged=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},

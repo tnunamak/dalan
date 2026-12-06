@@ -178,18 +178,15 @@ try {
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.match(res.headers.get('content-type'), /^application\/json/);
-    assert.equal(await res.text(), '{"work":false}');
+    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
   });
-  // Check both sides of the real 10 s cache boundary using the owned server clock.
+  // A commit is visible on the first permitted signal read.
   const reqId = `req_sig_${randomUUID().slice(0, 8)}`;
-  await check('submitting a job for the worker makes work true within 10 s', async () => {
+  await check('submitting a job for the worker is visible on the next read', async () => {
     assert.equal(main.submit(reqId).code, 0);
-    main.advanceClock(9999);
-    assert.equal(await signalBody(url), '{"work":false}', 'cached empty answer stays fresh before 10 s');
-    main.advanceClock(1);
-    assert.equal(await signalBody(url), '{"work":true}', 'queued work appears when the cache expires');
+    assert.equal(await signalBody(url), '{"work":true,"ready_queued":1}', 'first poll sees the commit');
   });
-  await check('claiming it makes work false within 10 s', async () => {
+  await check('claiming it is visible on the next read', async () => {
     const vendor = new Vendor(main);
     assert.equal(main.cli(['connect', 'allow-callback', CALLBACK]).code, 0);
     main.start_window('lark');
@@ -197,10 +194,7 @@ try {
     const lark = await vendor.connect('lark', { windowOpen: true });
     const claim = await main.tool(lark.access, 'claim', { request_id: reqId, claimant: 'lark' });
     assert.equal(claim.ok, true, JSON.stringify(claim));
-    main.advanceClock(9999);
-    assert.equal(await signalBody(url), '{"work":true}', 'cached queued answer stays fresh before 10 s');
-    main.advanceClock(1);
-    assert.equal(await signalBody(url), '{"work":false}', 'claimed work disappears when the cache expires');
+    assert.equal(await signalBody(url), '{"work":false,"ready_queued":0}', 'first poll sees the claim');
   });
   await check('wrong, missing and look-alike tokens answer 404 with an empty body', async () => {
     for (const bad of ['b'.repeat(64), token.slice(0, 63), `${token}0`, token.toUpperCase(), `${token}/x`, 'x']) {
@@ -291,9 +285,9 @@ try {
   });
   await check("work for beta only: alpha's URL stays false, beta's turns true", async () => {
     assert.equal(pair.submit(`req_sig_${randomUUID().slice(0, 8)}`, 'beta').code, 0);
-    assert.equal(await (await valid(bUrl)).text(), '{"work":true}');
+    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
     const res = await valid(aUrl);
-    assert.equal(await res.text(), '{"work":false}');
+    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
   });
   await check('the signal log names the worker whose token answered: alpha false, beta true', async () => {
     await valid(aUrl); await valid(bUrl);
@@ -309,8 +303,8 @@ try {
     assert.notEqual(tokenOf(fresh), tokenOf(aUrl));
     assert.equal((await fetch(aUrl)).status, 404, 'old alpha URL still works');
     assert.equal(fs.readFileSync(tokenFile(pair, 'beta'), 'utf8'), before);
-    assert.equal(await (await valid(bUrl)).text(), '{"work":true}');
-    assert.equal(await (await valid(fresh)).text(), '{"work":false}');
+    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
+    assert.equal(await (await valid(fresh)).text(), '{"work":false,"ready_queued":0}');
   });
   await pair.stop();
 
@@ -329,7 +323,7 @@ try {
       assert.equal(solo.cli(['connect', 'signal-token', '--worker', 'lark']).stdout.trim(), privateUrl);
       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
       assert.equal(fs.existsSync(tokenFile(solo, 'lark')), false);
-      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false}');
+      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();
       assert.notEqual(tokenOf(rotated), legacyToken);
