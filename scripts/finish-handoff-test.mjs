@@ -86,6 +86,34 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
 }
 const pass = message => console.log(`PASS ${message}`);
 
+// Opt-in bulk pickup uses the full working lease and the real MCP finish path.
+{
+  const b = await startBridge('batch-working-refill', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
+    {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+  try {
+    const held = await b.claimNew('req_working_initial');
+    const queued = Array.from({length: 9}, (_, i) => `req_working_queue_${i}`);
+    for (const id of queued) await b.submit(id);
+    const before = Date.now();
+    const result = await b.finish(held);
+    assert.equal(result.handoff_claims?.length, 8);
+    assert.deepEqual(result.handoff_claims.map(job => job.request_id), queued.slice(0, 8));
+    assert.equal(result.free_lanes, 0);
+    assert.equal(result.next_job.claim_id, result.handoff_claims[0].claim_id);
+    assert(result.next_jobs.every(job => job.lease_ms === 600000 && job.assignment.brief === undefined));
+    assert(result.handoff_claims.every(job => Date.parse(job.lease_expires_at) >= before + 590000));
+    assert((await b.ok('get', {request_id: result.next_job.request_id, claim_id: result.next_job.claim_id})).assignment.brief);
+    const replay = await b.finish(held);
+    assert.deepEqual(replay.handoff_claims.map(job => job.claim_id), result.handoff_claims.map(job => job.claim_id));
+    assert.deepEqual(await b.queuedIds(), queued.slice(8));
+  } finally {
+    await b.stop();
+  }
+  pass('an opted-in batch worker receives eight compact working-lease grants and exact replay');
+}
+if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
+
 // Fake clock and synthetic assignment: exercise persisted idle-to-working
 // promotion without waiting for the HTTP fixture wall clock.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
