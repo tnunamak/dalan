@@ -42,7 +42,7 @@ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
-import { createDestinations } from './destinations/index.mjs';
+import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
@@ -2282,6 +2282,13 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id); adminOwner(req,requestId);
       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
       return json(res,200,store.verdict(requestId,url.pathname==='/accept',note));
+    }
+    if(url.pathname==='/result-ack'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      return json(res,200,store.ackLegacyResult(requestId,req.headers['x-owner-capability'],{
+        eventId:str(body.event_id,'event_id',128),receiptId:str(body.report_receipt_id,'report_receipt_id',128),
+        threadId:str(body.thread_id,'thread_id',maxT3ThreadIdLength),environmentId:str(body.environment_id,'environment_id',256),
+      }));
     }
     if(url.pathname==='/decide'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
