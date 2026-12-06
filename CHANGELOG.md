@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.51
+
+- Tell the worker how to retry when the bridge refuses an empty finish. The job stays open and no result is recorded until the worker sends a usable answer.
+
 ## 0.9.50
 
 - Ask a worker to send a usable result when it tries to finish without one. The worker can retry the same claim and the empty finish creates no completed report.

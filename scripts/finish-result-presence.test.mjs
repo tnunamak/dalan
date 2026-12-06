@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
+import {finishResultWorkerReply} from '../src/finish-result.mjs';
 const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
 function fixture(t){
  const s=new Store(':memory:'), id='finish-output-fixture';
@@ -11,7 +12,18 @@ function fixture(t){
 test('missing or malformed report keeps its live grant and accepts a concrete retry',t=>{
  const {s,id,c}=fixture(t);
  for(const result of [placeholder,undefined,null,42,'','  \n  ']) {
-  assert.throws(()=>s.finish(id,c,'completed','undefined',result),/finish_result_required|invalid_finish_result/);
+  assert.throws(()=>s.finish(id,c,'completed','undefined',result),error=>{
+   const frame=finishResultWorkerReply(error);
+   assert.equal(frame.isError,false);
+   const body=JSON.parse(frame.content[0].text);
+   assert.deepEqual(frame.structuredContent,body);
+   assert.equal(body.error_code,result===null||result===42?'invalid_finish_result':'finish_result_required');
+   assert.equal(body.ok,false);
+   assert.equal(body.terminal,false);
+   assert.equal(body.receipt_id,undefined);
+   assert.match(body.action,/call finish again with the same claim_id/);
+   return true;
+  });
   assert.equal(s.get(id).status,'claimed');
   assert.equal(s.get(id).report,null);
  }
