@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.49
+
+- Correct an active delegated job from MCP or the CLI. Dalan withdraws the earlier job authority when it accepts the linked replacement.
+
 ## 0.9.48
 
 - Recover the status and result of a job when its source checkout is unavailable. Dalan reports which checks are unavailable with the missing checkout reason.

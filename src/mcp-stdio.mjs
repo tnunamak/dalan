@@ -154,6 +154,9 @@ const workTools = [
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+  workTool('dalan_work_correct','Replace active continuing work','Atomically revoke the prior queued or claimed work and queue its linked correction on the same handle. Does not promise physical stop or an immediate worker handoff.',
+    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy},
+    ['assignment','subagent_id','prior_request_id'],false,true),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
     workIdProps,['subagent_id','request_id'],true),
   workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
@@ -451,11 +454,12 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
   }
   return async (name,args) => {
     let mutationSent=false;
+    const correcting=name==='dalan_work_correct';
     try {
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
-      if(name==='dalan_work_offer'||name==='dalan_work_follow'){
+      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
         const nonblank=v=>typeof v==='string'&&v.trim().length>0;
         const structured=a.objective!==undefined||a.stop_rule!==undefined;
@@ -492,9 +496,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       const root=a?.request_id;
       const handle=args.subagent_id??'sg_'+createHash('sha256').update(root).digest('base64url');
       const token=credential(handle);
-      if(name==='dalan_work_offer'||name==='dalan_work_follow') {
+      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const prior=args.prior_request_id;
-        if(prior===a.request_id) throw fail('follow-up requires a distinct request_id');
+        if(prior===a.request_id) throw fail('replacement or follow-up requires a distinct request_id');
+        if(correcting) {
+          if(!prior||!args.subagent_id)throw fail('active correction requires the original work and handle');
+          const capabilities=await send('/status');
+          if(capabilities?.owner_features?.active_correction!==1) throw unavailable('active_correction_unavailable',
+            'This bridge does not advertise active correction. No replacement was submitted.');
+        }
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
@@ -503,13 +513,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
-          ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+          ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}
+            :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
-        if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
+        if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
+          (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         const result=await history(handle,token,args.after);
@@ -570,7 +582,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
       if(e instanceof SafeError)throw e;
-      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined})}});
+      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'||correcting?'submit':undefined})}});
     }
   };
 }

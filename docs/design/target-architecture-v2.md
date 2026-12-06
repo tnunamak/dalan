@@ -400,6 +400,8 @@ Persist the complete original native answer attempt before send: command key, ex
 
 ### B7 parity walk and pass conditions
 
+For active continuing work, use `dalan_work_correct` (or CLI `dalan correct-active`) with its original subagent ID, prior request ID, and a new assignment with a stable request ID. The bridge queues a linked replacement and atomically revokes the prior grant. Use the same IDs and assignment to reconcile an uncertain reply. Ordinary `dalan_correct` remains a revision without withdrawal. Active correction alone does not confirm physical stop or immediate same-session pickup.
+
 Record references below as fields of a **new per-route** compatibility record (CR); the packet template is not a pass. The historical qualification ledger remains unchanged until evidence is evaluated against its actual rubric. Live admission, permissions and renewal for actual `dot`/Muse remain separate observations under R33 D07/D08 and BUILD_SPEC §9.
 
 | Step | Pass condition | Packet evidence/record obligation |
