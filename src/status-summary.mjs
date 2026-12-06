@@ -30,8 +30,9 @@ function workerLine(name, w, { now, oldestMs }) {
   const reason={revoked:'last subscription revoked',expired:'last subscription expired',
     callback_auth_failures:'callback authentication refused',rotation_blocked:'signing-key rotation pending',
     polling_observed_push_unverified:'polling observed',unmanaged:'unmanaged route'}[push?.state];
-  const alert=push?.queued_without_verified_subscription?
-    `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
+  const alert=push?.pickup_poll?.state==='stale'?`${push.eligible_queued} eligible, worker pickup poll overdue`:
+    push?.queued_without_verified_subscription?
+      `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
