@@ -199,7 +199,7 @@ const triageFields=(payload,row)=>{
   const paths=(name,list)=>{const all=Array.isArray(list)?list.filter(x=>typeof x==='string'):[];return all.length?{[name]:all.slice(0,TRIAGE_PATHS_SHOWN),[`${name}_total`]:all.length}:{};};
   return {execution_scope:typeof payload.execution_scope==='string'?payload.execution_scope:null,...(repos.length?{repos}:{}),...paths('scope_paths',payload.scope_paths),...paths('output_paths',payload.output_paths),priority:row.priority==='background'?'background':'normal',review:row.review===1||row.review===true};
 };
-const LIST_ORDER="CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,skipped_at IS NOT NULL,created_at,rowid";
+const listOrder=legacy=>`CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,created_at,rowid`;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
 //    PASSED_SEEN_MS. This detects items repeatedly pushed behind newer work before they enter the claimable window.
@@ -1461,7 +1461,7 @@ export class Store {
       'SELECT priority,caller_waiting,skipped_at,created_at,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?'
     ).get(first,worker);
     const rankPriority=(anchor?.priority??priority)==='background'?2:(anchor?anchor.caller_waiting===1:callerWaiting)?0:1;
-    const rankSkipped=anchor?.skipped_at!=null?1:0;
+    const rankSkipped=this.workers.legacy&&anchor?.skipped_at!=null?1:0;
     const rankCreated=anchor?.created_at??createdBefore??at;
     const rankRow=anchor?.queue_rowid??'9223372036854775807';
     const aheadRows=this.db.prepare(`SELECT request_id,created_at,
@@ -1469,7 +1469,7 @@ export class Store {
       WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND request_id IS NOT ? AND ${live(now)}
       AND ${noPrClaimBlock('assignments')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)
-      AND (${LIST_ORDER}) < (?, ?, ?, CAST(? AS INTEGER))`)
+      AND (${listOrder(this.workers.legacy)}) < (?, ?, ?, CAST(? AS INTEGER))`)
       .all(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
     const blocked=this.destinationBlockRecheck();
     let count=0, oldest=null;
@@ -2241,14 +2241,24 @@ export class Store {
     return eventId;
   }
   admissionQueueCounts(worker,priority,callerWaiting,excludeId=null) {
-    return this.db.prepare(`SELECT count(*) queued,
-      count(*) FILTER (WHERE priority=? AND (?=0 OR caller_waiting=1)) queued_same_priority
-      FROM assignments WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND ${live(this.nowMs())}
-      AND ${noPrClaimBlock('assignments')}`).get(priority,callerWaiting?1:0,worker,excludeId);
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_block
+      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
+      AND ${noPrClaimBlock('a')}
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker,excludeId);
+    const blocked=this.destinationBlockRecheck();
+    let queued=0,queued_same_priority=0;
+    for(const row of rows) {
+      if((row.destination_block&&blocked(row.request_id))||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      queued++;
+      if(row.priority===priority&&(!callerWaiting||row.caller_waiting===1)) queued_same_priority++;
+    }
+    return {queued,queued_same_priority};
   }
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
   queuedRows() {
-    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${LIST_ORDER}`).all()
+    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
       .filter(row=>this.repositoryReady(JSON.parse(row.payload),row.target_worker));
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
@@ -2293,7 +2303,7 @@ export class Store {
     const items=this.db.prepare(`SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')} ORDER BY created_at`).all(worker).map(row=>{
       // A queued row past its preparation's valid_until, or a protocol row past its retention, is 'expired', never alive_not_claiming: the worker cannot claim it.
       if(row.expired) return {request_id:row.request_id,class:'expired',event_2xx_age_ms:null};
-      if(row.skipped_at!==null) return {request_id:row.request_id,class:null,event_2xx_age_ms:null};
+      if(this.workers.legacy&&row.skipped_at!==null) return {request_id:row.request_id,class:null,event_2xx_age_ms:null};
       const first=this.db.prepare("SELECT min(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE kind='event' AND request_id=? AND state='delivered'").get(row.request_id).at;
       const eventAge=first?age(first):null;
       let cls=null;
@@ -3344,7 +3354,7 @@ export class Store {
     const remaining=this.claimGapRemainingMs(id,subject,worker,active);
     if(remaining>0)throw new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`);
   }
-  // Owner messages first (oldest first), then assignments in LIST_ORDER: waiting normal before other normal, then background; skipped items last in each class.
+  // Owner messages first (oldest first), then assignments in queue order: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: a queued, live, uncancelled assignment targets one of these workers.
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
@@ -3448,7 +3458,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${LIST_ORDER}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
+    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0);
@@ -3466,7 +3476,7 @@ export class Store {
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
-  // peers in LIST_ORDER). Every eligible listing is stamped as seen, which claim() uses to tell a pass-over from news.
+  // peers in queue order). Every eligible listing is stamped as seen, which claim() uses to tell a pass-over from news.
   recordListed(listed,freeLanes,worker='dot',claimsAccepted=true) { return this.transaction(() => {
     const now=this.nowMs(), at=iso(now), cutoff=iso(now-LISTED_POLL_GAP_MS), due=iso(now-SKIP_AFTER_ELIGIBLE_MS);
     const assignments=listed.filter(x=>x.kind==='assignment'&&!x.blocked);

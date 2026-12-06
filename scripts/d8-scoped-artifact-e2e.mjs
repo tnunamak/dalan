@@ -41,6 +41,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(repo, 'src/café-auth.dev/settings.json'), '{}\n');
   fs.writeFileSync(join(repo, 'src/neighbor-auth/signature.txt'), 'outside the exact approval\n');
   fs.writeFileSync(join(repo, 'outside.txt'), 'outside\n');
+  fs.writeFileSync(join(repo, 'large-approved.txt'), 'public fixture line\n'.repeat(23_000));
   fs.symlinkSync('../outside.txt', join(repo, 'src/file-link'));
   fs.symlinkSync('..', join(repo, 'src/dir-link'));
   const pagedFiles=Array.from({length:201},(_,i)=>`large/entry-${String(i).padStart(3,'0')}/allowed.txt`);
@@ -207,6 +208,22 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(!foreignGet.ok||!foreignGet.record.pinned_input_bundle,true);
     assert.equal((await admin('/cancel',{id:bundleId})).status,200);
     assert.equal(ok(await call('get',next)).pinned_input_bundle,undefined,'closed work terminates bundle access');
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+
+    const largeId='req_scoped_input_limit';
+    const large=await submit(largeId,{execution_scope:'read-only',scope_paths:['large-approved.txt']});
+    assert.equal(large.status,200,JSON.stringify(large.body));
+    const largeClaim=ok(await call('claim',{request_id:largeId,claimant:'scoped-worker'}));
+    const largeBinding={request_id:largeId,claim_id:largeClaim.claim_id};
+    assert.equal(ok(await call('get',largeBinding)).pinned_input_error,undefined,'a claimant without a scope grant learns no input details');
+    assert.equal((await restrict(largeBinding,Date.now()+20_000)).status,200);
+    const refusedLarge=ok(await call('get',largeBinding));
+    assert.equal(refusedLarge.pinned_input_bundle,undefined);
+    assert.equal(refusedLarge.pinned_input_error,'too_large');
+    assert.equal(refusedLarge.pinned_input_limit.maximum,512*1024);
+    assert.equal(refusedLarge.pinned_input_limit.unit,'bytes');
+    assert.ok(refusedLarge.pinned_input_limit.observed>refusedLarge.pinned_input_limit.maximum);
+    assert.equal((await admin('/cancel',{id:largeId})).status,200);
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
 
     const scopedId = 'req_assignment_scope_granted';

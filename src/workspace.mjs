@@ -551,7 +551,9 @@ export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_
     }
     const length=Number(meta[2]);
     total+=length;
-    if(entries.length>=256||total>maxBytes) throw new Error('pinned source snapshot exceeds limits');
+    if(entries.length>=256||total>maxBytes) throw Object.assign(new Error('pinned source snapshot exceeds limits'),{
+      pinned_input_limit:entries.length>=256?{unit:'files',maximum:256,observed:entries.length+1}:{unit:'bytes',maximum:maxBytes,observed:total},
+    });
     entries.push({file,oid:meta[1],length});
   }
   const files=[],blobs=new Map();
