@@ -114,6 +114,32 @@ const pass = message => console.log(`PASS ${message}`);
 }
 if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
+{
+  const b = await startBridge('batch-poll-refill', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working', on_poll: true}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
+    {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+  try {
+    await b.submit('req_poll_first');
+    await b.submit('req_poll_second');
+    assert.equal((await b.ok('list_pending', {free_slots: 0})).handoff_claims, undefined);
+    const [first, replay] = await Promise.all([b.ok('list_pending'), b.ok('list_pending')]);
+    assert.equal(first.handoff_claims?.length, 1);
+    assert.equal(first.handoff_claims[0].request_id, 'req_poll_first');
+    assert.deepEqual(replay.handoff_claims, first.handoff_claims);
+    assert.equal(first.free_lanes, 7);
+    const {request_id,claim_id}=first.handoff_claims[0];
+    await b.ok('progress', {request_id,claim_id,note: 'Started the handed work.'});
+    const second = await b.ok('list_pending');
+    assert.equal(second.handoff_claims?.length, 1);
+    assert.equal(second.handoff_claims[0].request_id, 'req_poll_second');
+    assert.equal(second.free_lanes, 6);
+  } finally {
+    await b.stop();
+  }
+  pass('an opted-in poll returns one existing grant until work starts, then refills another lane');
+}
+if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
+
 // Fake clock and synthetic assignment: exercise persisted idle-to-working
 // promotion without waiting for the HTTP fixture wall clock.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {

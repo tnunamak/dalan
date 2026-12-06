@@ -18,7 +18,7 @@ export function ensureWorkerRelationship(db,worker,pattern='outbound_only') {
     SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM relationships WHERE counterpart_ref=?)`)
     .run(`rel_${randomUUID()}`,JSON.stringify(['requester']),worker,pattern,'unknown','none',new Date().toISOString(),worker);
 }
-// finish_handoff: true | {wait_ms, max_jobs, idle_lease_ms, lease, only_when_empty}. A finishing worker is handed its next job in the reply, or waits up to wait_ms for one.
+// finish_handoff: true | {wait_ms, max_jobs, idle_lease_ms, lease, only_when_empty, on_poll}.
 // idle_lease_ms (1000..120000, default 120000) is how long a handed job may stay untouched before it returns to the queue.
 // max_jobs (1..8, default 1) is how many jobs one finish may hand over: it refills every lane the finish frees, up to the free lanes.
 // only_when_empty (default false): hand a job over only when nothing was queued at the finish, that is, after the wait. With work queued the
@@ -29,7 +29,7 @@ export const FINISH_HANDOFF_WAIT_MS=20000, FINISH_HANDOFF_MAX_WAIT_MS=45000, FIN
 function parseFinishHandoff(value,name) {
   if(value===undefined||value===false) return null;
   if(value===true) return {waitMs:FINISH_HANDOFF_WAIT_MS,maxJobs:1,idleLeaseMs:FINISH_HANDOFF_MAX_IDLE_LEASE_MS};
-  object(value,['wait_ms','max_jobs','idle_lease_ms','only_when_empty','lease']);
+  object(value,['wait_ms','max_jobs','idle_lease_ms','only_when_empty','lease','on_poll']);
   const lease=value.lease===undefined?'idle':value.lease;
   if(lease!=='idle'&&lease!=='working') fail(`${name}.finish_handoff.lease must be 'idle' or 'working'`);
   if(lease==='working'&&value.idle_lease_ms!==undefined) fail(`${name}.finish_handoff.idle_lease_ms cannot be used with lease 'working'`);
@@ -40,7 +40,9 @@ function parseFinishHandoff(value,name) {
   const idleLeaseMs=value.idle_lease_ms===undefined?FINISH_HANDOFF_MAX_IDLE_LEASE_MS:value.idle_lease_ms;
   if(!Number.isInteger(idleLeaseMs)||idleLeaseMs<FINISH_HANDOFF_MIN_IDLE_LEASE_MS||idleLeaseMs>FINISH_HANDOFF_MAX_IDLE_LEASE_MS) fail(`${name}.finish_handoff.idle_lease_ms must be an integer from ${FINISH_HANDOFF_MIN_IDLE_LEASE_MS} to ${FINISH_HANDOFF_MAX_IDLE_LEASE_MS}`);
   if(value.only_when_empty!==undefined&&typeof value.only_when_empty!=='boolean') fail(`${name}.finish_handoff.only_when_empty must be true or false`);
-  return {waitMs,maxJobs,...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{})};
+  if(value.on_poll!==undefined&&typeof value.on_poll!=='boolean') fail(`${name}.finish_handoff.on_poll must be true or false`);
+  if(value.on_poll&&lease!=='working') fail(`${name}.finish_handoff.on_poll requires lease 'working'`);
+  return {waitMs,maxJobs,...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
 }
 const repoPart=/^[A-Za-z0-9_.-]+$/;
 function validRepoName(repo) {
