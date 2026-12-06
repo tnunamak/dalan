@@ -38,6 +38,7 @@ import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
+import {ClaimRecoveryError,runRecoverableClaim} from './claim-recovery.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
@@ -1671,51 +1672,69 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode));
         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
       }
-      const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128),ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
-      if(!retry)assertRepoAllowed(worker,row.assignment);
-      const needsWorkspace=workspaceEnabled&&(row.assignment.execution_scope==='implementation'||row.assignment.output_paths?.length);
-      let workspaceAllowed=null;
-      store.refuseExpired(requestId);
-      // Retry a successful claim without a new remote dependency, and skip it for a live rival claim that the Store will refuse.
-      // A fresh claim, a claim after abandon and an expired-lease takeover are each a new admission. The Store
-      // still validates claimant, subject, lease, cancellation and capacity atomically.
-      const admission=!store.paused()&&(row.status==='queued'||row.status==='claimed'&&held&&!(held.claimant===claimant&&held.subject===subject)&&store.leaseExpired(held));
-      let preflight=null;
-      if(admission) {
-        if(!retry) store.requireRepositoryReady(row.assignment,worker);
-        try {
-          preflight=await preflightPR(row.assignment);
-          if(preflight) store.clearPrClaimMismatch(requestId,preflight);
+      const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128);
+      const inspect=()=>{
+        if(strictJob||store.pullQueue.row(requestId)||!store.hasAssignment(requestId)||!store.mayAct(worker,requestId))return null;
+        store.assertLiveConnection(requestId,worker,connectionId);
+        const observed=store.get(requestId);
+        const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+        if(grant?.worker===worker&&store.isExactClaimRetry(grant,claimant,subject,a.acquisition_id)){
+          store.assertRetryConnection(requestId,grant,worker,connectionId);
+          return 'original_grant_observed';
         }
-        catch(error) {
-          if(error.prHeadMismatch&&store.recordPrClaimMismatch(requestId,error.prHeadMismatch)) notifyStalePrCancellation(requestId);
-          throw error;
+        assertRepoAllowed(worker,observed.assignment);
+        if(observed.status==='queued'&&!grant&&!observed.cancellation_requested&&!observed.authority_revoked)return 'queued_no_grant';
+        return null;
+      };
+      return await runRecoverableClaim(async mark=>{
+        const ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
+        if(!retry)assertRepoAllowed(worker,row.assignment);
+        const needsWorkspace=workspaceEnabled&&(row.assignment.execution_scope==='implementation'||row.assignment.output_paths?.length);
+        let workspaceAllowed=null;
+        store.refuseExpired(requestId);
+        // Retry a successful claim without a new remote dependency, and skip it for a live rival claim that the Store will refuse.
+        // A fresh claim, a claim after abandon and an expired-lease takeover are each a new admission. The Store
+        // still validates claimant, subject, lease, cancellation and capacity atomically.
+        const admission=!store.paused()&&(row.status==='queued'||row.status==='claimed'&&held&&!(held.claimant===claimant&&held.subject===subject)&&store.leaseExpired(held));
+        let preflight=null;
+        if(admission) {
+          if(!retry) store.requireRepositoryReady(row.assignment,worker);
+          try {
+            preflight=await preflightPR(row.assignment);
+            if(preflight) store.clearPrClaimMismatch(requestId,preflight);
+          }
+          catch(error) {
+            if(error.prHeadMismatch&&store.recordPrClaimMismatch(requestId,error.prHeadMismatch)) notifyStalePrCancellation(requestId);
+            throw error;
+          }
         }
-      }
-      if(!retry) {
-        assertRepoAllowed(worker,row.assignment);
-        // Resolve an optional workspace grant after remote preflight but before claim acquisition. A broken
-        // profile cannot leave a live claim behind when response enrichment fails, and an exact retry does
-        // not depend on the current profile because it adds no workspace authority.
-        if(needsWorkspace) workspaceAllowed=workerWorkspaceAllowed(worker,requestId);
-      }
-      const prior=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
-      if(prior&&store.leaseExpired(prior)&&(!strictJob||store.protocolRevision(requestId)===ctx.revision)) await workspace?.quiesce(requestId);
-      // Store revalidates after the await: a concurrent claimant may have won.
-      // Built-in mode only: re-check inside the claim transaction that the
-      // claimant's own connection is still live. The token was verified before
-      // the awaited preflight/quiesce above, so a revoke in between must not
-      // admit the claim. External-OAuth principals pass null and are unchanged.
-      const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
-      assertNewWorkOpen();
-      const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
-      const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
-      if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
-      const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
-        heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
-        run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
-      }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+        if(!retry) {
+          assertRepoAllowed(worker,row.assignment);
+          // Resolve an optional workspace grant after remote preflight but before claim acquisition. A broken
+          // profile cannot leave a live claim behind when response enrichment fails, and an exact retry does
+          // not depend on the current profile because it adds no workspace authority.
+          if(needsWorkspace) workspaceAllowed=workerWorkspaceAllowed(worker,requestId);
+        }
+        const prior=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+        if(prior&&store.leaseExpired(prior)&&(!strictJob||store.protocolRevision(requestId)===ctx.revision)) await workspace?.quiesce(requestId);
+        // Store revalidates after the await: a concurrent claimant may have won.
+        // Built-in mode only: re-check inside the claim transaction that the
+        // claimant's own connection is still live. The token was verified before
+        // the awaited preflight/quiesce above, so a revoke in between must not
+        // admit the claim. External-OAuth principals pass null and are unchanged.
+        const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
+        assertNewWorkOpen();
+        mark('grant_transaction');
+        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
+        mark('prepare_reply');
+        const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+        if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
+        const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
+          heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
+          run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
+        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+      },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect});
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1930,6 +1949,10 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
+        if(e instanceof ClaimRecoveryError){
+          log({kind:'claim_recovery',call_id:callId,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
+          return {content:[{type:'text',text:e.message}],isError:true,structuredContent:e.detail};
+        }
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
@@ -2036,12 +2059,17 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Dalan retains authorization, dispatch, receipt accounting and abort fencing.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
     let terminal;
+    const tracksClaim=rpc.method==='tools/call'&&rpc.params?.name==='claim';
+    if(tracksClaim)outcome.state.claim_boundary='sdk_before_dispatch';
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
       dispatch:async message=>{
+        if(tracksClaim)outcome.state.claim_boundary='dispatch';
         try {
           const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}));
-          return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
+          const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
+          if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
+          return frame;
         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
@@ -2049,6 +2077,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
         outcome.state.error_type='sdk_transport';
         terminal={error:{code:sdkErrorCode}};
       }
+      if(tracksClaim&&terminal?.result)outcome.state.claim_boundary='response_serialized';
       recordMcpResponse(res,terminal,bytes);
     }});
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
