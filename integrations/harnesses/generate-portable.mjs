@@ -61,7 +61,7 @@ export function portableFiles(){
     '  - key: work_order',
     '    input_type: string',
     '    requirement: required',
-    '    description: "The whole authorized assignment, unchanged, with its stable request_id and any explicitly required local_context_file selection."',
+    '    description: "The whole authorized assignment, unchanged, with its stable assignment.request_id and any explicitly required local_context_file selection."',
     'prompt: |',
     '  Delegate this work order through Dalan, unchanged: {{work_order}}',
     '',
