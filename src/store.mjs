@@ -1481,7 +1481,8 @@ export class Store {
     }
     const workerBreak=this.holdingBreak(worker);
     const worker_state=this.paused()?'paused':workerBreak?'break':
-      this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':'no_live_subscription';
+      this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':
+      this.signalPollSubject?.(worker)?'signal_poll':'no_live_subscription';
     const track_record=this.trackRecord(worker,kind);
     // A forecast is always advisory. Only an owned, current reservation can upgrade it.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
@@ -4931,7 +4932,8 @@ export class Store {
       const push=workerPushStatus({eligible:eligibleByWorker.get(worker)??0,
         liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
-        lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker)});
+        lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
+        signalPoll:!!this.signalPollSubject?.(worker)});
       return [worker,{scope:'worker',event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
@@ -5049,9 +5051,11 @@ export class Store {
       free_lanes_for_callers:callerRoom===0?0:null,
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};
     const unknown=reason=>({...workerCap,state:'unknown',scope,source:null,free_lanes:null,unknown_reason:reason});
-    if(!byPrincipal.length) return unknown('no_active_subscription');
+    const signalSubject=byPrincipal.length?null:this.signalPollSubject?.(worker);
+    if(!byPrincipal.length&&!signalSubject) return unknown('no_active_subscription');
+    const subject=byPrincipal[0]?.principal??signalSubject;
     const subjectKeys=this.db.prepare("SELECT DISTINCT c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND c.lane_scope='subject' AND a.status='claimed'").all(worker).map(row=>row.lane_key);
-    const principals=[...new Set([...byPrincipal.map(sub=>sub.principal),...subjectKeys])];
+    const principals=[...new Set([...byPrincipal.map(sub=>sub.principal),subject,...subjectKeys])];
     if((scope==='principal'||subjectKeys.length>0)&&principals.length>1) {
       return {...unknown('ambiguous_principal_scope'),by_principal:Object.fromEntries(principals.map(principal=>{
         const sub=byPrincipal.find(row=>row.principal===principal);
@@ -5059,9 +5063,10 @@ export class Store {
       }))};
     }
     const sub=byPrincipal[0];
-    const lanes=this.subscriptionFreeLanes(sub,limits.laneCapacity??6,capacity);
-    const callerLanes=this.claimRoomWithinGap(sub.principal,worker,Math.min(lanes,callerRoom)).available;
+    const laneCapacity=limits.laneCapacity??6;
+    const lanes=sub?this.subscriptionFreeLanes(sub,laneCapacity,capacity):this.freeLanes(subject,worker,laneCapacity,capacity);
+    const callerLanes=this.claimRoomWithinGap(subject,worker,Math.min(lanes,callerRoom)).available;
     const laneEvidence=this.db.prepare("SELECT DISTINCT c.lane_scope,c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed' ORDER BY c.lane_scope,c.lane_key").all(worker).map(row=>({lane_scope:row.lane_scope,lane_key:row.lane_key}));
-    return {...workerCap,state:'known',scope,source:'subscription_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(limits.laneCapacity??6,capacity,max??Infinity),principal:scope==='principal'?sub.principal:undefined,lane_evidence:laneEvidence};
+    return {...workerCap,state:'known',scope,source:sub?'subscription_policy':'signal_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(laneCapacity,capacity,max??Infinity),principal:scope==='principal'?subject:undefined,lane_evidence:laneEvidence};
   }
 }

@@ -22,10 +22,11 @@ const countOf = (counts, status) => (counts ?? []).find(c => c.status === status
 // the line reports when the worker last called, not whether "your" worker is connected.
 function workerLine(name, w, { now, oldestMs }) {
   const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
-  const connection = [(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
+  const push=w.event_subscription;
+  const pickup=(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : push?.state==='signal_poll' ? 'signal poll' : null;
+  const connection = [pickup, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
-  const push=w.event_subscription;
   const reason={revoked:'last subscription revoked',expired:'last subscription expired',
     callback_auth_failures:'callback authentication refused',rotation_blocked:'signing-key rotation pending',
     polling_observed_push_unverified:'polling observed',unmanaged:'unmanaged route'}[push?.state];
