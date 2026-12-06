@@ -1238,7 +1238,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
             fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
             continue;
           }
-          if(batchClaimProfile&&phaseTrace.handoffBackingOff(worker)) return jobs.length?{jobs}:{};
+          if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot);
           if(job) { jobs.push(job); if(jobs.length>=maxJobs) return {jobs}; }
@@ -1265,8 +1265,10 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
   if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
-    // One configured successor keeps a serial run working. Multi-job batch clients still initiate fresh grants themselves.
-    const recoverOnly=batchClaimProfile&&(setting.maxJobs!==1||reply.duplicate===true);
+    // A batch worker can opt into multiple successors with its normal working lease.
+    // Short idle-lease handoffs still award only one fresh job.
+    const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
+    const recoverOnly=batchClaimProfile&&(reply.duplicate===true||(setting.maxJobs>1&&!workingBatch));
     const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
@@ -1275,7 +1277,8 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
       const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
       if(setting.maxJobs>1) {
         const handoff_claims=jobs.map(({request_id,claim_id,lease_expires_at})=>({request_id,claim_id,lease_expires_at}));
-        return {handoff_claims,...rest,next_job:job,next_jobs:jobs,guidance:
+        const grants=workingBatch?jobs.map(grant=>({...compactClaimGrant(grant),already_claimed:true})):jobs;
+        return {handoff_claims,...rest,next_job:grants[0],next_jobs:grants,guidance:
           'Start every handed job that you can work now. Send its own progress before a long check, using the matching request and claim IDs in handoff_claims. '+guidance};
       }
       return {...rest,next_job:job,guidance};
