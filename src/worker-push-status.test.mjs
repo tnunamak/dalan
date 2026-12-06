@@ -93,3 +93,22 @@ test('a configured signal route suppresses missing-push alerts only when push wa
   assert.equal(stopped.state,'expired');
   assert.equal(stopped.alert,'queued_without_previously_verified_push');
 });
+
+test('signal pickup status distinguishes a quiet hook from a queue still awaiting its first poll',()=>{
+  const crossed=Date.parse('2026-12-05T00:05:00.000Z');
+  const route={eligible:2,oldestEligibleAt:at(crossed-181_000),liveCount:0,last:null,
+    lastPoll:at(crossed-200_000),lastExpiry:null,now:crossed,routeManaged:true,signalPoll:true};
+  const stale=workerPushStatus(route);
+  assert.equal(stale.pickup_poll.state,'stale');
+  assert.equal(stale.alert,'eligible_work_awaiting_signal_poll');
+  assert.equal(stale.queued_without_verified_subscription,false);
+  const arrived=workerPushStatus({...route,lastPoll:at(crossed-30_000)});
+  assert.equal(arrived.pickup_poll.state,'observed');
+  assert.equal(arrived.alert,null);
+  const newQueue=workerPushStatus({...route,oldestEligibleAt:at(crossed-10_000)});
+  assert.equal(newQueue.pickup_poll.state,'waiting');
+  assert.equal(newQueue.alert,null);
+  const noQueue=workerPushStatus({...route,eligible:0,oldestEligibleAt:null});
+  assert.equal(noQueue.pickup_poll.state,'idle');
+  assert.equal(noQueue.alert,null);
+});

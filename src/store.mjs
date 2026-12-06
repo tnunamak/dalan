@@ -4941,13 +4941,17 @@ export class Store {
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
-    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload
+    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload,a.created_at
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
           AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
           AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
       if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
-      eligibleByWorker.set(row.target_worker,(eligibleByWorker.get(row.target_worker)??0)+1);
+      const eligible=eligibleByWorker.get(row.target_worker);
+      eligibleByWorker.set(row.target_worker,{
+        count:(eligible?.count??0)+1,
+        oldest:eligible&&eligible.oldest<row.created_at?eligible.oldest:row.created_at,
+      });
     }
     const history=this.db.prepare('SELECT verified_at,expires_at,state,rotation_blocked,auth_failures,last_event_2xx_at FROM subscriptions WHERE worker=? ORDER BY verified_at DESC,id DESC LIMIT 1');
     const expiry=this.db.prepare("SELECT max(expires_at) at FROM subscriptions WHERE worker=? AND state='active' AND expires_at<=?");
@@ -4959,7 +4963,8 @@ export class Store {
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
-      const push=workerPushStatus({eligible:eligibleByWorker.get(worker)??0,
+      const eligible=eligibleByWorker.get(worker);
+      const push=workerPushStatus({eligible:eligible?.count??0,oldestEligibleAt:eligible?.oldest??null,
         liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
