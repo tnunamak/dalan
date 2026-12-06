@@ -936,10 +936,19 @@ try {
     assert.equal(restartReservation.start,'queued');
     assert.ok(Date.parse(restartReservation.reserved_until)>Date.now());
     assert.equal((await quiesce(true)).code,200);
-    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
-    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');
-    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
-    assert.equal((await quiesce(false)).code,200);
+    try {
+      assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+      const retry=request(beforeRestart,'dot',['--caller-waiting']);
+      assert.equal(retry.duplicate,true);
+      assert.equal(retry.admission.start,'queued');
+      assert.equal(retry.admission.reserved_until,undefined,'replay must not restore the reservation');
+      const fresh=server.submit(duringRestart,'dot',['--caller-waiting']);
+      assert.notEqual(fresh.code,0);
+      assert.match(fresh.stderr,/bridge_quiescing/);
+      assert.deepEqual(dbRead(server,'SELECT request_id FROM assignments WHERE request_id=?',duringRestart),[]);
+    } finally {
+      assert.equal((await quiesce(false)).code,200);
+    }
     assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
     for(const id of [beforeRestart,duringRestart]) assert.equal(server.cli(['cancel',id]).code,0);
   });
