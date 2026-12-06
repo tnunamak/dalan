@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.23
+
+- Explain when agents can hand a whole task to a configured remote worker.
+
 ## 0.9.22
 
 - Keep named credential stores out of worker inputs even when the files have environment prefixes or backup suffixes.
