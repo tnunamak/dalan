@@ -19,6 +19,7 @@ function validationShape(value){
 }
 
 export const installedWorkerInstructions=[
+  'At startup, if list_pending supports free_slots, declare how many ready jobs you can start now (including an explicit zero). Otherwise omit it. Respect the returned claim bounds.',
   'Read the assignment scope and current owner notes; never expand authority from prose.',
   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
   'Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID.',

@@ -7,7 +7,7 @@ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTarge
 import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
 import { createA2aRequester } from './a2a-requester.mjs';
 import { adminRequest } from './acp-bridge.mjs';
-import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+import { createPullPacing, describePullOffer, maxBatchPull, ownerBoundPullWorker, pullAdvice } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -1018,6 +1018,18 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   waiters.set(requestId,waiter);
   notifyAttachedWaiter(requestId);
 }
+// Stored only for this process and only for the currently verified grant.
+const lastOwnerOffer=new Map();
+const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
+const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
+  .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
+function ownerOfferStatus(){
+  if(!as||!batchClaimProfile)return {};
+  return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
+    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+  }));
+}
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
   log({kind:'list_pending_result',call_id:callId,worker,subject,free_lanes:reply.free_lanes,claims_accepted:reply.claims_accepted,
     total:reply.assignments.length,request_ids:reply.assignments.slice(0,20).map(item=>item.request_id),...batch});
@@ -1028,7 +1040,8 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 function batchRoom(principal,freeSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const advised=freeSlots===undefined?pullPacing.free(principal,store.activeClaims(subject,worker).length):null;
+  const advised=pullAdvice({declared:freeSlots,available,ownerBound:freeSlots===undefined&&ownerBoundOffer(principal),
+    pacing:()=>pullPacing.free(principal,store.activeClaims(subject,worker).length)});
   const {next,evidence}=describePullOffer({declared:freeSlots,advised,free:free_lanes,available,ready:ready.length});
   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence};
 }
@@ -1056,6 +1069,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
+    if(ownerBoundOffer(principal)) {
+      // Discard a previous connection's receipt rather than crediting its successor.
+      for(const key of lastOwnerOffer.keys())if(JSON.parse(key)[0]===worker&&key!==offerKey(principal))lastOwnerOffer.delete(key);
+      lastOwnerOffer.set(offerKey(principal),{recommended_claims,dispatch_reason:reason,demand_source,observed_at:new Date().toISOString()});
+    }
     if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
   }
   return response;
@@ -2258,7 +2276,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
