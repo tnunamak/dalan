@@ -348,6 +348,43 @@ test('previously approved but newly unavailable destinations do not reserve fill
   assert.equal(f.store.activeCallerReserve('alpha'),2);
 });
 
+test('queued jobs lose offer and wake readiness before a destination claim is refused',t=>{
+  const f=fixture(t),id='req_offer_destination_changed';
+  const {store}=f,sub='fixture-event';
+  store.connectionIsLive=()=>true;
+  store.subscribe(sub,'https://fixture.invalid/webhook','synthetic-fixture-secret',
+    new Date(store.nowMs()+3600000).toISOString(),'subject','alpha',
+    {builtin:true,connection_id:'fixture-connection',connection:{worker:'alpha'}});
+  submit(f,id);
+  const event=store.db.prepare("SELECT * FROM notifications WHERE request_id=? AND wake_kind='submit'").get(id);
+  assert.ok(event);
+  const observed=()=>{
+    const listed=store.listPending('alpha',{batch:true}).find(row=>row.request_id===id);
+    return {
+      offered:!!listed&&!listed.blocked,
+      count:store.signalPendingCount('alpha'),
+      signal:store.hasWakeFor('alpha'),
+      rewake:store.rewakeCandidates(sub).some(row=>row.request_id===id),
+      dispatch:store.due().some(row=>row.id===event.id)
+    };
+  };
+  const ready={offered:true,count:1,signal:true,rewake:true,dispatch:true};
+  const denied={offered:false,count:0,signal:false,rewake:false,dispatch:false};
+  assert.deepEqual(observed(),ready);
+  f.set(profile(declaration('Provider B')));
+  assert.equal(store.get(id).destination_changed,undefined);
+  assert.deepEqual(observed(),denied);
+  assert.equal(store.startAttempt(event.id,null),null,'a selected-but-unsent wake must recheck the live destination');
+  assert.equal(store.get(id).destination_changed,undefined,'reading readiness leaves durable refusal evidence alone');
+  refusal(()=>claimWithConnection(f,id,'fixture-connection'),'destination_changed');
+  const evidence=store.get(id).destination_changed;
+  assert.deepEqual(observed(),denied);
+  f.set(profile());
+  assert.deepEqual(observed(),ready);
+  assert.deepEqual(store.get(id).destination_changed,evidence,'restoring the route does not erase the refusal receipt');
+  assert.ok(claimWithConnection(f,id,'fixture-connection').claim_id);
+});
+
 test('restored approval is discoverable without an explicit claim and keeps refusal evidence',t=>{
   const f=fixture(t),ids=['req_restore_discovery_a','req_restore_discovery_b'];
   for(const id of ids){submit(f,id);f.clock(1);}
@@ -408,8 +445,10 @@ test('successful admission clears a destination block and requeued work regains 
   const f=fixture(t),older='req_queue_restore_old',newer='req_queue_restore_new';
   submit(f,older);f.clock(1);submit(f,newer);
   f.set(profile(declaration('Provider B')));refusal(()=>claim(f,older),'destination_changed');
-  assert.deepEqual(f.store.listPending('alpha').map(x=>x.request_id),[newer,older]);
-  assert.equal(f.store.listPending('alpha')[1].blocked,true);
+  const blocked=f.store.listPending('alpha');
+  assert.deepEqual(blocked.map(x=>x.request_id),[older,newer]);
+  assert.ok(blocked.every(x=>x.blocked===true));
+  assert.equal(f.store.get(newer).destination_changed,undefined);
   // Restore the already owner-approved destination, not a fabricated in-place approval.
   f.set(profile());claim(f,older);
   assert.equal(f.store.get(older).destination_changed,undefined);
