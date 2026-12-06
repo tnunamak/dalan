@@ -1081,6 +1081,19 @@ function batchRoom(principal,freeSlots) {
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length});
   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
+function compactPendingAssignment(row) {
+  if(row.kind!=='assignment') return row;
+  const {repos,scope_paths,scope_paths_total,output_paths,output_paths_total,...rest}=row;
+  return typeof rest.title==='string'?{...rest,title:rest.title.slice(0,96)}:rest;
+}
+function compactClaimGrant(grant) {
+  if(!grant.claim_id||grant.error) return grant;
+  const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at',
+    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal'];
+  return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
+    ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
+    guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
+}
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
   const recordListing=name==='list_pending'&&!!callId;
@@ -1088,6 +1101,10 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     if(recordListing) logPendingReply(reply,principal,callId);
     return reply;
   }
+  if(name==='list_pending'&&Array.isArray(reply.assignments))
+    reply={...reply,assignments:reply.assignments.map(compactPendingAssignment)};
+  if(name==='claim')
+    reply=Array.isArray(reply.claims)?{...reply,claims:reply.claims.map(compactClaimGrant)}:compactClaimGrant(reply);
   const {worker,subject}=principal;
   const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
@@ -1111,7 +1128,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const acquisition_id=callId?`offer_${callId}`:null;
   const claim_command=recommended_claims>0?{tool:'claim',
     arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
-    guidance:'When you can run several jobs, use this single batch claim with next set to the number you can start now. Start every granted job independently and in parallel with its own claim ID before finishing any one of them. Use the same arguments and acquisition_id if the reply is uncertain. Use a fresh acquisition_id only for a new batch. Do not send request_id in a batch claim.'}:null;
+    guidance:'Use this batch call. Replay the same arguments on an uncertain reply. Use a fresh acquisition_id for a new batch.'}:null;
   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
