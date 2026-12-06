@@ -171,7 +171,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -1102,14 +1102,17 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const {next_action:previousAction,free_lanes:previousFree,next_queued:previousQueue,handoff_claims,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
-  const action=handoff_claims?.length>1
-    ? `Start the ${handoff_claims.length} jobs already granted in handoff_claims, using each matching claim ID. ${next_action}`
+  const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
+    request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
+  }]:[]);
+  const action=handoffs.length
+    ? `Start all jobs already granted in handoff_claims with their matching claim IDs. After starting them, follow this advice for additional slots: ${next_action}`
     : next_action;
   const acquisition_id=callId?`offer_${callId}`:null;
   const claim_command=recommended_claims>0?{tool:'claim',
     arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
     guidance:'When you can run several jobs, use this single batch claim with next set to the number you can start now. Start every granted job independently and in parallel with its own claim ID before finishing any one of them. Use the same arguments and acquisition_id if the reply is uncertain. Use a fresh acquisition_id only for a new batch. Do not send request_id in a batch claim.'}:null;
-  const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
+  const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
