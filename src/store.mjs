@@ -2261,8 +2261,7 @@ export class Store {
     return {queued,queued_same_priority};
   }
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
-  queuedRows() {
-    const blocked=this.destinationBlockRecheck();
+  queuedRows(blocked=this.destinationBlockRecheck()) {
     return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
       .filter(row=>!blocked(row.request_id,row)&&this.repositoryReady(JSON.parse(row.payload),row.target_worker));
   }
@@ -4913,16 +4912,15 @@ export class Store {
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
     const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims').all().map(r=>r.worker)]);
-    // Queue eligibility here is independent of current lane capacity; it
-    // excludes named/known blockers, not callers merely waiting for a lane.
+    // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
-    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,
-        EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_blocked
+    const liveQueuedRows=this.queuedRows(blocked);
+    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
           AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
           AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
-      if(row.destination_blocked&&blocked(row.request_id))continue;
+      if(blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),row.target_worker))continue;
       eligibleByWorker.set(row.target_worker,(eligibleByWorker.get(row.target_worker)??0)+1);
     }
     const history=this.db.prepare('SELECT verified_at,expires_at,state,rotation_blocked,auth_failures,last_event_2xx_at FROM subscriptions WHERE worker=? ORDER BY verified_at DESC,id DESC LIMIT 1');
@@ -4932,7 +4930,7 @@ export class Store {
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
       const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR ${live(this.nowMs())}) GROUP BY status`).all(worker).filter(row=>row.count>0);
-      const liveQueued=this.queuedRows().filter(row=>row.target_worker===worker);
+      const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
       const push=workerPushStatus({eligible:eligibleByWorker.get(worker)??0,
