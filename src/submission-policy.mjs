@@ -182,14 +182,23 @@ function loadPolicy() {
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
 const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|secrets?|credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
-const credentialStore=/(?:^|\/)(?:\.?(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?))(?:\.(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|env))?$/i;
+const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
+const credentialStoreFormat=String.raw`(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|bak|env|properties|csv)`;
+// Prefixed stores need a known data format. Source and document suffixes still pass.
+const credentialStore=new RegExp(String.raw`(?:^|/)\.?(?:${credentialStoreName}(?:\.${credentialStoreFormat})?|[^/]+[-_.]${credentialStoreName}\.${credentialStoreFormat})$`,'i');
+const secretBackupSuffix=/(?:(?:\.(?:bak|backup|orig|old|save))|~)+$/i;
 // Bare token stores are distinct from names such as design-tokens.json.
 const tokenStore=/(?:^|\/)(?:\.?token(?:\.(?:txt|json|env|ya?ml|key|secret|cfg|conf|ini))?|\.?tokens\.(?:txt|env|key|secret))$/i;
 const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
 export function isSourceExemptionPath(file) {
   return typeof file==='string'&&codeFile.test(file)&&!hardPath(file);
 }
-const hardPath=file=>secretLocation.test(file)||credentialStore.test(file)||tokenStore.test(file);
+const knownSecretPath=file=>secretLocation.test(file)||credentialStore.test(file)||tokenStore.test(file);
+const hardPath=file=>{
+  if(knownSecretPath(file)) return true;
+  const original=file.replace(secretBackupSuffix,'');
+  return original!==file&&knownSecretPath(original);
+};
 // A host path the worker is told to read (never a repository path); other leading-slash tokens in prose are routes (/v1, /me).
 // A token shaped like a file (a path, a dotfile, a home path or a known file extension), not an identifier like input.privateKey.
 const fileShaped=file=>/[\/~$]/.test(file)||file.startsWith('.')||sourceExtension.test(file);

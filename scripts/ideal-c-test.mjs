@@ -1,21 +1,33 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { workerCheckPin } from '../src/worker-check-pin.mjs';
+import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 
 test('ideal Dalan group c: run receipts, publication grant, session length', async t => {
   const root=path.join(os.homedir(),'.tmp');
   mkdirSync(root,{recursive:true});
   const home=mkdtempSync(path.join(root,'ideal-c-'));
+  const source=path.join(home,'source'),workerCheckout=path.join(home,'worker-checkout');
+  const git=(dir,...args)=>execFileSync('git',['-C',dir,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
+    {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git(home,'init','-q',source);
+  writeFileSync(path.join(source,'fixture.mjs'),'// first commit\n');
+  git(source,'add','.');git(source,'commit','-qm','first revision');
+  git(home,'clone','-q','--no-local',source,workerCheckout);
+  writeFileSync(path.join(source,'fixture.mjs'),'console.log("exact pin fixture check");\n');
+  git(source,'commit','-qam','pinned revision');
+  const pin=git(source,'rev-parse','HEAD');
   const child=spawn(process.execPath,['src/server.mjs'],{
     cwd:new URL('..',import.meta.url),
-    env:fixtureEnv(home,{DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',DALAN_LOOPBACK_PROBE_MS:'0',DALAN_DEV_ALLOW_UNAUTHENTICATED:'1'}),
+    env:fixtureEnv(home,{DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',DALAN_LOOPBACK_PROBE_MS:'0',DALAN_DEV_ALLOW_UNAUTHENTICATED:'1',DALAN_GITHUB_URL_EXAMPLE_PIN:source}),
     stdio:['ignore','pipe','pipe'],
   });
   const closed=once(child,'close');
@@ -93,6 +105,73 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(none.worker_run_limit,'provider withholds shell and network');
   });
 
+  await t.test('worker checks bind exact source to the held claim and selector with worker provenance',async t=>{
+    const workers=path.join(config,'workers.json');
+    t.after(()=>rmSync(workers,{force:true}));
+    writeFileSync(workers,JSON.stringify({default_execution:'host',workers:{dot:{connections:[
+      {issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:[],capabilities:['t3']}}}),{mode:0o600});
+    updateWorkerRepoPolicy(workers,'dot','allow','example/pin');
+    const request_id='ideal_c_exact_pin',repository='example/pin',selector='node fixture.mjs';
+    const assignment={schema_version:1,request_id,brief:'Run the pinned check.',expected_output:'Check receipt',
+      inputs:[{github_repo:repository,base_sha:pin}],execution_scope:'read-only',scope_paths:['.']};
+    const submitted=await admin('/submit',{owner_token:owner,delivery:'none',execution:'worker',assignment});
+    assert.equal(submitted.status,200,JSON.stringify(submitted.value));
+    const claim=receipt(await tool('claim',{request_id,claimant:'fixture-pin'}));
+    assert.equal(claim.worker_check_readiness.state,'worker_runtime_pin_unverified');
+    assert.equal(claim.worker_check_readiness.runnable,false);
+    const {claim_id}=claim;
+    const binding={request_id,claim_id,repository,selector};
+    const observe=()=>workerCheckPin(workerCheckout,pin,binding);
+    assert.equal(observe().state,'worker_pin_missing','the bridge mirror cannot vouch for the worker checkout');
+    git(workerCheckout,'fetch','--no-tags',source,pin);
+    assert.equal(observe().state,'worker_checkout_mismatch');
+    git(workerCheckout,'checkout','-q','--detach',pin);
+    git(workerCheckout,'update-index','--assume-unchanged','fixture.mjs');
+    writeFileSync(path.join(workerCheckout,'fixture.mjs'),'// accidental local edit\n');
+    assert.equal(observe().state,'worker_checkout_not_clean','HEAD and an index that hides changes cannot prove the checked-out tree');
+    git(workerCheckout,'update-index','--no-assume-unchanged','fixture.mjs');
+    git(workerCheckout,'restore','fixture.mjs');
+    const observed=JSON.parse(execFileSync(process.execPath,['scripts/verify-worker-check-pin.mjs',
+      workerCheckout,repository,pin,request_id,claim_id,selector],{encoding:'utf8'}));
+    assert.equal(observed.state,'exact_source_resolved');
+    assert.equal(observed.receipt.tree,git(workerCheckout,'rev-parse','HEAD^{tree}'));
+    const output=execFileSync(process.execPath,['fixture.mjs'],{cwd:workerCheckout,encoding:'utf8'});
+    assert.equal(output.trim(),'exact pin fixture check');
+    const run={command:selector,exit_code:0,output_tail:output,source_pin:observed.receipt};
+    const finish=(candidate=run)=>tool('finish',{request_id,claim_id,outcome:'completed',result:'tested',runs:[candidate]});
+    const denied=async(candidate,code)=>{
+      const reply=await finish(candidate);
+      assert.equal(reply.isError,true,JSON.stringify(reply));
+      assert.equal(reply.structuredContent.code,code);
+    };
+    await denied({...run,source_pin:{...run.source_pin,claim_id:'foreign_claim'}},'worker_pin_claim_mismatch');
+    await denied({...run,source_pin:{...run.source_pin,commit:'a'.repeat(40)}},'worker_pin_input_mismatch');
+    await denied({...run,source_pin:{...run.source_pin,tree:'a'.repeat(40)}},'worker_pin_tree_mismatch');
+    await denied({...run,command:'node different.mjs'},'worker_pin_selector_mismatch');
+    assert.equal((await admin(`/get?id=${request_id}&peek=1`)).value.report,null);
+    const first=receipt(await finish());
+    const row=(await admin(`/get?id=${request_id}&peek=1`)).value;
+    assert.deepEqual(row.report.workspace_evidence.worker_pin_checks,
+      [{...observed.receipt,run_index:0,exit_code:0,source:'worker_reported',bridge_verified:false}]);
+    assert.equal(row.worker_runs[0].source,'worker_reported');
+    assert.deepEqual(row.checks,[],'worker observations cannot create host check credit');
+    assert.equal(receipt(await finish()).receipt_id,first.receipt_id);
+    await denied({...run,exit_code:1},'worker_pin_receipt_conflict');
+    const {source_pin,...ordinaryRun}=run;
+    await denied(ordinaryRun,'worker_pin_receipt_conflict');
+
+    const missing='ideal_c_pin_missing';
+    assert.equal((await admin('/submit',{owner_token:owner,delivery:'none',execution:'worker',
+      assignment:{...assignment,request_id:missing}})).status,200);
+    const missingClaim=receipt(await tool('claim',{request_id:missing,claimant:'fixture-pin-missing'}));
+    receipt(await tool('finish',{request_id:missing,claim_id:missingClaim.claim_id,outcome:'blocked',
+      result:'approved source unavailable',run_limit:'worker_pin_missing'}));
+    const withheld=(await admin(`/get?id=${missing}&peek=1`)).value;
+    assert.equal(withheld.worker_run_limit,'worker_pin_missing');
+    assert.equal(withheld.report.workspace_evidence?.worker_pin_checks,undefined);
+    assert.deepEqual(withheld.checks,[]);
+  });
+
   await t.test('D14: typical hosted-session length from worker-reported sessions shows in track record and admission',async()=>{
     const minute=60000, now=Date.now();
     const finishWithSession=async(request_id,spanMin,startedAgoMin)=>{
@@ -157,4 +236,5 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal((await admin('/relationships/end',{relationship_id:rel.relationship_id})).status,200);
     assert.deepEqual(await authority(),{relationship_id:rel.relationship_id,ended:true,publish_grant:['org:example-owner']},'an ended relationship is shown as ended, so the owner side fails closed');
   });
+
 });

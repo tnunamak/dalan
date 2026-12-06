@@ -472,7 +472,8 @@ try {
   // 6. max_jobs refills every lane the finish frees, not one: the reply carries up to max_jobs claimed jobs (next_job is the
   // first, next_jobs lists all), never more than the free lanes or the queued jobs, and a repeated finish gets the same jobs.
   {
-    const b = await start('fan', { finish_handoff: { wait_ms: WAIT_MS, max_jobs: 3 } }, { max_claimed_outer_assignments: 8 });
+    const b = await start('fan', { finish_handoff: { wait_ms: WAIT_MS, max_jobs: 3 } },
+      { max_claimed_outer_assignments: 8 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
     const first = await b.claimNew('req_fan_first');
     for (let i = 1; i <= 5; i++) await b.submit(`req_fan_q${i}`);
     const done = await b.finish(first);
@@ -480,6 +481,13 @@ try {
     assert.deepEqual(ids, ['req_fan_q1', 'req_fan_q2', 'req_fan_q3'], JSON.stringify(done));
     assert.equal(done.next_job.request_id, 'req_fan_q1', 'next_job is the first of next_jobs');
     assert.equal(new Set(done.next_jobs.map(j => j.claim_id)).size, 3, 'three real claims');
+    assert.deepEqual(done.handoff_claims,done.next_jobs.map(({request_id,claim_id,lease_expires_at})=>
+      ({request_id,claim_id,lease_expires_at})));
+    assert.ok(Object.keys(done).indexOf('handoff_claims')<Object.keys(done).indexOf('next_job'));
+    assert.match(done.guidance,/every handed job.*before a long check/);
+    assert.match(done.next_action,/^Start the 3 jobs already granted in handoff_claims/);
+    assert.equal(done.ready_queued,2,'report ready jobs beyond the existing grants');
+    assert.ok(done.recommended_claims<=done.ready_queued,'never recommend already handed work again');
     assert.deepEqual(await b.queuedIds(), ['req_fan_q4', 'req_fan_q5'], 'only three left the queue');
     for (const id of ids) assert.equal((await b.ok('get', { request_id: id })).status, 'claimed');
     const again = await b.finish(first);

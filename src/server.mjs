@@ -31,6 +31,7 @@ import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMar
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
+import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
@@ -487,7 +488,10 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&toolNames.has('list_tools')
     ? {guidance:[response.guidance,WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
-  const enriched={...response,...questionGuidance,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+  const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
+  const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
+  const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
+  const enriched={...response,...questionGuidance,...pinReadiness,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||response.assignment?.execution_scope!=='implementation') return enriched;
   if(workerSurface&&workspaceAllowed===null) {
     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
@@ -500,7 +504,6 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(workerSurface&&!workspaceAllowed) return enriched;
   const target=store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(response.request_id)?.target_worker??worker;
   if(!mayPrepareCheckMetadata(response,target,subject)) return {...enriched,available_checks:[],available_checks_error:'repository_policy_denied'};
-  const execution=response.execution??store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id).execution;
   return {...enriched,...workspace.availableChecksResponse(response.assignment,null,execution,target)};
 }
 // Worker-written text in an owner read is masked on the way out. The database keeps the exact text, so a retried finish
@@ -1063,9 +1066,12 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
       :'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
-  const {next_action:previousAction,free_lanes:previousFree,...rest}=reply;
+  const {next_action:previousAction,free_lanes:previousFree,handoff_claims,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
-  const response={next_action,free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
+  const action=handoff_claims?.length>1
+    ? `Start the ${handoff_claims.length} jobs already granted in handoff_claims, using each matching claim ID. ${next_action}`
+    : next_action;
+  const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
@@ -1198,7 +1204,11 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
       const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
-      if(setting.maxJobs>1) return {...rest,next_job:job,next_jobs:jobs,guidance};
+      if(setting.maxJobs>1) {
+        const handoff_claims=jobs.map(({request_id,claim_id,lease_expires_at})=>({request_id,claim_id,lease_expires_at}));
+        return {handoff_claims,...rest,next_job:job,next_jobs:jobs,guidance:
+          'Start every handed job that you can work now. Send its own progress before a long check, using the matching request and claim IDs in handoff_claims. '+guidance};
+      }
       return {...rest,next_job:job,guidance};
     }
     const pausedAfterWait=pausedReply();
@@ -1601,12 +1611,18 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
         store.applyFacadeWithdrawal(requestId);
-        const existing=store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(requestId);
+        const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
+        const existing=findExisting(),request=existing?null:store.get(requestId);
         let captureEvidence=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
+        const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
+        const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
+        const priorPins=pinsOf(existing);
+        const pinChecks=hasWorkerPin||priorPins?.length?boundWorkerPinChecks(workerRuns.runs,{
+          request,requestId,claimId,worker,previous:priorPins,
+        }):[];
         if(!existing) {
           store.assertQuestionsResolved(requestId,claimId,a.outcome);
-          const request=store.get(requestId);
           const pagedRead=request.assignment.paged_read_scope===true;
           if(pagedRead&&a.artifact_ids?.length) throw new Error('paged read scope does not support artifacts');
           const needsWorkspace=workspaceEnabled&&(a.artifact_ids?.length||request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length);
@@ -1643,10 +1659,19 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           const capture=captureEvidence;
           captureEvidence=onRollback=>{
             store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
-            return capture?.(onRollback)??null;
+            const evidence=capture?.(onRollback)??null;
+            return pinChecks.length?{...evidence,worker_pin_checks:pinChecks}:evidence;
           };
         }
-        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
+        // A concurrent finish may have committed during workspace awaits.
+        // Only its original pin evidence is eligible for exact replay.
+        if(request?.execution==='worker') {
+          const committed=pinsOf(findExisting());
+          if(committed&&(committed.length||hasWorkerPin))
+            boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
+        }
+        const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
+        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
@@ -1760,6 +1785,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return error;
       }
