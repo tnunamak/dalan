@@ -267,6 +267,7 @@
   "timeout --kill-after=5s 180s nice -n 10 node scripts/mirror-dangling-refs-test.mjs",
   "node scripts/mirror-admission-limits-test.mjs",
   "node scripts/work-order-test.mjs",
+  "node --test src/admission-forecast.test.mjs",
   "node --test scripts/parity-store-test.mjs",
   "node scripts/work-order-e2e.mjs",
   "node scripts/adapter-conformance-test.mjs",
