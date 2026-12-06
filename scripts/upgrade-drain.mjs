@@ -78,18 +78,30 @@ async function main() {
   }
   if(untilQuiescent) {
     // A gate that was already closed belongs to the operator (or another drain) and is never reopened here.
-    const alreadyClosed=cli('quiesce','status')?.on===true;
+    const initial=cli('quiesce','status');
+    const alreadyClosed=initial?.on===true;
     if(alreadyClosed)console.log('Admission was already quiesced; this drain leaves the gate as it is.');
     else gateClosed=true;
-    if(cli('quiesce','on')?.on!==true)fail('dalan quiesce on did not report the gate as closed.');
+    const supportsPhases=['open','legacy','draining','sealing','sealed'].includes(initial?.phase);
+    const mode=supportsPhases&&!alreadyClosed?'drain':alreadyClosed&&supportsPhases?null:'on';
+    if(mode&&cli('quiesce',mode)?.on!==true)fail(`dalan quiesce ${mode} did not report the gate as closed.`);
     console.log('Admission is quiesced. Live leases survive a restart using the same database and are not waited on.');
     const names=gateCounters;
+    let sealRequested=false;
     for(;;) {
       const status=cli('quiesce','status');
       if(!status||typeof status!=='object'||names.some(name=>!Number.isSafeInteger(status[name])||status[name]<0))
         fail('dalan quiesce status returned invalid in-flight counters.');
       if(status.on!==true)fail('dalan quiesce status says admission is open after quiesce on.');
-      if(names.every(name=>status[name]===0))break;
+      if(names.every(name=>status[name]===0)) {
+        if(!supportsPhases||status.phase==='sealed')break;
+        if(sealRequested)fail('dalan quiesce status did not confirm the snapshot barrier.');
+        if(!['draining','legacy','sealing'].includes(status.phase))fail('dalan quiesce status returned an invalid phase.');
+        const sealed=cli('quiesce','seal');
+        if(!['sealing','sealed'].includes(sealed?.phase))fail('dalan quiesce seal did not report the snapshot barrier.');
+        sealRequested=true;
+        continue;
+      }
       if(Date.now()>=deadline)fail('Upgrade drain timed out while work was still in flight.');
       await delay(Math.min(1000,Math.max(0,deadline-Date.now())));
     }
