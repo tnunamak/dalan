@@ -8,10 +8,10 @@ import {parseWorkers} from './workers.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
 const workers=parseWorkers({workers:{['dot']:{}}},{builtin:true,builtinConnectionIds:()=>[connection]});
-function fixture(t){
+function fixture(t,optionsOverride={}){
   const home=mkdtempSync(join(tmpdir(),'ordinary-rewake-')),file=join(home,'fixture.db');
   let now=Date.parse('2026-12-05T17:00:00.000Z'),live=true;
-  const options={capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection};
+  const options={capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection,...optionsOverride};
   const open=()=>{
     const store=new Store(file,options);
     store.limits={...store.limits,laneCapacity:8};
@@ -198,4 +198,21 @@ test('a current zero prevents an initial callback without discarding it',t=>{
   f.observe(1);
   assert.equal(f.store.due().some(row=>row.id===initial.id),true);
   assert(f.store.startAttempt(initial.id,null));
+});
+
+
+test('a named wake on the batch route leads with queue acquisition guidance',t=>{
+  const f=fixture(t,{batchWorkerWakes:true}), initial=f.list()[0];
+  const notification=JSON.parse(initial.body);
+  assert.equal(notification.data.request_id,request);
+  assert.match(notification.data.title,/list_pending.*claim_command/);
+  assert.match(notification.data.title,/one batch/);
+  assert.ok(notification.data.title.length<=160);
+  const started=f.store.startAttempt(initial.id,null);
+  assert(started);
+  f.store.finishAttempt(initial.id,started.attempt_id,'delivered');
+  f.advance(100_000);
+  f.observe(4);
+  assert.equal(f.tick(),1);
+  assert.deepEqual(JSON.parse(f.list().at(-1).body).data,notification.data);
 });

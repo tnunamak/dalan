@@ -427,6 +427,7 @@ export class Store {
     this.connectionIsLive=options.connectionIsLive??null;
     this.repositoryReady=options.repositoryReady??(()=>true);
     this.repositoryOfferReady=options.repositoryOfferReady??this.repositoryReady;
+    this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
     this.startedMs=this.nowMs();
     refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true);
@@ -2242,7 +2243,11 @@ export class Store {
     if (existing && (!force || existing.state!=='delivered')) return existing.id;
     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
     if(!this.repositoryReady(payload,sub.worker)) return null;
-    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:(title??payload.brief).slice(0,160)},cursor:null});
+    // Keep an exact request ID for wake routing while giving a batch worker the action to take first.
+    const wakeTitle=this.batchWorkerWakes&&this.namedWakeSubscription(sub)
+      ? 'Call list_pending first. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.'
+      : title??payload.brief;
+    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:wakeTitle.slice(0,160)},cursor:null});
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
     return eventId;
   }

@@ -509,6 +509,8 @@ try {
       const first = await b.finish(held);
       assert.equal(first.next_job?.request_id,'req_serial_second');
       assert.ok(first.next_job.claim_id);
+      assert.deepEqual(first.handoff_claims?.map(job=>job.claim_id),[first.next_job.claim_id]);
+      assert.match(first.next_action,/^Start all jobs already granted/);
       const replay = await b.finish(held);
       assert.equal(replay.next_job.claim_id,first.next_job.claim_id);
       assert.deepEqual(await b.queuedIds(),['req_serial_third']);
@@ -522,6 +524,32 @@ try {
       assert.deepEqual(await b.queuedIds(),['req_serial_after_empty']);
     } finally { await b.stop(); }
     pass('a batch-profile serial worker refills one job per finish and replay never grants fresh work');
+  }
+
+  // An expired automatic offer pauses handoffs, never an explicit batch claim by a ready worker.
+  {
+    const b = await startBridge('batch-after-missed-handoff', {finish_handoff: {wait_ms: 0, max_jobs: 1, idle_lease_ms: 1500}},
+      {max_claimed_outer_assignments: 8, worker_lane_capacity: 8}, {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
+    try {
+      const held = await b.claimNew('req_pause_first');
+      const second = await b.claimNew('req_pause_other');
+      await b.submit('req_pause_missed');
+      const done = await b.finish(held);
+      assert.equal(done.next_job?.request_id,'req_pause_missed');
+      await b.awaitRequeue(done.next_job);
+      await b.submit('req_pause_ready1');
+      await b.submit('req_pause_ready2');
+      const paused = await b.finish(second);
+      assert.equal(paused.next_job,undefined,'the automatic handoff is paused');
+      const offer = await b.ok('list_pending',{free_slots:3});
+      assert.equal(offer.claim_command.arguments.next,3);
+      assert.equal(offer.claim_command.arguments.request_id,undefined);
+      const claim = await b.ok('claim',offer.claim_command.arguments);
+      assert.deepEqual(claim.claims.map(job=>job.request_id),['req_pause_missed','req_pause_ready1','req_pause_ready2']);
+      const replay = await b.ok('claim',offer.claim_command.arguments);
+      assert.deepEqual(replay.acquisition_receipt,claim.acquisition_receipt);
+    } finally { await b.stop(); }
+    pass('a missed automatic handoff leaves explicit batch acquisition available');
   }
 
   // Batch clients declare their own capacity. A finish may return queued work to take,

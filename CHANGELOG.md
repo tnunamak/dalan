@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.29
+
+- Tell a worker woken for queued jobs how to take a batch before it opens one job.
+- Put grants already handed to a worker ahead of advice about additional jobs.
+
 ## 0.9.28
 
 - Keep pinned work offers fast by checking readiness in the background. Verify the exact input again before granting a claim.
