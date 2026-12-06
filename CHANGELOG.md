@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.48
+
+- Recover the status and result of a job when its source checkout is unavailable. Dalan reports which checks are unavailable with the missing checkout reason.
+
 ## 0.9.47
 
 - Read the exact bytes of an authorized sealed artifact through the requester MCP connection, including while the job is still open.
