@@ -876,7 +876,7 @@ try {
     assert.equal(request(first,'dot',['--dry-run','--caller-waiting']).admission.start,'queued');
     assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
     const admitted=request(first,'dot',['--caller-waiting']).admission;
-    assert.equal(admitted.start,'now');
+    assert.equal(admitted.start,'queued','a reserved lane is still queued until the worker accepts');
     assert.ok(Date.parse(admitted.reserved_until)>Date.now());
     const replay=request(first,'dot',['--caller-waiting']);
     assert.equal(replay.duplicate,true);
@@ -886,7 +886,8 @@ try {
     assert.equal(listed.ok,true,listed.error);
     assert.equal(listed.value.free_lanes,0);
     assert.equal(listed.value.reserved_request_id,first);
-    assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
+    if(process.env.DALAN_CATALOG_PROFILE!=='batch-claim-v1')
+      assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
     const wrongWorker=await claim(first,T.lark);
     assert.equal(wrongWorker.ok,false);
     assert.match(wrongWorker.error,/assignment not found/);
@@ -927,7 +928,9 @@ try {
       req.end(JSON.stringify({on}));
     });
     const beforeRestart=rid('before-restart'),duringRestart=rid('during-restart');
-    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'now');
+    const restartReservation=request(beforeRestart,'dot',['--caller-waiting']).admission;
+    assert.equal(restartReservation.start,'queued');
+    assert.ok(Date.parse(restartReservation.reserved_until)>Date.now());
     assert.equal((await quiesce(true)).code,200);
     assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
     assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');

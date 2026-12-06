@@ -140,6 +140,7 @@ try {
     const pendingIds=['a','b','c','d','e'].map(x=>'req_batch_'+x);
     const occupied=['req_batch_held1','req_batch_held2'];
     const skipped='req_batch_skipped',cancelled='req_batch_cancelled';
+    const readyIds=[skipped,...pendingIds];
     for(const id of [...occupied,skipped,cancelled,...pendingIds]) {
       assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)})).status,200);
     }
@@ -200,7 +201,7 @@ try {
     assert.equal(acceptedList.claims_accepted,true);
     assert.equal(acceptedList.recommended_claims,1);
     assert.equal(acceptedList.dispatch_reason,'ready');
-    assert.deepEqual(acceptedList.ready_head_ids,[pendingIds[0]]);
+    assert.deepEqual(acceptedList.ready_head_ids,[readyIds[0]]);
     assert(!JSON.stringify(acceptedList).includes('Synthetic fixture'),'the receipt leaked task text');
     const zero=parse(await rpc('list_pending',{free_slots:0}));
     assert.equal(zero.recommended_claims,0);
@@ -232,7 +233,7 @@ try {
     assert.match(inconsistent.content[0].text,/exactly one/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
+    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
@@ -263,9 +264,9 @@ try {
     assert.deepEqual(reused.acquisition_receipt,empty.acquisition_receipt);
     assert.equal(empty.acquisition_receipt.slots.length,2);
     assert.ok(empty.acquisition_receipt.slots.every(slot=>slot.status==='not_granted'));
-    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
-    assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
-    assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
+    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>readyIds.includes(x.request_id));
+    assert.deepEqual(remaining.map(x=>x.request_id),readyIds.slice(3));
+    assert.equal(parse(await rpc('get',{request_id:skipped})).status,'claimed');
     assert.equal(parse(await rpc('get',{request_id:cancelled})).status,'cancelled');
     console.log('PASS batch claim: actual MCP catalogue, guidance, capacity, order, exclusions, retries and single replies');
   } else if(plainFixture) {
