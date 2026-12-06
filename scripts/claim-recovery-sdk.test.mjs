@@ -53,3 +53,24 @@ test('an unavailable inspection cannot claim the job is queued; definitive refus
   await assert.rejects(runRecoverableClaim(()=>{throw new TypeError('fault');},{acquisitionId,inspect:()=>{throw new Error('read unavailable');}}),
     e=>e.detail.code==='claim_reconcile_required'&&e.detail.claim_state==='unknown');
 });
+
+test('an escaped SDK dispatch failure carries verified claim recovery',()=>fixture(async({store,grant,inspect})=>{
+  const rpc={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'claim',arguments:{request_id:id,claimant,acquisition_id:acquisitionId}}};
+  async function escapedFailure(commit) {
+    const exchange=await sdkHttpExchange({rpc,headers:{'mcp-protocol-version':'2026-07-28'},
+      dispatch(){if(commit)grant();throw new TypeError('fixture dispatch failure');},
+      recoverDispatch(message){
+        const e=new ClaimRecoveryError('sdk_dispatch',inspect());
+        return {jsonrpc:'2.0',id:message.id,result:{isError:true,structuredContent:e.detail}};
+      }});
+    try{return await exchange.response.json();}
+    finally{await exchange.close();}
+  }
+  const queued=await escapedFailure(false);
+  assert.equal(queued.result?.structuredContent.claim_state,'queued_no_grant');
+  assert.equal(store.get(id).claim??null,null);
+  const committed=await escapedFailure(true);
+  assert.equal(committed.result?.structuredContent.claim_state,'original_grant_observed');
+  assert.equal(grant().claim_id,store.get(id).claim.claim_id);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(id).n,1);
+}));

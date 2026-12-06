@@ -20,7 +20,7 @@ export function workerHttpResult(rpc,headers,result) {
 
 // The caller has already bounded the body, validated the route, and resolved the
 // authenticated principal. Do not pass its bearer/route secret into the transport.
-export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,onFrame=()=>{}}){
+export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,recoverDispatch,onFrame=()=>{}}){
   // The SDK's legacy streamable transport will reject the 2026 header by
   // design. The per-request transport is its modern binding.
   const header=headers?.['mcp-protocol-version'];
@@ -35,7 +35,10 @@ export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,
     void (async()=>{
       let response;
       try{response=await dispatch(message);}
-      catch{response={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};}
+      catch{
+        try { response=recoverDispatch?.(message); } catch { /* use the standard fallback if recovery itself fails */ }
+        response??={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};
+      }
       if(signal?.aborted)return;
       onFrame(response);
       await sdk.send(response,{relatedRequestId:message.id});
