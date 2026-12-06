@@ -54,7 +54,8 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
-import { assignmentInput, loadCapacity, mirrorPath, pinnedMirrorReady } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -165,11 +166,12 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
 let restartPhase='open';
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
+const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinnedMirrorReady,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.

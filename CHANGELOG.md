@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.28
+
+- Keep pinned work offers fast by checking readiness in the background. Verify the exact input again before granting a claim.
+- Give a worker configured for one successor its next queued job after finishing on the batch route.
+
 ## 0.9.27
 
 - Give a worker with free lanes another chance to pick up ready jobs, even if a different job was just announced.
