@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.20
+
+- Remind an available worker about waiting work when its last capacity report is out of date. A delayed job no longer prevents a reminder for the next eligible job.
+- Keep hosted release checks moving when a test stalls.
+
 ## 0.9.19
 
 - Offer work through native subagents to workers whose existing grants use older permission names.
