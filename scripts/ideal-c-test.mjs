@@ -95,6 +95,15 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
   };
   const tool=async(name,args)=>rpc('tools/call',{name,arguments:args});
   const receipt=reply=>{assert.equal(reply.isError,false,JSON.stringify(reply)); return JSON.parse(reply.content[0].text);};
+  const releaseFixtureClaim=async(request_id,claim_id)=>{
+    assert.equal(typeof claim_id,'string','the fixture must receive an actual grant');
+    const row=await admin(`/get?id=${request_id}&peek=1`);
+    assert.equal(row.status,200,JSON.stringify(row.value));
+    if(row.value.status!=='claimed') return;
+    // A failed assertion must not strand this fixture's shared worker lane.
+    // Normal assertions still observe the original exact worker receipt.
+    receipt(await tool('finish',{request_id,claim_id,outcome:'blocked',result:'Test fixture stopped before it completed.'}));
+  };
   const submit=(request_id,route='/submit',extra={})=>admin(route,{owner_token:owner,delivery:'none',...extra,assignment:{
     schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',
   }});
@@ -129,7 +138,12 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
 
   await t.test('worker checks bind exact source to the held claim and selector with worker provenance',async t=>{
     const workers=path.join(config,'workers.json');
-    t.after(()=>rmSync(workers,{force:true}));
+    const pinGrants=[];
+    t.after(async()=>{
+      try {
+        for(const [requestId,claimId] of pinGrants) await releaseFixtureClaim(requestId,claimId);
+      } finally { rmSync(workers,{force:true}); }
+    });
     writeFileSync(workers,JSON.stringify({default_execution:'host',workers:{dot:{connections:[
       {issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:[],capabilities:['t3']}}}),{mode:0o600});
     updateWorkerRepoPolicy(workers,'dot','allow','example/pin');
@@ -167,7 +181,10 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(await pending(),true,'the same job becomes offerable once its restored pin is verified');
     const claim=receipt(await tool('claim',{request_id,claimant:'fixture-pin'}));
     const {claim_id}=claim;
-    const held=receipt(await tool('get',{request_id,claim_id}));
+    pinGrants.push([request_id,claim_id]);
+    const held=receipt(await tool('get',{request_id}));
+    assert.equal(held.status,'claimed');
+    assert.equal(held.claim_lease.mode,'request_only');
     assert.equal(held.worker_check_readiness.state,'worker_runtime_pin_unverified');
     assert.equal(held.worker_check_readiness.runnable,false);
     const binding={request_id,claim_id,repository,selector};
@@ -214,6 +231,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal((await admin('/submit',{owner_token:owner,delivery:'none',execution:'worker',
       assignment:{...assignment,request_id:missing}})).status,200);
     const missingClaim=receipt(await tool('claim',{request_id:missing,claimant:'fixture-pin-missing'}));
+    pinGrants.push([missing,missingClaim.claim_id]);
     receipt(await tool('finish',{request_id:missing,claim_id:missingClaim.claim_id,outcome:'blocked',
       result:'approved source unavailable',run_limit:'worker_pin_missing'}));
     const withheld=(await admin(`/get?id=${missing}&peek=1`)).value;
@@ -222,7 +240,8 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.deepEqual(withheld.checks,[]);
   });
 
-  await t.test('D14: typical hosted-session length from worker-reported sessions shows in track record and admission',async()=>{
+  await t.test('D14: typical hosted-session length from worker-reported sessions shows in track record and admission',async t=>{
+    assert.ok(receipt(await tool('list_pending',{})).free_lanes>0,'prior fixtures must release their grants before the next case');
     const minute=60000, now=Date.now();
     const finishWithSession=async(request_id,spanMin,startedAgoMin)=>{
       assert.equal((await submit(request_id)).status,200);
@@ -253,6 +272,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     // Malformed or implausible sessions are refused before any report exists.
     assert.equal((await submit('ideal_c_bad_session')).status,200);
     const bad=receipt(await tool('claim',{request_id:'ideal_c_bad_session',claimant:'fixture'}));
+    t.after(()=>releaseFixtureClaim('ideal_c_bad_session',bad.claim_id));
     const iso=ms=>new Date(ms).toISOString();
     for(const session of [{started_at:iso(now),ended_at:iso(now-minute)},{started_at:'yesterday',ended_at:iso(now)},{started_at:iso(now-3*86400000),ended_at:iso(now)},{started_at:iso(now),ended_at:iso(now+3600000)}]) {
       assert.equal((await tool('finish',{request_id:'ideal_c_bad_session',claim_id:bad.claim_id,outcome:'completed',result:'x',session})).isError,true,JSON.stringify(session));
