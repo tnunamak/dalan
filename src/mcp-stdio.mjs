@@ -698,7 +698,12 @@ export async function main({ input = process.stdin, output = process.stdout, max
     // without allocation growth or sacrificing the next valid reply.
     for await(const line of inputFrames(input,maxFrameBytes)){
       if(line===null){await send(rpcError(null,-32600,'request frame exceeds byte limit'));continue;}
-      if(line.trim())admitted.write(line+'\n');
+      if(!line.trim())continue;
+      // The SDK silently drops syntax errors. Reply while this complete frame
+      // is still available, then let the SDK handle valid JSON and framing.
+      try { JSON.parse(line); }
+      catch { await send(rpcError(null,-32700,'parse error')); continue; }
+      admitted.write(line+'\n');
     }
     await Promise.all(inflight);
   } finally {

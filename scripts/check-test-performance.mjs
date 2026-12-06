@@ -166,10 +166,13 @@ export function checkPerformance(dir = root) {
     'Keep the full smoke profile available even when an ordinary commit selects fewer tests.');
   const workflow = read('.github/workflows/test.yml');
   check(/^on:\n  pull_request:\n  workflow_dispatch:$/m.test(workflow) &&
-    /\bneeds: performance-policy\b/.test(workflow) && workflow.includes('run: node scripts/check-test-performance.mjs') &&
+    workflow.includes('needs: [performance-policy, test-plan, test-shard]') &&
+    workflow.includes('run: node scripts/check-test-performance.mjs') &&
     workflow.includes('run: node --test scripts/test-performance.test.mjs') &&
-    workflow.includes('npm test -- --pr-base "$PR_BASE"'),
-  'Require Performance policy on every PR and use its verified base for affected feedback.');
+    workflow.includes('node scripts/hosted-test-shards.mjs') &&
+    workflow.includes('node scripts/test-segments.mjs --ordinals "$TEST_ORDINALS" --manifest-sha256 "$MANIFEST_SHA256"') &&
+    workflow.includes("DALAN_TEST_VERIFY_DEPENDENCIES: '1'"),
+  'Require the Performance policy and all manifest-bound test shards on every PR.');
   check(/assertTestPerformance\(\);\s*const result = await runTestQualification/.test(files['scripts/test-segments.mjs']),
     'Check performance before launching qualification while retaining every segment receipt.');
   return errors;

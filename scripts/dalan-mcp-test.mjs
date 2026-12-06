@@ -148,15 +148,13 @@ for (const state of ['live', 'break', 'no_live_subscription']) {
     Buffer.from(' '), make('é'), Buffer.from('\n'),
     Buffer.from('   '), make('é'), Buffer.from('\n'),
     boundary.subarray(0, limit - 2), boundary.subarray(limit - 2), Buffer.from('\r'),
-    Buffer.from('\n'), make(9),
+    Buffer.from('\n'), Buffer.from('{\n'), make(9),
   ]);
   await main({ input, maxFrameBytes: limit, output: { write: text => responses.push(JSON.parse(text)) } });
-  assert.equal(responses.length, 4);
-  for (const error of responses.slice(0, 2)) {
-    assert.equal(error.id, null);
-    assert.equal(error.error?.code, -32600);
-  }
-  assert.deepEqual(responses.slice(2).map(frame => frame.id).sort(), [9, 'é'].sort());
+  assert.equal(responses.length, 5);
+  assert.deepEqual(responses.filter(frame => frame.id === null).map(frame => frame.error?.code).sort(),
+    [-32600, -32600, -32700].sort());
+  assert.deepEqual(responses.filter(frame => frame.result).map(frame => frame.id).sort(), [9, 'é'].sort());
 }
 
 const repo = path.resolve(import.meta.dirname, '..');

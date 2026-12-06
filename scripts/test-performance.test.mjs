@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { planAffectedOrdinals, readTestChanges } from './test-affected.mjs';
 import { checkFixturePerformance, checkPerformance } from './check-test-performance.mjs';
+import { planHostedTestShards } from './hosted-test-shards.mjs';
 
 const a = 'scripts/a-test.mjs';
 const b = 'scripts/b-test.mjs';
@@ -57,6 +58,13 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
     assert.match(error.stdout, /source read outside the test dependency graph: scripts\/hidden\.mjs/);
     return true;
   });
+  env.DALAN_TEST_VERIFY_DEPENDENCIES = '1';
+  assert.throws(() => run('--ordinals', '1', '--manifest-sha256', hash(manifest)), error => {
+    assert.equal(error.status, 1);
+    assert.match(error.stdout, /source read outside the test dependency graph: scripts\/hidden\.mjs/);
+    return true;
+  });
+  delete env.DALAN_TEST_VERIFY_DEPENDENCIES;
   write(a, 'console.log("A ran with local change")');
   git('add', a);
   write(a, 'console.log("A ran")');
@@ -150,4 +158,14 @@ test('each optimized fixture rejects a regression to its former setup', () => {
 
 test('the checkout enforces the performance decisions', () => {
   assert.deepEqual(checkPerformance(), []);
+});
+
+test('hosted shards cover every original ordinal once, including identical commands', () => {
+  const source = JSON.stringify(['one slow command', 'quick command', 'quick command', 'new command']);
+  const timings = {'one slow command': 100, 'quick command': 1};
+  const plan = planHostedTestShards(source, timings, 2);
+  assert.equal(plan.manifestSha256, hash(source));
+  assert.deepEqual(plan.matrix.include, [{shard: 1, ordinals: '1'}, {shard: 2, ordinals: '2,3,4'}]);
+  assert.deepEqual(planHostedTestShards(source, timings, 16).matrix.include.length, 4);
+  assert.throws(() => planHostedTestShards(source, timings, 0), /invalid test shard count/);
 });
