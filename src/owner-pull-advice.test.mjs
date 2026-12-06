@@ -57,7 +57,7 @@ test('each owned signal is fresh and a different token gets no worker data',()=>
   try{
     const signal=createSignal({dir,store,workerNames:()=>['dot','muse'],publicUrl:'https://fixture.invalid',log:entry=>log.push(entry),now:()=>at});
     const real=worker=>new URL(signal.tokenUrl({worker}).url).pathname;
-    const dot=real('dot'), muse=real('muse');
+    const primarySignal=real('dot'), alternateSignal=real('muse');
     const get=url=>{
       let status,body;
       assert.equal(signal.handle({url,method:'GET',socket:{remoteAddress:'fixture'}},{
@@ -65,11 +65,11 @@ test('each owned signal is fresh and a different token gets no worker data',()=>
       }),true);
       return {status,body:body===undefined?null:JSON.parse(body)};
     };
-    assert.deepEqual(get(dot),{status:200,body:{work:false,ready_queued:0}});
+    assert.deepEqual(get(primarySignal),{status:200,body:{work:false,ready_queued:0}});
     ready=3;at+=5500;
-    assert.deepEqual(get(dot),{status:200,body:{work:true,ready_queued:3}});
+    assert.deepEqual(get(primarySignal),{status:200,body:{work:true,ready_queued:3}});
     at+=5500;
-    assert.deepEqual(get(muse),{status:200,body:{work:false,ready_queued:0}});
+    assert.deepEqual(get(alternateSignal),{status:200,body:{work:false,ready_queued:0}});
     assert.deepEqual(get('/signal/'+'0'.repeat(64)),{status:404,body:null});
     assert.equal(reads,3);
     assert.ok(log.every(row=>!('ready_queued' in row)));
@@ -94,8 +94,8 @@ test('new guidance changes the instruction digest, not the declared tool schema'
 });
 
 test('local status separates last hint, ready jobs and free lanes',()=>{
-  const status={worker_pull_offers:{dot:{free_lanes:8,ready_queued:3,last_observed_hint:null},muse:{free_lanes:8,ready_queued:8,last_observed_hint:{recommended_claims:2}}}};
+  const status={worker_pull_offers:{primary:{free_lanes:8,ready_queued:3,last_observed_hint:null},alternate:{free_lanes:8,ready_queued:8,last_observed_hint:{recommended_claims:2}}}};
   const text=formatStatusSummary(status,{home:'/synthetic'});
-  assert.match(text,/dot pull: 8 free lanes, 3 ready, last hint unknown/);
-  assert.match(text,/muse pull: 8 free lanes, 8 ready, last hint 2/);
+  assert.match(text,/primary pull: 8 free lanes, 3 ready, last hint unknown/);
+  assert.match(text,/alternate pull: 8 free lanes, 8 ready, last hint 2/);
 });
