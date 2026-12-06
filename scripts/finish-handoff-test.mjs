@@ -581,24 +581,23 @@ try {
     assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
-  // A batch worker with an untouched expired handoff is offered work without
-  // having another lane occupied on its behalf. Its explicit claim still works.
+  // A current batch client can recover a previously issued handoff, while its
+  // fresh finishes keep queued jobs available for explicit acquisition.
   {
-    const b=await start('batch-lapsed', { finish_handoff: { wait_ms: 0, idle_lease_ms: 2000 } },
-      { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
-    const first=await b.claimNew('req_batch_first');
-    await b.submit('req_batch_idle');
-    const handed=(await b.finish(first)).next_job;
-    assert.equal(handed?.request_id,'req_batch_idle');
-    await b.awaitRequeue(handed);
-    const next=await b.claimNew('req_batch_next');
-    await b.submit('req_batch_fresh');
-    const reply=await b.finish(next);
-    assert.equal(reply.next_job,undefined);
-    assert.match(reply.next_action,/claim with next=/);
-    const chosen=await b.ok('claim',{request_id:'req_batch_fresh',claimant:'fixture-worker'});
-    assert.ok(chosen.claim_id);
-    pass('a missed batch handoff pauses only automatic acquisition');
+    const b=await start('batch-replay', {finish_handoff:{wait_ms:0}},
+      {max_claimed_outer_assignments:4}, {DALAN_CATALOG_PROFILE:'batch-claim-v1'});
+    const first=await b.claimNew('req_replayed_finish');
+    await b.submit('req_replay_held');
+    const done=await b.finish(first);
+    assert.equal(done.next_job,undefined);
+    const existing=await b.ok('claim',{request_id:'req_replay_held',claimant:'fixture-worker',
+      acquisition_id:`handoff-${first.claim_id}`});
+    await b.submit('req_replay_fresh');
+    const replay=await b.finish(first);
+    assert.equal(replay.receipt_id,done.receipt_id);
+    assert.equal(replay.next_job?.claim_id,existing.claim_id);
+    assert.deepEqual(await b.queuedIds(),['req_replay_fresh']);
+    pass('batch finish recovers an earlier handoff without acquiring fresh work');
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,
