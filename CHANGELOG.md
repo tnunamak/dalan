@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.26
+
+- Stop offering a queued job when its worker loses destination permission. The original job can become available again when its approved destination returns.
+- Recover an already accepted offer while the bridge drains for a restart.
+
 ## 0.9.25
 
 - Review ordinary source in dynamic route directories and other paths that mention credentials. Environment files and known credential stores stay out of the approved file list.
