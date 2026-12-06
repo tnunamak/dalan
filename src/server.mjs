@@ -1186,6 +1186,42 @@ async function handOffNextJob(args) {
   handoffsInFlight.set(key,run);
   return run;
 }
+
+const pollHandoffsInFlight=new Map();
+async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
+  const {worker,subject}=principal;
+  const setting=workers.workers.get(worker)?.finishHandoff;
+  if(!batchClaimProfile||!setting?.onPoll||!principal.scopes.has('dalan.work')||
+      (!principal.local&&(!principal.builtin||!connectionId||!store.connectionIsLive(connectionId)))||
+      signal?.aborted||quiescing()||store.paused()) return null;
+  const key=JSON.stringify([worker,subject,connectionId]);
+  if(pollHandoffsInFlight.has(key)) return pollHandoffsInFlight.get(key);
+  const offer=async()=>{
+    const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
+        AND c.acquisition_id LIKE 'handoff-%' AND a.status='claimed' AND a.cancelled_at IS NULL
+        AND c.first_workspace_tool_at IS NULL AND c.last_progress_at IS NULL
+      ORDER BY c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
+    if(pending) return {request_id:pending.request_id,claim_id:pending.claim_id,lease_expires_at:store.leaseExpiresAt(pending)};
+    const pickup=batchRoom(principal,freeSlots);
+    if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
+    const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
+    if(!next) return null;
+    try {
+      const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
+        acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
+        principal,undefined,signal);
+      return grant?.claim_id?{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at}:null;
+    } catch(error) {
+      log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});
+      return null;
+    }
+  };
+  const run=offer().finally(()=>pollHandoffsInFlight.delete(key));
+  pollHandoffsInFlight.set(key,run);
+  return run;
+}
+
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
@@ -1606,6 +1642,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
+      const handed=await handOffOnPoll(principal,connectionId,a.free_slots,signal);
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
@@ -1620,7 +1657,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
