@@ -209,17 +209,18 @@ try {
 
   write('.env.production', 'DO_NOT_INLINE_ENV\n');write('release.key', 'DO_NOT_INLINE_KEY\n');
   write('auth-helper.mjs', 'export const helper = 1; // AUTH_HELPER_CODE\n');write('safe.txt', `ghp_${'X'.repeat(30)}\n`);
-  write('signing/release.sh', 'DO_NOT_INLINE_SIGNING\n');
+  write('signing/release.sh', 'printf RELEASE_SOURCE_CODE\n');
   write('image.bin', Buffer.from([0, 255, 1, 2]));write('untracked.bin', Buffer.from([0, 255, 3]));
   git('add', '.env.production', 'release.key', 'auth-helper.mjs', 'image.bin');
   fs.symlinkSync('/outside/requester', join(work, 'link.txt'));
   const {assignment: safe, repositoryContext: visibility} = await prepareAssignmentWithContext(request, options);
-  for (const file of ['.env.production', 'release.key', 'safe.txt', 'signing/release.sh']) assert.ok(safe.brief.includes(`omitted: ${file} (sensitive)`), file);
+  for (const file of ['.env.production', 'release.key', 'safe.txt']) assert.ok(safe.brief.includes(`omitted: ${file} (sensitive)`), file);
   // a code file named for what it handles is not sensitive by name: it is packed
   assert.ok(!safe.brief.includes('omitted: auth-helper.mjs') && safe.brief.includes('AUTH_HELPER_CODE'), 'auth-helper.mjs omitted');
+  assert.ok(!safe.brief.includes('omitted: signing/release.sh') && safe.brief.includes('RELEASE_SOURCE_CODE'), 'signing script omitted');
   assert.match(safe.brief, /omitted: image.bin \(binary\)/);assert.match(safe.brief, /omitted: untracked.bin \(binary\)/);assert.match(safe.brief, /omitted: link.txt \(symlink\)/);
   assert.match(visibility, /3 uncommitted files: "\.env\.production", "image\.bin", "release\.key"/);
-  assert.match(visibility, /4 untracked files: "link\.txt", "safe\.txt", "signing\/release\.sh", "untracked\.bin"/);
+  assert.match(visibility, /3 untracked files: "link\.txt", "safe\.txt", "untracked\.bin"/);
   assert.match(visibility, /1 unpushed commit touching 1 path: "a\.txt"/);
   assert.doesNotMatch(visibility, /new\.txt|auth-helper\.mjs|final worktree|ghp_X/);
   assert.doesNotMatch(safe.brief, /DO_NOT_INLINE|ghp_X|outside\/requester/);assert.match(safe.brief, /\+final worktree/);admitted(safe);
