@@ -216,3 +216,21 @@ test('a named wake on the batch route leads with queue acquisition guidance',t=>
   assert.equal(f.tick(),1);
   assert.deepEqual(JSON.parse(f.list().at(-1).body).data,notification.data);
 });
+
+test('batch polling without a slot declaration gets one retry wake for the ready queue',t=>{
+  const f=fixture(t,{batchWorkerWakes:true});
+  const ids=[request,'fixture_batch_wake_two','fixture_batch_wake_three'];
+  for(const id of ids.slice(1)) f.submit(id);
+  for(const id of ids) {
+    const sent=f.store.startAttempt(f.list(id)[0].id,null);
+    assert(sent);
+    f.store.finishAttempt(sent.id,sent.attempt_id,'delivered');
+  }
+  f.advance(100_000);
+  assert.equal(f.tick(),1);
+  assert.equal(f.tick(),0,'one pending callback already invites the whole batch');
+  assert.equal(f.store.batchClaimRoom(subject,'dot',8,8).available,8);
+
+  f.observe(3);
+  assert.equal(f.tick(),2,'an authenticated declaration can request independent wakes for the other slots');
+});

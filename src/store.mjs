@@ -2782,7 +2782,7 @@ export class Store {
       this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND owner_hash IS NOT NULL AND (? OR (caller_waiting=1 AND priority='normal'))")
         .get(id,Number(this.namedWakeSubscription(sub)));
   }
-  ordinaryWakeCredit(sub,id,limits) {
+  ordinaryWakeCredit(sub,id,limits,{allowUndeclaredWave=true}={}) {
     const connection=this.subscriptionConnection(sub);
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const observed=this.db.prepare('SELECT observed_at,free_lanes FROM ordinary_rewake_capacity WHERE worker=? AND subject=? AND connection_id=?')
@@ -2793,7 +2793,7 @@ export class Store {
     const lanes=this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id);
     const service=this.workerClaimGapMs(sub.worker)>0?Math.min(lanes,1):lanes;
     // A current worker declaration and service allowance are independent ceilings.
-    return recent?Math.min(observed.free_lanes,service):service;
+    return recent?Math.min(observed.free_lanes,service):allowUndeclaredWave?service:Math.min(service,1);
   }
   ordinaryRewakeEligible(sub,id,limits=this.limits,{eventId=null}={}) {
     if(!this.subscriptionActive(sub)||this.holdingBreak(sub.worker)||this.ordinaryWakeCredit(sub,id,limits)<=0)return false;
@@ -2874,7 +2874,9 @@ export class Store {
       const named=this.namedWakeSubscription(sub)&&!brk;
       let issued=outstanding.get(sub.id).n;
       const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
-      const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
+      // One wake lets a batch client discover the whole ready queue. Only a
+      // current slot declaration justifies waking several independent runs.
+      const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits,{allowUndeclaredWave:!this.batchWorkerWakes}):1;
       if(named) {
         // A callback for another job must not reset the entire worker's refill window.
         // Already-delivered, still-queued wakes consume one opportunity until their cadence expires.
