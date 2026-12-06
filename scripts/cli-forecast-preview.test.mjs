@@ -27,8 +27,18 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job', 
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
     paths.push({url:req.url,method:req.method,id:body?.assignment?.request_id,dryRun:body?.dry_run});
     const preview = req.url === '/submit-preview' && req.method === 'POST';
-    res.writeHead(preview ? 200 : 404, {'content-type':'application/json'});
-    res.end(JSON.stringify(preview ? (body.assignment.request_id === deniedId ? denied : accepted) : {error:'fixture has no saved request'}));
+    const ownerStates = req.url === '/owner-states' && req.method === 'POST';
+    if (ownerStates) {
+      // A fresh home must have no owner receipts, and the current CLI still
+      // sends one empty page to distinguish a functioning inbox from a legacy bridge.
+      if (!Array.isArray(body?.items) || body.items.length !== 0) {
+        res.writeHead(400, {'content-type':'application/json'});
+        return res.end(JSON.stringify({error:'forecast unexpectedly produced an inbox receipt'}));
+      }
+    }
+    res.writeHead(preview || ownerStates ? 200 : 404, {'content-type':'application/json'});
+    res.end(JSON.stringify(preview ? (body.assignment.request_id === deniedId ? denied : accepted)
+      : ownerStates ? {states:[]} : {error:'fixture has no saved request'}));
   });
   const env = {PATH:process.env.PATH, HOME:home, DALAN_HOME:home, DOT_ACP_SECRET_FILE:credential};
   const cli = (...args) => promisify(execFile)(process.execPath,['bin/dalan.mjs',...args,'--json'],{env,timeout:6000});
@@ -57,6 +67,13 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job', 
     assert.deepEqual(await readdir(join(data,'receipts')).catch(error => {if(error.code === 'ENOENT') return []; throw error;}), []);
     await assert.rejects(cli('get', id, '--peek'), e => e.code === 1 && !e.stdout.includes(id));
     const inbox = await cli('inbox','--all');
+    const inboxValue = JSON.parse(inbox.stdout);
+    assert.equal(inboxValue.scope, 'all');
+    assert.equal(inboxValue.total, 0);
+    assert.deepEqual(inboxValue.items, []);
+    assert.equal(inboxValue.partial_read, undefined);
+    assert.equal(inbox.stderr, '');
+    assert.equal(paths.filter(x=>x.url==='/owner-states' && x.method==='POST').length, 1);
     assert.ok(!inbox.stdout.includes(id) && !inbox.stdout.includes(deniedId));
     assert.ok(!paths.some(x=>x.url==='/submit'));
   } finally {

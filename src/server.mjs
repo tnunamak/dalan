@@ -1,4 +1,5 @@
 import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
+import {skippedCheckActivity} from './check-response.mjs';
 import { asFreshAcpIntent } from './owner-capability.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
@@ -1521,6 +1522,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     }
     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
     if(typeof result?.error==='string') error=redactNote(result.error);
+    else error=skippedCheckActivity(name,result);
     return result;
   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
   finally {
