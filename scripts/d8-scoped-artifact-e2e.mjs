@@ -53,7 +53,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.chmodSync(join(repo, 'src/safe.txt'), 0o755);
   const writePolicy = (exceptions,sensitive_paths=[]) => fs.writeFileSync(policy, JSON.stringify({ version: 1, exceptions, sensitive_paths }), { mode: 0o600 });
   const exceptions = [{ id: 'approved-signature', github_repo: repoName, path: 'src/signature.txt', reason: 'Synthetic approval' }];
-  writePolicy(exceptions);
+  const ownerPaths=['src/signature.txt','src/café-auth.dev/settings.json','src/neighbor-auth/signature.txt'];
+  writePolicy(exceptions,ownerPaths);
   const git = (...args) => {
     const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -288,8 +289,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(submitted.body.scope_excluded.map(entry => entry.path).sort(), [
       'src/.env', 'src/café-auth.dev/settings.json', 'src/dir-link', 'src/file-link', 'src/neighbor-auth/signature.txt',
     ]);
-    const soft = submitted.body.scope_excluded.find(entry => entry.path === 'src/café-auth.dev/settings.json');
-    assert.match(soft.reason, /refused.*sensitive ancestor/);
+    const ownerExcluded = submitted.body.scope_excluded.find(entry => entry.path === 'src/café-auth.dev/settings.json');
+    assert.match(ownerExcluded.reason, /submission policy sensitive_paths/);
     const explicit = await submit('req_scope_bundle_named', { scope_paths: ['src/.env'] });
     assert.notEqual(explicit.status, 200);
     assert.match(JSON.stringify(explicit.body), /hard sensitive path exclusion/);
@@ -299,7 +300,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const quoted = 'diff --git "a/src/caf\\303\\251-auth.dev/settings.json" "b/src/caf\\303\\251-auth.dev/settings.json"\n--- "a/src/caf\\303\\251-auth.dev/settings.json"\n+++ "b/src/caf\\303\\251-auth.dev/settings.json"\n@@ -1 +1 @@\n-{}\n+{"updated":true}\n';
     const quotedResult = await submit('req_scope_bundle_patch', { inputs: [{ github_repo: repoName, base_sha: base, input_patch: quoted }] });
     assert.notEqual(quotedResult.status, 200);
-    assert.match(JSON.stringify(quotedResult.body), /patch touches excluded scope path/);
+    assert.match(JSON.stringify(quotedResult.body), /sensitive scope path.*owner sensitive_paths/);
     const { claim_id } = ok(await call('claim', { request_id:id, claimant:'fixture-worker' }));
     const binding = { request_id:id, claim_id };
     denied(await fetchArtifact({ ...binding, claim_id:'wrong-claim' }), /assignment_refused/);
@@ -354,9 +355,9 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual((await ownerGet(id)).scoped_input_manifests, [ownerManifest]);
     assert.equal(Object.hasOwn(ok(await call('get', {request_id:id})), 'scoped_input_manifests'), false);
     // Adding a path to the owner denies list between ranges invalidates the prior digest.
-    writePolicy(exceptions,['src/safe.txt']);
+    writePolicy(exceptions,[...ownerPaths,'src/safe.txt']);
     denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }), /scoped input changed/);
-    writePolicy(exceptions);
+    writePolicy(exceptions,ownerPaths);
     const cancel = await admin('/cancel', { id });
     assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
     denied(await fetchArtifact(binding), /assignment_refused/);
@@ -451,10 +452,10 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       assert(!JSON.stringify(page).includes(fixtureSecret), 'worker page metadata exposed the omitted fixture value');
     }
     assert.equal(ok(await call('read_file',{...pagedBinding,path:pagedFiles[0]})).text,'approved page text\n');
-    writePolicy(exceptions,[pagedFiles[0]]);
+    writePolicy(exceptions,[...ownerPaths,pagedFiles[0]]);
     denied(await call('read_file',{...pagedBinding,path:pagedFiles[0]}),/outside scope_paths/);
     assert(!ok(await call('list_files',{...pagedBinding,path:'large',limit:200})).files.includes(pagedFiles[0]));
-    writePolicy(exceptions);
+    writePolicy(exceptions,ownerPaths);
     for(const path of ['large/entry-000/.env','large/entry-000/.ENV','large/link.txt','outside.txt']) {
       denied(await call('read_file',{...pagedBinding,path}),/outside scope_paths/);
     }

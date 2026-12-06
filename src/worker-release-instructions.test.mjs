@@ -16,7 +16,11 @@ test('same release restarts; receipt and later work are different evidence',()=>
   const root=mkdtempSync(join(tmpdir(),'worker-release-fixture-')),file=join(root,'status.db');
   let db=new DatabaseSync(file),old=create(db);
   try{
-    assert(old.pending(firstWorker).instructions);
+    const instructions=old.pending(firstWorker).instructions;
+    assert.match(instructions,/chunk[^.]+lease_expires_at/);
+    assert.match(instructions,/progress with this request and claim ID/);
+    assert.match(instructions,/renew_claim[^.]+current revision/);
+    assert.match(instructions,/Never send progress from a detached process/);
     assert.equal(old.observed(firstWorker,old.metadata),false);
     assert.equal(old.sent(firstWorker),true);
     assert.equal(old.observed({...firstWorker,connection_id:'other'},old.metadata),false);
