@@ -3,7 +3,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {Store} from './store.mjs';
+import {Store} from '../src/store.mjs';
 
 test('transport acceptance does not acknowledge; only exact owner receipt survives a lost reply and restart',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'dalan-legacy-ack-'));

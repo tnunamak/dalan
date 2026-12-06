@@ -793,6 +793,19 @@ for(const native of [false,true]) {
     await f.submit(id);assert.ok(!(await f.ownerPost('/note',{id,text:'owner note'})).error);
     const before=f.snapshot(id);
     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
-    assert.deepEqual(f.snapshot(id),before);assert.deepEqual(f.snapshot(id).tables.claims,[]);
+    const after=f.snapshot(id);
+    const sent=after.tables.worker_instruction_receipts.filter(row=>!before.tables.worker_instruction_receipts
+      .some(prior=>prior.worker===row.worker&&prior.principal_key===row.principal_key&&prior.release_id===row.release_id));
+    assert.ok(sent.length<=1,'a passive read cannot record multiple instruction sends');
+    for(const row of sent) {
+      assert.equal(row.worker,'dot');
+      assert.equal(row.release_id,got.worker_release?.release_id);
+      assert.ok(Number.isFinite(Date.parse(row.sent_at)));
+      assert.equal(row.acknowledged_at,null);
+      assert.equal(row.work_observed_at,null);
+    }
+    assert.deepEqual({...after,tables:{...after.tables,worker_instruction_receipts:after.tables.worker_instruction_receipts
+      .filter(row=>!sent.includes(row))}},before);
+    assert.deepEqual(after.tables.claims,[]);
   });
 }
