@@ -14,7 +14,10 @@ import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startAdapter } from './acp-client.mjs';
 
-const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(homedir(),'.tmp/dalan-bridge-inbox-'));
+const repo=resolve(new URL('..',import.meta.url).pathname);
+const scratch=join(homedir(),'.tmp');
+await mkdir(scratch,{recursive:true,mode:0o700});
+const home=await mkdtemp(join(scratch,'dalan-bridge-inbox-'));
 let port=null;
 const producer='producer-thread-aaaa',other='producer-thread-bbbb';
 const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_DRAINED_INTERVAL_MS:'100',PATH:`${join(home,'bin')}:${process.env.PATH}`};
