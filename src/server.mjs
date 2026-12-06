@@ -38,7 +38,7 @@ import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
-import {ClaimRecoveryError,runRecoverableClaim} from './claim-recovery.mjs';
+import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
@@ -1548,7 +1548,7 @@ function claimObservation(args,principal) {
 
 function withClaimErrorAdvice(result,args,principal,recovery) {
   let claim_state=recovery?.claim_state??'unknown',room=null;
-  try {
+  if(!sealing())try {
     if(oauth)needScope(principal,scopeFor('claim'));
     if(!recovery&&args.request_id)claim_state=claimObservation(args,principal)??'unknown';
     store.assertLiveConnection(args.request_id??null,principal.worker,principal.builtin?(principal.connection_id??''):null);
@@ -1957,12 +1957,17 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
     case 'tools/call': {
-      if(sealing()) return quiesceRpcRefusal();
+      if(sealing()) {
+        const result=quiesceRpcRefusal();
+        return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
+      }
       try {
         const claimed=p._meta?.[releaseMetadataKey];
         const incompatible=workerRelease.refusal(principal,claimed,p.name);
-        if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
-          structuredContent:incompatible,isError:true};
+        if(incompatible&&!['list_pending','get'].includes(p.name)){
+          const result={content:[{type:'text',text:JSON.stringify(incompatible)}],structuredContent:incompatible,isError:true};
+          return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
+        }
         const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
         if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
@@ -2093,6 +2098,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(tracksClaim)outcome.state.claim_boundary='sdk_before_dispatch';
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
+      recoverDispatch:tracksClaim?message=>{
+        const args=message.params?.arguments??{};
+        const e=observeClaimFailure('sdk_dispatch',()=>sealing()?null:claimObservation(args,principal));
+        log({kind:'claim_recovery',call_id:outcome.state.call_id,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
+        const reply=withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},args,principal,e.detail);
+        return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,reply)};
+      }:undefined,
       dispatch:async message=>{
         if(tracksClaim)outcome.state.claim_boundary='dispatch';
         try {
