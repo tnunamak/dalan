@@ -7,7 +7,7 @@ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTarge
 import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
 import { createA2aRequester } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
-import { createPullPacing, describePullOffer, maxBatchPull, ownerBoundPullWorker, pullAdvice } from './pull-pacing.mjs';
+import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -41,7 +41,7 @@ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
-import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
+import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -124,7 +124,6 @@ const oauthMetadata=oauth??authConfig(undefined,false);
 if(oauthMetadata&&readEnv('DALAN_CATALOG_PROFILE')==='legacy-v46') oauthMetadata.legacyScopeNames=true;
 if(oauthMetadata) oauthMetadata.OAUTH_RESOURCE_METADATA=new URL(`/.well-known/oauth-protected-resource/${secret}/mcp`,oauthMetadata.OAUTH_AUDIENCE).href;
 const claimCapacity=loadCapacity();
-const backgroundMaxInFlight=loadBackgroundMaxInFlight();
 const catalogProfile=readEnv('DALAN_CATALOG_PROFILE')||'stable';
 const batchClaimProfile=catalogProfile==='batch-claim-v1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
@@ -194,7 +193,6 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
-const pullPacing=createPullPacing({now:()=>store.nowMs(),log});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
 // registered attachment recipient route/address. Do not fall back to a published
@@ -428,7 +426,7 @@ if(builtinMode) {
 const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
-store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
+store.capacity=claimCapacity; store.limits=redeliveryLimits;
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
 if(a2aRouteFile){
@@ -925,10 +923,9 @@ function sweepStaleLeases() {
   const ids=store.sweepStaleLeases();
   const idle=[],hard=[];
   for(const id of ids) {
-    const claim=store.db.prepare('SELECT worker,subject,connection_id,last_progress_at,run_timeout_ms,claimed_at,lease_deadline_at FROM claims WHERE request_id=?').get(id);
+    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at FROM claims WHERE request_id=?').get(id);
     const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
     (hardDeadline?hard:idle).push(id);
-    if(batchClaimProfile&&claim?.last_progress_at&&!hardDeadline) pullPacing.observe(claim,'live_idle_lease_lost');
     phaseTrace.expired(id);
   }
   if(idle.length) log({kind:'claims_lease_expired',count:idle.length,request_ids:idle});
@@ -1042,11 +1039,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const advised=pullAdvice({declared:freeSlots,available,ownerBound:freeSlots===undefined&&ownerBoundOffer(principal),
-    pacing:()=>pullPacing.free(principal,store.activeClaims(subject,worker).length)});
-  const {next,evidence}=describePullOffer({declared:freeSlots,advised,free:free_lanes,available,ready:ready.length});
-  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence};
+  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length});
+  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
@@ -1056,22 +1051,25 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     return reply;
   }
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,desired,next,evidence}=batchRoom(principal,freeSlots);
+  const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
+    gap_wait_ms>0&&ready_queued>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
       :'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
-  const {next_action:previousAction,free_lanes:previousFree,handoff_claims,...rest}=reply;
+  const {next_action:previousAction,free_lanes:previousFree,next_queued:previousQueue,handoff_claims,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
   const action=handoff_claims?.length>1
     ? `Start the ${handoff_claims.length} jobs already granted in handoff_claims, using each matching claim ID. ${next_action}`
     : next_action;
-  const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
+  const claim_command=recommended_claims>0?{tool:'claim',arguments:{next:recommended_claims},
+    guidance:'Use one batch call with next set to the number you can start now, your claimant label, and a fresh acquisition_id. Reuse that ID on an exact retry. Do not send request_id in this batch call.'}:null;
+  const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
@@ -1094,7 +1092,7 @@ function plainClaimGuidance(free, waiting) {
   return claimMoreGuidance;
 }
 // A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
+const hintGuidance=n=>batchClaimProfile?batchGuidance:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold. Report progress before your actual lease deadline. free_lanes is the bridge's limit, not your target.`;
 const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
 const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
@@ -1123,7 +1121,7 @@ async function handOffNextJob(args) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,lease,onlyWhenEmpty=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,lease,onlyWhenEmpty=false,recoverOnly=false,signal}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
@@ -1145,6 +1143,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
       for(const prior of priors) { const job=prior.state==='active'&&prior.status==='claimed'?await claim(prior.request_id,prior.acquisition_id):null; if(job) jobs.push(job); }
       return jobs.length?{jobs}:{};
     }
+    if(recoverOnly) return {};
     const started=Date.now(),tried=new Set();
     let sawQueued=false;
     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
@@ -1198,7 +1197,7 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
   if(paused) return paused;
   const setting=workers.workers.get(principal.worker)?.finishHandoff;
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
-    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,signal}),job=jobs?.[0];
+    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly:batchClaimProfile,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     if(job) {
@@ -1215,7 +1214,7 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     if(pausedAfterWait) return pausedAfterWait;
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
   }
-  const hint=store.claimHint(principal.worker);
+  const hint=batchClaimProfile?null:store.claimHint(principal.worker);
   if (!reply.receipt_id || store.paused()) return reply;
   const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
   const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
@@ -1509,9 +1508,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing&&!store.paused();
-      store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,
-        freeLanes:batchClaimProfile?Math.min(free_lanes,batchRoom(principal,a.free_slots).desired):free_lanes,
-        accepting:claims_accepted});
+      if(batchClaimProfile&&a.free_slots!==undefined)
+        store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
       const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
@@ -1674,10 +1672,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
-        if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
-          if(a.outcome==='completed') pullPacing.observe(principal,'completed');
-          else if(a.capacity_feedback) pullPacing.observe(principal,a.capacity_feedback,a.retry_after_ms??30000);
-        }
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
@@ -1865,7 +1859,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Metadata only: bodies can carry webhook secrets and worker results.
     log({kind:'mcp_inbound',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,worker:principal.worker,ua:uaToken(req)});
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
-    if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
+    if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker,principal.subject);
     outcome.state.phase='dispatch';
     if(rpc.method==='subscriptions/listen'){
       if(!oauth||principal.local||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
@@ -2117,7 +2111,7 @@ const adminServer=http.createServer(async(req,res)=>{
             worker_break:store.holdingBreak(r.target),
             ...store.admissionQueueCounts(r.target,body.background===true?'background':'normal',body.caller_waiting===true,supersedes?.target_id??null)}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
-          defaultValidity:(kind,r)=>store.defaultValidUntil(r.target,kind),
+          defaultValidity:(kind,r)=>legacyProfile?store.defaultValidUntil(r.target,kind):{valid_until:null,source:'requester_deadline_only'},
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
           deferQueued:envDeferQueued});
         // A refusal keeps the message the old path threw; the typed reasons ride along on it. A dry run reports every verdict as a 200.
@@ -2302,7 +2296,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -2729,8 +2723,8 @@ setInterval(()=>{
       return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
     });
     for(const stall of due) {
-      const {worker,call_id,stall_ms}=stall;
-      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} received an offer and sent no claim for ${Math.floor(stall_ms/60000)} minutes. Check the worker conversation.`,log,
+      const {worker,call_id,stall_ms,offered_unclaimed,granted,claim_requests}=stall;
+      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,log,
         {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
         .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
           phaseTrace.offerAlertResult(stall,false);

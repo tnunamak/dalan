@@ -340,7 +340,7 @@ await check('denials and capacity holds come only from the target worker: a non-
   store.progress(m2, held2.claim_id, `Claim ${m3} was denied: capacity exceeded.`, 'owner', false, 'lark');
   assert.equal(store.claimDenial(m3).capacity, true);
   assert.equal(store.capacityHoldUntil('dot'), null, 'lark\'s capacity denial holds the dot');
-  assert.notEqual(store.capacityHoldUntil('lark'), null);
+  assert.equal(store.capacityHoldUntil('lark'), null,'a report does not set an authenticated worker capacity hold');
   store.db.prepare("UPDATE notifications SET state='delivered'").run();
   advance(hours(1));
   store.reannounceQueued({ ...store.limits, rewakeMs: 60000 });
@@ -683,8 +683,8 @@ await check('queued_without_active_subscription counts only live worker work',as
   assert.equal(store.status().queued_without_active_subscription,false);store.db.close();
 });
 
-await check('max_queued and background capacity count only their target worker and still enforce its own cap', async () => {
-  const {store}=await fixture('queue-caps');store.backgroundMaxInFlight=2;
+await check('a caller queue cap counts only its target and background demand leaves slots free', async () => {
+  const {store}=await fixture('queue-caps');
   const put=(worker,priority='normal',cap=null)=>{
     const payload=assignment(rid('cap'));
     return store.submit(payload,{mode:'none'},null,'owner',false,null,priority,null,payload,cap,worker);
@@ -692,11 +692,11 @@ await check('max_queued and background capacity count only their target worker a
   for(let i=0;i<3;i++) put('lark');
   assert.ok(put('dot','normal',1).request_id);
   assert.throws(()=>put('dot','normal',1),/queue is full/);
-  for(let i=0;i<2;i++) put('lark','background');
-  assert.throws(()=>put('lark','background'),/background_capacity_full/);
-  const claimed=put('dot','background');store.claim(claimed.request_id,'dot','owner',6,null,'dot');
-  assert.ok(put('dot','background').request_id);
-  assert.throws(()=>put('dot','background'),/background_capacity_full/);
+  for(let i=0;i<12;i++) put('lark','background');
+  const queued=put('dot','background');
+  assert.equal(store.freeLanes('owner','dot'),6);
+  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  assert.equal(store.freeLanes('owner','dot'),5);
   store.db.close();
 });
 
