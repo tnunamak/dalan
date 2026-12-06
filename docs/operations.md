@@ -27,6 +27,14 @@ Both responses carry `schema_version: 1`, an array (`jobs` or `events`), and `ne
 
 Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types are listed under **Lifecycle events** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
 
+### Admission accuracy
+
+Run `dalan admission-accuracy --json [--worker W] [--since T]` on the bridge host. It reads retained data without changing jobs or retrieving results. The default is seven days by assignment creation; use `--since all` for the retained history. The response gives one cohort size and one outcome per admission, not per claim or retry.
+
+The report uses the admission answer stored on the first accepted submit, and the first substantive start tied to a matching live claim attempt. A reservation, claim or heartbeat alone is not a start. Preview, exact submit retries and processing a result never rewrite the original answer. Rows without a stored submit-time answer, including legacy rows, count as missing; they are not given today's forecast.
+
+For `start_now`, the five-minute denominator includes observed timely and late starts plus jobs without an observed start after a full five-minute observation window. Early cancellation is separately censored, unfinished windows are pending, and completed jobs without recorded starts are unknown. For `queued`, the historical submitted p50 is only compared against a verified start for the same job. The three paired medians summarize predicted p50, actual start delay, and actual minus predicted; a positive error means slower than forecast. A missing prediction due to insufficient history is separate from the total with censored, pending or unknown starts. The report contains only aggregate evidence, not briefs, result bodies or identities.
+
 ### Job fields
 
 | Fields | Meaning |
