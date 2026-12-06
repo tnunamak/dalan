@@ -21,6 +21,7 @@ import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-st
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
+import {isReleaseProbeRow} from './release-probe.mjs';
 import {migrateArtifactJournal} from './artifact-journal.mjs';
 import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
@@ -2236,7 +2237,12 @@ export class Store {
       return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',eligible[0].request_id);
     return this.queueEvent(id,sub);
   }
+  isReleaseProbeId(id) {
+    if(typeof id!=='string'||!/^release_probe_[a-f0-9]{44}$/.test(id))return false;
+    return isReleaseProbeRow(this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?').get(id));
+  }
   queueEvent(id, sub, force=false, title=null, wakeKind='submit', names=id) {
+    if(this.isReleaseProbeId(id)||names!==id&&this.isReleaseProbeId(names))return null;
     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
     if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,id)) return null;
     // Only assignment wakes (submit, rewake) dedupe: an owner-note event for the item never stands in for one.
@@ -2253,7 +2259,7 @@ export class Store {
     return eventId;
   }
   admissionQueueCounts(worker,priority,callerWaiting,excludeId=null) {
-    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.execution,a.target_worker
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.execution,a.target_worker,a.delivery
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
       AND ${noPrClaimBlock('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
@@ -2261,7 +2267,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck();
     let queued=0,queued_same_priority=0;
     for(const row of rows) {
-      if(blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(isReleaseProbeRow(row)||blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
       queued++;
       if(row.priority===priority&&(!callerWaiting||row.caller_waiting===1)) queued_same_priority++;
     }
@@ -2269,8 +2275,8 @@ export class Store {
   }
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
   queuedRows(blocked=this.destinationBlockRecheck()) {
-    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
-      .filter(row=>!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
+      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
   breakIntervals(worker='dot') {
@@ -3411,17 +3417,17 @@ export class Store {
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
     const blocked=this.destinationBlockRecheck();
-    return this.db.prepare(`SELECT request_id,payload,target_worker,execution FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    return this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+      .iterate(...workerNames).some(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
     if(this.hasQueuedFor([worker]))return true;
     const blocked=this.destinationBlockRecheck();
-    const assignment=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?');
+    const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     return this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
-      return !blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker);
+      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker);
     });
   }
   signalPendingCount(worker) {
@@ -3582,7 +3588,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
+    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0);
@@ -3590,9 +3596,9 @@ export class Store {
     const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
     if(batch||handoffExclusions!==null) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
-    const resumeAssignment=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?');
+    const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
-      this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
+      !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
@@ -4602,6 +4608,11 @@ export class Store {
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='protocol retention expired' WHERE id=?").run(id);return null;
     }
     if(row.kind==='event'&&(row.wake_kind==='submit'||row.wake_kind==='rewake')) {
+      let named; try { named=JSON.parse(row.body)?.data?.request_id; } catch { /* not an assignment event body */ }
+      if(this.isReleaseProbeId(row.request_id)||named!==row.request_id&&this.isReleaseProbeId(named)){
+        this.db.prepare("UPDATE notifications SET state='suppressed',last_error='explicit release diagnostic' WHERE id=?").run(id);
+        return null;
+      }
       if(!this.workerWakeSourceReady(row)) return null;
       const blocked=this.db.prepare(`SELECT 1 FROM pr_claim_blocks
         WHERE request_id IN (?1,CASE WHEN json_valid(?2) THEN json_extract(?2,'$.data.request_id') END)`).get(row.request_id,row.body);
