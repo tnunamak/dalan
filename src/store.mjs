@@ -2794,6 +2794,7 @@ export class Store {
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
     if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
+    if(this.namedWakeSubscription(sub)&&!this.repositoryReady(JSON.parse(assignment.payload),sub.worker))return false;
     const approved=this.destinationApproval(id);
     if(approved){
       let current;
@@ -2856,6 +2857,9 @@ export class Store {
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");
+    const recentNamedWakes=this.db.prepare(`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id)
+      WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
+        AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`);
     const lastWake=this.db.prepare(`SELECT max(at) at FROM (SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE subscription_id=?1 AND state='delivered' AND wake_kind IN ('submit','rewake','owner_note')
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
@@ -2867,9 +2871,16 @@ export class Store {
       let issued=outstanding.get(sub.id).n;
       const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
       const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
+      if(named) {
+        // A callback for another job must not reset the entire worker's refill window.
+        // Already-delivered, still-queued wakes consume one opportunity until their cadence expires.
+        const cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
+        issued+=recentNamedWakes.get(sub.id,iso(now-cadence)).n;
+      } else {
+        const last=lastWake.get(sub.id).at;
+        if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
+      }
       if(issued>=waveCredit)continue;
-      const last=lastWake.get(sub.id).at;
-      if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
       const eligible=this.rewakeCandidates(sub.id,limits);
       for(const selected of eligible) {
         if(issued>=waveCredit)break;
@@ -2915,6 +2926,8 @@ export class Store {
       if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
       const event=latest.get(row.request_id,subscriptionId);
       if(event?.state==='suppressed'&&/^HTTP 41[03]$/.test(event.last_error??'')) return false;
+      // Named, ordinary jobs already have a per-job cadence and prior-delivery check at issuance and send.
+      if(this.namedWakeSubscription(sub)&&this.ordinaryRewake(sub,row.request_id)) return true;
       if(this.queuedAgeMs(row.queued_at,now,breaks)<windowMs) return true;
       const sent=lastSent.get(row.request_id,subscriptionId).at;
       return !sent||now-Date.parse(sent)>=staleMs;
@@ -3440,18 +3453,22 @@ export class Store {
       await this.batchSettlements.get(key);
     } else {
       const settle=Promise.resolve().then(async()=>{
-        let refused=-1;
+        const refused=new Set();
         try {
           for(const [slot,id] of plan.ids.entries()) {
             if(this.batchPlan(key).settlement.sealed) break;
             try {
               const reply=await grant(id,perJob(id,slot),'queued');
-              if(!reply?.claim_id||reply.error) {refused=slot;break;}
-              firstReplies.set(id,reply);
-            } catch {
-              refused=slot;
-              break;
-            }
+              if(!reply) break; // The transport stopped asking for more grants.
+              if(reply.claim_id&&!reply.error) {
+                firstReplies.set(id,reply);
+                continue;
+              }
+            } catch { /* The durable slot tells whether this failure followed a grant. */ }
+            // If a grant committed before the reply failed, preserve the issued prefix.
+            // A refusal before commit affects only this slot, not the remaining planned jobs.
+            if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
+            refused.add(slot);
           }
         } finally {this.sealBatchPlan(key,refused);}
       });
@@ -3484,12 +3501,12 @@ export class Store {
     return row?JSON.parse(row.value):null;
   }
 
-  sealBatchPlan(key,refused=-1) {
+  sealBatchPlan(key,refused) {
     return this.transaction(()=>{
       const plan=this.batchPlan(key);
       if(!plan.settlement||plan.settlement.sealed) return plan;
       plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
-        ...slot,status:'not_granted',reason:slot.slot===refused?'claim_refused':'interrupted'
+        ...slot,status:'not_granted',reason:refused?.has(slot.slot)?'claim_refused':'interrupted'
       });
       plan.settlement.sealed=true;
       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);

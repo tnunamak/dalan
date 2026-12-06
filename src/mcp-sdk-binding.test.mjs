@@ -9,7 +9,7 @@ import addFormats from 'ajv-formats';
 import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
 import {Store} from "./store.mjs";
-import {sdkHttpExchange} from './mcp-sdk-http.mjs';
+import {sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 const version='2026-07-28', method='server/discover';
 const meta={'io.modelcontextprotocol/protocolVersion':version,
@@ -200,4 +200,19 @@ test('continuing exact replay, follow and owner history preserve the stored work
       [[first,'alpha'],[next,'alpha']]);
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
   }finally{store.db.close();}
+});
+
+test('worker HTTP preserves numeric errors generated directly by the SDK transport',async()=>{
+  const response=Response.json({jsonrpc:'2.0',id:75,error:{code:-32603,message:'fixture body is not log data'}},{status:500});
+  const chunks=[];
+  let observed;
+  let closed=false;
+  const res={writeHead(){},write(chunk){chunks.push(Buffer.from(chunk));return true;},end(){}};
+  await writeSdkHttpExchange(res,{response,close:()=>{closed=true;}},{
+    beforeEnd:(bytes,sdkErrorCode)=>{observed={bytes,sdkErrorCode};},
+  });
+  assert.equal(closed,true);
+  const body=Buffer.concat(chunks);
+  assert.equal(JSON.parse(body).error.code,-32603);
+  assert.deepEqual(observed,{bytes:body.length,sdkErrorCode:-32603});
 });
