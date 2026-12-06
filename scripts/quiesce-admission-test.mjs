@@ -112,6 +112,14 @@ try {
   const blockedSubmit=await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment('req_quiesce_3')});
   assert.equal(blockedSubmit.status,503);
   assert.equal(blockedSubmit.body.code,'bridge_quiescing');
+  const committedOffer={delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(ids[1])};
+  const replay=await admin('/submit',committedOffer);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.duplicate,true);
+  assert.equal(replay.body.request_id,ids[1]);
+  const wrongOwner=await admin('/submit',{...committedOffer,owner_token:'other-owner'});
+  assert.equal(wrongOwner.status,503);
+  assert.equal(wrongOwner.body.code,'bridge_quiescing');
   const duringClaim=await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'});
   assert.equal(duringClaim.isError,true);
   assert.match(duringClaim.content[0].text,/paused for a restart/);
@@ -131,6 +139,9 @@ try {
   const sealed=await admin('/quiesce',undefined,op,'GET');
   assert.equal(sealed.body.admitted_in_flight,0);
   assert.equal(sealed.body.phase,'sealed');
+  const sealedReplay=await admin('/submit',committedOffer);
+  assert.equal(sealedReplay.status,503);
+  assert.equal(sealedReplay.body.code,'bridge_quiescing');
   const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{readOnly:true});
   try {
     const snapshot=()=>['claims','progress','reports','worker_calls'].map(table=>db.prepare(`SELECT * FROM ${table}`).all());
