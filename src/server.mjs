@@ -1400,6 +1400,12 @@ const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],st
 function assertNewWorkOpen() {
   if(quiescing())throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
 }
+function ownsCommittedSubmission(body) {
+  const requestId=body.assignment?.request_id;
+  if(body.routing!==undefined||typeof requestId!=='string'||typeof body.owner_token!=='string'||!store.hasAssignment(requestId))return false;
+  try { store.owner(requestId,body.owner_token); return true; }
+  catch { return false; }
+}
 function quiesceStatus() {
   const counts={admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
   if(restartPhase==='sealing'&&!counts.admitted_in_flight&&!counts.delivery_in_flight&&!counts.host_checks_unverified) {
@@ -1985,7 +1991,8 @@ const adminServer=http.createServer(async(req,res)=>{
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     if(!quiesceControl&&!serviceCheck){
-      if(sealing()||(quiescing()&&(url.pathname==='/submit'||(url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
+      if(sealing()||(quiescing()&&((url.pathname==='/submit'&&!ownsCommittedSubmission(body))||
+        (url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
         return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
       tracked=true;admittedInFlight++;
     }
@@ -2218,9 +2225,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
-      // I/O can outlive a grant or an overlapping submit. Store.submit checks the immutable identity of any replay.
-      assertNewWorkOpen();
-      if(!store.hasAssignment(payload.request_id)) {
+      // I/O can outlive a grant or an overlapping submit. During drain, admit only
+      // an existing request whose immutable intent Store.submit will check again.
+      const committedAtSubmit=store.hasAssignment(payload.request_id);
+      if(sealing()||!committedAtSubmit)assertNewWorkOpen();
+      if(!committedAtSubmit) {
         if(body.facade_submit_until!==undefined) {
           const until=body.facade_submit_until;
           if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
