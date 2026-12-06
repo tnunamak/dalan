@@ -96,7 +96,7 @@ test_H0338();
     assert(!evidence.ready_head_ids.includes(waiting[2]),'deferred background is never offered in this batch, not claim-denied');
   };
   const replyWithPaths=runInNewContext(source.slice(start,end)
-    +'\ncompactPendingAssignment(job)',{
+    +'\ncompactPickupEntry(job)',{
     job:{kind:'assignment',request_id:'fixture',title:'x'.repeat(160),scope_paths:['src/fixture.mjs'],
       output_paths:['out/fixture.txt'],repos:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],priority:'normal'},
   });
@@ -189,9 +189,22 @@ try {
     assert.ok(two.claim_id);
     assertBatchInstruction(one,1);
     assertBatchInstruction(two,2);
+    const inboxText='Historical pickup instructions. '.repeat(8).trim();
+    const inboxIds=[];
+    for(let i=0;i<49;i++) {
+      const told=await admin('/tell',{text:inboxText,worker:'dot'});
+      assert.equal(told.status,200);
+      inboxIds.push(told.body.message_id);
+    }
     const listed=parse(await rpc('list_pending',{free_slots:1}));
     assertBatchInstruction(listed,2);
     assert.match(listed.guidance,/next_action/);
+    assert.deepEqual(listed.assignments.slice(0,2).map(row=>row.request_id),readyIds.slice(0,2));
+    const inboxEntry=listed.assignments.find(row=>row.request_id===inboxIds[0]);
+    assert.equal(inboxEntry.kind,'message');
+    assert.equal(inboxEntry.title,undefined);
+    const message=parse(await rpc('get',{request_id:inboxEntry.request_id}));
+    assert.equal(message.message.text,inboxText);
     const requestLog=path.join(home,'.local/state/dalan/requests.jsonl');
     const records=()=>fs.readFileSync(requestLog,'utf8').trimEnd().split('\n').map(JSON.parse);
     let previousCall;

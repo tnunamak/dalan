@@ -1081,7 +1081,11 @@ function batchRoom(principal,freeSlots) {
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length});
   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
-function compactPendingAssignment(row) {
+function compactPickupEntry(row) {
+  if(row.kind==='message') {
+    const {title,...rest}=row;
+    return rest;
+  }
   if(row.kind!=='assignment') return row;
   const {repos,scope_paths,scope_paths_total,output_paths,output_paths_total,...rest}=row;
   return typeof rest.title==='string'?{...rest,title:rest.title.slice(0,96)}:rest;
@@ -1101,8 +1105,12 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     if(recordListing) logPendingReply(reply,principal,callId);
     return reply;
   }
-  if(name==='list_pending'&&Array.isArray(reply.assignments))
-    reply={...reply,assignments:reply.assignments.map(compactPendingAssignment)};
+  if(name==='list_pending'&&Array.isArray(reply.assignments)) {
+    const assignments=reply.assignments.map(compactPickupEntry);
+    reply={...reply,assignments,...(assignments.some(row=>row.kind==='message')?{
+      inbox_action:'Use get with a message request_id to read its contents.',
+    }:{})};
+  }
   if(name==='claim')
     reply=Array.isArray(reply.claims)?{...reply,claims:reply.claims.map(compactClaimGrant)}:compactClaimGrant(reply);
   const {worker,subject}=principal;
@@ -1596,8 +1604,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     }
     case 'list_pending': {
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      const assignments=store.listPending(worker);
-      store.recordListed(assignments,batchClaimProfile?batchRoom(principal,a.free_slots).next:free_lanes+Number(!!reserved_request_id),worker,!quiescing());
+      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots):null;
+      const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
+      const assignments=store.listPending(worker,{pickupIds});
+      store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
       phaseTrace.listed(assignments.map(x=>x.request_id));
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
@@ -1605,7 +1615,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const claims_accepted=!quiescing()&&!store.paused();
       if(batchClaimProfile&&a.free_slots!==undefined)
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
-      const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
+      const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
