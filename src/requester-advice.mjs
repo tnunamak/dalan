@@ -121,6 +121,17 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
   return {code,cause_code:code,request_certainty:mutationSent?'unconfirmed':'not_sent',error:item.cause,requester_advice:[item]};
 }
 
+// A scoped selection refusal is authoritative for this attempt, not an earlier
+// submit that may have reached the bridge.
+export function nativeSelectionDisposition(error,{priorSubmitUncertain=false}={}) {
+  if(!isContinuingSelectionCode(error?.code)) return null;
+  const selection=requesterErrorFields(error,{mutationSent:true,action:'submit'});
+  if(selection.request_certainty!=='declined'||selection.code!==error.code) return null;
+  return priorSubmitUncertain
+    ?{clearPending:false,info:requesterErrorFields(null,{mutationSent:true})}
+    :{clearPending:true,info:selection};
+}
+
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
 const readAdminPosts = new Set(['/submit-preview', '/owner-states']);
 export function adminRequestContext(route,method,payload) {
