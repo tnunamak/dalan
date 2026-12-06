@@ -187,9 +187,11 @@ try {
   assert.equal(fs.existsSync(scopedMirror('alpha')),false);
   assert.equal(assignmentCount(metadataId),1,'revocation hid or removed the durable assignment');
   assert.equal(db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(metadataId).n,0);
-  const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId});
-  assert.equal(missingHeld.ok,false,JSON.stringify(missingHeld));
-  assert.match(missingHeld.error,/pinned_source_unavailable/);
+  const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId,claim_id:liveMetadataClaim.value.claim_id});
+  assert.equal(missingHeld.ok,true,JSON.stringify(missingHeld));
+  assert.deepEqual(missingHeld.value.available_checks,[]);
+  assert.equal(missingHeld.value.available_checks_error,'pinned_source_unavailable');
+  assert.equal(missingHeld.value.host_check_availability.cause,'pinned_source_unavailable');
   assert.equal(fetchCount(),beforeMetadataRead,'a held grant with missing source did not fetch after revocation');
   fs.renameSync(heldMirror,scopedMirror('alpha'));
   const revokedWithSource=await rpc('alpha','get',{request_id:metadataId});

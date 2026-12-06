@@ -6,6 +6,7 @@
 // finish keeps the tree), a repeated finish cleans nothing twice and recreates nothing, an active check
 // keeps the tree for the sweep, a cleanup failure never fails or delays the finish reply (it logs and
 // leaves the row), and finish_handoff still hands the same worker its next job with its own workspace.
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -18,7 +19,6 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const scratch = path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
-const assert = (v, m) => { if (!v) throw new Error(m); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // A local repository the bridge can mirror and check out.
@@ -75,7 +75,7 @@ try {
     const text = await r.text();
     let j = null;
     try { j = JSON.parse(text); } catch { throw new Error(`${name} returned HTTP ${r.status}: ${text.slice(0, 300) || '(empty body)'}`); }
-    return { isError: !!j.result.isError, text: j.result.content[0].text, data: j.result.isError ? null : JSON.parse(j.result.content[0].text) };
+    return { isError: !!j.result.isError, text: j.result.content[0].text, structured: j.result.structuredContent, data: j.result.isError ? null : JSON.parse(j.result.content[0].text) };
   };
   const ok = async (name, args) => { const r = await call(name, args); assert(!r.isError, `${name} failed: ${r.text}`); return r.data; };
   const socket = path.join(dataDir, 'admin.sock');
@@ -119,15 +119,40 @@ try {
   // 2. A refused finish leaves the tree working in (rule: cleanup runs only after the finish commits).
   {
     const job = await newJob();
-    const refused = await call('finish', { ...finishArgs(job), result: '' });
-    assert(refused.isError, 'an empty result must be refused');
+    const live=()=>db.prepare(`SELECT a.status, c.claim_id, c.epoch, r.receipt_id
+      FROM assignments a LEFT JOIN claims c USING(request_id) LEFT JOIN reports r USING(request_id)
+      WHERE a.request_id=?`).get(job.id);
+    const original=live();
+    assert.equal(original.status,'claimed');
+    assert.equal(original.claim_id,job.claimId);
+    assert.equal(original.receipt_id,null);
+    for(const result of ['', 'undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.']) {
+      const refused = await call('finish', { ...finishArgs(job), result });
+      assert.equal(refused.isError,false,refused.text);
+      assert.deepEqual(refused.structured,refused.data);
+      assert.equal(refused.data.ok,false);
+      assert.equal(refused.data.status,'refused');
+      assert.equal(refused.data.terminal,false);
+      assert.equal(refused.data.error_code,'finish_result_required');
+      assert.equal(refused.data.retry_same_claim,true);
+      assert.match(refused.data.action,/call finish again with the same claim_id/);
+      assert.equal(Object.hasOwn(refused.data,'receipt_id'),false);
+      assert.deepEqual(live(),original,'refusal must retain the same live grant and create no receipt');
+      assert(fs.existsSync(tree(job.id)) && row(job.id), 'refusal must leave the tree and workspace row');
+    }
     const wrongClaim = await call('finish', { ...finishArgs(job), claim_id: `claim_${randomUUID()}` });
     assert(wrongClaim.isError, 'a wrong claim must be refused');
-    assert(fs.existsSync(tree(job.id)) && row(job.id), 'a refused finish must leave the tree and the row');
+    assert.deepEqual(live(),original,'wrong claim must not change status, grant, or receipt');
+    assert(fs.existsSync(tree(job.id)) && row(job.id), 'wrong claim must leave the tree and workspace row');
     const receipt = await finish(job);
     assert(receipt.receipt_id, 'the valid finish must still work');
+    assert.equal(live().receipt_id,receipt.receipt_id);
     assert(await rowGone(job.id) && !fs.existsSync(tree(job.id)), 'the valid finish removes the tree');
-    console.log('PASS a refused or wrong-claim finish leaves the tree; the committed finish removes it');
+    const replay=await finish(job);
+    assert.equal(replay.receipt_id,receipt.receipt_id);
+    assert.equal(replay.duplicate,true);
+    assert(!row(job.id) && !fs.existsSync(tree(job.id)), 'exact replay must not recreate the workspace');
+    console.log('PASS empty/placeholder and wrong-claim refusals preserve the live grant and workspace; valid finish cleans up and replays');
   }
 
   // 3. A cleanup failure never fails the finish reply: it logs artifact_cleanup_error and leaves the row to the sweep.
