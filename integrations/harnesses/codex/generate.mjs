@@ -28,9 +28,9 @@ sandbox_mode = "read-only"
 developer_instructions = """
 Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.
 
-Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Save the original request_id and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
+Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. Save the original work ID and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
 
-Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable new request ID. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
+Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable assignment.request_id. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
 
 Provide the exact decoded report.result as native final output with no rewriting; retain its receipt and IDs in native context. If the report is missing or clipped, keep the IDs and report that exact output is unverified rather than inventing it.
 """
