@@ -206,7 +206,7 @@ await test('explicit local text is lossless in an ordinary repository-less brief
     }
     fs.writeFileSync(file,Buffer.from([255]));
     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_invalid_utf8'});
-    fs.writeFileSync(file,'a'.repeat(65537));
+    fs.writeFileSync(file,'a'.repeat(262145));
     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_too_large'});
     const marker='fixture protected phrase for local context';
     registerSecret(marker);

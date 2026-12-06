@@ -32,7 +32,7 @@ test('selected local text through actual stdio and owner socket survives replay 
   const first='fixture_continuing_initial',follow='fixture_continuing_follow';
   const choice='Plan.md',opening='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
   const intro=opening+'Discuss /home/operator/review.md and .env only as prose.\r\n';
-  const text=intro+'x'.repeat(65536-Buffer.byteLength(intro));
+  const text=intro+'x'.repeat(262144-Buffer.byteLength(intro));
   const options={assignment:{request_id:first,schema_version:1,brief:'Summarize these notes.',
     inputs:[],execution_scope:'read-only',expected_output:'One result'},require_local_context:true};
   async function rpc(name,args) {
@@ -92,8 +92,12 @@ test('selected local text through actual stdio and owner socket survives replay 
     const artifactDigest=createHash('sha256').update(artifactBytes).digest('hex');
     const artifactFile=join(h.home,'sealed-fixture.txt');
     await writeFile(artifactFile,artifactBytes);
+    const claim=await h.tool('claim',{request_id:first,claimant:'fixture runner'});
+    assert.ok(claim.claim_id,claim.error);
+    const worker=await h.get(first);
+    assert.ok(worker.assignment,worker.error);
+    assert.deepEqual(decodeRequesterLocalContext(worker.assignment.brief),captured);
     h.inspect(s=>{
-      const claim=s.claim(first,'fixture runner');
       s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at)
         VALUES(?,?,?,?,?,?,?,1,?)`).run(artifactId,first,claim.claim_id,'upload',artifactFile,artifactBytes.length,artifactDigest,s.stamp());
       s.finish(first,claim.claim_id,'completed','Initial result','Fixture result.','local-principal',{artifacts:[{id:artifactId}]});
