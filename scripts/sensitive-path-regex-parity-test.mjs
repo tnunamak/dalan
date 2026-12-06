@@ -5,6 +5,12 @@ import { isSensitiveRepoPath, isSourceExemptionPath, withheldRepoPath } from '..
 // Known secret locations and ordinary paths near those boundaries.
 // Columns: path, isSensitiveRepoPath, isSourceExemptionPath. The corpus covers every always-hard name, near misses, nested directories and upper case.
 const cases=[
+  ["reference-implementation/server/data/common-passwords.txt",false,false],
+  ["app/[recordKey]/route.ts",false,true],
+  ["app/[recordKey]/secret-and-token-helpers.ts",false,true],
+  ["app/[recordKey]/auth-token.json",true,false],
+  ["app/[recordKey]/.env.production",true,false],
+  ["app/[recordKey]/identity.pem",true,false],
   ["reference-implementation/server/stores/owner-password-verifier-store.ts",false,true],
   ["src/reset-owner-password.ts",false,true],
   ["auth-token.ts",false,true],
