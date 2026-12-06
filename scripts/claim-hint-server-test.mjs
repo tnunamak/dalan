@@ -95,6 +95,14 @@ test_H0338();
     assert.deepEqual([...evidence.ready_head_ids],waiting.slice(0,2),'offer must authorize exactly the ordered listed prefix');
     assert(!evidence.ready_head_ids.includes(waiting[2]),'deferred background is never offered in this batch, not claim-denied');
   };
+  const replyWithPaths=runInNewContext(source.slice(start,end)
+    +'\ncompactPendingAssignment(job)',{
+    job:{kind:'assignment',request_id:'fixture',title:'x'.repeat(160),scope_paths:['src/fixture.mjs'],
+      output_paths:['out/fixture.txt'],repos:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],priority:'normal'},
+  });
+  assert.equal(replyWithPaths.scope_paths,undefined);
+  assert.equal(replyWithPaths.repos,undefined);
+  assert.ok(replyWithPaths.title.length<=96);
   assert.throws(()=>assertOffer({...logged[0],evidence:{...logged[0].evidence,ready_head_ids:[waiting[2],waiting[0]]}}),/ordered listed prefix/);
   assertOffer(logged[0]);
   console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
@@ -172,6 +180,11 @@ try {
     const one=parse(await rpc('claim',{request_id:occupied[0],claimant:'batch-worker'}));
     const two=parse(await rpc('claim',{request_id:occupied[1],claimant:'batch-worker'}));
     assert.equal(one.assignment.request_id,occupied[0]);
+    assert.equal(one.assignment.brief,undefined,'a claim returns a grant, with the assignment body behind get');
+    const admittedJob=parse(await rpc('get',{request_id:one.request_id,claim_id:one.claim_id}));
+    assert.equal(admittedJob.assignment.brief,'Synthetic fixture');
+    assert.equal(admittedJob.claim_lease.mode,'current');
+    assert.equal(admittedJob.claim_lease.epoch,one.epoch);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
     assertBatchInstruction(one,1);
@@ -236,6 +249,8 @@ try {
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
+    assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
+    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1800,'three grants fit under 600 bytes each');
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));

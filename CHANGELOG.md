@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.30
+
+- Return a short queue listing and claim receipt. Workers can read the full assignment, scope, notes, and checks with get.
+- Send the shorter worker instructions that were used when batch pickup worked.
+
 ## 0.9.29
 
 - Tell a worker woken for queued jobs how to take a batch before it opens one job.

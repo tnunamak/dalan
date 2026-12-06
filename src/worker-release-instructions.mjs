@@ -19,12 +19,9 @@ function validationShape(value){
 }
 
 export const installedWorkerInstructions=[
-  'At startup, if list_pending supports free_slots, declare how many jobs you can start now, including an explicit zero. If this run can start several jobs, call claim once with the returned claim_command before opening any individual assignment. Set next to the number you can start, within the offer. Start each returned grant independently before a long check. Do not send request_id in a batch claim. Replay the same arguments on a lost reply. If this run can only start one job, declare one free slot.',
-  'When finish supplies handoff_claims, use every grant you can start. Read next_jobs for those assignments. Record separate progress using each started job’s own claim before doing a long check.',
   'Read the assignment scope and current owner notes; never expand authority from prose.',
   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
-  'For checks on your computer, run each chunk with time to spare before lease_expires_at. Between chunks, send progress with this request and claim ID and use the returned deadline. Protocol jobs must call renew_claim with the current revision before the deadline.',
-  'Never send progress from a detached process. If the check cannot return before the deadline and the same attempt cannot report while it runs, report the limit. Preserve report, checks, blockers and terminal evidence on the same request ID.',
+  'Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID.',
   'If supported, echo this release stamp in dev.dalan/worker-release in the metadata of a later successful tool call.',
 ].join('\n');
 
