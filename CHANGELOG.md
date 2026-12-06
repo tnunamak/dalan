@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.23
+
+- Queue background work within the caller's queue policy. Workers take it when lanes are available, with waiting callers first.
+- Give workers one batch call for the jobs they can start. Recover the original outcome of each slot after a lost reply.
+- Prepare the exact Git revision in the worker's bridge mirror before offering repository work. Verify that the worker's own checkout is complete before crediting a worker check.
+- Keep pending work available until its explicit deadline. Show which jobs on an offer remain unclaimed and why an authorized source bundle is unavailable.
+
 ## 0.9.22
 
 - Keep named credential stores out of worker inputs even when the files have environment prefixes or backup suffixes.
