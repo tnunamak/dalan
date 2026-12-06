@@ -7,3 +7,5 @@ export const requesterWaitHostMarginSec=31;
 export const requesterWaitHostMaxSec=requesterWaitMaxSec+requesterWaitHostMarginSec;
 export const requesterWaitSeconds=value=>Math.min(requesterWaitMaxSec,Math.max(1,value??requesterWaitDefaultSec));
 export const requesterWaitChildMs=seconds=>(seconds+requesterWaitChildMarginSec)*1000;
+
+export const requesterWaitExitCodes=Object.freeze({finished:0,blocker:3,question:3,cancelled:4,worker_break:5,timeout:124});
