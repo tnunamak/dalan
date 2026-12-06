@@ -1139,7 +1139,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const claim_command=recommended_claims>0?{tool:'claim',
     arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
     guidance:'Use this batch call. Replay the same arguments on an uncertain reply. Use a fresh acquisition_id for a new batch.'}:null;
-  const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
+  const instruction=recommended_claims>0
+    ? (handoffs.length?'Start the jobs in handoff_claims, then batch-claim ':'Batch-claim ')+recommended_claims+' now using claim_command.'
+    : action;
+  const guidance=[`Free slots: ${free_lanes}. Eligible ready jobs: ${ready_queued}.`,instruction,rest.guidance].filter(Boolean).join(' ');
+  const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,guidance,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
@@ -1524,6 +1528,45 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     } finally { admittedInFlight--; }
   }
 }
+function claimObservation(args,principal) {
+  if(oauth)needScope(principal,scopeFor('claim'));
+  const requestId=id(args.request_id),claimant=str(args.claimant,'claimant',128);
+  const {worker,subject}=principal,connectionId=principal.builtin?(principal.connection_id??''):null;
+  if(!store.hasAssignment(requestId)||store.isProtocolJob(requestId)||store.pullQueue.row(requestId)||
+     !store.mayAct(worker,requestId))return null;
+  store.assertLiveConnection(requestId,worker,connectionId);
+  const observed=store.get(requestId);
+  const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+  if(grant?.worker===worker&&store.isExactClaimRetry(grant,claimant,subject,args.acquisition_id??null)){
+    store.assertRetryConnection(requestId,grant,worker,connectionId);
+    return 'original_grant_observed';
+  }
+  assertRepoAllowed(worker,observed.assignment);
+  if(observed.status==='queued'&&!grant&&!observed.cancellation_requested&&!observed.authority_revoked)return 'queued_no_grant';
+  return null;
+}
+
+function withClaimErrorAdvice(result,args,principal,recovery) {
+  let claim_state=recovery?.claim_state??'unknown',room=null;
+  try {
+    if(oauth)needScope(principal,scopeFor('claim'));
+    if(!recovery&&args.request_id)claim_state=claimObservation(args,principal)??'unknown';
+    store.assertLiveConnection(args.request_id??null,principal.worker,principal.builtin?(principal.connection_id??''):null);
+    const {free_lanes,ready}=batchRoom(principal);
+    room={free_lanes,ready_queued:ready.length};
+  } catch { /* diagnostics cannot override a refusal or claim unknown facts */ }
+  const detail=recovery??{claim_state,retry:claim_state==='original_grant_observed'?
+    'same_claim_arguments':'resolve_refusal_before_retry'};
+  const stateText=recovery?'':claim_state==='queued_no_grant'?
+    'The job is still queued. Resolve the refusal before retrying.':claim_state==='original_grant_observed'?
+    'The original grant was observed. Recover it with the same claim arguments.':
+    'Queued state could not be verified. Reconcile the original call before retrying.';
+  const guidance=[room?`Free slots: ${room.free_lanes}. Eligible ready jobs: ${room.ready_queued}.`:'',
+    stateText,'Resolve this claim before requesting more work.'].filter(Boolean).join(' ');
+  return {...result,content:[...result.content,{type:'text',text:guidance}],
+    structuredContent:{...result.structuredContent,...detail,...room,guidance}};
+}
+
 async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
@@ -1673,19 +1716,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
       }
       const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128);
-      const inspect=()=>{
-        if(strictJob||store.pullQueue.row(requestId)||!store.hasAssignment(requestId)||!store.mayAct(worker,requestId))return null;
-        store.assertLiveConnection(requestId,worker,connectionId);
-        const observed=store.get(requestId);
-        const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
-        if(grant?.worker===worker&&store.isExactClaimRetry(grant,claimant,subject,a.acquisition_id)){
-          store.assertRetryConnection(requestId,grant,worker,connectionId);
-          return 'original_grant_observed';
-        }
-        assertRepoAllowed(worker,observed.assignment);
-        if(observed.status==='queued'&&!grant&&!observed.cancellation_requested&&!observed.authority_revoked)return 'queued_no_grant';
-        return null;
-      };
       return await runRecoverableClaim(async mark=>{
         const ctx=commandContext('claim',{claimant,acquisition_id:a.acquisition_id??null,lease_ms:a.lease_ms??null}),row=store.get(requestId),held=row.claim?.state==='active'?row.claim:null,retry=holdsLiveGrant(worker,requestId,claimant,subject,a.acquisition_id);
         if(!retry)assertRepoAllowed(worker,row.assignment);
@@ -1734,7 +1764,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
         }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
-      },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect});
+      },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
     }
     case 'renew_claim': {
       if(!strictJob) throw new Error('renew_claim requires a protocol job');
@@ -1951,13 +1981,13 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
         if(e instanceof ClaimRecoveryError){
           log({kind:'claim_recovery',call_id:callId,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
-          return {content:[{type:'text',text:e.message}],isError:true,structuredContent:e.detail};
+          return withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},p.arguments??{},principal,e.detail);
         }
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
-        return error;
+        return p.name==='claim'?withClaimErrorAdvice(error,p.arguments??{},principal):error;
       }
     }
     case 'events/list': return {events:[event]};

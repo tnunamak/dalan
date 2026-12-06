@@ -163,6 +163,12 @@ try {
     assert.match(catalog.tools.find(x=>x.name==='claim').description,/next.*free_lanes/);
     function assertBatchInstruction(reply, held, { expectsWork=true }={}) {
       assert.equal(typeof reply.next_action, 'string');
+      assert.ok(reply.guidance.includes(`Free slots: ${reply.free_lanes}. Eligible ready jobs: ${reply.ready_queued}.`));
+      if(reply.recommended_claims>0) {
+        assert.match(reply.guidance,new RegExp(`batch-claim ${reply.recommended_claims} now`,'i'));
+      } else {
+        assert.doesNotMatch(reply.guidance,/batch-claim/i);
+      }
       const queuedAction=/^claim with next=(\d+) now$/.exec(reply.next_action);
       if(expectsWork) {
         assert.ok(queuedAction, reply.next_action);
@@ -260,6 +266,9 @@ try {
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
     assert.match(inconsistent.content[0].text,/exactly one/);
+    assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
+    assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
+    assert.match(inconsistent.content[1].text,/The job is still queued/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
@@ -281,6 +290,8 @@ try {
     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
     assert.equal(changedTiming.isError,true);
     assert.match(changedTiming.content[0].text,/parameters changed/);
+    assert.equal(changedTiming.structuredContent.claim_state,'unknown');
+    assert.match(changedTiming.content[1].text,/Reconcile the original call/);
     assertBatchInstruction(batch,4,{expectsWork:false});
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
