@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.53
+
+Requesters can now send authorized implementation work with a selected evidence file through the CLI or MCP and recover the original work after reconnecting.
+
 ## Unreleased
 
 ## 0.9.52
