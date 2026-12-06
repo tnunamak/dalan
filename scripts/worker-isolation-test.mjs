@@ -504,7 +504,7 @@ await check('subscriber capacity, send-time checks and liveness survive both pro
     assert.deepEqual(store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims').all(),recorded);
     for(let i=existing?1:0;i<2;i++) store.claim(ids[i],'dot','owner',2);
     if(!existing) assert.throws(()=>store.claim(ids[2],'dot','owner',2),/capacity_full/);
-    store.db.exec("UPDATE notifications SET state='delivered'");now+=hours(3);
+    store.db.exec("UPDATE notifications SET state='delivered'");now+=hours(0.75);
     store.db.prepare('UPDATE claims SET last_claim_activity_at=?').run(store.stamp());
     const sub=store.activeSubscriptions()[0];
     assert.equal(store.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);
@@ -513,6 +513,10 @@ await check('subscriber capacity, send-time checks and liveness survive both pro
     assert.equal(store.rewakeStale({subscription_id:sub.id,request_id:ids[2]}),'no free lane');
     assert.equal(store.liveness().items.find(row=>row.request_id===ids[2]).class,'at_capacity_healthy');
     assert.equal(store.status().dispatch.free_lanes,0);
+    now+=hours(0.25)+1;
+    store.db.prepare('UPDATE claims SET last_claim_activity_at=?').run(store.stamp());
+    assert.equal(store.liveness().items.find(row=>row.request_id===ids[2]).class,'pause_suspected',
+      'activity alone does not keep an expired grant live in either profile');
     store.db.close();
   }
 });
