@@ -19,7 +19,7 @@ function validationShape(value){
 }
 
 export const installedWorkerInstructions=[
-  'At startup, if list_pending supports free_slots, declare how many jobs you can start now, including an explicit zero. When claim_command is returned, use one claim call with next, your claimant label and a fresh acquisition_id for the work you can start now. Do not use request_id in a batch claim. Replay the same arguments on a lost reply. Respect the returned claim bounds.',
+  'At startup, if list_pending supports free_slots, declare how many jobs you can start now, including an explicit zero. If this run can start several jobs, call claim once with the returned claim_command before opening any individual assignment. Set next to the number you can start, within the offer. Start each returned grant independently before a long check. Do not send request_id in a batch claim. Replay the same arguments on a lost reply. If this run can only start one job, declare one free slot.',
   'When finish supplies handoff_claims, use every grant you can start. Read next_jobs for those assignments. Record separate progress using each started job’s own claim before doing a long check.',
   'Read the assignment scope and current owner notes; never expand authority from prose.',
   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',

@@ -286,6 +286,9 @@ try {
       assert.deepEqual(ids().slice(0,1),['c1'],'the waiting caller is listed first');
       s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
       assert.ok(!ids().includes('f9'),'the freed lane is held for the waiting caller');
+      assert.equal(s.listPending(worker,{batch:true,signalCount:true}),1);
+      assert.equal(s.listPending(worker,{batch:true,signalCount:true,includeDeferred:true}),3,
+        'queued eligibility includes ready work deferred by the reserve');
       assert.throws(()=>grant('f9'),/caller reserve/);
       grant('c1');
       // The caller is served: no waiting caller is left, so the next free lane goes to a normal job again.
