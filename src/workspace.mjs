@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
@@ -618,7 +618,7 @@ export function summarizeCheckAvailability(ownerIds,named,noHost,namedMissing,re
 }
 
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify}={}) { this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -663,7 +663,7 @@ export class Workspace {
     const input=assignmentInput(a.assignment);
     const saved=this.store.db.prepare('SELECT claim_id,path FROM workspaces WHERE request_id=?').get(requestId);
     let mirror=saved?.claim_id===claimId?savedWorkspaceMirror(saved.path,requestId):null;
-    if(!mirror) mirror=this.mirrorFor(input,worker);
+    if(!mirror||!fs.existsSync(mirror)) mirror=this.mirrorFor(input,worker);
     touch(path.join(mirror,'dot-last-used'));
     const actual=git(['-C',mirror,'rev-parse','--verify',`${input.base_sha}^{commit}`]).trim();
     if(actual!==input.base_sha) throw new Error('base SHA missing from local mirror');
@@ -1035,8 +1035,11 @@ export class Workspace {
   }
   mirrorFor(input,worker='dot') {
     const mirror=mirrorPath(input.github_repo,{worker});
-    if(!fs.existsSync(mirror)) throw coded('pinned_source_unavailable','The exact revision is unavailable in this worker mirror.');
-    return mirror;
+    if(fs.existsSync(mirror)) return mirror;
+    // The serving bridge prepares repositories at admission. Standalone workspace clients
+    // may still explicitly prepare their local mirror when they have no dispatch path.
+    if(this.requirePreparedMirror) throw coded('pinned_source_unavailable','The exact revision is unavailable in this worker mirror.');
+    return prepareGithubRepo(input,{worker});
   }
   availableChecksFor(assignment,worker='dot') {
     const input=assignmentInput(assignment),mirror=this.mirrorFor(input,worker);

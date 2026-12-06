@@ -447,7 +447,7 @@ if(a2aRouteFile){
   });
 }
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
-const workspace=workspaceEnabled?new Workspace(store):null;
+const workspace=workspaceEnabled?new Workspace(store,true,{requirePreparedMirror:true}):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
   operatorKey,receiptDir:path.join(workspaceRoot(home),'host-receipts'),
   transport:protocolServiceAdapters?.transport,resolveStopEvidence:protocolServiceAdapters?.resolveStopEvidence,
