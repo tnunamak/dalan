@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.52
+
+- Keep the most-used commands in short help and count a check toward work start only when the check can run.
+
 ## 0.9.51
 
 - Tell the worker how to retry when the bridge refuses an empty finish. The job stays open and no result is recorded until the worker sends a usable answer.
