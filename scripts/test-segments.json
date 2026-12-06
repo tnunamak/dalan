@@ -149,6 +149,7 @@
   "node --test scripts/state-machine-review-test.mjs",
   "node scripts/fault-submit-crash-e2e.mjs",
   "node scripts/fault-claim-reply-e2e.mjs",
+  "node --test scripts/claim-recovery-sdk.test.mjs",
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-e2e.mjs",
   "node scripts/workspace-scope-test.mjs",
   "node scripts/workspace-list-cursor-test.mjs",
