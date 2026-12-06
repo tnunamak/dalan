@@ -101,7 +101,7 @@ function omittedPinnedReadScope(assignment) {
     assignment.read_list===undefined&&assignment.scope_text===undefined&&assignment.protocol===undefined&&
     (assignment.output_paths===undefined||assignment.output_paths.length===0)&&
     typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
-    (input.head_sha===undefined||input.head_sha===input.base_sha)&&input.input_patch===undefined;
+    (input.head_sha===undefined||typeof input.head_sha==='string'&&/^[a-f0-9]{40}$/.test(input.head_sha))&&input.input_patch===undefined;
 }
 export function renderAssignment(assignment) {
   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
@@ -182,10 +182,12 @@ function loadPolicy() {
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
 const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|secrets?|credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
-const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
+const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:credentials?|passwords?)[-_](?:backup|store)|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
 const credentialStoreFormat=String.raw`(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|bak|env|properties|csv)`;
-// Prefixed stores need a known data format. Source and document suffixes still pass.
-const credentialStore=new RegExp(String.raw`(?:^|/)\.?(?:${credentialStoreName}(?:\.${credentialStoreFormat})?|[^/]+[-_.]${credentialStoreName}\.${credentialStoreFormat})$`,'i');
+// These whole-name patterns contain recognized qualifiers only. In particular,
+// an unrelated prefix in common-passwords.txt does not name a credential store.
+const credentialStoreQualifier=String.raw`(?:app|aws|azure|ci|db|dev|development|gcp|local|my|prod|production|stage|staging|test)`;
+const credentialStore=new RegExp(String.raw`(?:^|/)\.?(?:${credentialStoreName}(?:\.${credentialStoreFormat})?|${credentialStoreQualifier}[-_.]${credentialStoreName}\.${credentialStoreFormat})$`,'i');
 const secretBackupSuffix=/(?:(?:\.(?:bak|backup|orig|old|save))|~)+$/i;
 // Bare token stores are distinct from names such as design-tokens.json.
 const tokenStore=/(?:^|\/)(?:\.?token(?:\.(?:txt|json|env|ya?ml|key|secret|cfg|conf|ini))?|\.?tokens\.(?:txt|env|key|secret))$/i;
@@ -524,10 +526,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   }
   const outputSet=new Set(outputs);
   const canPage=allowPagedReadScope&&narrowSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
-    !outputs.length&&input&&input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha);
+    !outputs.length&&input&&input.input_patch===undefined;
   if(pagedReadPrior) {
     const prior=assignmentInput(pagedReadPrior),priorFiles=new Set(pagedReadPrior.scope_paths);
-    if(!canPage||input.github_repo!==prior.github_repo||input.base_sha!==prior.base_sha||scope.some(file=>!priorFiles.has(file))) {
+    if(!canPage||input.github_repo!==prior.github_repo||input.base_sha!==prior.base_sha||
+      (input.head_sha??input.base_sha)!==(prior.head_sha??prior.base_sha)||scope.some(file=>!priorFiles.has(file))) {
       throw new Error('a correction must keep the pinned revision and stay within the prior paged read scope');
     }
   }
@@ -576,7 +579,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // Every implementation directory keeps its write grant while withholding sensitive files.
   // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
   const withholdImplementation=rendered.execution_scope==='implementation';
-  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null;
+  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
@@ -761,12 +764,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       try {
         narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
       } catch(error) {
-        if(error.code!=='scope_representation_limit'||!canPage||scan.diff||scan.diffFiles.length||!Array.isArray(scan.regularFiles)) throw error;
+        if(error.code!=='scope_representation_limit'||!canPage||!Array.isArray(scan.regularFiles)) throw error;
         // Persist exact approved files in the ordinary scope field. Older bridge
         // binaries can enforce those paths without understanding paging.
-        const files=pagedReadFiles(scan.regularFiles,scope,dropped);
-        if(!files?.length) throw error;
-        return paged(files);
+        pagedFiles=pagedReadFiles(scan.regularFiles,scope,dropped);
+        if(!pagedFiles?.length) throw error;
       }
     }
     for(const file of scan.symlinks||[]) if(within(file,narrowedScope??scope)&&!dropped.some(d=>d.path===file)) throw new Error(`symlink in repository scope: ${file}`);
@@ -798,7 +800,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
   // Persist exactly the normalized scope used above, including the no-growth path.
-  if(pagedReadPrior) return paged(scope);
+  if(pagedReadPrior||pagedFiles) return paged(pagedFiles??scope);
   const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
   const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;

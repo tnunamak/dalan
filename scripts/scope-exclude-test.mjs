@@ -20,6 +20,54 @@ const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_r
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
 
+await test('a pinned PR review pages ordinary source without revealing known secret files',t=>{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-pr-scope-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>{
+    const r=spawnSync('git',['-C',root,...args],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    return r.stdout;
+  };
+  const files=Array.from({length:205},(_,i)=>`app/[recordKey]/source-${i}.ts`);
+  const readme='app/[recordKey]/route.ts', dictionary='server/data/common-passwords.txt';
+  const env='app/[recordKey]/.env.local', credential='app/[recordKey]/auth-token.json';
+  const put=(file,text)=>{
+    fs.mkdirSync(join(root,file,'..'),{recursive:true});
+    fs.writeFileSync(join(root,file),text);
+  };
+  git('init','-q');
+  for (const path of [...files,readme,dictionary,env,credential]) put(path,'inert fixture\n');
+  git('add','-f','--all');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','synthetic base');
+  const base=git('rev-parse','HEAD').trim();
+  put(readme,'ordinary route changes\n');
+  put(dictionary,'ordinary password dictionary changes\n');
+  git('add','--all');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','synthetic review');
+  const readHead=git('rev-parse','HEAD').trim();
+  const regularFiles=git('ls-tree','-r','--name-only','-z',readHead).split('\0').filter(Boolean);
+  const diffFiles=git('diff','--name-only','-z',base,readHead).split('\0').filter(Boolean);
+  const diff=git('diff',base,readHead);
+  const assignment=task(['.'],{brief:'Review the changes.',inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:readHead}]});
+  for(const worker of ['dot','muse']) {
+    const options={worker,review:true,excludeSensitive:true,allowPagedReadScope:true,
+      scanInput:()=>({files:regularFiles,regularFiles,diffFiles,diff})};
+    const effective=validateSubmission(assignment,options);
+    assert.equal(effective.paged_read_scope,true);
+    assert.deepEqual(effective.scope_paths,[...files,readme,dictionary].sort());
+    assert(!JSON.stringify(effective).includes(env));
+    assert(!JSON.stringify(effective).includes(credential));
+    assert.deepEqual(validateSubmission({...assignment,scope_paths:undefined},options).scope_paths,effective.scope_paths);
+    assert.throws(()=>validateSubmission(assignment,{...options,
+      scanInput:()=>({files:regularFiles,regularFiles,diffFiles:[...diffFiles,env],diff}),
+    }),/hard sensitive path exclusion/);
+    const correction={...assignment,scope_paths:effective.scope_paths};
+    assert.deepEqual(validateSubmission(correction,{...options,pagedReadPrior:effective}).scope_paths,effective.scope_paths);
+    assert.throws(()=>validateSubmission({...correction,inputs:[{...assignment.inputs[0],head_sha:base}]},
+      {...options,pagedReadPrior:effective}),/keep the pinned revision/);
+  }
+});
+
 await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
