@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Store } from './store.mjs';
+import { LEGACY_PROFILE } from './workers.mjs';
+
+const subject='local-principal',worker='dot',claimant='batch-fixture';
+const start=Date.parse('2026-11-27T00:00:00Z');
+const options={next:2,available:2,worker,subject,claimant,connectionId:null,acquisitionId:'fixture-batch',leaseMs:60_000};
+
+function fixture(t,ids,config={}) {
+  const root=mkdtempSync(path.join(os.tmpdir(),'dalan-batch-'));
+  const file=path.join(root,'store.db');
+  let now=start;
+  const stores=[];
+  const open=()=>{
+    const store=new Store(file,{now:()=>now,...config});
+    stores.push(store);
+    return store;
+  };
+  t.after(()=>{
+    for(const store of stores) store.db.close();
+    rmSync(root,{recursive:true,force:true});
+  });
+  const store=open();
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Batch acquisition fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  return {store,open,advance:ms=>{now+=ms;}};
+}
+
+const take=(store,opts=options)=>(id,acquisition_id,mode)=>
+  store.claim(id,claimant,subject,8,null,worker,acquisition_id,opts.leaseMs,undefined,opts.connectionId,mode);
+const impossible=()=>assert.fail('no callback may create more claims');
+const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
+
+test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
+  const {store,open}=fixture(t,['batch_zero_fixture']);
+  const empty=await store.claimBatch({...options,available:0},impossible);
+  assert.deepEqual(empty,{claims:[],retry:false,acquisition_receipt:{
+    acquisition_id:options.acquisitionId,slots:[noGrant(0,'capacity_unavailable'),noGrant(1,'capacity_unavailable')],
+  }});
+  const reopened=open();
+  assert.deepEqual(await reopened.claimBatch(options,impossible),{...empty,retry:true});
+  assert.equal(reopened.get('batch_zero_fixture').status,'queued');
+  await assert.rejects(reopened.claimBatch({...options,next:1},impossible),/parameters changed/);
+  const fresh=await reopened.claimBatch({...options,acquisitionId:'new-batch'},take(reopened));
+  assert.equal(fresh.claims.length,1);
+  assert.deepEqual(fresh.acquisition_receipt.slots[1],noGrant(1,'no_eligible_work'));
+});
+
+test('a lost partial reply and concurrent retry recover the original IDs and deadlines',async t=>{
+  const firstId='batch_first_fixture',secondId='batch_second_fixture';
+  const {store,open,advance}=fixture(t,[firstId,secondId]);
+  const grant=take(store);
+  const pending=Promise.withResolvers(),hold=Promise.withResolvers();
+  const calls=[];
+  const first=store.claimBatch(options,async(id,perJob,mode)=>{
+    calls.push([id,mode]);
+    if(mode==='retry') return grant(id,perJob,mode);
+    if(id===firstId) {
+      grant(id,perJob,mode);
+      pending.resolve();
+      await hold.promise;
+      throw new Error('the first grant reply was lost');
+    }
+    assert.fail('a refused initial response stops the issued prefix');
+  });
+  await pending.promise;
+  const initial=store.get(firstId).claim;
+  const overlap=store.claimBatch(options,grant);
+  advance(500);
+  hold.resolve();
+  const settled=await first;
+  const replayed=await overlap;
+  assert.deepEqual(calls,[[firstId,'queued'],[firstId,'retry']]);
+  assert.deepEqual(settled.acquisition_receipt.slots,[
+    {slot:0,request_id:firstId,status:'granted',claim_id:initial.claim_id,epoch:initial.epoch,lease_expires_at:initial.lease_expires_at},
+    noGrant(1,'interrupted',secondId),
+  ]);
+  assert.equal(settled.claims[0].claim_id,initial.claim_id);
+  assert.equal(replayed.claims[0].claim_id,initial.claim_id);
+  assert.deepEqual(replayed.acquisition_receipt,settled.acquisition_receipt);
+  assert.equal(store.get(firstId).claim.lease_expires_at,initial.lease_expires_at,'replay renewed a lease');
+  advance(61_000);
+  const reopened=open();
+  assert.deepEqual(await reopened.claimBatch(options,impossible),{
+    claims:[],retry:true,acquisition_receipt:settled.acquisition_receipt,
+  });
+  assert.equal(reopened.get(secondId).status,'queued');
+});
+
+test('recovery on another bridge handle seals a pending slot before a late grant can commit',async t=>{
+  const id='batch_interrupted_fixture';
+  const {store,open}=fixture(t,[id]);
+  const paused=Promise.withResolvers(),finish=Promise.withResolvers();
+  let perJob;
+  const first=store.claimBatch(options,async(requestId,acquisitionId,mode)=>{
+    perJob=acquisitionId;
+    paused.resolve();
+    await finish.promise;
+    return take(store)(requestId,acquisitionId,mode);
+  });
+  await paused.promise;
+  const reopened=open();
+  assert.throws(()=>take(reopened)(id,perJob,undefined),/batch slot is no longer open/);
+  const recovered=await reopened.claimBatch(options,impossible);
+  assert.deepEqual(recovered.acquisition_receipt.slots,[
+    noGrant(0,'interrupted',id),noGrant(1,'no_eligible_work'),
+  ]);
+  finish.resolve();
+  assert.deepEqual(await first,{...recovered,retry:false});
+  assert.equal(reopened.get(id).status,'queued');
+  assert.equal(reopened.get(id).claim,undefined);
+});
+
+test('the original connection is required even when the sealed receipt has no live grant',async t=>{
+  const id='batch_connection_fixture';
+  let live=true;
+  const {store}=fixture(t,[id],{connectionIsLive:()=>live,destinationProfile:()=>LEGACY_PROFILE});
+  const connected={...options,connectionId:'fixture-original'};
+  const first=await store.claimBatch(connected,take(store,connected));
+  const grant=first.claims[0];
+  store.finish(id,grant.claim_id,'completed','Done.','Result',subject,null,worker,null,null,connected.connectionId);
+  await assert.rejects(store.claimBatch({...connected,connectionId:'fixture-replaced'},impossible),/parameters changed/);
+  assert.deepEqual(await store.claimBatch(connected,impossible),{
+    claims:[],retry:true,acquisition_receipt:first.acquisition_receipt,
+  });
+  live=false;
+  await assert.rejects(store.claimBatch(connected,impossible),/claimant connection is not live/);
+});

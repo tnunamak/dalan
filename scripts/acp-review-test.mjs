@@ -830,7 +830,7 @@ registerCase(31, async () => fixture(async f => {
     assert.deepEqual(store.queuedRows().map(x => x.request_id), expected);
     assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 0);
     const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
-      (id, acquisitionId) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId));
+      (id, acquisitionId, mode) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId, undefined, undefined, null, mode));
     assert.deepEqual(claimed.claims.map(x => x.request_id), expected);
   } finally { store.db.close(); }
 }));

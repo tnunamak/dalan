@@ -421,6 +421,7 @@ export class Store {
     }
     this.capacity=options.capacity??6;
     this.reserveIdleMinutesCache=new Map();
+    this.batchSettlements=new Map();
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.skipExpireMs=options.skipExpireMs??6*3600000;
     this.connectionIsLive=options.connectionIsLive??null;
@@ -3371,60 +3372,122 @@ export class Store {
     if(this.paused())return 0;
     return this.listPending(worker,{batch:true,signalCount:true});
   }
-  // Persist selected IDs before asynchronous preflight. A retry can recover
-  // live grants, or try the same nonempty plan if it never granted anything.
-  // It cannot select different IDs or issue new grants after any grant landed.
+  // The slot plan is written before preflight. Each grant writes its historical
+  // receipt in the claim transaction, and closing the plan fences every later
+  // attempt to grant one of its remaining slots.
   async claimBatch({next,available,worker,subject,connectionId,claimant,acquisitionId,leaseMs,heartbeatMs,runTimeoutMs},grant) {
     if(!Number.isInteger(next)||next<1||next>8) throw new Error('invalid next');
     if(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId)) throw new Error('batch claim requires acquisition_id');
-    if(this.paused()) throw new Error(pausedClaimMessage);
     const hash=(...values)=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
     const digest=hash(worker,subject,acquisitionId);
     const key='claim_batch_v1_'+digest;
     const parameters=hash(connectionId,claimant,next,leaseMs??null,...(heartbeatMs===undefined?[]:[heartbeatMs,runTimeoutMs]));
-    const plan=this.transaction(()=>{
-      const previous=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key);
+    const {plan,retry}=this.transaction(()=>{
+      this.assertLiveConnection(acquisitionId,worker,connectionId);
+      const previous=this.batchPlan(key);
       if(previous) {
-        const saved=JSON.parse(previous.value);
-        if(saved.parameters!==parameters) throw new Error('batch acquisition parameters changed');
-        return {...saved,retry:true};
+        if(previous.parameters!==parameters) throw new Error('batch acquisition parameters changed');
+        return {plan:previous,retry:true};
       }
+      if(this.paused()) throw new Error(pausedClaimMessage);
       const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
         .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
-      const fresh={parameters,ids,format:2,granted:false};
+      const slots=Array.from({length:next},(_,slot)=>slot<ids.length?
+        {slot,request_id:ids[slot],status:'pending'}:
+        {slot,status:'not_granted',reason:slot>=available?'capacity_unavailable':'no_eligible_work'});
+      // Keep format 2 slot keys on rollback. Older readers see replay-only
+      // even if the new plan sealed zero grants.
+      const fresh={parameters,ids,format:2,granted:true,settlement:{sealed:false,slots}};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
-      return {...fresh,retry:false};
+      return {plan:fresh,retry:false};
     });
-    // Old plans did not record completed grants; keep their conservative
-    // replay-only behavior rather than possibly reissuing an ended claim.
-    const replayOnly=plan.retry&&(plan.granted||plan.format!==2);
-    const replies=[];
-    for(const [slot,id] of plan.ids.entries()) {
-      const perJob=plan.format===2?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
-      if(replayOnly) {
-        const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-        if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob)) continue;
-      }
-      try {
-        const reply=await grant(id,perJob,replayOnly?'retry':'queued');
-        if(!reply?.claim_id||reply.error)break;
-        replies.push(reply);
-      } catch {
-        // A later refusal cannot erase the successful prefix of the batch.
-        break;
-      }
+
+    const firstReplies=new Map();
+    const perJob=(id,slot)=>plan.format===2?`batch_${digest}_${slot}`:'batch_'+hash(key,id);
+    if(retry) {
+      // In-process exact replays share the original settlement. With no
+      // operation in flight here (e.g. restart), close the durable prefix.
+      await this.batchSettlements.get(key);
+    } else {
+      const settle=Promise.resolve().then(async()=>{
+        let refused=-1;
+        try {
+          for(const [slot,id] of plan.ids.entries()) {
+            if(this.batchPlan(key).settlement.sealed) break;
+            try {
+              const reply=await grant(id,perJob(id,slot),'queued');
+              if(!reply?.claim_id||reply.error) {refused=slot;break;}
+              firstReplies.set(id,reply);
+            } catch {
+              refused=slot;
+              break;
+            }
+          }
+        } finally {this.sealBatchPlan(key,refused);}
+      });
+      this.batchSettlements.set(key,settle);
+      try {await settle;}
+      finally {this.batchSettlements.delete(key);}
     }
-    if(plan.retry&&!replies.length&&(plan.ids.length===0||replayOnly)) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
-    return {claims:replies,retry:plan.retry};
+
+    const settled=this.sealBatchPlan(key);
+    const claims=[];
+    for(const [slot,id] of plan.ids.entries()) {
+      if(settled.settlement&&settled.settlement.slots[slot].status!=='granted') continue;
+      const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL").get(id);
+      if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot))) continue;
+      try {
+        this.assertRetryConnection(id,held,worker,connectionId);
+        const reply=firstReplies.get(id)??await grant(id,perJob(id,slot),'retry');
+        if(reply?.claim_id===held.claim_id&&!reply.error) claims.push(reply);
+      } catch { /* Current holder authority can change while the receipt remains sealed. */ }
+    }
+    this.assertLiveConnection(acquisitionId,worker,connectionId);
+    if(!settled.settlement&&!claims.length) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
+    return {claims,retry,...(settled.settlement?{acquisition_receipt:{
+      acquisition_id:acquisitionId,slots:settled.settlement.slots
+    }}:{})};
   }
 
-  // Called inside the transaction that actually writes the claim, so a crash
-  // or lost reply cannot make a completed grant look like a zero-grant plan.
-  markBatchGrant(id,acquisitionId) {
+  batchPlan(key) {
+    const row=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key);
+    return row?JSON.parse(row.value):null;
+  }
+
+  sealBatchPlan(key,refused=-1) {
+    return this.transaction(()=>{
+      const plan=this.batchPlan(key);
+      if(!plan.settlement||plan.settlement.sealed) return plan;
+      plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
+        ...slot,status:'not_granted',reason:slot.slot===refused?'claim_refused':'interrupted'
+      });
+      plan.settlement.sealed=true;
+      this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
+      return plan;
+    });
+  }
+
+  // Part of the claim transaction. A late grant rolls back completely if
+  // another process already recovered and sealed the operation.
+  markBatchGrant(id,acquisitionId,batchMode) {
     const match=typeof acquisitionId==='string'&&/^batch_([0-9a-f]{64})_([0-7])$/.exec(acquisitionId);
     if(!match)return;
-    this.db.prepare("UPDATE bridge_state SET value=json_set(value,'$.granted',json('true')) WHERE key=? AND json_extract(value,'$.format')=2 AND json_extract(value,?)=?")
-      .run('claim_batch_v1_'+match[1],`$.ids[${match[2]}]`,id);
+    const key='claim_batch_v1_'+match[1], index=Number(match[2]), plan=this.batchPlan(key);
+    if(!plan||plan.format!==2) return;
+    if(plan.settlement) {
+      const slot=plan.settlement.slots[index];
+      if(batchMode!=='queued'||plan.settlement.sealed||slot?.request_id!==id||slot.status!=='pending')
+        throw new Error('batch slot is no longer open');
+      const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+      plan.settlement.slots[index]={slot:index,request_id:id,status:'granted',claim_id:claim.claim_id,
+        epoch:claim.epoch,lease_expires_at:this.leaseExpiresAt(claim),...(claim.run_timeout_ms===null?{}:{
+          run_deadline_at:iso(Date.parse(claim.claimed_at)+claim.run_timeout_ms)
+        })};
+    } else {
+      if(plan.ids[index]!==id||plan.granted) return;
+      plan.granted=true;
+    }
+    this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
   }
 
   destinationBlockRecheck() {
@@ -3578,16 +3641,16 @@ export class Store {
     const claim=this.destinationOutcome(this.transaction(()=>{
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
-        if(selected?.status!=='queued'||selected.skipped_at!==null) throw new Error('batch assignment no longer eligible');
+        if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
       }
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId)
-        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs);
+        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode);
     }));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
-  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null) {
+  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(runTimeoutMs!==null&&(!Number.isSafeInteger(runTimeoutMs)||runTimeoutMs<1||runTimeoutMs>this.limits.leaseMs)) throw new Error('invalid run_timeout_ms');
@@ -3595,7 +3658,7 @@ export class Store {
     if(!this.mayAct(worker,id)) throw new Error('assignment not found');
     if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
       throw new Error('assignment withdrawal pending');
-    if (this.paused()) throw new Error(pausedClaimMessage);
+    if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
     if(a.status==='queued'&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
@@ -3608,14 +3671,14 @@ export class Store {
     const takeover=old?.state==='active';
     if(this.isExactClaimRetry(old,claimant,subject,acquisitionId)) {
       this.assertRetryConnection(id,old,worker,connectionId);
-      this.touchHeldClaim(id,old.claim_id,subject,worker); this.markNotesSeen(id,subject,worker);
+      if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker),...this.destinationClaimFields(id)};
     }
     this.requireRepositoryReady(JSON.parse(a.payload),worker);
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
-      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs);
+      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode);
     }
     if(takeover) {
       if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
@@ -3647,7 +3710,7 @@ export class Store {
     }
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
     this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
-    this.markBatchGrant(id,acquisitionId);
+    this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
     return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
@@ -3656,7 +3719,7 @@ export class Store {
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
   // uploads move with it (rebindClaim). Lifecycle: a 'claimed' event with reason 'resume' (not counted as a new admission; the
   // event type list is closed, so no 'resumed' type). The previous epoch and the idle time go to the progress history.
-  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null) {
+  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null) {
     this.assertRegrantReady(old);
     this.assertLiveConnection(old.request_id,worker,connectionId);
     const id=old.request_id, idleS=Math.floor(this.claimIdleMs(old)/1000);
@@ -3667,7 +3730,7 @@ export class Store {
     this.assertNoUncertainDelivery(id);
     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
-    this.markBatchGrant(id,acquisitionId);
+    this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
     return {request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
   }
