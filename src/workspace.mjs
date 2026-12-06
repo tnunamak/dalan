@@ -154,10 +154,10 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope,{directory=false}={})=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths,{directory}));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
-  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
+  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope,{directory:true})||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
 function outputDirectoryHint(file,outputs) {
   const parent=[...outputs].find(p=>file.startsWith(`${p}/`));
   return parent?` output_paths entry ${parent} names one new file, not a directory. List each new file in output_paths (for example ${file}); ask the owner to resubmit with the exact file paths.`:'';

@@ -29,14 +29,17 @@ await test('a pinned PR review pages ordinary source without revealing known sec
     return r.stdout;
   };
   const files=Array.from({length:205},(_,i)=>`app/[recordKey]/source-${i}.ts`);
+  files.push('app/[recordKey]/secrets/route.test.ts','app/[recordKey]/credentials/format.ts');
   const readme='app/[recordKey]/route.ts', dictionary='server/data/common-passwords.txt';
   const env='app/[recordKey]/.env.local', credential='app/[recordKey]/auth-token.json';
+  const link='app/[recordKey]/unsafe-link.ts';
   const put=(file,text)=>{
     fs.mkdirSync(join(root,file,'..'),{recursive:true});
     fs.writeFileSync(join(root,file),text);
   };
   git('init','-q');
   for (const path of [...files,readme,dictionary,env,credential]) put(path,'inert fixture\n');
+  fs.symlinkSync('.env.local',join(root,link));
   git('add','-f','--all');
   git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','synthetic base');
   const base=git('rev-parse','HEAD').trim();
@@ -51,16 +54,18 @@ await test('a pinned PR review pages ordinary source without revealing known sec
   const assignment=task(['.'],{brief:'Review the changes.',inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:readHead}]});
   for(const worker of ['dot','muse']) {
     const options={worker,review:true,excludeSensitive:true,allowPagedReadScope:true,
-      scanInput:()=>({files:regularFiles,regularFiles,diffFiles,diff})};
+      scanInput:()=>({files:regularFiles,regularFiles:regularFiles.filter(file=>file!==link),diffFiles,diff,symlinks:[link]})};
     const effective=validateSubmission(assignment,options);
     assert.equal(effective.paged_read_scope,true);
     assert.deepEqual(effective.scope_paths,[...files,readme,dictionary].sort());
     assert(!JSON.stringify(effective).includes(env));
     assert(!JSON.stringify(effective).includes(credential));
+    assert(!JSON.stringify(effective).includes(link));
     assert.deepEqual(validateSubmission({...assignment,scope_paths:undefined},options).scope_paths,effective.scope_paths);
     assert.throws(()=>validateSubmission(assignment,{...options,
       scanInput:()=>({files:regularFiles,regularFiles,diffFiles:[...diffFiles,env],diff}),
     }),/hard sensitive path exclusion/);
+    assert.throws(()=>validateSubmission({...assignment,scope_paths:[link,...diffFiles]},options),/symlink in repository scope/);
     const correction={...assignment,scope_paths:effective.scope_paths};
     assert.deepEqual(validateSubmission(correction,{...options,pagedReadPrior:effective}).scope_paths,effective.scope_paths);
     assert.throws(()=>validateSubmission({...correction,inputs:[{...assignment.inputs[0],head_sha:base}]},
@@ -243,13 +248,15 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
 { const code = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'docs/agent-authored/design.md', 'img/auth.png', 'src/auth.json', 'scripts/secrets.sh'];
   const r = validateSubmission(task(['src', 'docs', 'img', 'scripts']), { scanInput: () => ({ files: code, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true });
   assert.equal(r.scope_excluded,undefined); }
-// Secret-material ancestor directories remain hard sensitive even for code extensions.
+// Recognized private directories stay excluded. Source directory names do not grant their individual files.
 {
-  const hard = ['secrets/config.ts', 'src/credentials/client.py', 'src/SECRET/config.ts', 'Credential/client.py'];
-  const safe = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts'];
+  const hard = ['secrets/.env', 'src/credentials/secrets.json', 'src/.ssh/config.ts', 'src/.credentials/client.py'];
+  const safe = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'secrets/config.ts', 'src/credentials/client.py', 'src/SECRET/config.ts', 'Credential/client.py'];
   const tree = [...hard, ...safe], scanInput = () => ({ files: tree, diffFiles: [], diff: '', symlinks: [] });
   for (const f of hard) assert.throws(() => validateSubmission(task([f]), { scanInput }), /hard sensitive path exclusion/, f);
   for (const f of safe) assert.doesNotThrow(() => validateSubmission(task([f]), { scanInput }), f);
+  assert.deepEqual(validateSubmission(task(['src/credentials'],{brief:'Read src/credentials.'}),
+    {scanInput,excludeSensitive:true}).scope_paths,['src/credentials/client.py']);
 }
 // Known store paths stay denied. Source files with the same topics stay readable.
 {
