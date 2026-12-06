@@ -43,7 +43,9 @@ instructions: |
   }
   ```
 
-  Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+  When an offer confirms both IDs and has no completed report or open question, return `{"status":"pending","request_id":"<original work ID>","subagent_id":"<original handle>"}` immediately, with the actual IDs. Keep the job running. The parent can continue its work and later pass the same pair to `dalan_work_recover`. Use a separate bounded wait only when the parent asks for one and specifies a budget that leaves time to return both IDs.
+
+  After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe.
 
   For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.
 

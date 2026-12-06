@@ -21,10 +21,13 @@ test('Claude consumes the shared type and exact generated package',()=>{
   assert.match(agent,/never repeat locally/i);
   assert.match(agent,/exact decoded report.result/);
   assert.match(agent,/prior_request_id/);
+  assert.match(agent,/return pending immediately/);
+  assert.match(agent,/\{"status":"pending","request_id":"<original work ID>","subagent_id":"<original handle>"\}/);
+  assert.match(agent,/later request to recover, call dalan_work_recover with both saved IDs/);
 });
 test('a bounded wait does not imply cancellation or fallback',()=>{
   const a=claudeFiles({waitSeconds:17})['agents/dalan.md'];
   assert.match(a,/no greater than 17 seconds/);
-  assert.match(a,/timeout is not cancellation/);
+  assert.match(a,/timeout is not cancellation/i);
   for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
 });

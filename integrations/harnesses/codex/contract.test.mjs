@@ -27,6 +27,9 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
     assert.match(a.developer_instructions,/spawn_agent.*followup_task/);
     assert.match(a.developer_instructions,/at most 36 seconds/);
     assert.match(a.developer_instructions,/never infer cancellation/);
+    assert.match(a.developer_instructions,/return pending immediately/);
+    assert.match(a.developer_instructions,/\{"status":"pending","request_id":"<original work ID>","subagent_id":"<original handle>"\}/);
+    assert.match(a.developer_instructions,/later request to recover, call dalan_work_recover with both saved IDs/);
     assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
   } finally{rmSync(root,{recursive:true,force:true});}
 });
