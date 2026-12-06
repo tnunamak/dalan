@@ -221,3 +221,17 @@ await test('explicit local text is lossless in an ordinary repository-less brief
     finally { fs.readSync=previous; }
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
+
+await test('an omitted pinned read-only scope uses the approved repository, never the excluded files',()=>{
+  const fixture=['safe.txt','.env.fixture','deploy/server.key','notes/link.txt'];
+  const scanInput=()=>({files:fixture,regularFiles:fixture.slice(0,3),symlinks:['notes/link.txt'],diff:'',diffFiles:[]});
+  const read={...task('Summarize the fixture.'),scope_paths:undefined,expected_output:'One finding',execution_scope:'read-only'};
+  const result=validateSubmission(read,{scanInput});
+  assert.deepEqual(result.scope_paths,['safe.txt']);
+  assert.deepEqual(new Set(result.scope_excluded.map(({path})=>path)),new Set(fixture.slice(1)));
+  assert.deepEqual(validateSubmission({...read,scope_paths:['safe.txt']},{scanInput}).scope_paths,['safe.txt']);
+  assert.throws(()=>validateSubmission({...read,scope_paths:[]},{scanInput}),/scope_paths required/);
+  assert.throws(()=>validateSubmission({...read,read_paths:['safe.txt']},{scanInput}),/scope_paths required/);
+  assert.throws(()=>validateSubmission({...read,execution_scope:'implementation'},{scanInput}),/scope_paths required/);
+  assert.equal(validateSubmission({...read,inputs:[]},{scanInput}).scope_paths,undefined);
+});
