@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } from '../src/requester-advice.mjs';
+import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import http from 'node:http';
@@ -248,12 +249,8 @@ function waitTimeoutNote(id,result) {
   console.error(`dalan: wait timed out after ${seconds} s: job ${id} is not finished yet (a worker may not have claimed it). Wait longer with: ${cli} wait ${id} --timeout 3600, or check it with: ${cli} get ${id}`);
 }
 function waitExitCode(status) {
-  if(status==='finished') return 0;
-  if(status==='blocker'||status==='question') return 3;
-  if(status==='cancelled') return 4;
-  if(status==='worker_break') return 5;
-  if(status==='timeout') return 124;
-  throw new Error(`unexpected wait status ${status}`);
+  if(!Object.hasOwn(requesterWaitExitCodes,status)) throw new Error(`unexpected wait status ${status}`);
+  return requesterWaitExitCodes[status];
 }
 // Per-tool calls and response bytes from the request log's mcp_outcome lines in the 1h/6h/24h before sinceMs. Reads
 // complete (newline-terminated) lines only: a line being appended can be half-visible; skips lines that do not parse.

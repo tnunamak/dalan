@@ -1,4 +1,4 @@
-import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitChildMs} from './requester-wait-budget.mjs';
+import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
@@ -349,7 +349,12 @@ const handlers = {
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
-    return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait', args.request_id));
+    if(value===undefined) return asResult(cliError(run, 'wait', args.request_id));
+    if(value && (Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
+      return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
+    if(!value||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code)
+      return asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:'The wait reply did not match the process status. Recover the original job.'}});
+    return asResult({value,allowOwnerExact:true});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },

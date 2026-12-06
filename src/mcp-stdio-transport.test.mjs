@@ -110,8 +110,21 @@ test('interruption aborts only the original wait; same-handle recovery remains a
 });
 test('terminal owner receipt can return before the long deadline',async t=>{
   const {child,pending,kills}=startWait(t,{seconds:1800});
-  child.stdout.emit('data','{"status":"finished","request_id":"req_transport_fixture","report_result":"exact fixture"}\n');
+  child.stdout.emit('data','{"status":"finished","request_id":"req_transport_fixture","receipt_id":"receipt-fixture","report_result":"exact fixture"}\n');
   child.emit('close',0,null);
-  assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
+  const {result}=await pending;
+  assert.equal(result.structuredContent.receipt_id,'receipt-fixture');
+  assert.equal(result.structuredContent.report_result,'exact fixture');
   assert.deepEqual(kills,[]);
+});
+
+test('an inconsistent wait status returns only the requested job and a diagnostic',async t=>{
+  const {child,pending}=startWait(t);
+  child.stdout.emit('data','{"status":"timeout","request_id":"req_transport_fixture"}\n');
+  child.emit('close',0,null);
+  const {result}=await pending;
+  assert.equal(result.isError,true);
+  assert.equal(result.structuredContent.code,'wait_reply_invalid');
+  assert.equal(result.structuredContent.request_id,'req_transport_fixture');
+  assert.equal(result.structuredContent.status,undefined);
 });
