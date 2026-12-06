@@ -56,6 +56,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
+import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
@@ -523,7 +524,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
   const enriched={...response,...questionGuidance,...pinReadiness,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
-  if(!workspaceEnabled||response.assignment?.execution_scope!=='implementation') return enriched;
+  if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
   if(workerSurface&&workspaceAllowed===null) {
     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
     catch(error) {
@@ -2344,6 +2345,7 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
             privateOwnerProse,
+            filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{

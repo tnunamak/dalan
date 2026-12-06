@@ -95,6 +95,45 @@ try {
     return { id: request_id, admitted: stored };
   };
 
+  // Actual owner wire: only an opted-in, quiet continuing read-only job retains root scope.
+  const filteredId = `req_${randomUUID()}`;
+  const filteredOwner = 'synthetic-filtered-check-owner';
+  const filteredHandle = 'sg_' + randomUUID().replaceAll('-', '');
+  const { request: ownerRequest } = await import('node:http');
+  const { adminSocketPath } = await import('../src/admin-socket.mjs');
+  const sendOwner = (assignment, action) => new Promise((resolve,reject) => {
+    const bytes = JSON.stringify({assignment,subagent_id:filteredHandle,owner_token:filteredOwner,
+      execution:'host',delivery:'none',worker:'dot',exclude_sensitive:true});
+    const req = ownerRequest({socketPath:adminSocketPath(path.join(home,'.local/share/dot-bridge')),
+      path:action,method:'POST',headers:{'x-owner-capability':filteredOwner,
+        'content-type':'application/json','content-length':Buffer.byteLength(bytes)}}, res => {
+      let raw=''; res.on('data', chunk=>raw+=chunk);
+      res.on('end',()=>{try { resolve({status:res.statusCode,body:JSON.parse(raw)}); } catch(error) { reject(error); }});
+    });
+    req.on('error',reject); req.end(bytes);
+  });
+  const filteredAssignment = {schema_version:1,request_id:filteredId,brief:'Run the approved probe.',
+    expected_output:'Check evidence',execution_scope:'read-only',scope_paths:['.'],
+    inputs:[{github_repo:'example-owner/fixture',base_sha:baseOne}]};
+  const forecast = await sendOwner(filteredAssignment,'/submit-preview');
+  assert.equal(forecast.status,200);
+  assert.equal(forecast.body.verdict,'admissible',JSON.stringify(forecast.body));
+  assert.equal(forecast.body.stored,false);
+  const submitted = await sendOwner(filteredAssignment,'/submit');
+  assert.equal(submitted.status,200,JSON.stringify(submitted.body));
+  const filteredGrant = await call('claim',{request_id:filteredId,claimant:'dot'});
+  assert.equal(filteredGrant.assignment.execution_scope,'read-only');
+  assert.deepEqual(filteredGrant.available_checks,['default']);
+  const listed = await call('list_files',{request_id:filteredId,claim_id:filteredGrant.claim_id});
+  assert.ok(!listed.files.includes('.env'));
+  const checked = await call('run_check',{request_id:filteredId,claim_id:filteredGrant.claim_id,check_id:'default'});
+  assert.equal(checked.exit_code,0,JSON.stringify(checked));
+  assert.match(checked.output_preview,/WITHHELD_ABSENT_OK/);
+  assert.ok(!checked.output_preview.includes('SECRET_A'));
+  const explicitlyForbidden=await sendOwner({...filteredAssignment,request_id:`req_${randomUUID()}`,scope_paths:['.','.env']},'/submit-preview');
+  assert.notEqual(explicitlyForbidden.body.verdict,'admissible');
+  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',result:'Fixture is done.'});
+
   // 1. Admission withholds the one sensitive file; claim and get report the checks as available.
   const one = open(baseOne);
   assert.deepEqual(one.admitted.scope_excluded.map(e => e.path), ['.env'], 'admission withholds the sensitive file');
