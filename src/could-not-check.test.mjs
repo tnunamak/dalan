@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {parseWorkerRuns} from './worker-runs.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
@@ -11,7 +13,7 @@ test('build check history uses one result per work and retains evidence provenan
       const c=store.claim(id,'fixture',undefined,worker);
       for (const [type,reason] of events) store.lifecycle(id,type,'system',reason,{claim_id:c.claim_id});
       if(stale) store.lifecycle(id,'check_passed','system',null,{claim_id:'old-claim'});
-      store.recordWorkerRuns(id,c.claim_id,{runs:runs.map(exit_code=>({command:'fixture check',exit_code,output_tail:'private output'})),run_limit:limit});
+      store.recordWorkerRuns(id,c.claim_id,{runs:runs.map(exit_code=>({command:'fixture check',exit_code,output_tail:'private output',kind:'check'})),run_limit:limit});
       store.finish(id,c.claim_id,'completed','fixture','private report','local-principal',null,worker);
       return c.claim_id;
     }
@@ -28,12 +30,39 @@ test('build check history uses one result per work and retains evidence provenan
     const record=store.trackRecord('dot','implementation');
     const report=record.could_not_check;
     assert.deepEqual(report,{
-      n:9, window_days:7, count:6,
+      n:9, window_days:7, count:6, unclassified_worker_runs:0,
       outcomes:{no_check_run:1,check_failed:2,check_unavailable:3},
       passing:{bridge_verified_only:1,worker_attested_only:1,both:1},
       evidence:{bridge_verified:6,worker_attested:6},
     });
     assert.deepEqual(projectAdmission({track_record:record}).track_record.could_not_check,report);
     assert.doesNotMatch(JSON.stringify(report),/private|fixture check/);
+  } finally {store.db.close();}
+});
+
+test('source verification alone is not a passing check in requester output',()=>{
+  const store=new Store(':memory:',{now:()=>Date.parse('2030-01-02T00:00:00Z')});
+  try {
+    const add=(id,kind,exit_code)=>{
+      store.submit({schema_version:1,request_id:id,execution_scope:'implementation',brief:'Synthetic',inputs:[],expected_output:'Result'}, {mode:'none'},null,'dot');
+      const claim=store.claim(id,'fixture');
+      const command='node --test looks exactly like a test by name';
+      const source_pin={request_id:id,claim_id:claim.claim_id,repository:'example/project',commit:'f'.repeat(40),tree:'a'.repeat(40),selector_sha256:createHash('sha256').update(command).digest('hex')};
+      const runs=parseWorkerRuns([{command,exit_code,source_pin,...(kind===undefined?{}:{kind})}],undefined);
+      store.recordWorkerRuns(id,claim.claim_id,runs);
+      store.finish(id,claim.claim_id,'completed','fixture','private report');
+      return store.workerRunsFor(id).worker_runs[0];
+    };
+    assert.equal(add('legacy_pin',undefined,0).kind,undefined);
+    assert.equal(add('typed_pin','source_validation',0).kind,'source_validation');
+    assert.equal(add('legacy_failure',undefined,1).exit_code,1);
+    assert.equal(add('typed_check_with_pin','check',0).kind,'check');
+    assert.throws(()=>parseWorkerRuns([{command:'example',exit_code:0,kind:'setup'}]),/kind must be check or source_validation/);
+    const report=projectAdmission({track_record:store.trackRecord('dot','implementation')}).track_record.could_not_check;
+    assert.equal(report.n,4);
+    assert.equal(report.count,3);
+    assert.deepEqual(report.outcomes,{no_check_run:3,check_failed:0,check_unavailable:0});
+    assert.equal(report.passing.worker_attested_only,1);
+    assert.equal(report.unclassified_worker_runs,2);
   } finally {store.db.close();}
 });

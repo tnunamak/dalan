@@ -1224,12 +1224,15 @@ export class Store {
         this.db.exec(`CREATE TABLE IF NOT EXISTS worker_runs(
           request_id TEXT NOT NULL REFERENCES assignments(request_id), claim_id TEXT NOT NULL, seq INTEGER NOT NULL,
           command TEXT NOT NULL, exit_code INTEGER NOT NULL, output_tail TEXT NOT NULL, created_at TEXT NOT NULL,
-          PRIMARY KEY(request_id,claim_id,seq));
+          kind TEXT CHECK(kind IN ('check','source_validation')), PRIMARY KEY(request_id,claim_id,seq));
           CREATE TABLE IF NOT EXISTS worker_run_limits(request_id TEXT NOT NULL REFERENCES assignments(request_id), claim_id TEXT NOT NULL, limit_text TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id));
           CREATE TABLE IF NOT EXISTS worker_sessions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, subject TEXT NOT NULL,
             started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_ms INTEGER NOT NULL CHECK(duration_ms>=0), recorded_at TEXT NOT NULL,
             UNIQUE(worker,subject,started_at));`);
+        // Existing receipts have no typed intent. Keep the rows but do not backfill intent from their command text.
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name='kind'").get())
+          this.db.exec("ALTER TABLE worker_runs ADD COLUMN kind TEXT CHECK(kind IN ('check','source_validation'))");
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
       }
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_input_receipts(
@@ -1626,18 +1629,20 @@ export class Store {
           OR e.reason LIKE '%;interrupted%' OR e.reason LIKE '%;timed_out%' OR e.reason LIKE '%;cancelled%'
           OR (e.reason LIKE '%;phase=%' AND e.reason NOT LIKE '%;phase=check;%')))
         OR (e.type='check_skipped' AND e.reason NOT IN ('no_changes','auto_check_already_attempted')))) bridge_unavailable,
-      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=0) worker_pass,
-      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code NOT IN (0,77)) worker_fail,
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code=0) worker_pass,
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code NOT IN (0,77)) worker_fail,
       (EXISTS(SELECT 1 FROM worker_run_limits w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id) OR
-       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=77)) worker_unavailable
+       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code=77)) worker_unavailable,
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind IS NULL) worker_unclassified
       FROM assignments a JOIN reports r USING(request_id)
       WHERE a.status='finished' AND r.late=0 AND r.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
         AND json_extract(a.payload,'$.execution_scope')='implementation'`).all(since,worker,kind);
     const outcomes={no_check_run:0,check_failed:0,check_unavailable:0};
     const passing={bridge_verified_only:0,worker_attested_only:0,both:0};
     const evidence={[TRUST.bridge]:0,[TRUST.worker]:0};
-    let count=0;
+    let count=0,unclassified_worker_runs=0;
     for(const row of rows) {
+      if(row.worker_unclassified) unclassified_worker_runs++;
       if(row.bridge_pass||row.bridge_fail||row.bridge_unavailable) evidence[TRUST.bridge]++;
       if(row.worker_pass||row.worker_fail||row.worker_unavailable) evidence[TRUST.worker]++;
       if(row.bridge_pass||row.worker_pass) {
@@ -1649,7 +1654,7 @@ export class Store {
         else outcomes.no_check_run++;
       }
     }
-    return {n:rows.length,window_days:days,count,outcomes,passing,evidence};
+    return {n:rows.length,window_days:days,count,outcomes,passing,evidence,unclassified_worker_runs};
   }
   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
   defaultValidUntil(worker,kind,days=7) {
@@ -3094,7 +3099,7 @@ export class Store {
       const at=this.stamp();
       this.db.prepare('DELETE FROM worker_runs WHERE request_id=? AND claim_id=?').run(id,claimId);
       this.db.prepare('DELETE FROM worker_run_limits WHERE request_id=? AND claim_id=?').run(id,claimId);
-      runs.forEach((run,seq)=>this.db.prepare('INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at) VALUES(?,?,?,?,?,?,?)').run(id,claimId,seq,run.command,run.exit_code,run.output_tail,at));
+      runs.forEach((run,seq)=>this.db.prepare('INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at,kind) VALUES(?,?,?,?,?,?,?,?)').run(id,claimId,seq,run.command,run.exit_code,run.output_tail,at,run.kind??null));
       if(run_limit!==null) this.db.prepare('INSERT INTO worker_run_limits(request_id,claim_id,limit_text,created_at) VALUES(?,?,?,?)').run(id,claimId,run_limit,at);
     });
   }
@@ -3102,7 +3107,7 @@ export class Store {
   workerRunsFor(id) {
     const claim=this.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(id)?.claim_id??this.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id;
     if(!claim) return {worker_runs:[],worker_run_limit:null};
-    return {worker_runs:this.db.prepare('SELECT command,exit_code,output_tail,created_at FROM worker_runs WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim).map(row=>({...row,source:'worker_reported'})),
+    return {worker_runs:this.db.prepare('SELECT command,exit_code,output_tail,created_at,kind FROM worker_runs WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim).map(({kind,...row})=>({...row,source:'worker_reported',...(kind?{kind}:{})})),
       worker_run_limit:this.db.prepare('SELECT limit_text FROM worker_run_limits WHERE request_id=? AND claim_id=?').get(id,claim)?.limit_text??null};
   }
   // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
