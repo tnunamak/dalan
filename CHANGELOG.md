@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.45
+
+- Get an admission forecast for a fresh job from the CLI and requester tools before submitting it.
+
 ## 0.9.44
 
 - Offer a selected Markdown or text evidence file with `dalan offer`. The requester reads the bridge's current byte limit on every offer and follow-up with a selected file.

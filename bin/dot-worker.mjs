@@ -608,12 +608,16 @@ async function main() {
       }
       const token=randomBytes(32).toString('hex');
       const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
-      let saved;
+      let saved, previewHasReceipt=false;
       if(dryRun) {
-        try { saved=receipt(id); }
-        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
+        try {
+          saved=receipt(id);
+          // An ACP-derived token is not a journalled submit and has no saved body.
+          previewHasReceipt=saved.acp!==true || saved.body!==undefined;
+        }
+        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background}; }
       } else saved=write();
-      if (callerWaiting && saved.token !== token && saved.caller_waiting !== true)
+      if ((!dryRun||previewHasReceipt) && callerWaiting && saved.token !== token && saved.caller_waiting !== true)
         throw Object.assign(new Error('--caller-waiting cannot be added to a saved request; reconcile the saved request before submitting a new request ID'), {local_code:'receipt_conflict'});
       callerWaiting ||= saved.caller_waiting === true;
       if (callerWaiting && background) throw new Error('--caller-waiting cannot be combined with --background');
@@ -625,7 +629,7 @@ async function main() {
         return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
-      if(dryRun&&conflicts()) throw conflict();
+      if(dryRun&&previewHasReceipt&&conflicts()) throw conflict();
       if(!dryRun&&conflicts()) {
         const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
         if(admission?.exists!==false) throw conflict();
