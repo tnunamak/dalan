@@ -4,6 +4,13 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.24
+
+- Wake distinct eligible jobs when a worker that claims one job per run has several available lanes.
+- See both eligible waiting jobs and the jobs the worker can claim on its next poll.
+- Reuse a waiting lane when a job loses access to its input or destination. An authorized worker gets an explanation when its source bundle cannot be delivered.
+- Let workers continue and finish held jobs during restart drain. Seal the bridge before taking its backup.
+
 ## 0.9.23
 
 - Queue background work within the caller's queue policy. Workers take it when lanes are available, with waiting callers first.
