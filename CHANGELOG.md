@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.19
+
+- Offer work through native subagents to workers whose existing grants use older permission names.
+- Submit pinned read-only work without a list of paths.
+- See when a report was accepted, delivery was attempted, and the requester acknowledged it.
+
 ## 0.9.18
 
 - Correct a definite native offer refusal or recover the same job when an offer reply is lost.
