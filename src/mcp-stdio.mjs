@@ -142,11 +142,16 @@ const continuingAssignment = {
 };
 const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
   description:'Exact output of the existing owner-approved destination review. Never guess or infer it.'}};
+// Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
+const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
+const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
+  workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
+    {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
@@ -519,6 +524,30 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         const readable=advice.length?advice:lifecycleAdvice(result);
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
           subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
+      }
+      if(name==='dalan_work_artifact') {
+        const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
+        let view;
+        try { view=await send('/get'+suffix+'&peek=1',token); }
+        catch { throw reject(); }
+        if(view?.request_id!==work||view.subagent_id!==handle)throw reject();
+        const id=args.artifact_id;
+        const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+        if(matches.length!==1)throw reject();
+        const {sha256,size}=matches[0];
+        if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
+          !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
+        let body;
+        try {body=await call('/artifact?id='+esc(id),{method:'GET',token,
+          responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
+        catch {throw reject();}
+        if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
+          createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
+        const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
+        return {structuredContent,content:[{type:'resource',resource:{
+          uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
+          blob:body.bytes.toString('base64'),
+        }}]};
       }
       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
       if(name==='dalan_work_answer') {

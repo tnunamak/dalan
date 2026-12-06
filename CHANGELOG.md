@@ -4,6 +4,10 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.47
+
+- Read the exact bytes of an authorized sealed artifact through the requester MCP connection, including while the job is still open.
+
 ## 0.9.46
 
 - Follow up on a completed request and keep its original subagent handle from the CLI.
