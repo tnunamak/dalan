@@ -328,6 +328,26 @@ test('60 destination-blocked jobs cannot hide or recommend ahead of fresh approv
   assert.equal(f.store.laneState('subject','alpha').queued,2);
 });
 
+test('previously approved but newly unavailable destinations do not reserve filler lanes',t=>{
+  const f=fixture(t);
+  f.store.limits={...f.store.limits,workerMaxClaims:{alpha:3},workerCallerReserve:{alpha:2}};
+  const waiting=['req_reserve_destination_a','req_reserve_destination_b'];
+  for(const id of waiting) {
+    submit(f,id);
+    f.store.db.prepare('UPDATE assignments SET caller_waiting=1 WHERE request_id=?').run(id);
+  }
+  assert.equal(f.store.activeCallerReserve('alpha'),2);
+  f.set(profile(declaration('Provider B')));
+  const fillers=['req_destination_filler_1','req_destination_filler_2','req_destination_filler_3'];
+  for(const id of fillers) submit(f,id);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM destination_blocks').get().n,0);
+  assert.equal(f.store.admissionQueueCounts('alpha','normal',false).queued,3);
+  assert.equal(f.store.activeCallerReserve('alpha'),0);
+  for(const id of fillers) assert.ok(claim(f,id).claim_id);
+  f.set(profile());
+  assert.equal(f.store.activeCallerReserve('alpha'),2);
+});
+
 test('restored approval is discoverable without an explicit claim and keeps refusal evidence',t=>{
   const f=fixture(t),ids=['req_restore_discovery_a','req_restore_discovery_b'];
   for(const id of ids){submit(f,id);f.clock(1);}
