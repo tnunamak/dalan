@@ -2228,9 +2228,7 @@ export class Store {
   // Wake for a new submission. When older items that this subscription may act on are queued, the wake names the queue head, not the
   // new item, so a worker that follows wakes does not take newer work ahead of older work. Who may claim what is unchanged.
   submitWake(id,sub) {
-    // Skip items list_pending marks blocked (for example waiting on a destination approval): the worker cannot claim them now.
-    const blocked=this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?');
-    const eligible=this.rewakeCandidates(sub.id).filter(x=>!blocked.get(x.request_id));
+    const eligible=this.rewakeCandidates(sub.id);
     if(eligible.length>1&&eligible[0].request_id!==id&&eligible.some(x=>x.request_id===id))
       return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',eligible[0].request_id);
     return this.queueEvent(id,sub);
@@ -2264,8 +2262,9 @@ export class Store {
   }
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
   queuedRows() {
-    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
-      .filter(row=>this.repositoryReady(JSON.parse(row.payload),row.target_worker));
+    const blocked=this.destinationBlockRecheck();
+    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy)}`).all()
+      .filter(row=>!blocked(row.request_id,row)&&this.repositoryReady(JSON.parse(row.payload),row.target_worker));
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
   breakIntervals(worker='dot') {
@@ -3386,14 +3385,19 @@ export class Store {
   // One bit for the public wake signal: a queued, live, uncancelled assignment targets one of these workers.
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
-    return this.db.prepare(`SELECT payload,target_worker FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>this.repositoryReady(JSON.parse(row.payload),row.target_worker));
+    const blocked=this.destinationBlockRecheck();
+    return this.db.prepare(`SELECT request_id,payload,target_worker,execution FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+      .iterate(...workerNames).some(row=>!blocked(row.request_id,row)&&this.repositoryReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
     if(this.hasQueuedFor([worker]))return true;
-    const assignment=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?');
-    return this.idleClaims(worker).some(c=>this.repositoryReady(JSON.parse(assignment.get(c.request_id).payload),worker));
+    const blocked=this.destinationBlockRecheck();
+    const assignment=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?');
+    return this.idleClaims(worker).some(c=>{
+      const row=assignment.get(c.request_id);
+      return !blocked(c.request_id,row)&&this.repositoryReady(JSON.parse(row.payload),worker);
+    });
   }
   signalPendingCount(worker) {
     if(this.paused())return 0;
@@ -3533,13 +3537,14 @@ export class Store {
       if(failed)throw loadError;
       return profile;
     };
+    const approved=this.db.prepare('SELECT revision FROM destination_approvals WHERE request_id=?');
     return (id,row=null)=>{
       if(failed)return true; // a failed load is reported once per listing, whatever it threw or returned
       row??=this.db.prepare('SELECT payload,target_worker,execution FROM assignments WHERE request_id=?').get(id);
-      const approval=this.destinationApproval(id);
+      const revision=approved.get(id)?.revision;
       try {
-        const current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),{required:!!approval,resolve});
-        return !(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed);
+        const current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),{required:!!revision,resolve});
+        return !(!revision&&!current||revision&&current?.revision===revision&&current.policy.allowed);
       } catch { return true; }
     };
   }
@@ -3548,7 +3553,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
+    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.caller_waiting===1||filler-- > 0);
@@ -3560,7 +3565,7 @@ export class Store {
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
       this.repositoryReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
-        this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
+        blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
     return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)).slice(0,50);
   }
@@ -4812,20 +4817,21 @@ export class Store {
     this.suppressFinishedQuestions();
     return rows;
   }); }
-  workerWakeSourceReady(row) {
+  workerWakeSourceReady(row,blocked=this.destinationBlockRecheck()) {
     if(row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind))return true;
-    const offered=this.db.prepare(`SELECT request_id,payload,target_worker FROM assignments WHERE request_id=COALESCE(
+    const offered=this.db.prepare(`SELECT request_id,payload,target_worker,execution FROM assignments WHERE request_id=COALESCE(
       CASE WHEN json_valid(?1) THEN json_extract(?1,'$.data.request_id') END,?2)`).get(row.body,row.request_id);
     if(!offered)return true;
     if(row.wake_kind==='submit'){
       const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id);
       if(this.subscriptionActive(sub)&&this.namedWakeSubscription(sub)&&this.ordinaryWakeCredit(sub,offered.request_id,this.limits)<=0)return false;
     }
-    return this.repositoryReady(JSON.parse(offered.payload),offered.target_worker);
+    return !blocked(offered.request_id,offered)&&this.repositoryReady(JSON.parse(offered.payload),offered.target_worker);
   }
   due() {
+    const blocked=this.destinationBlockRecheck();
     return this.db.prepare("SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? ORDER BY next_at,created_at,id")
-      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row)).take(10).toArray();
+      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
