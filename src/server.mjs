@@ -1075,10 +1075,10 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchRoom(principal,freeSlots) {
+function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length});
+  const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
 function compactPickupEntry(row) {
@@ -1114,7 +1114,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(name==='claim')
     reply=Array.isArray(reply.claims)?{...reply,claims:reply.claims.map(compactClaimGrant)}:compactClaimGrant(reply);
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots);
+  const {next_action:previousAction,free_lanes:previousFree,next_queued:previousQueue,handoff_claims,...rest}=reply;
+  const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
+    request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
+  }]:[]);
+  const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
@@ -1123,13 +1127,10 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
-      :'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
+      :handoffs.length&&freeSlots!==undefined?'The handed jobs use your declared slots.':
+      'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
-  const {next_action:previousAction,free_lanes:previousFree,next_queued:previousQueue,handoff_claims,...rest}=reply;
   const recommended_claims=reason==='ready'?next:0;
-  const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
-    request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
-  }]:[]);
   const action=handoffs.length
     ? `Start all jobs already granted in handoff_claims with their matching claim IDs. After starting them, follow this advice for additional slots: ${next_action}`
     : next_action;
@@ -1225,7 +1226,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeaseMs,lease,onlyWhenEmpty=false,recoverOnly=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,lease,onlyWhenEmpty=false,recoverOnly=false,signal}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
@@ -1262,7 +1263,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
         sawQueued=true;
         // A lost race or an unclaimable head moves on to the next job; an unclaimable queue ends in the old hint.
         // After the first job the same loop refills the other freed lanes, up to maxJobs and the free lanes.
-        for(let fresh=pick(free_lanes);fresh.length&&tried.size<HANDOFF_MAX_ATTEMPTS+maxJobs;) {
+        for(let fresh=pick(free_lanes);fresh.length&&tried.size<HANDOFF_MAX_ATTEMPTS+maxNewJobs;) {
           // A claim that errored after it committed leaves a grant under this slot's key. Settle that grant first: take it
           // (an exact retry returns it) or stop. Never claim a different job against an unsettled slot.
           const slot=acquisitionFor(jobs.length),stuck=store.db.prepare('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').get(worker,subject,slot);
@@ -1270,14 +1271,14 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
             const job=stuck.state==='active'?await claim(stuck.request_id,slot):null;
             if(!job) return jobs.length?{jobs}:{};
             jobs.push(job); tried.add(stuck.request_id);
-            if(jobs.length>=maxJobs) return {jobs};
+            if(jobs.length>=maxNewJobs) return {jobs};
             fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
             continue;
           }
           if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot);
-          if(job) { jobs.push(job); if(jobs.length>=maxJobs) return {jobs}; }
+          if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
           const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
           if(left<=0) return jobs.length?{jobs}:{};
           fresh=pick(left);
@@ -1305,7 +1306,9 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     // Short idle-lease handoffs still award only one fresh job.
     const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
     const recoverOnly=batchClaimProfile&&(reply.duplicate===true||(setting.maxJobs>1&&!workingBatch));
-    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
+    // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
+    const maxNewJobs=setting.onPoll?1:setting.maxJobs;
+    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     if(job) {
@@ -1644,7 +1647,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'list_pending': {
       const handed=await handOffOnPoll(principal,connectionId,a.free_slots,signal);
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots):null;
+      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const assignments=store.listPending(worker,{pickupIds});
       store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());

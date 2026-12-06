@@ -122,7 +122,17 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     await b.submit('req_poll_first');
     await b.submit('req_poll_second');
     assert.equal((await b.ok('list_pending', {free_slots: 0})).handoff_claims, undefined);
-    const [first, replay] = await Promise.all([b.ok('list_pending'), b.ok('list_pending')]);
+    const declared = {free_slots: 1};
+    const [first, replay] = await Promise.all([b.ok('list_pending', declared), b.ok('list_pending', declared)]);
+    for (const reply of [first, replay]) {
+      assert.equal(reply.recommended_claims, 0, 'the handed job uses the declared slot');
+      assert.equal(reply.claim_command, undefined);
+      assert.equal(reply.claim_offer.declared_worker_free_slots, 1);
+      assert.equal(reply.claim_offer.effective_worker_slots, 0);
+    }
+    const twoSlots = await b.ok('list_pending', {free_slots: 2});
+    assert.equal(twoSlots.recommended_claims, 1, 'only the unallocated slot is offered');
+    assert.equal(twoSlots.claim_command.arguments.next, 1);
     assert.equal(first.handoff_claims?.length, 1);
     assert.equal(first.handoff_claims[0].request_id, 'req_poll_first');
     assert.deepEqual(replay.handoff_claims, first.handoff_claims);
@@ -133,6 +143,16 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     assert.equal(second.handoff_claims?.length, 1);
     assert.equal(second.handoff_claims[0].request_id, 'req_poll_second');
     assert.equal(second.free_lanes, 6);
+    const secondGrant = second.handoff_claims[0];
+    await b.ok('progress', {request_id:secondGrant.request_id, claim_id:secondGrant.claim_id, note:'Started the next handed job.'});
+    await b.submit('req_poll_third');
+    await b.submit('req_poll_fourth');
+    const finish = await b.finish(secondGrant);
+    assert.equal(finish.handoff_claims.length, 1, 'poll refill keeps fresh finish handoffs incremental');
+    assert.deepEqual(await b.queuedIds(), ['req_poll_fourth']);
+    const nextPoll = await b.ok('list_pending', declared);
+    assert.deepEqual(nextPoll.handoff_claims, finish.handoff_claims);
+    assert.equal(nextPoll.recommended_claims, 0);
   } finally {
     await b.stop();
   }
