@@ -61,13 +61,15 @@ if(process.argv[2]==='--stale-holder') {
     assert.deepEqual(query(s,"SELECT epoch,claim_id,state FROM claims WHERE request_id='epoch'"),
       [{epoch:2,claim_id:fresh.claim_id,state:'active'}]);
     assert.notEqual(fresh.claim_id,old.claim_id);
-    finish('epoch',fresh);rejectOld(s,'epoch',old.claim_id);
+    rejectOld(s,'epoch',old.claim_id);
     const saved=evidence(s);s.db.close();s=null;
     const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--stale-holder',
       file,String(now),'epoch',old.claim_id],{encoding:'utf8',timeout:15000});
     // control: successful child execution is required before comparing durable evidence.
     assert.equal(child.status,0,child.stderr||child.error?.message);
     s=open();assert.deepEqual(evidence(s),saved,'SELECT persisted evidence after child/reopen');
+    rejectOld(s,'epoch',old.claim_id);
+    finish('epoch',fresh);
     asserted++;
     // The child is sequential restart evidence, NOT a lock race proof.
 
@@ -167,7 +169,10 @@ if(process.argv[2]==='--stale-holder') {
     // control: this subscription can enqueue an actual authorized assignment.
     submit('wake-control');
     assert.equal(s.mayAct(sub.worker,'wake-control'),true);
-    assert.equal(typeof s.queueEvent('wake-control',sub),'string');
+    const wakeId=s.queueEvent('wake-control',sub);
+    assert.equal(typeof wakeId,'string');
+    assert.deepEqual(query(s,"SELECT id,kind,request_id FROM notifications WHERE id=?",wakeId),
+      [{id:wakeId,kind:'event',request_id:'wake-control'}]);
     console.log('F35: poll eligible PullQueue/list_pending backlog; no assignment event is not evidence of host inactivity');
     asserted++;
     gap('F35','submission absence and polling characterized; active subscription/mayAct suppression characterized; timed reannounce and delivery transport not exercised');
