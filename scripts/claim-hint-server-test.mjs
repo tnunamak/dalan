@@ -84,6 +84,8 @@ test_H0338();
   assert.equal(reply.next_action,'claim with next=2 now');
   assert.equal(reply.claim_command.tool,'claim');
   assert.equal(reply.claim_command.arguments.next,2);
+  assert.equal(reply.claim_command.arguments.claimant,'dot');
+  assert.equal(reply.claim_command.arguments.acquisition_id,'offer_fixture-list');
   assert.match(reply.claim_command.guidance,/fresh acquisition_id/);
   assert.equal(logged.length,1);
   const assertOffer=({callId,evidence})=>{

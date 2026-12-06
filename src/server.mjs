@@ -1046,7 +1046,8 @@ function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
     const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
-    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+    const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
   }));
 }
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
@@ -1086,8 +1087,10 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const action=handoff_claims?.length>1
     ? `Start the ${handoff_claims.length} jobs already granted in handoff_claims, using each matching claim ID. ${next_action}`
     : next_action;
-  const claim_command=recommended_claims>0?{tool:'claim',arguments:{next:recommended_claims},
-    guidance:'Use one batch call with next set to the number you can start now, your claimant label, and a fresh acquisition_id. Reuse that ID on an exact retry. Do not send request_id in this batch call.'}:null;
+  const acquisition_id=callId?`offer_${callId}`:null;
+  const claim_command=recommended_claims>0?{tool:'claim',
+    arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
+    guidance:'Before opening an individual job, use this batch claim with next set to the number you can start now. Use a fresh acquisition_id for a new batch and the same arguments for an exact retry. Do not send request_id in this batch call.'}:null;
   const response={next_action:action,...(handoff_claims?{handoff_claims}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
@@ -1792,7 +1795,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
           workerRelease.observed(principal,claimed,{worked:work});
-          if(['claim','get'].includes(p.name)){
+          if(['list_pending','claim','get'].includes(p.name)){
             const instructions=workerRelease.pending(principal);
             if(instructions&&onReleaseSent){
               onReleaseSent(()=>workerRelease.sent(principal));
