@@ -555,9 +555,10 @@ async function main() {
       console.log(`TEST SELECTION: full (no-verifiable-checkout), ${segments.length}/${segments.length} segments`);
     }
   }
-  // CI also audits unselected graphs on its explicit full run. Qualification
-  // and its exact ordinal workers never enter dependency auditing.
-  if (full && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
+  // Hosted shards audit reads against the same dependency graph as a full run.
+  // The exact ordinal workers started by qualification use a separate profile.
+  const hostedShard = args[0] === '--ordinals' && !profilePath;
+  if ((full || hostedShard) && process.env.DALAN_TEST_VERIFY_DEPENDENCIES === '1') {
     const {buildTestDependencies} = await import('./test-dependencies.mjs');
     graph ??= buildTestDependencies(root, segments);
   }

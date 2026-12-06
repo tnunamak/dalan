@@ -25,10 +25,30 @@ jobs:
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
 
-  test:
-    needs: performance-policy
+  test-plan:
+    name: Plan full test coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      manifest_sha256: ${{ steps.plan.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: plan
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/hosted-test-shards.mjs >> "$GITHUB_OUTPUT"
+
+  test-shard:
+    name: Test shard ${{ matrix.shard }}
+    needs: test-plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,16 +71,29 @@ jobs:
           esac
           test -x "$go_binary"
           env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version
-      - run: npm ci
+      - run: npm ci --prefer-offline
       - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
           DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
           DALAN_TEST_VERIFY_DEPENDENCIES: '1'
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          TEST_ORDINALS: ${{ matrix.ordinals }}
+          MANIFEST_SHA256: ${{ needs.test-plan.outputs.manifest_sha256 }}
         run: |
-          if [ -n "$PR_BASE" ]; then
-            npm test -- --pr-base "$PR_BASE"
-          else
-            npm test -- --full
-          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/test-segments.mjs --ordinals "$TEST_ORDINALS" --manifest-sha256 "$MANIFEST_SHA256"
+
+  test:
+    if: always()
+    needs: [performance-policy, test-plan, test-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test shard and the performance policy
+        env:
+          POLICY_RESULT: ${{ needs.performance-policy.result }}
+          PLAN_RESULT: ${{ needs.test-plan.result }}
+          SHARD_RESULT: ${{ needs.test-shard.result }}
+        run: |
+          test "$POLICY_RESULT" = success
+          test "$PLAN_RESULT" = success
+          test "$SHARD_RESULT" = success
