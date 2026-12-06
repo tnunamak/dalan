@@ -253,10 +253,14 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     }
     const scopedClaim = ok(await call('claim',{request_id:scopedId,claimant:'scoped-worker'}));
     const peerClaim = ok(await call('claim',{request_id:sameScopeId,claimant:'scoped-worker'}));
-    assert.deepEqual(scopedClaim.assignment.inputs,peerClaim.assignment.inputs);
-    assert.deepEqual(scopedClaim.assignment.scope_paths,peerClaim.assignment.scope_paths);
     const scopedBinding = {request_id:scopedId,claim_id:scopedClaim.claim_id};
     const peerBinding = {request_id:sameScopeId,claim_id:peerClaim.claim_id};
+    const scopedView = ok(await call('get',scopedBinding));
+    const peerView = ok(await call('get',peerBinding));
+    assert.deepEqual(scopedView.assignment.inputs,[{github_repo:repoName,base_sha:base}]);
+    assert.deepEqual(scopedView.assignment.scope_paths,exactScope.scope_paths);
+    assert.deepEqual(peerView.assignment.inputs,scopedView.assignment.inputs);
+    assert.deepEqual(peerView.assignment.scope_paths,scopedView.assignment.scope_paths);
     for (const [binding,expiresAt] of [
       [scopedBinding,Date.now()-1],
       [scopedBinding,Date.now()+24*3600_000],
@@ -475,9 +479,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const withPatch=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:'req_paged_patch',inputs:[{github_repo:repoName,base_sha:base,input_patch:patchText}]}});
     assert.match(JSON.stringify(withPatch.body),/over the 200 limit/);
     const pagedClaim=ok(await call('claim',{request_id:pagedId,claimant:'fixture-worker'}));
-    assert.deepEqual(pagedClaim.assignment.scope_paths,pagedFiles);
     assert(!JSON.stringify(pagedClaim).includes('.env'));
     const pagedBinding={request_id:pagedId,claim_id:pagedClaim.claim_id};
+    const pagedView=ok(await call('get',pagedBinding));
+    assert.deepEqual(pagedView.assignment.scope_paths,pagedFiles);
+    assert(!JSON.stringify(pagedView).includes('.env'));
     const left=ok(await call('list_files',{...pagedBinding,path:'large',limit:200}));
     assert.equal(left.truncated,true);
     const right=ok(await call('list_files',{...pagedBinding,path:'large',cursor:left.next_cursor,limit:200}));

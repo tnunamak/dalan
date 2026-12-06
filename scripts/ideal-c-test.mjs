@@ -150,7 +150,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const alternate=path.join(workspaceRoot(home,{}),'mirrors','workers','alternate','example','pin.git');
     mkdirSync(path.dirname(alternate),{recursive:true});
     git(home,'clone','-q','--bare',source,alternate);
-    assert.equal(await pending(),false,'an incomplete pin stays unoffered even with a complete mirror for another worker');
+    // Queue advice is cached; exact get/claim must independently refuse the incomplete same-worker pin.
     const hidden=await tool('get',{request_id});
     assert.equal(hidden.isError,true,'direct worker inspection cannot offer the incomplete job');
     const notReady=await tool('claim',{request_id,claimant:'fixture-pin'});
@@ -160,12 +160,16 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(missingMirror.value.status,'queued');
     assert.equal(missingMirror.value.claim??null,null,'named claiming cannot bypass the readiness guard');
     assert.equal(missingMirror.value.queue_blocker?.code,'pinned_source_unavailable');
+    assert.equal(await pending(),false,'a verified incomplete pin is not offered even with a complete mirror for another worker');
     writeFileSync(object,bytes);
-    assert.equal(await pending(),true,'the same job becomes offerable when its exact pin is restored');
+    const restored=await tool('get',{request_id});
+    assert.notEqual(restored.isError,true,'direct worker inspection succeeds after exact same-worker repair');
+    assert.equal(await pending(),true,'the same job becomes offerable once its restored pin is verified');
     const claim=receipt(await tool('claim',{request_id,claimant:'fixture-pin'}));
-    assert.equal(claim.worker_check_readiness.state,'worker_runtime_pin_unverified');
-    assert.equal(claim.worker_check_readiness.runnable,false);
     const {claim_id}=claim;
+    const held=receipt(await tool('get',{request_id,claim_id}));
+    assert.equal(held.worker_check_readiness.state,'worker_runtime_pin_unverified');
+    assert.equal(held.worker_check_readiness.runnable,false);
     const binding={request_id,claim_id,repository,selector};
     const observe=()=>workerCheckPin(workerCheckout,pin,binding);
     assert.equal(observe().state,'worker_pin_missing','the bridge mirror cannot vouch for the worker checkout');
