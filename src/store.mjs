@@ -2736,8 +2736,10 @@ export class Store {
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const observed=this.db.prepare('SELECT observed_at,free_lanes FROM ordinary_rewake_capacity WHERE worker=? AND subject=? AND connection_id=?')
       .get(sub.worker,sub.principal,connection?.connection_id??'');
-    if(!observed||observed.free_lanes<1||observed.observed_at>now||
-      now-observed.observed_at>Math.min(300_000,cadence+60_000))return false;
+    if(!connection?.connection_id||observed?.observed_at>now)return false;
+    const recent=observed&&now-observed.observed_at<=Math.min(300_000,cadence+60_000);
+    // Fresh negative feedback vetoes this wake. Silence does not veto verified capacity on the exact live connection.
+    if((recent&&observed.free_lanes<1)||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)<=0)return false;
     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
     if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
     const approved=this.destinationApproval(id);
@@ -2809,10 +2811,12 @@ export class Store {
       const last=lastWake.get(sub.id).at;
       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
       const eligible=this.rewakeCandidates(sub.id,limits);
-      if(!eligible.length||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,eligible[0].request_id)<=0) continue;
-      const id=eligible[0].request_id, strict=this.ordinaryRewake(sub,id);
-      if(strict&&!this.ordinaryRewakeEligible(sub,id,limits))continue;
-      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
+      const selected=eligible.find(({request_id:id})=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)>0&&
+        (!this.ordinaryRewake(sub,id)||this.ordinaryRewakeEligible(sub,id,limits)));
+      if(!selected)continue;
+      const id=selected.request_id,strict=this.ordinaryRewake(sub,id);
+      const ordered=selected===eligible[0]?eligible:[selected,...eligible.filter(row=>row!==selected)];
+      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(ordered,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
       if(!eventId)continue;
       if(strict)this.db.prepare(`INSERT INTO assignment_reannouncements(request_id,subscription_id,count,last_announced_at,next_due_at)
         VALUES(?,?,1,?,?) ON CONFLICT(request_id,subscription_id) DO UPDATE SET
@@ -2858,7 +2862,7 @@ export class Store {
     if(this.capacityHoldUntil(sub.worker)) return 'the worker reported a capacity denial; waiting for a slot';
     if(!this.rewakeCandidates(row.subscription_id).some(x=>x.request_id===row.request_id)) return 'head no longer eligible';
     if(this.ordinaryRewake(sub,row.request_id)&&!this.ordinaryRewakeEligible(sub,row.request_id,this.limits,{eventId:row.id}))
-      return 'original delivery or recent capacity is not verified';
+      return 'original delivery or current capacity is not verified';
     return null;
   }
   subscribe(id, url, secret, expires, principal='local-principal',worker='dot',connection=null) {
