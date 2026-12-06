@@ -1,6 +1,6 @@
 ---
 name: dalan
-description: Hand a whole task (investigation, build, review, test run) to a remote worker, Dot or Muse, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
+description: Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
 model: haiku
 background: true
 tools: mcp__plugin_dalan_dalan__dalan_work_offer, mcp__plugin_dalan_dalan__dalan_work_recover, mcp__plugin_dalan_dalan__dalan_work_follow, mcp__plugin_dalan_dalan__dalan_work_questions, mcp__plugin_dalan_dalan__dalan_work_answer, mcp__plugin_dalan_dalan__dalan_wait
