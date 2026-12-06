@@ -98,3 +98,36 @@ test('Store binding enforces the original grant and owner answer, then keeps the
     assert.equal(store.get(payload.request_id).report.result,'result from remote fixture\r\n');
   } finally {store.db.close();rmSync(tmp,{recursive:true,force:true});}
 });
+
+test('A2A qualification requires every exact lifecycle receipt including independent stop observation',async()=>{
+  const {evaluateA2aAdapterEvidence}=await import('./a2a-adapter-evidence.mjs');
+  const pin={adapter_id:'a2a-owner-step-v1',revision:'a'.repeat(64),resource_fingerprint:'b'.repeat(64),protocol:'1.0',binding:'JSONRPC',sdk:'a2a-sdk-1.3.0'};
+  const work={request_id:'work-original',remote_task_id:'task-1',remote_context_id:'context-1',lease_id:'lease-1',epoch:1};
+  const stop={...work,request_id:'work-stop',remote_task_id:'task-2',remote_context_id:'context-2',lease_id:'lease-2'};
+  const stages=[
+    ['offer','adapter_admission','offered',{operation_id:'operation-1'}],
+    ['accept','remote_task','accepted',{operation_id:'operation-1'}],
+    ['question','owner_question','identified',{question_id:'q-1'}],
+    ['result','owner_report','sealed',{report_sha256:'c'.repeat(64)}],
+    ['stop_requested','adapter_receipt','requested',{compute_stopped:null}],
+    ['stop_observed','independent_stop_observer','stopped',{compute_stopped:true,request_receipt_id:'receipt-4'}],
+    ['recover','owner_recovery','original',{report_sha256:'c'.repeat(64),original_receipt_id:'receipt-3'}],
+  ];
+  const receipts=stages.map(([stage,issuer,state,extra],sequence)=>({...pin,...(stage.startsWith('stop_')?stop:work),
+    stage,issuer,state,sequence,id:'receipt-'+sequence,...extra}));
+  const whole={...pin,work,stop_case:stop,receipts};
+  const forStop=changed=>({...whole,stop_case:changed,receipts:receipts.map(row=>row.stage.startsWith('stop_')?{...row,...changed}:row)});
+  assert.ok(evaluateA2aAdapterEvidence(forStop({...stop,remote_task_id:work.remote_task_id}),pin).problems.includes('invalid_or_nonindependent_case_binding'));
+  assert.ok(evaluateA2aAdapterEvidence(forStop({...stop,lease_id:work.lease_id}),pin).problems.includes('invalid_or_nonindependent_case_binding'));
+  assert.deepEqual(evaluateA2aAdapterEvidence(forStop({...stop,remote_context_id:work.remote_context_id}),pin),{qualified:true,problems:[]});
+  assert.deepEqual(evaluateA2aAdapterEvidence(whole,pin),{qualified:true,problems:[]});
+  for(const row of receipts){
+    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.filter(r=>r!==row)},pin).problems.includes(row.stage+'_missing'));
+    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r===row?{...r,epoch:2}:r)},pin).problems.includes(row.stage+'_receipt_binding_mismatch'));
+  }
+  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='stop_observed'?{...r,issuer:'remote_ack'}:r)},pin)
+    .problems.includes('stop_observed_receipt_binding_mismatch'));
+  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='recover'?{...r,original_receipt_id:'substitute'}:r)},pin)
+    .problems.includes('recovery_did_not_return_original_result'));
+  assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
+});

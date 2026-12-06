@@ -6,14 +6,15 @@ import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {parseWorkers,destinationDisclosure} from './workers.mjs';
 import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
+import {workerAdapterDispatcher} from './worker-adapter-registry.mjs';
 
 test('production owner worker seam uses an ordinary approved Store claim, fake SDK endpoint, and authoritative receipt',async()=>{
   const root=mkdtempSync(join(tmpdir(),'a2a-route-'));
   const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
   const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
     supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
-  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
-  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
+  let now=Date.now(), allowed=true, changed=false, declared='a2a-owner-step-v1', state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
+  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{adapter:'a2a-owner-step-v1',destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
   const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection&&allowed});
   const job=(id,lease=60000)=>{
     const a={schema_version:1,request_id:id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'};
@@ -36,14 +37,28 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     if(state==='TASK_STATE_COMPLETED')remote.artifacts=[{artifactId:'inert',parts:[{text:'Exact returned text\r\n'}]}];
     return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:remote}),{headers:{'content-type':'application/json'}});
   };
-  const make=()=>createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
+  const make=()=>{
+    const step=createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
+    return workerAdapterDispatcher({store,configuredAdapter:()=>declared,
+      entries:[{worker,adapter:'a2a-owner-step-v1',step}]}).step;
+  };
   try{
     assert.equal(createA2aOwnerWorker({store}),null);
     assert.throws(()=>createA2aOwnerWorker({store,config:{...config,endpoint:'http://invalid/no'},authenticatedFetch:fake,connectionLive:()=>true}),/unqualified/);
     const run=make(), id='fixture_worker_001';
+    const statusRegistry=workerAdapterDispatcher({store,configuredAdapter:name=>name===worker?declared:undefined,
+      entries:[{worker,adapter:'a2a-owner-step-v1',step:run}]});
+    assert.equal(statusRegistry.status('ordinary-worker'),null);
+    assert.deepEqual(statusRegistry.status(worker),{adapter:'a2a-owner-step-v1',registered:true,
+      negotiated_version:null,qualification_readiness:'unknown'});
     job(id);
     const step=(action,extra={})=>run({requestId:id,ownerCapability:'fixture-owner-token',action,...extra});
     await assert.rejects(run({requestId:id,ownerCapability:'foreign',action:'offer'}),/invalid owner capability/);
+    declared=undefined;
+    assert.equal(statusRegistry.status(worker).registered,false);
+    await assert.rejects(step('offer'),error=>error.code==='worker_adapter_unavailable');
+    assert.equal(calls.length,0);
+    declared='a2a-owner-step-v1';
     changed=true;await assert.rejects(step('offer'),/destination/);changed=false;
     allowed=false;await assert.rejects(step('offer'),/destination/);allowed=true;
     assert.equal(calls.length,0);
@@ -70,5 +85,83 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     now+=100000;
     await assert.rejects(next(make(),'offer'),/destination/);
     assert.equal(sends,3);
+  }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('lost reply after peer acceptance recovers the same outbound job with independent evidence',async()=>{
+  const {bindStoreA2aWorker,createApprovedA2aClient}=await import('./a2a-worker-adapter.mjs');
+  const {TaskState}=await import('@a2a-js/sdk');
+  const root=mkdtempSync(join(tmpdir(),'a2a-accepted-reply-'));
+  const filename=join(root,'store.db'),worker='fixture-a2a',subject='fixture-holder',owner='fixture-owner';
+  const workers=parseWorkers({workers:{[worker]:{}},default_execution:'worker'},{builtin:true});
+  const open=()=>new Store(filename,{workers,now:()=>1000});
+  let store=open(),offerCount=0,answerCount=0,cancelCount=0;
+  const accepted=new Map();
+  const endpoint='https://peer.invalid/a2a';
+  const card={name:'fixture',description:'inert',version:'1',skills:[],capabilities:{},
+    supportedInterfaces:[{url:endpoint,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]};
+  const taskId='remote-original',contextId='context-original';
+  let remote={id:taskId,contextId,status:{state:'TASK_STATE_SUBMITTED'}};
+  try{
+    const payload={schema_version:1,request_id:'request-a2a-journey',brief:'one inert observation',
+      inputs:[],expected_output:'text',execution_scope:'read-only'};
+    store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'worker');
+    const claim=store.claim(payload.request_id,'synthetic-holder',subject,4,null,worker);
+    const ctx={worker,subject,request_id:payload.request_id,claim_id:claim.claim_id,epoch:claim.epoch,
+      deadline_ms:50000,destination_id:'inert-pinned-route'};
+    const client=await createApprovedA2aClient(card,{endpoint,authenticatedFetch:async (url,init)=>{
+      assert.equal(String(url),endpoint);
+      const rpc=JSON.parse(init.body);
+      let reply=remote;
+      if(rpc.method==='SendMessage'){
+        const message=rpc.params.message;
+        if(!message.taskId){
+          offerCount++;
+          accepted.set(message.messageId,structuredClone(remote));
+          throw Error('fixture lost reply after peer acceptance');
+        }
+        answerCount++;
+        assert.equal(message.taskId,taskId);assert.equal(message.contextId,contextId);
+        reply={task:remote};
+      }else if(rpc.method==='CancelTask'){
+        cancelCount++;
+        assert.equal(rpc.params.id,taskId);
+        reply={...remote,status:{state:'TASK_STATE_CANCELED'}};
+      }else assert.equal(rpc.method,'GetTask');
+      return Response.json({jsonrpc:'2.0',id:rpc.id,result:reply});
+    }});
+    const adapter=reconcileQualified=>bindStoreA2aWorker({store,client,now:()=>1000,
+      route:{worker,id:ctx.destination_id,qualified:true,reconcileQualified},authorizeDestination:x=>x.destination_id===ctx.destination_id,
+      reconcileOperation:async ({operation_id})=>{
+        const task=accepted.get(operation_id);
+        return task?{operation_id,task:{...task,status:{state:TaskState.TASK_STATE_SUBMITTED}}}:null;
+      }});
+    const original=await adapter(false).offer(ctx,'original-offer',payload.brief);
+    assert.equal(original.state,'acceptance_unresolved');assert.equal(accepted.size,1);
+    store.db.close();store=open();
+    assert.equal((await adapter(false).recover(ctx,original.operation_id)).state,'acceptance_unresolved');
+    const mounted=adapter(true);
+    const stable=await mounted.recover(ctx,original.operation_id);
+    assert.deepEqual([stable.operation_id,stable.task_id,stable.context_id],[original.operation_id,taskId,contextId]);
+    assert.equal((await mounted.offer(ctx,'original-offer',payload.brief)).replayed,true);
+    assert.equal(offerCount,1);
+    remote={...remote,status:{state:'TASK_STATE_INPUT_REQUIRED',message:{messageId:'inert-question',role:'ROLE_AGENT',parts:[{text:'Clarify fixture?'}]}}};
+    const q=await mounted.inspect(ctx);
+    store.owner(payload.request_id,owner);store.answerQuestion(payload.request_id,q.question_id,'Yes, inert');
+    await mounted.answer(ctx,'original-answer',q.question_id,'Yes, inert');
+    assert.equal(answerCount,1);
+    assert.ok(store.questions(payload.request_id)[0].consumed_at);
+    const stop=await mounted.cancel(ctx);
+    assert.equal(stop.cancel_request_acknowledged,true);assert.equal(stop.compute_stopped,null);
+    await mounted.cancel(ctx);assert.equal(cancelCount,1);
+    const exact='A2A original report ☕\r\n';
+    remote={...remote,status:{state:'TASK_STATE_COMPLETED'},artifacts:[{artifactId:'original',parts:[{text:exact}]}]};
+    const end=await mounted.inspect(ctx);
+    store.owner(payload.request_id,owner);
+    const report=store.get(payload.request_id).report;
+    assert.equal(report.receipt_id,end.receipt_id);
+    assert.equal(report.result,exact);assert.equal(report.request_id,payload.request_id);
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,1);
+    assert.equal(offerCount,1);assert.throws(()=>store.owner(payload.request_id,'different-owner'));
   }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
 });
