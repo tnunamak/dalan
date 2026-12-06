@@ -11,6 +11,7 @@ import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+import {normalizeRequesterRoute} from './route-share.mjs';
 import {inspect} from 'node:util';
 import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
@@ -1431,6 +1432,8 @@ async function submitPolicy(body,req,dryRun) {
   const approvals=body.destination_revisions??{};
   if(!approvals||typeof approvals!=='object'||Array.isArray(approvals)||Object.keys(approvals).some(worker=>!routing.allowed_workers.includes(worker)))throw new Error('invalid destination_revisions');
   const options={delivery,environmentId:oldOptions?.environmentId??'',execution,review:body.review===true,priority,meta};
+  const requesterRoute=normalizeRequesterRoute(old?oldOptions?.requesterRoute:body.requester_route);
+  if(requesterRoute) options.requesterRoute=requesterRoute;
   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
   if(old)return store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun});
   let payload=identity,preflight=null;
@@ -2421,7 +2424,7 @@ const adminServer=http.createServer(async(req,res)=>{
         commitTarget=store.get(payload.request_id).target_worker;
       }
       mutationMayHaveCommitted=true;
-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
+      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,body.requester_route);
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);

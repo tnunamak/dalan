@@ -322,7 +322,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   if (args.priority_class === 'background') flags.push('--background');
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
-  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
+  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment),env:{...process.env,DALAN_REQUESTER_ADAPTER:'mcp'} });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
@@ -508,7 +508,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
-        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,requester_route:'mcp',subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
