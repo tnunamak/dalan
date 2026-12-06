@@ -74,6 +74,20 @@ an eligible claim and hand back the bridge's check receipt. For a job submitted
 with `--execution none` or `--execution worker`, the bridge lists repository
 check names for reference and those host checks remain unavailable on that job.
 
+For a job with `--execution worker`, the worker can verify a clean checkout it
+already has permission to use. Run the helper from the installed Dalan package
+before running the check:
+
+```sh
+node /path/to/dalan/scripts/verify-worker-check-pin.mjs CHECKOUT OWNER/REPO FULL_SHA REQUEST_ID CLAIM_ID 'node --test fixture.mjs'
+```
+
+If the helper returns `exact_source_resolved`, put its `receipt` into
+`finish.runs[].source_pin` with the exact command, exit code and output tail.
+The bridge matches the receipt to the held claim, command and pinned tree.
+The result records this as worker-reported evidence. If no authorized checkout
+can resolve the source, report the limitation in `run_limit`.
+
 When the worker cannot run the test on its own computer, ask for the sealed
 patch, the exact intended test command and the reason it could not run. The
 owner can verify the original bytes on its host and record that check

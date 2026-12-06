@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { isSensitiveRepoPath, isSourceExemptionPath } from '../src/submission-policy.mjs';
+import { isSensitiveRepoPath, isSourceExemptionPath, withheldRepoPath } from '../src/submission-policy.mjs';
 
 // Known secret locations and ordinary paths near those boundaries.
 // Columns: path, isSensitiveRepoPath, isSourceExemptionPath. The corpus covers every always-hard name, near misses, nested directories and upper case.
@@ -55,6 +55,25 @@ const cases=[
   ["credential",true,false],
   ["credentials.ts",false,true],
   ["credential-store.json",true,false],
+  ["gcp-credentials.json",true,false],
+  ["prod-credentials.yaml",true,false],
+  ["my-secret.json",true,false],
+  ["app-secret.json",true,false],
+  ["db-password.json",true,false],
+  ["prod-private-key.json",true,false],
+  ["prod-signing-key.json",true,false],
+  ["prod-service-account.json",true,false],
+  ["prod-oauth-token.json",true,false],
+  ["my-recovery-codes.txt",true,false],
+  ["credentials.json.bak",true,false],
+  ["secrets.yaml.bak",true,false],
+  ["auth-token.txt.bak",true,false],
+  ["passwords.txt.bak",true,false],
+  ["prod-credentials.bak",true,false],
+  ["prod-credentials.properties",true,false],
+  ["all/secondary-signing-key.pem.orig",true,false],
+  ["src/prod-credentials.ts",false,true],
+  ["scripts/prod-signing-key.sh",false,false],
   ["my-credentials-backup.json",true,false],
   ["privatekey",true,false],
   ["private-key.ts",false,true],
@@ -140,5 +159,6 @@ const cases=[
 for(const [file,sensitive,exempt] of cases) {
   assert.equal(isSensitiveRepoPath(file),sensitive,'isSensitiveRepoPath: '+file);
   assert.equal(isSourceExemptionPath(file),exempt,'isSourceExemptionPath: '+file);
+  if(sensitive) assert.equal(withheldRepoPath(file),true,'withheldRepoPath: '+file);
 }
 console.log('PASS sensitive path boundaries: '+cases.length+' recorded paths');

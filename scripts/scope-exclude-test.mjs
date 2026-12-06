@@ -33,6 +33,8 @@ await test('pinned source manifest and transfer include only approved immutable 
   const codePaths=['safe/token-lifecycle.ts','safe/client-credentials.ts','safe/signature.txt','safe/owner-password-verifier-store.ts','safe/reset-owner-password.ts'];
   for(const file of codePaths) fs.writeFileSync(join(root,file),'approved at pin\n');
   fs.writeFileSync(join(root,'safe','.env'),'LOCAL_FIXTURE=1\n');
+  const stores=['safe/gcp-credentials.json','safe/prod-oauth-token.yaml','safe/passwords.txt.bak'];
+  for(const file of stores) fs.writeFileSync(join(root,file),'opaque fixture marker\n');
   fs.writeFileSync(join(root,'safe','opaque.txt'),['-----BEGIN '+'PRIVATE KEY-----','synthetic fixture bytes','-----END '+'PRIVATE KEY-----'].join('\n'));
   fs.writeFileSync(join(root,'safe','omitted.txt'),'synthetic withheld marker\n');
   fs.writeFileSync(join(root,'outside.txt'),'different scope marker\n');
@@ -50,6 +52,8 @@ await test('pinned source manifest and transfer include only approved immutable 
     inputs:assignment.inputs,execution_scope:'implementation',
   }),{scanInput:()=>({files:codePaths,diffFiles:[],diff:''})});
   assert.deepEqual(build.scope_paths,codePaths);
+  for(const file of stores) assert.throws(()=>validateSubmission(task([file],{inputs:assignment.inputs,execution_scope:'implementation'}),
+    {scanInput:()=>({files:[file],diffFiles:[],diff:''})}),/hard sensitive path exclusion/,file);
   const {manifest,blobs}=pinnedScopedSource(root,assignment);
   const approved=Buffer.from('approved at pin\n');
   assert.deepEqual(manifest,{

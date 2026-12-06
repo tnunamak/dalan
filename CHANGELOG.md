@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.22
+
+- Keep named credential stores out of worker inputs even when the files have environment prefixes or backup suffixes.
+- See every job already handed to a worker at the start of the finish reply, with the claim ID and deadline for each.
+- Record the exact approved checkout and command used for a worker-run check. Its evidence is attributed to the worker.
+
 ## 0.9.21
 
 - Give a worker source files whose names describe passwords, credentials or signing. Known credential files and owner exclusions stay out of scope.
