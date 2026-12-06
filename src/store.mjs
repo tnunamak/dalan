@@ -1,3 +1,4 @@
+import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
@@ -2637,7 +2638,10 @@ export class Store {
       const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
         ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
         WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
-      if(first.changes)continuingEvent(this.db,id,'started',at,claim);
+      if(first.changes){
+        this.lifecycle(id,'work_started','system',null,claim);
+        continuingEvent(this.db,id,'started',at,claim);
+      }
     }
 
   }); }
@@ -3024,7 +3028,12 @@ export class Store {
     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
+      FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
+    const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason}));
+
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {

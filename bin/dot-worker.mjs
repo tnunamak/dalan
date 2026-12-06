@@ -737,7 +737,15 @@ async function main() {
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
-      refuseUnknownOptions('status',{flags:['--json','--explain']});
+      refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
+      if(args.includes('--request')) {
+        const id=option('--request');
+        if(!id||id.startsWith('-')||args.filter(arg=>arg!=='--json').length!==2)
+          throw new Error('usage: dalan status --request ID [--json]');
+        const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,getReadHeaders(id));
+        result={request_id:row.request_id,status:row.status,timing:row.timing??null};
+        break;
+      }
       result = await request('/status');
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
