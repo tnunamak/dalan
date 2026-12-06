@@ -51,7 +51,7 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
 });
 test('push status counts only queued work with a current approved destination',()=>{
   const worker='dot',now=Date.parse('2026-12-05T00:00:00.000Z');
-  const profile=provider=>parseWorkers({workers:{dot:{
+  const profile=provider=>parseWorkers({workers:{[worker]:{
     connections:[{issuer:'inert',subject:'fixture subject',client_id:'fixture'}],
     destination:{operator:'fixture',provider,data_categories:['assignment'],retention:null,training:null,terms:null}
   }},default_execution:'none'});
@@ -59,7 +59,7 @@ test('push status counts only queued work with a current approved destination',(
   const store=new Store(':memory:',{workers:current,now:()=>now,destinationProfile:()=>current});
   const work=assignment('fixture_stale_destination'),delivery={mode:'none'};
   const revision=destinationDisclosure(current,worker,'none',work).revision;
-  const push=()=>store.status().by_worker.dot.event_subscription;
+  const push=()=>store.status().by_worker[worker].event_subscription;
   try {
     store.submit(work,delivery,null,'fixture owner',false,null,'normal',null,work,null,worker,
       'none','none',null,null,null,null,revision);
