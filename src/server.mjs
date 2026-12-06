@@ -162,12 +162,14 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   console.error(`dalan: startup: no worker is configured (${workersFile} is missing); run \`dalan init --worker NAME\` to create one, or \`dalan init --legacy\` (or set DALAN_LEGACY_PROFILE=1) to keep the single-worker legacy profile`);
   process.exit(1);
 }
-let quiescing=false;
+let restartPhase='open';
+const quiescing=()=>restartPhase!=='open';
+const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
-  limits:redeliveryLimits,admissionOpen:()=>!quiescing,repositoryReady:pinnedMirrorReady,
+  limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinnedMirrorReady,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -890,21 +892,25 @@ function notifyAttachedWaiter(requestId) {
   if(!waiter) return false;
   const attention=store.claimWaiterDelivery(requestId,waiter.cursor);
   if(!attention) return false;
+  admittedInFlight++;
   waiters.delete(requestId);
   clearTimeout(waiter.timer);
   let settled=false;
   const release=()=>{
     if(settled) return;
     settled=true;
-    store.releaseWaiterDelivery(attention.id);
-    runDrain();
+    try {
+      store.releaseWaiterDelivery(attention.id);
+      runDrain();
+    } finally { admittedInFlight--; }
   };
   waiter.res.once('close',release);
   waiter.res.socket?.once('close',release);
   waiter.res.once('finish',()=>{
     if(settled) return;
     settled=true;
-    store.settleWaiterDelivery(attention.id,waiter.consume);
+    try { store.settleWaiterDelivery(attention.id,waiter.consume); }
+    finally { admittedInFlight--; }
   });
   const respond=()=>{ if(!settled) { store.recordFetched(requestId);json(waiter.res,200,waitSummary(requestId,attention)); } };
   const responseDelay=Number(readEnv('DALAN_WAIT_RESPONSE_DELAY_MS')||0);
@@ -970,6 +976,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   };
   const poll=()=>{
     if(closed)return;
+    if(sealing()){detach();return json(res,503,quiesceProblem());}
     let row=null;
     try { row=store.get(requestId); } catch { /* retry until our own deadline */ }
     if(['finished','cancelled'].includes(row?.status)) {
@@ -1020,6 +1027,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   waiter.timer=setTimeout(()=>{
     if(waiters.get(requestId)!==waiter) return;
     waiters.delete(requestId);
+    if(sealing())return json(res,503,quiesceProblem());
     let blocker=null;
     try {
       const row=store.get(requestId);
@@ -1073,7 +1081,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots);
   const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
-  const [reason,next_action]=quiescing?['quiescing',restartQuiesceText]:
+  const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready_queued>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
@@ -1211,9 +1219,9 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,idleLeas
 }
 async function finishReply(reply,{principal,requestId,claimId,signal}) {
   const pausedReply = () => {
-    if (!store.paused() && !quiescing) return null;
+    if (!store.paused() && !quiescing()) return null;
     const {next_queued,next_action,...rest}=reply;
-    return {...rest,guidance:quiescing?restartQuiesceText:pausedClaimMessage};
+    return {...rest,guidance:quiescing()?restartQuiesceText:pausedClaimMessage};
   };
   const paused=pausedReply();
   if(paused) return paused;
@@ -1262,7 +1270,7 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
 function cleanupFinishedWorkspace(requestId) {
   if(!workspace) return;
   const startedAt=Date.now();
-  void workspace.removeTerminalWorkspace(requestId)
+  void trackRestartEffect(()=>workspace.removeTerminalWorkspace(requestId))
     .then(changed=>{if(changed)traceBridge('cleanup',{requestId,startedAt,outcome:'cleaned'});})
     .catch(error=>{traceBridge('cleanup',{requestId,startedAt,outcome:'cleanup_failed'});log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message});});
 }
@@ -1347,6 +1355,7 @@ async function submitPolicy(body,req,dryRun) {
   }
   preflight=await preflightPR(payload);
   options.environmentId=(await destination.validate(delivery)).environmentId??'';
+  if(!dryRun)assertNewWorkOpen();
   for(const worker of routing.allowed_workers)if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
   // Capture each candidate's relationship at the same transaction boundary as admission.
   // Acquisition uses this binding, so ending it later does not revoke accepted work.
@@ -1377,14 +1386,35 @@ async function submitPolicy(body,req,dryRun) {
 
 let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
+const drainingHeldTools=new Set(['progress','finish','ask_question','consume_answer','renew_claim']);
+const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
+const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],structuredContent:quiesceProblem(),isError:true});
+function assertNewWorkOpen() {
+  if(quiescing())throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
+}
 function quiesceStatus() {
-  return {on:quiescing,admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
+  const counts={admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
+  if(restartPhase==='sealing'&&!counts.admitted_in_flight&&!counts.delivery_in_flight&&!counts.host_checks_unverified) {
+    // Defense in depth for delayed callbacks. The installer still stops this process before copying state.
+    store.db.exec('PRAGMA query_only=ON');
+    as?.store.db.exec('PRAGMA query_only=ON');
+    restartPhase='sealed';
+  }
+  return {on:quiescing(),phase:restartPhase,...counts};
+}
+async function trackRestartEffect(run) {
+  admittedInFlight++;
+  try { return await run(); }
+  finally { admittedInFlight--; }
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
-  if(quiescing&&toolAnnotations[name]?.readOnlyHint!==true) throw new Error(restartQuiesceText);
+  if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
+    !(restartPhase==='draining'&&drainingHeldTools.has(name)))) {
+    throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
+  }
   admittedInFlight++;
   let error=null;
   try {
@@ -1483,6 +1513,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     const preflight=offered?await preflightPR(offered.assignment):null;
     const workspaceAllowed=workspaceEnabled&&offered?.assignment?.execution_scope==='implementation'
       ?workerWorkspaceAllowed(worker,a.request_id):false;
+    assertNewWorkOpen();
     const claimed=store.pullQueue.acquire(a.request_id,{worker,subject:principal.subject,connectionId:principal.builtin?(principal.connection_id??''):null,
       claimant:str(a.claimant,'claimant',128),acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,capacity:claimCapacity,preflight,admit:admitPolicyWorker});
     const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -1528,16 +1559,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'list_pending': {
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const assignments=store.listPending(worker);
-      store.recordListed(assignments,batchClaimProfile?batchRoom(principal,a.free_slots).next:free_lanes+Number(!!reserved_request_id),worker,!quiescing);
+      store.recordListed(assignments,batchClaimProfile?batchRoom(principal,a.free_slots).next:free_lanes+Number(!!reserved_request_id),worker,!quiescing());
       phaseTrace.listed(assignments.map(x=>x.request_id));
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
-      const claims_accepted=!quiescing&&!store.paused();
+      const claims_accepted=!quiescing()&&!store.paused();
       if(batchClaimProfile&&a.free_slots!==undefined)
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
       const next=claims_accepted?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
-      const claimsNote=claims_accepted?'':quiescing?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
+      const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
@@ -1585,6 +1616,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // the awaited preflight/quiesce above, so a revoke in between must not
       // admit the claim. External-OAuth principals pass null and are unchanged.
       const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
+      assertNewWorkOpen();
       const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
@@ -1785,13 +1817,14 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
     case 'tools/call': {
+      if(sealing()) return quiesceRpcRefusal();
       try {
         const claimed=p._meta?.[releaseMetadataKey];
         const incompatible=workerRelease.refusal(principal,claimed,p.name);
         if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
           structuredContent:incompatible,isError:true};
         const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
-        if(compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
+        if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
           workerRelease.observed(principal,claimed,{worked:work});
@@ -1807,14 +1840,15 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return error;
       }
     }
     case 'events/list': return {events:[event]};
-    case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
-    case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
+    case 'events/subscribe': if(sealing()) throw new Error(restartQuiesceText); if(oauth)needScope(principal,'dalan.read');return trackRestartEffect(()=>subscribe(p,principal));
+    case 'events/unsubscribe': { if(sealing()) throw new Error(restartQuiesceText); if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
     default: throw Object.assign(new Error('method not found'),{code:-32601});
   }
 }
@@ -1838,6 +1872,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     if(updateWindowOpen()) return refuseDuringUpdate(res);
+    if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
     if(as||oauth) normalizeRequestHost(req,new URL(as?as.publicUrl:oauth.OAUTH_AUDIENCE).origin); // a route may send the default port written out (name:443)
@@ -1862,12 +1897,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
         if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
           return json(res,200,rpcError(message.id??null,-32601,'Streaming is not enabled'));
-        return json(res,200,await a2aRequester.dispatch(message,principal,version));
+        if(sealing()||(quiescing()&&['message/send','SendMessage'].includes(message?.method)))return json(res,503,quiesceProblem());
+        return json(res,200,await trackRestartEffect(()=>a2aRequester.dispatch(message,principal,version)));
       }
       return res.writeHead(405).end();
     }
     if(signal&&signal.handle(req,res)) return;
-    if(as&&await as.handle(req,res)) return;
+    if(as&&req.url!==publicPath&&await trackRestartEffect(()=>as.handle(req,res))) return;
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
     let principal={local:true,subject:'local-principal',scopes:new Set(ADVERTISED_SCOPES)};
     if(oauth) { try { principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
@@ -1887,9 +1923,10 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Metadata only: bodies can carry webhook secrets and worker results.
     log({kind:'mcp_inbound',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,worker:principal.worker,ua:uaToken(req)});
     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
-    if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker,principal.subject);
+    if(outcome.state.tool==='claim'&&!quiescing()) phaseTrace.claimAttempt(principal.worker,principal.subject);
     outcome.state.phase='dispatch';
     if(rpc.method==='subscriptions/listen'){
+      if(sealing())return json(res,503,quiesceProblem());
       if(!oauth||principal.local||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
       if(!isWorkerListen(rpc,req.headers))return json(res,400,rpcError(rpc.id,-32022,'Unsupported listener protocol version'));
       const listenerGone=new AbortController();
@@ -1912,7 +1949,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       onFrame:frame=>{terminal=frame;},
       dispatch:async message=>{
         try {
-          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}));
+          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}));
           return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
@@ -1924,7 +1961,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false;
+  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -1937,6 +1974,13 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
+    const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
+    if(!quiesceControl&&!serviceCheck){
+      if(sealing()||(quiescing()&&(url.pathname==='/submit'||(url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
+        return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
+      tracked=true;admittedInFlight++;
+    }
     if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
       return writeOwnerCloudEventsPage({
         store, res, requestId:id(url.searchParams.get('id')), owner:req.headers['x-owner-capability'],
@@ -1963,7 +2007,7 @@ const adminServer=http.createServer(async(req,res)=>{
         await dispatch({method:'ping'},principal);
         catalogs[worker]=(await dispatch({method:'tools/list'},principal)).tools;
       }
-      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1});
+      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true});
     }
     dryRequested=url.pathname==='/submit-preview';
     log({kind:'admin_call',route:url.pathname,method:req.method});
@@ -2167,6 +2211,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
       // I/O can outlive a grant or an overlapping submit. Store.submit checks the immutable identity of any replay.
+      assertNewWorkOpen();
       if(!store.hasAssignment(payload.request_id)) {
         if(body.facade_submit_until!==undefined) {
           const until=body.facade_submit_until;
@@ -2285,7 +2330,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(url.searchParams.get('id')); adminOwner(req,requestId);
       const seconds=Number(url.searchParams.get('timeout')??300);
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
-      return attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
+      return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
     if(url.pathname==='/owner-mark-read'&&req.method==='POST') {
@@ -2440,9 +2485,16 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
+        if(body.phase!==undefined&&(!body.on||!['draining','sealed'].includes(body.phase)))return json(res,400,{error:'invalid quiesce phase'});
+        if(sealing()&&body.on&&body.phase==='draining')return json(res,409,{error:'restart snapshot barrier is already closing'});
+        if(sealing()&&body.on)return json(res,200,quiesceStatus());
         // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
-        if(body.on!==quiescing) store.restartSkipClock({releaseReservations:body.on});
-        quiescing=body.on;
+        if(restartPhase==='sealed') {
+          store.db.exec('PRAGMA query_only=OFF');
+          as?.store.db.exec('PRAGMA query_only=OFF');
+        }
+        if(body.on!==quiescing())store.restartSkipClock({releaseReservations:body.on});
+        restartPhase=!body.on?'open':body.phase==='sealed'?'sealing':body.phase??'legacy';
       }
       return json(res,200,quiesceStatus());
     }
@@ -2529,6 +2581,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
@@ -2549,7 +2602,7 @@ const adminServer=http.createServer(async(req,res)=>{
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null}:{}),
       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
-  }
+  } finally { if(tracked)admittedInFlight--; }
 });
 
 let reconciliationFlight=null;
@@ -2604,11 +2657,11 @@ async function reconcileTick() {
 }
 let delivering=false;
 async function drain() {
-  if(delivering||quiescing||store.paused()) return; delivering=true;
+  if(delivering||quiescing()||store.paused()) return; delivering=true;
   try {
     store.reannounceQueued(redeliveryLimits);
     for(const item of store.due()) {
-      if(quiescing||store.paused()) break;
+      if(quiescing()||store.paused()) break;
       const row=item.kind==='event'?null:store.get(item.request_id);
       let destination=null;
       if(row) {
@@ -2627,7 +2680,7 @@ async function drain() {
       }
       const argv=row?destination.argv(item,row):null;
       // Destination selection can await across the admin toggle.
-      if(quiescing||store.paused()) break;
+      if(quiescing()||store.paused()) break;
       const started=store.startAttempt(item.id,argv); if(!started) continue;
       if(crashAt('after_attempt_commit',item.request_id)) process.exit(71);
       let state='failed',reason='';
@@ -2675,6 +2728,7 @@ async function drain() {
   } finally { delivering=false; }
 }
 function maintain() {
+  if(sealing())return;
   try {
     for(const requestId of store.dueFacadeWithdrawals()) {
       try {
@@ -2704,7 +2758,7 @@ let loopbackProbe=null;
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
 function startBackground() {
   if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => watchServicePublication({
-    home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !updateWindowOpen(),
+    home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
   }));
   store.recoverSends();
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
@@ -2717,47 +2771,49 @@ function startBackground() {
 // Cleanup removes worktrees and dependency caches; it starts only after both servers listen, and
 // cleanupExpired is async and single-flight, so neither startup nor the hourly tick blocks requests.
 if(workspace) {
-  const cleanup=()=>workspace.cleanupExpired({log}).then(s=>{if(s.artifacts_removed||s.workspaces_removed||s.errors)log({kind:'workspace_cleanup',...s});},error=>log({kind:'artifact_cleanup_error',request_id:error.request_id,reason:error.message}));
+  const cleanup=()=>{if(!sealing())void trackRestartEffect(()=>workspace.cleanupExpired({log})).then(s=>{if(s.artifacts_removed||s.workspaces_removed||s.errors)log({kind:'workspace_cleanup',...s});},error=>log({kind:'artifact_cleanup_error',request_id:error.request_id,reason:error.message}));};
   Promise.all([adminListening,publicListening]).then(()=>{setTimeout(cleanup,1000).unref();setInterval(cleanup,3600000).unref();});
 }
-setInterval(()=>{if(t3PostHandler.hasHeld())t3PostHandler.flushDue().catch(()=>{});},60000).unref();
+setInterval(()=>{if(!sealing()&&t3PostHandler.hasHeld())void trackRestartEffect(()=>t3PostHandler.flushDue()).catch(()=>{});},60000).unref();
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{
-  if(releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
-  try { const destination=await destinations.for('t3'); if((await destination.releaseHeld()).length) runDrain(); }
+  if(sealing()||releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
+  try { await trackRestartEffect(async()=>{const destination=await destinations.for('t3'); if((await destination.releaseHeld()).length) runDrain();}); }
   catch(error) { log({kind:'held_release_error',reason:String(error?.message??error).slice(0,300)}); }
   finally { releasingHeld=false; }
 };
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
-reconcileTick().catch(e=>log({kind:'reconciliation_error',reason:e.message}));
-setInterval(()=>reconcileTick().catch(e=>log({kind:'reconciliation_error',reason:e.message})),60000).unref();
-const retain=()=>{try{const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
+const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
+reconcile();
+setInterval(reconcile,60000).unref();
+const retain=()=>{if(sealing())return;try{const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
 retain(); setInterval(retain,3600000).unref();
 const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
-const sweepStale=()=>{try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
+const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
 sweepStale(); setInterval(sweepStale,3600000).unref();
-setInterval(()=>checkAlerts(store,log).catch(e=>log({kind:'alert_error',reason:e.message})),60000).unref();
+setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
 setInterval(()=>{
+  if(sealing())return;
   try {
     const due=phaseTrace.dueOfferStalls((worker,subject,ids)=>{
       const queued=store.db.prepare(`SELECT 1 FROM assignments WHERE status='queued'
         AND request_id IN (${ids.map(()=>'?').join(',')}) LIMIT 1`).get(...ids);
       if(!queued) return false;
-      if(store.paused()||quiescing||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
+      if(store.paused()||quiescing()||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
       const {ready,next}=batchRoom({subject,worker},maxBatchPull);
       return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
     });
     for(const stall of due) {
       const {worker,call_id,stall_ms,offered_unclaimed,granted,claim_requests}=stall;
-      void publishAlert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,log,
+      void trackRestartEffect(()=>publishAlert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,log,
         {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
         .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
           phaseTrace.offerAlertResult(stall,false);
           log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)});
-        });
+        }));
     }
   } catch(error) { log({kind:'claim_offer_alert_error',reason:redactNote(error.message)}); }
 },60000).unref();
