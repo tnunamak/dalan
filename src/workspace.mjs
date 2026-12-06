@@ -1094,6 +1094,13 @@ export class Workspace {
           ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
             owner_action:'Review the reported host readiness or check authorization before retrying; the job already requests host execution.'}:{})}};
     } catch(error) {
+      // A prepared checkout is required to use repository tools, not to recover a durable owner row.
+      if(checkSkipReason(error)==='pinned_source_unavailable')return {
+        available_checks:[],available_check_runnable:{},available_checks_error:'pinned_source_unavailable',
+        ...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'pinned_source_unavailable'}:{}),
+        host_check_availability:{execution,cause:'pinned_source_unavailable',
+          owner_action:'Prepare the exact pinned revision in the assigned worker mirror before running checks.'},
+      };
       if(!String(error?.message??'').includes('check metadata')) throw error;
       if(execution==='host'&&assignment.execution_scope!=='implementation') throw error;
       return {available_checks:[],available_check_runnable:{},available_checks_error:'invalid check metadata',...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'invalid check metadata'}:{})};
