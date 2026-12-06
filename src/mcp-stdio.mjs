@@ -25,7 +25,7 @@ import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
-import { captureRequesterLocalContext, requesterLocalContextMaxBytes, withRequesterLocalContext } from './requester-local-context.mjs';
+import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -408,11 +408,11 @@ function localWorkLink() {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
     remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
-    capture:selection=>{
+    capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
       const policy=sensitivePolicyPaths();
-      return captureRequesterLocalContext({root,selection,localRequester:true,
+      return captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
         policy:{excludedPaths:policy.paths,credentialPathTerms:[],error:policy.error}});
     },
   };
@@ -469,11 +469,18 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       if(args.local_context_file!==undefined) {
         if(!a||typeof capture!=='function')
           throw unavailable('context_root_unavailable','This requester does not have a local text root configured.');
-        try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
+        let maxBytes;
+        try {
+          const capabilities=await send('/requester-capabilities');
+          maxBytes=requesterAdvertisedContextLimit(capabilities?.selected_context_max_bytes);
+        } catch {
+          throw unavailable('context_limit_unavailable','The local bridge did not advertise a usable selected-text limit. No request was submitted.');
+        }
+        try { a=withRequesterLocalContext(a,capture(args.local_context_file,maxBytes),maxBytes); }
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
           throw unavailable(code,code==='context_too_large'
-            ? `Select Markdown or text up to ${requesterLocalContextMaxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
+            ? `Select Markdown or text up to ${maxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
             : 'The selected local text could not be shared. No request was submitted.');
         }
       }
@@ -538,7 +545,9 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
     }
   };
 }
-const localRequesterWork = (name,args)=>createRequesterWorkRoute(localWorkLink())(name,args);
+export async function localRequesterWork(name,args) {
+  return createRequesterWorkRoute(localWorkLink())(name,args);
+}
 
 const tasks = createTaskRoute({
   submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,

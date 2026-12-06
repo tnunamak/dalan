@@ -50,6 +50,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
@@ -2149,6 +2150,11 @@ const adminServer=http.createServer(async(req,res)=>{
         (url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
         return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
       tracked=true;admittedInFlight++;
+    }
+    // The owner Unix socket advertises the same cap used by the authoritative decoder.
+    if(req.method==='GET'&&url.pathname==='/requester-capabilities') {
+      res.setHeader('Cache-Control','no-store');
+      return json(res,200,{selected_context_max_bytes:requesterLocalContextMaxBytes});
     }
     if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
       return writeOwnerCloudEventsPage({
