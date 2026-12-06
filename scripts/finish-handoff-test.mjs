@@ -119,44 +119,44 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
     {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
   try {
-    await b.submit('req_poll_first');
-    await b.submit('req_poll_second');
+    const queued = Array.from({length: 10}, (_, i) => `req_poll_${i}`);
+    for (const id of queued) await b.submit(id);
+    const queuedWithoutAcquiring = async () => (await b.ok('list_pending', {free_slots: 0})).assignments.map(row => row.request_id);
     assert.equal((await b.ok('list_pending', {free_slots: 0})).handoff_claims, undefined);
-    const declared = {free_slots: 1};
+
+    const declared = {free_slots: 2};
     const [first, replay] = await Promise.all([b.ok('list_pending', declared), b.ok('list_pending', declared)]);
-    for (const reply of [first, replay]) {
-      assert.equal(reply.recommended_claims, 0, 'the handed job uses the declared slot');
-      assert.equal(reply.claim_command, undefined);
-      assert.equal(reply.claim_offer.declared_worker_free_slots, 1);
-      assert.equal(reply.claim_offer.effective_worker_slots, 0);
-    }
-    const twoSlots = await b.ok('list_pending', {free_slots: 2});
-    assert.equal(twoSlots.recommended_claims, 1, 'only the unallocated slot is offered');
-    assert.equal(twoSlots.claim_command.arguments.next, 1);
-    assert.equal(first.handoff_claims?.length, 1);
-    assert.equal(first.handoff_claims[0].request_id, 'req_poll_first');
+    assert.deepEqual(first.handoff_claims.map(job => job.request_id), queued.slice(0, 2));
     assert.deepEqual(replay.handoff_claims, first.handoff_claims);
-    assert.equal(first.free_lanes, 7);
-    const {request_id,claim_id}=first.handoff_claims[0];
-    await b.ok('progress', {request_id,claim_id,note: 'Started the handed work.'});
-    const second = await b.ok('list_pending');
-    assert.equal(second.handoff_claims?.length, 1);
-    assert.equal(second.handoff_claims[0].request_id, 'req_poll_second');
-    assert.equal(second.free_lanes, 6);
-    const secondGrant = second.handoff_claims[0];
-    await b.ok('progress', {request_id:secondGrant.request_id, claim_id:secondGrant.claim_id, note:'Started the next handed job.'});
-    await b.submit('req_poll_third');
-    await b.submit('req_poll_fourth');
-    const finish = await b.finish(secondGrant);
-    assert.equal(finish.handoff_claims.length, 1, 'poll refill keeps fresh finish handoffs incremental');
-    assert.deepEqual(await b.queuedIds(), ['req_poll_fourth']);
-    const nextPoll = await b.ok('list_pending', declared);
-    assert.deepEqual(nextPoll.handoff_claims, finish.handoff_claims);
+    assert.equal(first.recommended_claims, 0, 'handed jobs use the declared slots');
+    assert.equal(first.claim_command, undefined);
+    assert.equal(first.claim_offer.declared_worker_free_slots, 2);
+    assert.equal(first.claim_offer.effective_worker_slots, 0);
+    assert.equal(first.free_lanes, 6);
+
+    const full = await b.ok('list_pending');
+    assert.deepEqual(full.handoff_claims.map(job => job.request_id), queued.slice(0, 8));
+    assert.deepEqual(full.handoff_claims.slice(0, 2), first.handoff_claims);
+    assert.equal(full.free_lanes, 0);
+    assert.equal(full.recommended_claims, 0);
+    assert.deepEqual(await queuedWithoutAcquiring(), queued.slice(8));
+    for (const job of full.handoff_claims.slice(0, 2)) {
+      await b.ok('progress', {request_id:job.request_id, claim_id:job.claim_id, note:'Started the handed job.'});
+    }
+
+    const finish = await b.finish(full.handoff_claims[0]);
+    assert.deepEqual(finish.handoff_claims.map(job => job.request_id), queued.slice(8, 9));
+    assert.deepEqual(await queuedWithoutAcquiring(), queued.slice(9));
+    assert.equal((await b.admin('/cancel', {id: full.handoff_claims[1].request_id}, {'x-owner-capability':'synthetic-owner-capability'})).status, 200);
+    const nextPoll = await b.ok('list_pending');
+    assert.deepEqual(nextPoll.handoff_claims.map(job => job.request_id), queued.slice(2));
+    assert.equal(nextPoll.free_lanes, 0);
     assert.equal(nextPoll.recommended_claims, 0);
+    assert.deepEqual(await queuedWithoutAcquiring(), []);
   } finally {
     await b.stop();
   }
-  pass('an opted-in poll returns one existing grant until work starts, then refills another lane');
+  pass('an opted-in poll fills available lanes and replays existing grants without spending slots twice');
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
 
