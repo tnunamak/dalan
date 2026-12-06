@@ -141,7 +141,20 @@ async function main() {
   job = await newClaim('refusals');
   for (const [label, args, pattern] of refusals) {
     const refused = await call('finish', { request_id: job.requestId, claim_id: job.claimId, ...args });
-    assert(refused.isError && pattern.test(refused.text), `${label}: refusal must name the fix, got ${refused.text}`);
+    if (label === 'oversize result' || label === 'bad outcome') {
+      assert(refused.isError && pattern.test(refused.text));
+    } else {
+      const code=label === 'null result'?'invalid_finish_result':'finish_result_required';
+      assert.equal(refused.isError,false,label);
+      assert.equal(refused.data?.error_code,code,label);
+      assert.equal(refused.data?.ok,false,label);
+      assert.equal(refused.data?.status,'refused',label);
+      assert.equal(refused.data?.terminal,false,label);
+      assert.equal(refused.data?.retry_same_claim,true,label);
+      assert.match(refused.data?.action,/call finish again with the same claim_id/);
+      assert.equal(refused.data?.receipt_id,undefined,label);
+      assert(!await reportOf(job.requestId),label);
+    }
   }
   const noReport = await reportOf(job.requestId);
   assert(!noReport, 'refused finishes must not store a report');
@@ -151,6 +164,10 @@ async function main() {
   finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: 'second try' });
   assert(!finish.isError, `finish after refusals: ${finish.text}`);
   assert.equal((await reportOf(job.requestId)).result, 'second try');
+  assert.equal(typeof finish.data.receipt_id,'string');
+  const exactRetry=await call('finish',{request_id:job.requestId,claim_id:job.claimId,outcome:'completed',result:'second try'});
+  assert.equal(exactRetry.data.receipt_id,finish.data.receipt_id);
+  assert.equal(exactRetry.data.duplicate,true);
   console.log('PASS kept refusals name the next call');
 
   // 8. Authority is unchanged: a wrong claim is refused and nothing is stored.

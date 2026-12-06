@@ -1,4 +1,4 @@
-import {checkFinishResult} from './finish-result.mjs';
+import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
 import { asFreshAcpIntent } from './owner-capability.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
@@ -1992,6 +1992,12 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
+        // An actionable finish-input refusal is domain data, not a connector error.
+        // Keep it distinguishable from a finish receipt (and available on older connectors).
+        if(p.name==='finish') {
+          const refusal=finishResultWorkerReply(e);
+          if(refusal) return refusal;
+        }
         if(e instanceof ClaimRecoveryError){
           log({kind:'claim_recovery',call_id:callId,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
           return withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},p.arguments??{},principal,e.detail);
