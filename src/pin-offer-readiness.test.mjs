@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as wait } from 'node:timers/promises';
+import { setImmediate as yieldToWorker } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { mirrorPath } from './projects.mjs';
@@ -29,7 +29,7 @@ test('offers warm off-thread; a fresh grant still requires the exact worker mirr
     const assignment = { execution_scope:'read-only', inputs:[{github_repo:repository,base_sha:pin}] };
     assert.equal(offers.ready(assignment,'dot'),false);
     const deadline = performance.now()+5000;
-    while (!offers.ready(assignment,'dot') && performance.now()<deadline) await wait(10);
+    while (!offers.ready(assignment,'dot') && performance.now()<deadline) await yieldToWorker();
     assert.equal(offers.ready(assignment,'dot'),true);
     assert.equal(offers.ready(assignment,'muse'),false);
     renameSync(mirror,join(root,'removed-mirror'));
