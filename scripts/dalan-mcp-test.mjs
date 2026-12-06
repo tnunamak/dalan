@@ -289,7 +289,7 @@ try {
   assert.equal(byName.dalan_forecast.annotations.idempotentHint, true);
   assert.equal(byName.dalan_submit.annotations.destructiveHint, false);
   assert.deepEqual(byName.dalan_wait.inputSchema.required, ['request_id']);
-  assert.equal(byName.dalan_wait.inputSchema.properties.timeout_seconds.maximum, 300);
+  assert.equal(byName.dalan_wait.inputSchema.properties.timeout_seconds.maximum, 1800);
 
   assert.deepEqual(byName.dalan_questions.inputSchema.required, ['id']);
   assert.deepEqual(byName.dalan_answer.inputSchema.required, ['id', 'question_id', 'text']);
