@@ -4,6 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.21
+
+- Give a worker source files whose names describe passwords, credentials or signing. Known credential files and owner exclusions stay out of scope.
+- See a supported way to keep a claim current during local checks and identify where to resume interrupted work.
+- Receive a parse error for a malformed local MCP request and continue using the same connection.
+
 ## 0.9.20
 
 - Remind an available worker about waiting work when its last capacity report is out of date. A delayed job no longer prevents a reminder for the next eligible job.
