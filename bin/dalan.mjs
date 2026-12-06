@@ -66,8 +66,8 @@ if (help) {
     }
     process.argv.splice(2, 2, 'submit', '--revises', id);
   }
-  if (command === 'offer' || command === 'follow') {
-    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow'});
+  if (command === 'offer' || command === 'follow' || command === 'correct-active') {
+    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow',correct:command==='correct-active'});
   } else if (READ_API_COMMANDS.includes(command)) {
     (await import('../src/read-api.mjs')).readMain(command, process.argv.slice(3), os.homedir());
   } else await import('./dot-worker.mjs');

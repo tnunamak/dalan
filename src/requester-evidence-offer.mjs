@@ -67,21 +67,23 @@ export async function requesterEvidenceOffer(argv, {
   work=async (name,args)=>(await import('./mcp-stdio.mjs')).localRequesterWork(name,args),
   read=readAssignment,
   follow=false,
+  correct=false,
 }={}) {
-  const flags=follow?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
-  if(!flags)return {exitCode:2,value:{code:follow?'invalid_follow_arguments':'invalid_offer_arguments',error:follow?followUsage:usage,request_certainty:'not_sent'}};
+  const linked=follow||correct;
+  const flags=linked?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
+  if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
   let assignment;
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
-    if(follow&&assignment.request_id===flags.prior)throw new Error('same request');
+    if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
   } catch {
     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
   }
   let result;
   try {
-    result=await work(follow?'dalan_work_follow':'dalan_work_offer',{
-      assignment,execution:flags.execution,
-      ...(follow?{
+    result=await work(correct?'dalan_work_correct':follow?'dalan_work_follow':'dalan_work_offer',{
+      assignment,...(correct?{}:{execution:flags.execution}),
+      ...(linked?{
         subagent_id:flags.handle,prior_request_id:flags.prior,
         ...(flags.local_context_file?{local_context_file:flags.local_context_file,require_local_context:true}:{}),
       }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
@@ -99,13 +101,15 @@ export async function requesterEvidenceOffer(argv, {
       'The offer was refused. No new work was created.';
     return {exitCode:1,value:{code,request_certainty,error}};
   }
-  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(follow&&reply.subagent_id!==flags.handle)){
+  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(linked&&reply.subagent_id!==flags.handle)||
+    (correct&&(reply.withdraw_prior!==true||reply.require_active_prior!==true||reply.prior_request_id!==flags.prior))){
     return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
   }
   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
     ...(workerName.test(reply.selected_worker??'')?{selected_worker:reply.selected_worker}:{}),
     ...(['saved','unavailable'].includes(reply.cli_receipt)?{cli_receipt:reply.cli_receipt}:{}),
+    ...(correct?{prior_request_id:flags.prior,withdraw_prior:true,require_active_prior:true}:{}),
     ...(reply.duplicate===true?{duplicate:true}:{})}};
 }
 
