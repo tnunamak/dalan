@@ -14,6 +14,9 @@ try {
   store.submit(payload,{mode:'none'},null,'owner');
   store.claim(id,'worker','subject',1,null,'dot',null,60000);
   store.db.prepare('UPDATE claims SET lease_deadline_at=NULL WHERE request_id=?').run(id);
+  now=start+59999;
+  assert.deepEqual(store.sweepStaleLeases(),[],'the legacy claim is still live just before its deadline');
+  assert.equal(store.get(id).status,'claimed');
   now=start+60000;
   assert.deepEqual(store.sweepStaleLeases(),[id],'a pre-v56 claim with a NULL migrated deadline must sweep from its legacy activity columns');
   assert.equal(store.get(id).status,'queued');
