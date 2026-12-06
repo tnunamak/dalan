@@ -187,9 +187,15 @@ try {
   assert.equal(fs.existsSync(scopedMirror('alpha')),false);
   assert.equal(assignmentCount(metadataId),1,'revocation hid or removed the durable assignment');
   assert.equal(db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(metadataId).n,0);
+  // Worker get is request-only on the native MCP surface. The authenticated
+  // connection still projects metadata for its held grant; reads and finish use the exact claim.
   const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId});
-  assert.equal(missingHeld.ok,false,JSON.stringify(missingHeld));
-  assert.match(missingHeld.error,/pinned_source_unavailable/);
+  assert.equal(missingHeld.ok,true,JSON.stringify(missingHeld));
+  assert.equal(missingHeld.value.status,'claimed');
+  assert.equal(missingHeld.value.claim_lease.mode,'request_only');
+  assert.deepEqual(missingHeld.value.available_checks,[]);
+  assert.equal(missingHeld.value.available_checks_error,'pinned_source_unavailable');
+  assert.equal(missingHeld.value.host_check_availability.cause,'pinned_source_unavailable');
   assert.equal(fetchCount(),beforeMetadataRead,'a held grant with missing source did not fetch after revocation');
   fs.renameSync(heldMirror,scopedMirror('alpha'));
   const revokedWithSource=await rpc('alpha','get',{request_id:metadataId});
