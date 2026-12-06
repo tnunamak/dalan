@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.25
+
+- Review ordinary source in dynamic route directories and other paths that mention credentials. Environment files and known credential stores stay out of the approved file list.
+- Show when a worker polls for jobs. A worker with a polling route can accept work without subscribing to push notifications.
+
 ## 0.9.24
 
 - Wake distinct eligible jobs when a worker that claims one job per run has several available lanes.
