@@ -12,7 +12,7 @@ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheld
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
-import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
+import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
@@ -139,7 +139,7 @@ function scopeOf(assignment) {
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
   const denyTerms=assignment.deny_path_terms;
-  const sensitive=assignment.execution_scope==='implementation'&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
+  const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
   if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
   return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
 }
@@ -447,7 +447,7 @@ export function sensitiveMasks(dir,repo,copyDir) {
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 function withholdExcludedPaths(dir,assignment) {
-  if(assignment.execution_scope!=='implementation'||!assignment.scope_excluded?.length) return;
+  if((assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))||!assignment.scope_excluded?.length) return;
   const excluded=assignment.scope_excluded.map(entry=>relative(entry.path));
   for(const file of excluded) {
     const parent=path.posix.dirname(file);
@@ -1180,7 +1180,9 @@ export class Workspace {
     return evidence;
   }
   async check(requestId,claimId,subject,checkId,worker='dot') {
-    const context=this.context(requestId,claimId,subject,true,worker);
+    const context=this.context(requestId,claimId,subject,false,worker);
+    const filtered=isFilteredHostRead(context.a.assignment);
+    if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
     // Execution capability (design section 3): only a host job runs repository code on this host, and never without the executor.
     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
     const refuse=reason=>{
@@ -1258,6 +1260,8 @@ export class Workspace {
       const firstSnap=await timed(()=>treeDigest(dir,scratch,a.assignment.scope_excluded?.map(entry=>entry.path)));
       const sourceCopyDir=path.join(scratch,'source-exemptions');fs.mkdirSync(sourceCopyDir,{mode:0o700});
       const masked=sensitiveMasks(dir,input.github_repo,sourceCopyDir);
+      if(filtered&&(masked.policyError||masked.paths.length||masked.sourceExemptions.length))
+        throw new Error('scope_paths_read_isolation_unavailable: a filtered check must not mount any sensitive source');
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();

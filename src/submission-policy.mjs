@@ -455,8 +455,9 @@ export function validateSubmission(assignment,options={}) {
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
+  if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
@@ -587,6 +588,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // Every implementation directory keeps its write grant while withholding sensitive files.
   // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
   const withholdImplementation=rendered.execution_scope==='implementation';
+  const filtered=inertOwnerProse&&filteredHostRead===true&&excludeSensitive===true&&rendered.execution_scope==='read-only'&&
+    !review&&input&&scope.length===1&&scope[0]==='.'&&rendered.scope_paths?.length===1&&
+    input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha)&&
+    !rendered.output_paths?.length&&rendered.checks===undefined&&sensitiveScopeOverride===null;
+  const physicalWithholding=withholdImplementation||filtered;
   const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
@@ -746,7 +752,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
       }
-      if((withholdImplementation||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
+      if((physicalWithholding||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }
       try { inspectPath(file); }
@@ -763,7 +769,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     for(const file of scan.symlinks||[]) {
       if(!within(file,scope)) continue;
       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
-      if(withholdImplementation||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
+      if(physicalWithholding||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
       }
     }
@@ -771,7 +777,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       const refused=dropped.filter(({reason})=>reason.startsWith('refused:'));
       if(refused.length) warn(`Sharing refused for ${refused.slice(0,5).map(({path,reason})=>`${path} (${reason.slice('refused: '.length)})`).join(', ')}${refused.length>5?', and '+(refused.length-5)+' more':''}`);
       try {
-        narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+        narrowedScope=physicalWithholding?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
       } catch(error) {
         if(error.code!=='scope_representation_limit'||!canPage||!Array.isArray(scan.regularFiles)) throw error;
         // Persist exact approved files in the ordinary scope field. Older bridge
@@ -817,7 +823,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;
-  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
+  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   warn(`${dropped.length} sensitive file(s) dropped from the directory scope (reasons in scope_excluded): ${dropped.slice(0,5).map(d=>d.path).join(', ')}${dropped.length>5?', ...':''}`);

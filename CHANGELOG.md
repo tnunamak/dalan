@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.46
+
+- Follow up on a completed request and keep its original subagent handle from the CLI.
+- Run an approved repository check on the bridge with known excluded files absent from its prepared checkout.
+
 ## 0.9.45
 
 - Get an admission forecast for a fresh job from the CLI and requester tools before submitting it.
