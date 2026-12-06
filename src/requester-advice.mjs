@@ -28,6 +28,9 @@ const facts = new Map(Object.entries({
   expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],
   owner_cancelled:['activation','The job was cancelled.','Recover the original outcome; cancellation alone is not proof that it never started.'],
   skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
+  worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
+  no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],
+  continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
   usage_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
@@ -90,9 +93,12 @@ const continuingSelectionMessages=Object.freeze({
 });
 export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
 
-export function requesterErrorFields(error,{mutationSent=false}={}) {
-  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code))
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code]};
+export function requesterErrorFields(error,{mutationSent=false, action}={}) {
+  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
+    const item=adviceFor(error.code);
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],
+      ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
+  }
 
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||

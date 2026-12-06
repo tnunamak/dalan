@@ -7,7 +7,9 @@ import {tmpdir, homedir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {generateKeyPairSync,sign} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {promisify} from 'node:util';
+import {ownerReceiptFile} from '../src/paths.mjs';
 import http from 'node:http';
 import path from 'node:path';
 import {Store} from '../src/store.mjs';
@@ -182,7 +184,37 @@ try {
   const admin=(route,ownerToken)=>new Promise((resolve,reject)=>http.get({socketPath:join(data,'admin.sock'),path:route,headers:{'x-owner-capability':ownerToken}},response=>{const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.on('end',()=>resolve({status:response.statusCode,bytes:Buffer.concat(chunks)}));}).on('error',reject));
   const call=async(name,args)=>{const response=await fetch(mcp(),{method:'POST',headers:{authorization:`Bearer ${jwt()}`,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})}),body=await response.json(),result=body.result;if(!result||result.isError)throw new Error(result?.content?.[0]?.text??'MCP call failed');return JSON.parse(result.content[0].text);};
   try {
-    await start();const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
+    await start();
+    // Each real owner CLI read uses the same local receipt a requester with this home holds.
+    const localReceipts=join(data,'receipts');
+    fs.mkdirSync(localReceipts,{recursive:true,mode:0o700});
+    const ownerCli=async requestId=>{
+      fs.writeFileSync(ownerReceiptFile(localReceipts,requestId),JSON.stringify({request_id:requestId,token:httpOwner}),{mode:0o600});
+      const {stdout}=await promisify(execFile)(process.execPath,['bin/dalan.mjs','get',requestId,'--json'],
+        {cwd:repoRoot,env:{...env,DALAN_HOME:httpRoot},timeout:2500});
+      return JSON.parse(stdout);
+    };
+    const pairedBody='First ordinary sentence.\r\n'+dash.repeat(5)+begin+' '+privateKeyLabel+dash.repeat(5)+'\n'+
+      'inert text, deliberately not key data'+'\n'+dash.repeat(5)+end+' '+privateKeyLabel+dash.repeat(5)+'\r\nLast ordinary sentence.\n';
+    for(const executionScope of ['read-only','implementation']) {
+      const requestId='owner-report-paired-'+executionScope;
+      const seeded=new Store(join(data,'bridge.db'));
+      try { seeded.submit({...httpAssignment,request_id:requestId,execution_scope:executionScope},{mode:'none'},null,httpOwner,false); }
+      finally { seeded.db.close(); }
+      const lease=await call('claim',{request_id:requestId,claimant:'research-worker'});
+      const finished=await call('finish',{request_id:requestId,claim_id:lease.claim_id,outcome:'completed',summary:'Paired owner result',result:pairedBody});
+      const owned=await ownerCli(requestId);
+      assert.equal(owned.report.result,pairedBody);
+      assert.equal(owned.report.receipt_id,finished.receipt_id);
+      const ref=owned.artifacts.find(item=>item.kind==='owner-report');
+      if(ref) {
+        const archive=await admin('/artifact?id='+ref.id,httpOwner);
+        assert.equal(archive.status,200);
+        assert.deepEqual(Buffer.from(JSON.parse(archive.bytes.toString()).result),Buffer.from(pairedBody));
+        assert.notEqual((await admin('/artifact?id='+ref.id,'unrelated-owner')).status,200);
+      }
+    }
+    const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
     const part1='DELIVERABLE part 1/2\n'+('Source findings and evidence. '.repeat(120));
     const part2='DELIVERABLE part 2/2\n'+('Ranked causes, limits, and next steps. '.repeat(100))+' '+canaryToken;
     await call('progress',{request_id:httpId,claim_id:claimed.claim_id,note:part1});

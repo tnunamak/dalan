@@ -4,6 +4,11 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.16
+
+- Get a next action when Dalan cannot use the worker you selected or needs you to choose one.
+- Recover the complete report from a worker you own, including text that resembles credential examples.
+
 ## 0.9.15
 
 - Offer read-only work without naming a worker. See who accepted the offer and send follow-ups to the same worker.
