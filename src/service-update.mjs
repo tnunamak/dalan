@@ -348,7 +348,7 @@ function failedUpdate(error, phase) {
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
   // The stamp this operation started at orders its status write against a newer operation's.
-  const startedAtMs = Date.now();
+  const startedAtMs = (seams.now ?? Date.now)();
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
