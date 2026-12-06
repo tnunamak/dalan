@@ -696,6 +696,22 @@ async function main() {
       if(!json&&!id.startsWith('msg_')&&process.stdout.isTTY) { result=formatGetSummary(result,{id,cli}); plainOutput=true; }
       else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli,decideWords});
       break; }
+    case 'acknowledge-result': {
+      refuseUnknownOptions('acknowledge-result',{flags:['--json'],values:['--event','--receipt']});
+      const [id]=args,event=option('--event'),reportReceipt=option('--receipt');
+      if(!id||id.startsWith('-')||args.filter(arg=>arg!=='--json').length!==5||
+        !/^[-\w]{1,128}$/.test(event??'')||!/^[-\w]{1,128}$/.test(reportReceipt??''))
+        throw new Error('usage: dalan acknowledge-result ID --event EVENT_ID --receipt REPORT_RECEIPT_ID [--json]');
+      const headers={'x-owner-capability':receipt(id).token};
+      const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+      if(row.status!=='finished'||row.owner_report_exact!==true||row.report?.receipt_id!==reportReceipt||
+        row.result_delivery?.event_id!==event||row.result_delivery.report_receipt_id!==reportReceipt||
+        !row.thread_id||!row.environment_id||row.delivery_mode!==`t3:${row.thread_id}`)
+        throw new Error('result delivery not available for this request, event and receipt');
+      result=await request('/result-ack','POST',{id,event_id:event,report_receipt_id:reportReceipt,
+        thread_id:row.thread_id,environment_id:row.environment_id},headers);
+      break;
+    }
     case 'cancel-if-queued': {
       let id, key, jsonSeen=false;
       const usage='usage: dalan cancel-if-queued ID [--command-key KEY] [--json]';

@@ -1144,6 +1144,11 @@ export class Store {
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
       setupContinuingEvents(this.db);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, acknowledged_at TEXT NOT NULL
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_rewake_capacity(
         worker TEXT NOT NULL,subject TEXT NOT NULL,connection_id TEXT NOT NULL,
         observed_at INTEGER NOT NULL,free_lanes INTEGER NOT NULL,
@@ -1608,6 +1613,24 @@ export class Store {
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
     if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw ownerAccessError('invalid owner capability');
     this.assertProtocolAvailable(id);
+  }
+  ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
+    return this.transaction(()=>{
+      this.owner(id,ownerToken);
+      const row=this.get(id), delivery=row.result_delivery;
+      if(row.status!=='finished'||!validT3ThreadId(threadId)||row.delivery_mode!==`t3:${threadId}`||row.revised_by||
+        !delivery||delivery.event_id!==eventId||delivery.report_receipt_id!==receiptId||
+        row.thread_id!==threadId||row.environment_id!==environmentId||
+        delivery.attempt_state!=='attempt_observed'||!['delivered','uncertain'].includes(delivery.delivery_state))
+        throw new Error('result delivery not available');
+      this.db.prepare(`INSERT INTO legacy_result_acks (request_id,event_id,report_receipt_id,thread_id,environment_id,acknowledged_at)
+        VALUES (?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,eventId,receiptId,threadId,environmentId,this.stamp());
+      const saved=this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
+        WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
+        .get(id,eventId,receiptId,threadId,environmentId);
+      if(!saved)throw new Error('result delivery not available');
+      return {request_id:id,event_id:eventId,report_receipt_id:receiptId,acknowledgment:'acknowledged',...saved};
+    });
   }
   destinationConfigurationError(id,error) {
     // The hook must never change the public failure, whatever it throws.
@@ -2925,10 +2948,14 @@ export class Store {
     // with the report. Its stable ID is not an attempt ID or consumer ACK.
     const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at FROM notifications
       WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
+    const requesterAck=terminalNotice&&a.delivery_adapter==='t3'?this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
+      WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
+      .get(id,terminalNotice.id,report.receipt_id,a.thread_id,a.environment_id):null;
     const resultDelivery=terminalNotice?{
       report_receipt_id:report.receipt_id,event_id:terminalNotice.id,accepted_at:report.created_at,
       attempt_state:terminalNotice.attempts>0||terminalNotice.attempt_started_at!==null?'attempt_observed':'not_attempted',
-      delivery_state:terminalNotice.state,acknowledgment:'not_observed',
+      delivery_state:terminalNotice.state,acknowledgment:requesterAck?'acknowledged':'not_observed',
+      ...(requesterAck?{acknowledged_at:requesterAck.acknowledged_at}:{}),
     }:null;
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
