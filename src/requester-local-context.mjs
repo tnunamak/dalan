@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
 import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
 
-export const requesterLocalContextMaxBytes = 64 * 1024;
+export const requesterLocalContextMaxBytes = 256 * 1024;
 const maxBytes = requesterLocalContextMaxBytes;
 export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');

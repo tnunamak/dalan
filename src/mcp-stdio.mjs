@@ -25,7 +25,7 @@ import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
-import { captureRequesterLocalContext, withRequesterLocalContext } from './requester-local-context.mjs';
+import { captureRequesterLocalContext, requesterLocalContextMaxBytes, withRequesterLocalContext } from './requester-local-context.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -473,7 +473,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
           throw unavailable(code,code==='context_too_large'
-            ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
+            ? `Select Markdown or text up to ${requesterLocalContextMaxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
             : 'The selected local text could not be shared. No request was submitted.');
         }
       }
