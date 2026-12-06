@@ -1492,13 +1492,18 @@ export class Store {
   }
   admissionReservation(worker) {
     const now=this.stamp();
-    const reservation=this.db.prepare(`SELECT r.* FROM admission_reservations r JOIN assignments a USING(request_id)
+    const row=this.db.prepare(`SELECT r.*,a.payload FROM admission_reservations r JOIN assignments a USING(request_id)
       WHERE r.worker=? AND a.target_worker=r.worker AND a.status='queued'
-        AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}`).get(worker,now,now);
-    if(!reservation||reservation.boot_id!==this.leaseBootId) return null;
-    if(reservation.boot_id!==null&&!(reservation.monotonic_deadline_ms>this.monotonicNow())) return null;
+        AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}
+        AND ${noPrClaimBlock('a')}
+        AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).get(worker,now,now);
+    if(!row||row.boot_id!==this.leaseBootId) return null;
+    if(row.boot_id!==null&&!(row.monotonic_deadline_ms>this.monotonicNow())) return null;
+    const {payload,...reservation}=row;
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
-    return this.admissionSubscriptionReady(sub)?reservation:null;
+    if(!this.admissionSubscriptionReady(sub)||!this.repositoryReady(JSON.parse(payload),worker)) return null;
+    return this.destinationBlockRecheck()(reservation.request_id)?null:reservation;
   }
   reserveAdmissionLane(id,worker) {
     if(!this.db.isTransaction)protocolError('transaction_required');
@@ -3821,9 +3826,12 @@ export class Store {
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);
+    return {ready,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
+  }
+  claimRoomWithinGap(subject,worker,laneCredit) {
     const gap_wait_ms=this.claimGapRemainingMs(null,subject,worker);
     const available=gap_wait_ms>0?0:this.workerClaimGapMs(worker)>0?Math.min(laneCredit,1):laneCredit;
-    return {ready,free_lanes,available,reservedId,gap_wait_ms};
+    return {available,gap_wait_ms};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
   laneFreed() { this.dispatchWake=true; }
@@ -4855,7 +4863,7 @@ export class Store {
       SELECT target_worker worker,request_id,created_at,
         count(*) OVER (PARTITION BY target_worker) n,
         row_number() OVER (PARTITION BY target_worker ORDER BY created_at,request_id) rank
-      FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND skipped_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})
+      FROM assignments WHERE status='queued' AND cancelled_at IS NULL ${this.workers.legacy?'AND skipped_at IS NULL':''} AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})
       SELECT worker,n,created_at oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
     const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
@@ -5012,9 +5020,10 @@ export class Store {
     const max=this.workerMaxClaims(worker,limits);
     const liveClaims=this.liveWorkerClaims(worker);
     const reserveIdle=this.reserveIdleMinutes24h(worker,limits,capacity);
+    const callerRoom=Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims);
     const workerCap={caller_reserve:this.callerReserve(worker,limits,capacity),
       ...(reserveIdle===null?{}:{reserve_idle_minutes_24h:reserveIdle}),
-      free_lanes_for_callers:Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims),
+      free_lanes_for_callers:callerRoom===0?0:null,
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};
     const unknown=reason=>({...workerCap,state:'unknown',scope,source:null,free_lanes:null,unknown_reason:reason});
     if(!byPrincipal.length) return unknown('no_active_subscription');
@@ -5028,7 +5037,8 @@ export class Store {
     }
     const sub=byPrincipal[0];
     const lanes=this.subscriptionFreeLanes(sub,limits.laneCapacity??6,capacity);
+    const callerLanes=this.claimRoomWithinGap(sub.principal,worker,Math.min(lanes,callerRoom)).available;
     const laneEvidence=this.db.prepare("SELECT DISTINCT c.lane_scope,c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed' ORDER BY c.lane_scope,c.lane_key").all(worker).map(row=>({lane_scope:row.lane_scope,lane_key:row.lane_key}));
-    return {...workerCap,state:'known',scope,source:'subscription_policy',free_lanes:lanes,lane_capacity:Math.min(limits.laneCapacity??6,capacity,max??Infinity),principal:scope==='principal'?sub.principal:undefined,lane_evidence:laneEvidence};
+    return {...workerCap,state:'known',scope,source:'subscription_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(limits.laneCapacity??6,capacity,max??Infinity),principal:scope==='principal'?sub.principal:undefined,lane_evidence:laneEvidence};
   }
 }
