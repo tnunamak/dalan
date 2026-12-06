@@ -581,10 +581,10 @@ try {
     assert.match(ready.guidance,/req_guidance_oldest/);
   }
 
-  // A current batch client can recover a previously issued handoff, while its
-  // fresh finishes keep queued jobs available for explicit acquisition.
+  // A batch client can recover a live handoff after another handoff expires.
+  // A replay must leave the expired and fresh jobs available for explicit acquisition.
   {
-    const b=await start('batch-replay', {finish_handoff:{wait_ms:0}},
+    const b=await start('batch-replay', {finish_handoff:{wait_ms:0,max_jobs:2}},
       {max_claimed_outer_assignments:4}, {DALAN_CATALOG_PROFILE:'batch-claim-v1'});
     const first=await b.claimNew('req_replayed_finish');
     await b.submit('req_replay_held');
@@ -592,12 +592,16 @@ try {
     assert.equal(done.next_job,undefined);
     const existing=await b.ok('claim',{request_id:'req_replay_held',claimant:'fixture-worker',
       acquisition_id:`handoff-${first.claim_id}`});
+    await b.submit('req_replay_expired');
+    const expiring=await b.ok('claim',{request_id:'req_replay_expired',claimant:'fixture-worker',
+      acquisition_id:`handoff-${first.claim_id}-n1`,lease_ms:1000});
     await b.submit('req_replay_fresh');
+    await b.awaitRequeue(expiring);
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
-    assert.equal(replay.next_job?.claim_id,existing.claim_id);
-    assert.deepEqual(await b.queuedIds(),['req_replay_fresh']);
-    pass('batch finish recovers an earlier handoff without acquiring fresh work');
+    assert.deepEqual(replay.handoff_claims?.map(job=>job.claim_id),[existing.claim_id]);
+    assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
+    pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }
 
   // The claim hint only shapes what a worker is told. The handoff picks from every eligible row: with hint 1 and a lapsed row at the head,
