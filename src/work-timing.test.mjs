@@ -50,3 +50,28 @@ test('a later completed job does not invent the missing end of an older attempt'
   ]);
   assert.deepEqual(summarizeWorkTiming(t,'j','finished').attempts.map(x=>x.ended_at),[null,clock(3)]);
 });
+
+test('soft refusal and unconfigured checks do not journal a start, but an actual completed check does',async t=>{
+  const {Store}=await import('./store.mjs');
+  const {skippedCheckActivity}=await import('./check-response.mjs');
+  let now=Date.parse('2030-01-01T00:00:00Z');
+  const store=new Store(':memory:',{now:()=>now});
+  t.after(()=>store.db.close());
+  const id='check-activity-fixture', worker='dot', subject='local-principal';
+  store.submit({schema_version:1,request_id:id,execution_scope:'implementation',brief:'Synthetic fixture',
+    inputs:[],expected_output:'Synthetic result'},{mode:'none'},null,worker);
+  const {claim_id:claimId}=store.claim(id,'fixture',subject,worker);
+  const startCount=()=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n;
+  const call=result=>store.recordToolActivity(id,subject,worker,'run_check',{workspace:true,claimId,
+    error:skippedCheckActivity('run_check',result)});
+  now+=1000;
+  call({status:'capability_not_available',reason:'execution=none'});
+  assert.equal(startCount(),0);
+  call({skipped:true,reason:'no_check_configured'});
+  assert.equal(startCount(),0);
+  now+=1000;
+  call({status:'completed',check_run_id:'fixture-run'});
+  call({status:'completed',check_run_id:'fixture-run'});
+  assert.equal(startCount(),1);
+  assert.equal(store.get(id).timing.first_substantive_at,new Date(now).toISOString());
+});
