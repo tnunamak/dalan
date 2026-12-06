@@ -381,6 +381,8 @@ try {
     const extensionless=await submit(withOut(['LICENSE'],{brief:'Read safe.txt and create LICENSE'}));
     assert.equal(extensionless.code,200,JSON.stringify(extensionless));
     assert.ok(!(extensionless.body.submission_warnings??[]).some(w=>/exact new file, not a directory/.test(w)),'legitimate extensionless file needs no directory warning');
+    const sourceOutput=await submit(withOut(['secrets/handler.ts']));
+    assert.equal(sourceOutput.code,200,JSON.stringify(sourceOutput));
     for(const list of [[directory,nested],[nested,directory],['report.md','report.md/child.md']]) {
       assert.throws(()=>validateOutputPaths(list),/overlap as file and directory.*list each new file/);
       await denied(withOut(list),/overlap as file and directory.*list each new file/);
@@ -416,7 +418,7 @@ try {
       [[],/non-empty list/],
       ['notes.md',/non-empty list/],
       [['.env.new'],/output_paths: hard sensitive path exclusion: \.env\.new/],
-      [['secrets/key.md'],/output_paths: .*sensitive/],
+      [['.secrets/key.md'],/output_paths: .*sensitive/],
       [['deploy/credentials.pem'],/output_paths: hard sensitive/],
       [[''],/non-empty string/],
       [[7],/non-empty string/],
