@@ -2,7 +2,7 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
-import { safeRequesterAdvice, requesterErrorFields, isContinuingSelectionCode } from '../src/requester-advice.mjs';
+import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
@@ -199,6 +199,12 @@ function rememberKeyedWithdrawal(s,ctl,rid) {
 //   keyed pre-acceptance withdrawal -> report the terminal receipt; do not submit
 //   other cancellation or expiry   -> next attempt id `<root>_r<n>`
 //   row queued/claimed/finished-> attach; the wait returns the result or keeps waiting
+function unconfirmedSubmit(info=requesterErrorFields(null,{mutationSent:true})) {
+  return new Refusal(info.requester_advice.at(-1).fix,'transport_error',{
+    code:info.code,action:'submit',request_certainty:info.request_certainty,
+    requester_advice:info.requester_advice,failure_type_source:'dot_acp_transport'});
+}
+
 async function acquire(s, parsed, ctl) {
   const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
@@ -220,6 +226,8 @@ async function acquire(s, parsed, ctl) {
   }
   const briefHash = sha256(parsed.brief);
   let submitRetries = 0;
+  let previewRetries = 0;
+  let priorSubmitUncertain = false;
   let conflictExhausted = false;
   const preparedByAttempt=new Map();
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -253,7 +261,10 @@ async function acquire(s, parsed, ctl) {
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
     // On the last conflict still reread once: the same brief may already exist.
-    if (conflictExhausted) throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+    if (conflictExhausted) {
+      if(priorSubmitUncertain) throw unconfirmedSubmit();
+      throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+    }
     const status = ctl.initialStatus??await call('/status', null);
     ctl.initialStatus=null;
     const target = WORKER ?? status.default_worker ?? 'dot';
@@ -303,8 +314,8 @@ async function acquire(s, parsed, ctl) {
       if(preview.verdict!=='admissible') throw verdictRefusal(preview);
       preparedByAttempt.set(rid,prepared);
     } catch(e) {
-      if(e instanceof Refusal) throw e;
-      if(transient(e)&&submitRetries++<SUBMIT_RETRIES) { attempt--; continue; }
+      if(!(e instanceof Refusal)&&transient(e)&&previewRetries++<SUBMIT_RETRIES) { attempt--; continue; }
+      if(priorSubmitUncertain) throw unconfirmedSubmit();
       throw e;
     }
     // Persist only the deterministic work identity, not the request body or capability.
@@ -313,7 +324,8 @@ async function acquire(s, parsed, ctl) {
     if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
     // All retries use the same deadline, within the bridge's pre-admission withdrawal retention.
     body.facade_submit_until ??= Math.min(Date.parse(validUntil),Date.now()+600_000);
-    const intent = { root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
+    const originalIntent=priorSubmitUncertain&&ctl.pending?.rid===rid?ctl.pending:null;
+    const intent = originalIntent??{ root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
       ...(ctl.correction ? { revises:ctl.correction.prior.rid, correctionPrior:ctl.correction.prior,
         admitUntil:body.facade_submit_until } : {}),
@@ -335,34 +347,40 @@ async function acquire(s, parsed, ctl) {
     }
     catch (e) {
       if (e.message === 'request_id conflict') {
-        if (submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
+        if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
         else submitRetries++;
         attempt--; continue;
       }
-      if(e.verdict&&e.request_certainty!=='unconfirmed') {
-        // A first explicit admission refusal did not create work. After an ambiguous
-        // send, even a later refusal cannot prove the original submit did not land.
-        if (submitRetries === 0 && currentTurn(s, ctl) && ctl.pending === intent) {
-          ctl.pending = null;
-          publishPending(s, ctl);
+      const selection=nativeSelectionDisposition(e,{priorSubmitUncertain});
+      const clearThisIntent=()=> {
+        if(currentTurn(s,ctl)&&ctl.pending===intent) {
+          ctl.pending=null;
+          publishPending(s,ctl);
         }
-        throw verdictRefusal(e);
-      }
-      // The bridge may have stored the job before the deadline; the same id and brief make the retry attach to it.
-      if (transient(e) && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
-      if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
-      const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
-      if (size) throw new Refusal(size);
-      // A refusal after an uncertain transport attempt cannot prove the first submit did not land.
-      const info=requesterErrorFields(submitRetries>0&&e.request_certainty==='declined'&&isContinuingSelectionCode(e.code)?null:e,{mutationSent:true});
-      if(info.request_certainty==='declined'&&info.requester_advice?.[0]?.code===info.code)
+      };
+      if(selection) {
+        if(!selection.clearPending) throw unconfirmedSubmit(selection.info);
+        clearThisIntent();
+        const info=selection.info;
         throw new Refusal(info.error,'admission_refused',{code:info.code,action:info.action,
           request_certainty:info.request_certainty,requester_advice:info.requester_advice,
           failure_type_source:'bridge_work_order_verdict'});
-      if(info.code==='owner_result_unconfirmed')
-        throw new Refusal(info.requester_advice.at(-1).fix,'transport_error',{
-          request_certainty:info.request_certainty,requester_advice:info.requester_advice,
-          failure_type_source:'dot_acp_transport'});
+      }
+      if(e.verdict&&e.request_certainty!=='unconfirmed') {
+        if(priorSubmitUncertain) throw unconfirmedSubmit();
+        clearThisIntent();
+        throw verdictRefusal(e);
+      }
+      // Only actual submit failures can make the stored intent uncertain.
+      if(e.request_certainty==='unconfirmed'||(transient(e)&&e.request_certainty!=='not_sent'))
+        priorSubmitUncertain=true;
+      if (transient(e) && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
+      if(priorSubmitUncertain) throw unconfirmedSubmit();
+      if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
+      const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
+      if (size) throw new Refusal(size);
+      const info=requesterErrorFields(e,{mutationSent:true});
+      if(info.code==='owner_result_unconfirmed') throw unconfirmedSubmit(info);
       throw e;
     }
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
