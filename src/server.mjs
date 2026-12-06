@@ -445,6 +445,14 @@ if(builtinMode) {
 }
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
 const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
+// The owner-issued signal identifies pickup by polling. Only the current
+// authenticated work connection can supply the subject for claim capacity.
+if(signal)store.signalPollSubject=worker=>{
+  if(!signal.configured(worker))return null;
+  const connection=as.store.activeConnection(worker);
+  return connection?.resource===as.resource&&as.store.connectionIsLive(connection.connection_id)&&
+    canonicalScopes(connection.scopes?.split(/\s+/)??[]).has('dalan.work')?builtinAccount:null;
+};
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
