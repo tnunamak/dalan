@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID, createHash } from 'node:crypto';
 import http from 'node:http';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirror.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-workspace-policy-'));
 const config=path.join(home,'.config/dot-bridge'),repo=path.join(home,'repo'),dbFile=path.join(home,'.local/share/dot-bridge/bridge.db');
@@ -17,6 +18,7 @@ const aud='https://dot-bridge.example.test';
 fs.mkdirSync(config,{recursive:true});fs.mkdirSync(repo,{recursive:true});
 const git=(...args)=>{const result=spawnSync('git',args,{cwd:repo,encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
 git('init','-q');git('config','user.email','test@example.com');git('config','user.name','Test');fs.writeFileSync(path.join(repo,'hello.txt'),'workspace fixture\n');git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
+seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
 const workersFile=path.join(config,'workers.json');
 const writeWorkers=workspaceAllowed=>fs.writeFileSync(workersFile,JSON.stringify({workers:{dot:{connections:[{issuer,subject:'dot',client_id:'test-client'}],repos:['example-owner/fixture'],workspaceAllowed}}}),{mode:0o600});
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048}),jwk={...publicKey.export({format:'jwk'}),kid:'test',use:'sig'};

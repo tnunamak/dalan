@@ -280,8 +280,9 @@ try {
   const scopedMentionScan=()=>({files:['safe.txt','src/a.ts','@scope/pkg/a.ts'],diffFiles:[],diff:'',symlinks:[]});
   assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:['src'],brief:'Inspect @src/a.ts'}),{scanInput:scopedMentionScan}));
   assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:['@scope/pkg'],brief:'Inspect @scope/pkg/a.ts'}),{scanInput:scopedMentionScan}),'exact @scope package preserved');
-  const directoryScan=()=>({files:['safe.txt','secrets/prod.txt'],diffFiles:[],diff:'',symlinks:[]});
-  assert.throws(()=>validateSubmission(scoped({brief:'Inspect secrets/'}),{scanInput:directoryScan}),/hard sensitive/);
+  const directoryScan=()=>({files:['safe.txt','secrets/handler.ts','secrets/.env'],diffFiles:[],diff:'',symlinks:[]});
+  assert.doesNotThrow(()=>validateSubmission(scoped({brief:'Inspect secrets/'}),{scanInput:directoryScan}));
+  assert.throws(()=>validateSubmission(scoped({brief:'Inspect secrets/.env'}),{scanInput:directoryScan}),/hard sensitive/);
   for(const reference of ['/home/example-user/credentials','~/credentials','$HOME/credentials','_secrets.yaml_','**_secrets.yaml_**']) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);
   const absoluteScan=()=>({files:['README.md'],diffFiles:[],diff:'',symlinks:[]});
   assert.throws(()=>validateSubmission(scoped({scope_paths:['README.md'],brief:'Inspect /README.md'}),{scanInput:absoluteScan}),/undeclared/,'absolute path never inherits relative scope');
@@ -380,6 +381,8 @@ try {
     const extensionless=await submit(withOut(['LICENSE'],{brief:'Read safe.txt and create LICENSE'}));
     assert.equal(extensionless.code,200,JSON.stringify(extensionless));
     assert.ok(!(extensionless.body.submission_warnings??[]).some(w=>/exact new file, not a directory/.test(w)),'legitimate extensionless file needs no directory warning');
+    const sourceOutput=await submit(withOut(['secrets/handler.ts']));
+    assert.equal(sourceOutput.code,200,JSON.stringify(sourceOutput));
     for(const list of [[directory,nested],[nested,directory],['report.md','report.md/child.md']]) {
       assert.throws(()=>validateOutputPaths(list),/overlap as file and directory.*list each new file/);
       await denied(withOut(list),/overlap as file and directory.*list each new file/);
@@ -415,7 +418,7 @@ try {
       [[],/non-empty list/],
       ['notes.md',/non-empty list/],
       [['.env.new'],/output_paths: hard sensitive path exclusion: \.env\.new/],
-      [['secrets/key.md'],/output_paths: .*sensitive/],
+      [['.secrets/key.md'],/output_paths: .*sensitive/],
       [['deploy/credentials.pem'],/output_paths: hard sensitive/],
       [[''],/non-empty string/],
       [[7],/non-empty string/],

@@ -227,6 +227,39 @@ try {
     }
   }
 
+  // The operator sees the same gap as the claimant and sees old skip marks as history in modern mode.
+  {
+    const identity={issuer:'https://fixture.invalid',subject:'fixture worker',client_id:'fixture client'};
+    const workers=parseWorkers({workers:{muse:{connections:[identity]}}});
+    const s=new Store(':memory:',{now:()=>now,workers,capacity:3});
+    try {
+      s.limits={...s.limits,workerClaimMinGapMs:{muse:60_000},workerMaxClaims:{muse:8}};
+      const held='req_ready_claim', skipped='req_skipped_claim';
+      s.subscribe('fixture-subscription','http://127.0.0.1:1/hook','local fixture material',
+        new Date(now+60_000).toISOString(),identity.subject,'muse',identity);
+      for(const id of [held,skipped]) {
+        const work={schema_version:1,request_id:id,brief:'fixture',inputs:[],expected_output:'test',execution_scope:'read-only'};
+        s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,'muse');
+      }
+      s.db.prepare('UPDATE assignments SET skipped_at=?,passed_over=3 WHERE request_id=?')
+        .run(new Date(now-7*3_600_000).toISOString(),skipped);
+      const grant=s.claim(held,'fixture',identity.subject,3,null,'muse');
+      const status=s.status().dispatch.by_worker.muse;
+      assert.equal(status.free_lanes,2);
+      assert.equal(status.free_lanes_for_callers,0);
+      assert.equal(s.batchClaimRoom(identity.subject,'muse',3,3).available,0);
+      assert.throws(()=>s.claim(skipped,'fixture',identity.subject,3,null,'muse'),/claim_throttled/);
+      assert.deepEqual(s.listPending('muse',{batch:true}).map(row=>row.request_id),[skipped]);
+      assert.equal(status.queued_live,1);
+      assert.equal(status.oldest_unclaimed_request_id,skipped);
+      assert.deepEqual(s.sweepSkipped(),[]);
+      s.finish(held,grant.claim_id,'completed','done','done',identity.subject,null,'muse');
+      assert.equal(s.status().dispatch.by_worker.muse.free_lanes_for_callers,1);
+      assert.ok(s.claim(skipped,'fixture',identity.subject,3,null,'muse').claim_id);
+      console.log('PASS gap-limited caller capacity and historical skip marks match modern claim behavior');
+    } finally {s.db.close();}
+  }
+
   // BEGIN caller reserve fixture
   for (const named of [true,false]) {
     const s=new Store(join(dir,`caller-reserve-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
@@ -253,6 +286,9 @@ try {
       assert.deepEqual(ids().slice(0,1),['c1'],'the waiting caller is listed first');
       s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
       assert.ok(!ids().includes('f9'),'the freed lane is held for the waiting caller');
+      assert.equal(s.listPending(worker,{batch:true,signalCount:true}),1);
+      assert.equal(s.listPending(worker,{batch:true,signalCount:true,includeDeferred:true}),3,
+        'queued eligibility includes ready work deferred by the reserve');
       assert.throws(()=>grant('f9'),/caller reserve/);
       grant('c1');
       // The caller is served: no waiting caller is left, so the next free lane goes to a normal job again.

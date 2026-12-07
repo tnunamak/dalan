@@ -1,12 +1,13 @@
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
+import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
 // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
 // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
 // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
 export const controlTypes=['detach','interrupt_foreground','withdraw_work','revoke_grant'];
 export const controlOutcomes=['done','confirmed','unknown'];
-export const lifecycleTypes=['queued','claimed','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held',...controlTypes];
+export const lifecycleTypes=['queued','claimed','work_started','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held',...controlTypes];
 export const retentionDays=90;
 // Two consecutive claim activity events no more than this far apart count as working time (see docs/usage.md, "Metrics").
 export const activeGapMs=20*60000;
@@ -353,6 +354,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
+    uncertain_deliveries:resultDeliveryMetrics(db,sinceText,new Date(nowMs).toISOString()),
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
     late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at>=?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at>=?) n').get(sinceText,sinceText).n,'count'),
@@ -377,8 +379,10 @@ const show=(m,format=x=>x)=>m?.value==null?'unknown':format(m.value);
 const minutes=ms=>ms<60000?`${Math.round(ms/1000)}s`:`${Math.round(ms/6000)/10}m`, percent=x=>`${Math.round(x*1000)/10}%`;
 const laneText=l=>['24h','7d'].map(w=>{ const x=l[`last_${w}`], cover=x.window.covered_fraction<1?`,covered ${percent(x.window.covered_fraction)}`:''; return `util${w}=${show(x.utilization,percent)}(of ${l.lanes.value} lanes${cover}) idle_while_queued${w}=${show(x.idle_while_queued,percent)} iwq_waiting${w}=${show(x.idle_while_waiting_queued,percent)}(break:${show(x.idle_while_waiting_by_cause.owner_break,percent)},worker_inactive:${show(x.idle_while_waiting_by_cause.worker_inactive,percent)},worker_active:${show(x.idle_while_waiting_by_cause.worker_active,percent)}) idle_no_queue${w}=${show(x.queue_empty,percent)}`; }).join(' ');
 export function explainMetrics(m) {
+  const delivery=m.uncertain_deliveries?.counts;
   return `metrics(since=${m.window.since}) queue_latency=p50:${show(m.queue_latency.p50,minutes)},p90:${show(m.queue_latency.p90,minutes)},n=${show(m.queue_latency.n)} claim_to_activity=p50:${show(m.claim_to_first_activity.p50,minutes)} `+
     `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
+    `result_delivery=${delivery?`receipt:${delivery.receipt_observed},uncertain:${delivery.uncertain},missing:${delivery.evidence_missing}`:'unknown'} `+
     `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`;
 }

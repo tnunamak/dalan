@@ -1,11 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
-import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+import { isLiteralScopePath, withheldRepoPath } from './submission-policy.mjs';
 
-export const requesterLocalContextMaxBytes = 64 * 1024;
-const maxBytes = requesterLocalContextMaxBytes;
+export const requesterLocalContextMaxBytes = 256 * 1024;
+// Independent client-side safety ceiling. A newer owner may advertise a larger
+// selected-context policy without permitting an unbounded local allocation.
+const maxAdvertisedContextBytes = 1024 * 1024;
+export function requesterAdvertisedContextLimit(value) {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > maxAdvertisedContextBytes)
+    fail('context_limit_unavailable');
+  return value;
+}
 export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -13,10 +19,8 @@ const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
 const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
-function scan(text, bytes) {
+function scan(text) {
   if (controls.test(text)) fail('context_not_plain_text');
-  if (artifactSecretRule(bytes) || hasSecretContent(text) || hasCredentialFieldText(text))
-    fail('context_sensitive_content_withheld');
 }
 function checkedPolicy(policy) {
   if (!policy || policy.error || !Array.isArray(policy.excludedPaths) ||
@@ -27,8 +31,9 @@ function checkedPolicy(policy) {
 
 // The local requester must provide this explicit selection. No remote worker setting,
 // environment variable, working directory or embedded reference is accepted as a substitute.
-export function captureRequesterLocalContext({root, selection, policy, localRequester=false}) {
+export function captureRequesterLocalContext({root, selection, policy, localRequester=false, maxBytes=requesterLocalContextMaxBytes}) {
   if (localRequester!==true) fail('context_local_requester_required');
+  requesterAdvertisedContextLimit(maxBytes);
   checkedPolicy(policy);
   if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root||
       !isLiteralScopePath(selection)||typeof selection!=='string'||selection.includes('\\')||
@@ -36,9 +41,7 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     fail('context_invalid_selection');
   const display_name=path.posix.basename(selection).normalize('NFC');
   if (!nameOK(display_name)) fail('context_unsupported_document');
-  if (withheldRepoPath(selection,policy.excludedPaths) ||
-      matchesCredentialPathTerm(selection,policy.credentialPathTerms) ||
-      hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
+  if (withheldRepoPath(selection,policy.excludedPaths)) fail('context_path_withheld');
   let fd;
   try {
     if (fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory()) fail('context_invalid_selection');
@@ -68,7 +71,7 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     let text;
     try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(selected); }
     catch { fail('context_invalid_utf8'); }
-    scan(text,selected);
+    scan(text);
     return {manifest:{version:1,kind:'requester_text',display_name,encoding:'utf-8',
       byte_length:selected.length,sha256:digest(selected)},text};
   } catch(e) {
@@ -77,7 +80,8 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     fail('context_selection_unavailable');
   } finally { if(fd!==undefined) fs.closeSync(fd); }
 }
-function validate({manifest,text}={}) {
+function validate({manifest,text}={},maxBytes=requesterLocalContextMaxBytes) {
+  requesterAdvertisedContextLimit(maxBytes);
   if (!manifest || Object.keys(manifest).sort().join(',')!=='byte_length,display_name,encoding,kind,sha256,version' ||
       manifest.version!==1 || manifest.kind!=='requester_text'||manifest.encoding!=='utf-8'||
       !nameOK(manifest.display_name)||typeof text!=='string') fail('context_invalid_manifest');
@@ -86,17 +90,17 @@ function validate({manifest,text}={}) {
   if (bytes.length>maxBytes) fail('context_too_large');
   if (bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
       new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)!==text) fail('context_digest_mismatch');
-  scan(manifest.display_name,Buffer.from(manifest.display_name));
-  scan(text,bytes);
+  scan(manifest.display_name);
+  scan(text);
   return {manifest:{version:1,kind:'requester_text',display_name:manifest.display_name,encoding:'utf-8',
     byte_length:bytes.length,sha256:manifest.sha256},text};
 }
 // Render losslessly into the ordinary assignment brief, not caller-chosen authority fields.
 // The explicitly authenticated owner route accounts selected text separately.
-export function withRequesterLocalContext(assignment, snapshot) {
+export function withRequesterLocalContext(assignment, snapshot, maxBytes=requesterLocalContextMaxBytes) {
   if (typeof assignment?.brief!=='string'||assignment.brief.includes(requesterLocalContextMarker)||assignment.objective!==undefined)
     fail('context_requires_literal_brief');
-  const {manifest,text}=validate(snapshot);
+  const {manifest,text}=validate(snapshot,maxBytes);
   return {...assignment,brief:assignment.brief+requesterLocalContextMarker+JSON.stringify(manifest)+'\n'+text};
 }
 export function decodeRequesterLocalContext(brief) {

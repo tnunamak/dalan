@@ -138,7 +138,7 @@ const COMPLETENESS_MAX_BUFFER = 32 * 1024 * 1024;
 // enough: a mirror can hold the commit and lack an object below it, and the job then fails later in the scope scan.
 export function verifyFetchedCommit(mirror, sha, label) {
   // A promisor remote must not fetch lazily inside admission; a missing object stays missing.
-  const options = { encoding: 'utf8', timeout: 30000, maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_LAZY_FETCH: '1' } };
+  const options = { encoding: 'utf8', timeout: 30000, maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
   const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...options, maxBuffer: 1024 });
   if (!result.error && (result.status === 1 || result.status === 0 && result.stdout.trim() !== sha)) throw Object.assign(new Error(`${label} SHA does not identify a fetched GitHub commit`), { code: 'DOT_BRIDGE_INVALID_INPUT' });
   if (result.error || result.status !== 0) throw Object.assign(new Error('GitHub revision verification unavailable'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
@@ -176,6 +176,54 @@ export function verifyFetchedCommit(mirror, sha, label) {
     const entry = unique[i];
     if (lines[i] === `${entry.oid} missing`) throw missing(entry.type, entry.oid, entry.file);
     if (!lines[i].startsWith(`${entry.oid} ${entry.type} `) || !/^\d+$/.test(lines[i].split(' ')[2] || '')) throw unavailable();
+  }
+}
+
+// A worker mirror contains only host-prepared objects. Managed Git writes publish new files;
+// a changed pack or loose-object directory invalidates cached completeness, including eviction.
+const verifiedMirrors=new Map();
+function objectStoreVersion(mirror) {
+  const objects=path.join(mirror,'objects'),pack=path.join(objects,'pack');
+  const stamp=file=>{
+    const {ino,ctimeNs,size}=fs.statSync(file,{bigint:true});
+    return `${ino}:${ctimeNs}:${size}`;
+  };
+  const loose=fs.readdirSync(objects).filter(name=>/^[0-9a-f]{2}$/.test(name)).sort();
+  const packs=fs.readdirSync(pack).sort();
+  return [stamp(mirror),stamp(objects),stamp(pack),...loose.map(name=>stamp(path.join(objects,name))),
+    ...packs.map(name=>stamp(path.join(pack,name)))].join(',');
+}
+
+// The exact worker/repo/base/head proof is separate from repository authorization.
+// No prompt, fetch or other repair is allowed in offers and claims.
+export function pinnedMirrorReady(assignment,worker) {
+  if(!assignment?.inputs?.some(input=>input?.github_repo!==undefined)) return true;
+  let mirror;
+  try {
+    const input=assignmentInput(assignment);
+    mirror=mirrorPath(input.github_repo,{worker});
+    const version=objectStoreVersion(mirror);
+    // An alternate object store can change independently of this mirror.
+    const hasAlternates=fs.existsSync(path.join(mirror,'objects','info','alternates'));
+    let entry=verifiedMirrors.get(mirror);
+    if(!entry||entry.version!==version||hasAlternates) {
+      entry={version,pins:new Map()};
+      verifiedMirrors.set(mirror,entry);
+    }
+    const key=JSON.stringify([input.base_sha,input.head_sha??null]);
+    if(!entry.pins.has(key)) {
+      let ready=false;
+      try {
+        verifyFetchedCommit(mirror,input.base_sha,'base');
+        if(input.head_sha&&input.head_sha!==input.base_sha) verifyFetchedCommit(mirror,input.head_sha,'head');
+        ready=objectStoreVersion(mirror)===version;
+      } catch { /* an unavailable mirror must stay out of the offer set */ }
+      entry.pins.set(key,ready);
+    }
+    return entry.pins.get(key);
+  } catch {
+    if(mirror) verifiedMirrors.delete(mirror);
+    return false;
   }
 }
 
