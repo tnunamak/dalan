@@ -229,6 +229,7 @@ async function acquire(s, parsed, ctl) {
   let previewRetries = 0;
   let priorSubmitUncertain = false;
   let conflictExhausted = false;
+  let rejectedConflictIntent = null;
   const preparedByAttempt=new Map();
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
@@ -236,7 +237,16 @@ async function acquire(s, parsed, ctl) {
     const row = await readRow(rid, undefined, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
-      if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      if (storedHash !== briefHash) {
+        // A definitive 409 rejected this exact intent; the winning row is not ours.
+        // Do not discard an earlier uncertain submit or an intent from another turn.
+        if (!priorSubmitUncertain && rejectedConflictIntent?.rid === rid &&
+            currentTurn(s, ctl) && ctl.pending === rejectedConflictIntent) {
+          ctl.pending = null;
+          publishPending(s, ctl);
+        }
+        throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      }
       assertReadIntent(readIntent,row.assignment);
       if(isKeyedWithdrawal(row,rid)) throw withdrawalRefusal(rid);
       const prepared=preparedByAttempt.get(rid);
@@ -351,6 +361,7 @@ async function acquire(s, parsed, ctl) {
     }
     catch (e) {
       if (e.message === 'request_id conflict') {
+        if (e.http_status === 409 && !priorSubmitUncertain) rejectedConflictIntent = intent;
         if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
         else submitRetries++;
         attempt--; continue;

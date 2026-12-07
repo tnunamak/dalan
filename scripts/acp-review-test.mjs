@@ -1794,6 +1794,35 @@ registerCase(115, async () => fixture(async f => {
   assert.equal(submits, 1, 'follow-up prompt must not submit again');
 }));
 
+// A competing brief can win the ID after our first read and before our submit.
+registerCase(117, async () => fixture(async f => {
+  const id = 'review_conflict_other_brief';
+  const nextId = 'review_after_other_brief';
+  let sid;
+  let conflicts = 0;
+  f.hook(async ({ url, body, rid, res, json }) => {
+    if (url.pathname !== '/submit' || rid !== id) return false;
+    assert.equal((await f.state(sid))?.pending?.rid, id);
+    const other = { ...body.assignment, brief: 'Different work owned by the existing result' };
+    delete other.acp_brief_hash;
+    f.rows.set(id, { assignment: other, status: 'queued' });
+    conflicts++;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const adapter = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  sid = (await adapter.newSession(f.cwd)).sessionId;
+  const refusal = await bounded(adapter.prompt(sid, `[dot-decision:${id}]\nConflicting work from this session`));
+  assert.match(refusal.error?.message ?? '', /already used with a different brief/);
+  assert.equal(conflicts, 1);
+  assert.equal((await f.state(sid))?.pending ?? null, null, 'definitive conflict must clear the durable pending intent');
+  assert.equal(f.rows.get(id)?.status, 'queued', 'the winning request is not adopted or cancelled');
+  const second = adapter.prompt(sid, `[dot-decision:${nextId}]\nUnrelated work from this same session`);
+  await waitFor(() => f.rows.has(nextId), 'the same session submits unrelated work after the conflict');
+  f.finish(nextId, 'UNRELATED RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
