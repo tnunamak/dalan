@@ -83,7 +83,7 @@ const REPO_BUDGET_CEILING = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 102
 fs.writeFileSync(path.join(repo, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: [NODE, '-e', '0'], timeout_ms: 5000, output_bytes: 16384, host_budget: REPO_BUDGET_CEILING } } }), { mode: 0o600 });
 run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'base'], repo);
 const baseSha = run('git', ['rev-parse', 'HEAD'], repo);
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const store = new Store(path.join(home, 'db.sqlite'));
 const ws = new Workspace(store);
 let manifest = {};

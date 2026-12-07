@@ -42,7 +42,7 @@ let work;
 try {
   process.env.HOME = home;
   process.env.DALAN_WORKSPACE_ROOT = path.join(home, 'work');
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
   await import('./require-host-checks.mjs');
   ({ Store } = await import('../src/store.mjs'));
   ({ Workspace } = await import('../src/workspace.mjs'));

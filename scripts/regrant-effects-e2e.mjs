@@ -120,7 +120,7 @@ try {
   try { seedWorkerRepos(workersFile,policyFixture.db); }
   finally { policyFixture.db.close(); }
   updateWorkerRepoPolicy(workersFile,'dot','allow',repoName);
-  adapter=new DotBridgeAdapter({serverEnv:{DALAN_WORKERS_FILE:workersFile,DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo}});
+  adapter=new DotBridgeAdapter({serverEnv:{DALAN_WORKERS_FILE:workersFile,DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE:repo}});
   await adapter.init();await adapter.reset();
   const config=path.join(adapter.home,'.config/dot-bridge');
   const checks={

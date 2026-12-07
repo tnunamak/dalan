@@ -58,7 +58,7 @@ fs.writeFileSync(path.join(repo, 'hello.txt'), 'before\n');
 fs.writeFileSync(path.join(repo, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: ['/runtime/node', '-e', '0'], timeout_ms: 5000, output_bytes: 16384 } } }));
 run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'base'], repo);
 const base = run('git', ['rev-parse', 'HEAD'], repo);
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const store = new Store(path.join(home, 'db.sqlite'));
 const ws = new Workspace(store);
 const setCheck = spec => writeOwnerHostChecks(home, 'example-owner/fixture', { default: { timeout_ms: 30000, output_bytes: 16384, ...spec } });

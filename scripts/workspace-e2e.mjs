@@ -40,7 +40,7 @@ for(const k of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','SSH_AUTH_SOCK']){if(proces
 for(const name of ['claude','codex','gemini','openai','t3code']){if(process.env.PATH.split(':').some(dir=>fs.existsSync(dir+'/'+name)))throw new Error('MODEL COMMAND '+name);console.log('DENIED MODEL '+name)}
 const socket=net.connect(${hostPort},'127.0.0.1');socket.on('error',()=>{console.log('DENIED NETWORK');process.exit(0)});socket.on('connect',()=>{console.error('NETWORK ALLOWED');process.exit(2)});setTimeout(()=>process.exit(3),1500);
 `);run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);
- process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+ process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
  fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:{argv:['/runtime/node','probe.mjs'],timeout_ms:5000,output_bytes:16384}}}),{mode:0o600});run('git',['add','.dot-bridge.json'],repo);run('git',['commit','-qm','check override'],repo);const checkBase=run('git',['rev-parse','HEAD'],repo);
  const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);ws.freeBytes=async()=>100*1024**3;const ids=[`req_${randomUUID()}`,`req_${randomUUID()}`];let claims=[];
  for(const id of ids){const payload={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:checkBase}],expected_output:'patch',execution_scope:'implementation'};store.submit(payload,'thread-id','environment','owner');claims.push(store.claim(id,'dot','subject',2).claim_id);}

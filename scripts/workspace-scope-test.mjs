@@ -15,7 +15,7 @@ try {
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
  for(const [file,text] of [['allowed.txt','ok\n'],['src/a.txt','a\n'],['srcother/b.txt','b\n'],['private/outside.txt','secret\n'],['other.txt','other\n'],['retired/keep.txt','keep\n']]) {fs.mkdirSync(path.dirname(path.join(repo,file)),{recursive:true});fs.writeFileSync(path.join(repo,file),text);}
  run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);run('git',['rm','-q','-r','retired'],repo);run('git',['commit','-qm','retire dir'],repo);const retiredHead=run('git',['rev-parse','HEAD'],repo);run('git',['checkout','-q',base],repo);
- process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+ process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
  const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);
  const open=(scope_paths)=>{const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};if(scope_paths!==undefined)assignment.scope_paths=scope_paths;store.submit(assignment,'thread','environment','owner');return [id,store.claim(id,'dot','subject',10).claim_id];};
  const edit=(file,from,to)=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;

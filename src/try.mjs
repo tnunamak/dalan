@@ -21,6 +21,7 @@ import { beginPairing, DEMO_REDIRECT, workJob, workRepositoryJob } from './demo-
 import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
+import { githubCloneOverrideKey } from './projects.mjs';
 
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -354,7 +355,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   const baseEnv = {
     ...Object.fromEntries(['PATH', 'TMPDIR', 'LANG', 'NODE_OPTIONS'].filter(k => env[k] !== undefined).map(k => [k, env[k]])),
     // A clone URL for a repository the owner names (a local path works), so a worker can use a local clone with no GitHub login.
-    ...Object.fromEntries(Object.entries(env).filter(([k, v]) => /^DALAN_GITHUB_URL_[A-Z0-9_]+$/.test(k) && v)),
+    ...Object.fromEntries(Object.entries(env).filter(([k, v]) => /^DALAN_GITHUB_(?:URL|REPO_URL)_[A-Z0-9_]+$/.test(k) && v)),
     HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: path.join(home, 'workspace'), DALAN_MIN_FREE_BYTES: String(256 * 2 ** 20),
   };
@@ -438,7 +439,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
-    if (demoRepo.bare) baseEnv.DALAN_GITHUB_URL_DALAN_DEMO_HELLO = demoRepo.bare;
+    if (demoRepo.bare) baseEnv[githubCloneOverrideKey(DEMO_REPO)] = demoRepo.bare;
     // The probe for a free port can lose a race with another process, so a bind failure on a port this command chose
     // retries on the next free one. A port the user named, or one a reused home already points at, is not changed.
     const tried = new Set();

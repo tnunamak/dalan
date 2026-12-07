@@ -19,7 +19,7 @@ try {
   fs.writeFileSync(path.join(repo,'.gitattributes'),'* filter=evil diff=evil\n*.bin filter=lfs\n');
   fs.writeFileSync(path.join(repo,'hello.txt'),'before\n');fs.writeFileSync(path.join(repo,'data.bin'),'binary\n');
   run('git',['add','.'],repo,clean);run('git',['commit','-qm','base'],repo,clean);
-  const base=run('git',['rev-parse','HEAD'],repo,clean);process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+  const base=run('git',['rev-parse','HEAD'],repo,clean);process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   // The hostile host configuration, in the place git reads by default.
   fs.writeFileSync(path.join(home,'.gitconfig'),[
     '[core]',`\thooksPath = ${hooks}`,`\tfsmonitor = ${evil('fsmonitor')}`,

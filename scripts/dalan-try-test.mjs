@@ -737,7 +737,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
   assert.ok(!run.stdout.includes('\u001b'), 'plain text output');
 });
 
-test('a local clone can be granted: DALAN_GITHUB_URL_* given to try reaches the bridge, with no network', { timeout: 90_000 }, async () => {
+test('a local clone can be granted: an exact clone override given to try reaches the bridge, with no network', { timeout: 90_000 }, async () => {
   const clone = path.join(tmp, 'my-clone');
   const gitEnv = { PATH: process.env.PATH, HOME: tmp, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
   fs.mkdirSync(clone, { recursive: true });
@@ -745,7 +745,7 @@ test('a local clone can be granted: DALAN_GITHUB_URL_* given to try reaches the 
   for (const args of [['init', '-q', '-b', 'main'], ['add', 'README.md'], ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'one']]) assert.equal(spawnSync('git', ['-C', clone, ...args], { env: gitEnv }).status, 0);
   const sha = spawnSync('git', ['-C', clone, 'rev-parse', 'HEAD'], { env: gitEnv, encoding: 'utf8' }).stdout.trim();
   const home = path.join(tmp, 'local-clone-home');
-  const { run, port } = await startAutoTry(home, { env: { DALAN_GITHUB_URL_LOCAL_MY_CLONE: clone, GITHUB_CLONE_BASE_URL: 'http://127.0.0.1:9' } });
+  const { run, port } = await startAutoTry(home, { env: { DALAN_GITHUB_REPO_URL_LOCAL_SMY_HCLONE: clone, GITHUB_CLONE_BASE_URL: 'http://127.0.0.1:9' } });
   try {
     await run.until(/Waiting for your worker/);
     const bridge = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };

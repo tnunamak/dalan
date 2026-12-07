@@ -12,7 +12,7 @@ const refused=(fn,pattern,m)=>{try{fn();}catch(e){if(pattern.test(e.message)) re
 try {
   const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','t@example.com'],repo);run('git',['config','user.name','T'],repo);
   fs.writeFileSync(path.join(repo,'hello.txt'),'before\n');run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);
-  const base=run('git',['rev-parse','HEAD'],repo);process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+  const base=run('git',['rev-parse','HEAD'],repo);process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);
   const id=`req_${randomUUID()}`;
   store.submit({schema_version:1,request_id:id,brief:'review',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'findings',execution_scope:'implementation'},'thread','env','owner');
