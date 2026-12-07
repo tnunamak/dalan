@@ -3,6 +3,8 @@ import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
 const questionNames=new Set(['ask_question','consume_answer']);
@@ -28,6 +30,9 @@ try {
   const stable=await start(undefined),stableCatalog=await snapshot(stable);
   assert(!stableCatalog.tools.tools.some(tool=>questionNames.has(tool.name)));
   const golden=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.golden.json',import.meta.url),'utf8'));
+  const {version}=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+  golden.discover._meta['io.modelcontextprotocol/serverInfo'].version=version;
+  golden.initialize.serverInfo.version=version;
   // The OAuth fixture uses a 60-second configured lease maximum. All other fields
   // must match the frozen no-auth golden, including order and descriptions.
   for(const tool of golden.tools.tools){
@@ -45,6 +50,36 @@ try {
   assert.equal(JSON.stringify(stable.q('SELECT * FROM job_questions')),before);
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
+  const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'}},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
+  function withoutFinishEvidence(catalog) {
+    const tools=structuredClone(catalog.tools);
+    const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
+    for(const [field,schema] of Object.entries(finishEvidence)) {
+      assert.deepEqual(properties[field],schema,`finish evidence ${field}`);
+      assert(!required.includes(field),`finish evidence ${field} must be optional`);
+      delete properties[field];
+    }
+    return tools;
+  }
+  const batchSchema=name=>batchCatalog.tools.tools.find(tool=>tool.name===name).inputSchema;
+  for (const [name,field,schema] of [
+    ['list_pending','free_slots',{type:'integer',minimum:0,maximum:8}],
+    ['claim','heartbeat_ms',{type:'integer',minimum:10000,maximum:300000}],
+    ['claim','run_timeout_ms',{type:'integer',minimum:10000,maximum:60000}],
+    ['get','input_offset',{type:'integer',minimum:0,maximum:524288}],
+  ]) {
+    assert.deepEqual(batchSchema(name).properties[field],schema);
+    assert(!batchSchema(name).required.includes(field));
+  }
+  const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog.tools,questions:withoutFinishEvidence(enabledCatalog),batch:withoutFinishEvidence(batchCatalog)})
+    .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
+  console.log('native tools/list',JSON.stringify(catalogHashes));
+  assert.deepEqual(catalogHashes,{
+    stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
+    questions:'92d0b1463853cd7a569d7e39b6ae625fdbcb38c461bb882d02098610361e5bc9',
+    batch:'3831db0a44cef061ede33884762e70d2e9f893a7f806763aad1e1952474bfb13',
+  });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
   const priorProfile=structuredClone(strictCatalog);
@@ -65,14 +100,77 @@ try {
     assert.equal(adapter.q1('SELECT count(*) n FROM assignments WHERE request_id=?','req_protocol_hidden').n,0);
   }
   assert.deepEqual(enabledCatalog.tools.tools.filter(tool=>questionNames.has(tool.name)).map(tool=>tool.name),[...questionNames]);
-  enabledCatalog.tools.tools=enabledCatalog.tools.tools.filter(tool=>!questionNames.has(tool.name));
-  assert.equal(encode(enabledCatalog),encode(stableCatalog),'opt-in changed an existing definition');
+  const enabledTools=withoutFinishEvidence(enabledCatalog);
+  enabledTools.tools=enabledTools.tools.filter(tool=>!questionNames.has(tool.name));
+  assert.equal(encode({...enabledCatalog,tools:enabledTools}),encode(stableCatalog),'opt-in changed an existing definition beyond finish evidence');
   const id=enabled.requestId('profile_enabled'),owner=enabled.ownerToken('profile_enabled');
   let response=await enabled.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:'profile test',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:owner});assert(response.value);
   const grant=(await enabled.mcp('W1','claim',{request_id:id,claimant:'W1'})).value;assert(grant);
   response=await enabled.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'Q',text:'Which?'});assert(response.value);
   response=await enabled.admin('POST','/answer',{id,question_id:'Q',text:'A'},owner);assert(response.value);
   response=await enabled.mcp('W1','consume_answer',{request_id:id,claim_id:grant.claim_id,question_id:'Q'});assert.equal(response.value.answer,'A');
+  const questions=(await batch.mcp('W1','list_tools',{})).value.tools.filter(tool=>questionNames.has(tool.name));
+  assert.deepEqual(questions.map(tool=>[tool.name,tool.class]),[['ask_question','write'],['consume_answer','write']]);
+  for (const tool of questions) assert.match(tool.schema_hash,/^[a-f0-9]{64}$/);
+  const registryId=batch.requestId('registry_question'),registryOwner=batch.ownerToken('registry_question');
+  response=await batch.admin('POST','/submit',{assignment:{schema_version:1,request_id:registryId,brief:'Registry question fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:registryOwner});
+  assert(response.value,JSON.stringify(response));
+  const callQuestion=(subject,tool,key,args,hash=questions.find(item=>item.name===tool).schema_hash)=>batch.mcp(subject,'call_tool_write',{
+    tool,schema_hash:hash,idempotency_key:key,arguments:{request_id:registryId,question_id:'Q',...args},
+  });
+  const ask=(subject,args,key='ask',hash)=>callQuestion(subject,'ask_question',key,{text:'Which?',...args},hash);
+  const consume=(subject,args,key='consume')=>callQuestion(subject,'consume_answer',key,args);
+  assert.match((await ask('W1',{})).error,/invalid_arguments.*claim_id/);
+  assert.match((await ask('W1',{claim_id:'ungranted'})).error,/invalid claim|assignment not found/);
+  const held=(await batch.mcp('W1','claim',{request_id:registryId,claimant:'W1'})).value;
+  assert.ok(held?.claim_id,JSON.stringify(held));
+  assert.match(held.guidance,/list_tools.*call_tool_write.*ask_question/);
+  const claim={claim_id:held.claim_id};
+  assert.match((await ask('W1',claim,'ask','0'.repeat(64))).error,/stale_registry/);
+  assert.match((await ask('W2',claim)).error,/invalid claim|assignment not found/);
+  assert.match((await ask('W2',{...claim,subject:'W1'})).error,/invalid_arguments.*unknown key/);
+  assert.equal(batch.q1('SELECT count(*) n FROM job_questions WHERE request_id=?',registryId).n,0);
+  const asked=await ask('W1',claim);
+  assert.equal(asked.value?.question_id,'Q',JSON.stringify(asked));
+  assert.deepEqual((await ask('W1',claim)).value,asked.value);
+  assert.match((await ask('W1',{...claim,text:'Different text'})).error,/idempotency_conflict/);
+  assert.match((await consume('W1',claim)).error,/NO_ANSWER/);
+  response=await batch.admin('POST','/answer',{id:registryId,question_id:'Q',text:'Use option A.'},registryOwner);
+  assert(response.value,JSON.stringify(response));
+  const consumed=await consume('W1',claim);
+  assert.equal(consumed.value?.answer,'Use option A.',JSON.stringify(consumed));
+  assert.match((await consume('W2',claim)).error,/invalid claim|assignment not found/);
+  assert.match((await consume('W1',{claim_id:'wrong-grant'})).error,/invalid claim|assignment not found/);
+  assert.deepEqual((await consume('W1',claim)).value,consumed.value);
+  const durable=batch.q1('SELECT * FROM job_questions WHERE request_id=?',registryId);
+  assert.equal(durable.subject,'W1');
+  assert.equal(durable.claim_id,held.claim_id);
+  assert.equal(durable.answer,'Use option A.');
+  assert.ok(durable.consumed_at);
+  await batch.control({op:'restart'});
+  assert.equal((await batch.mcp('W1','list_tools',{})).value.tools.find(tool=>tool.name==='consume_answer').schema_hash,questions[1].schema_hash);
+  assert.deepEqual((await consume('W1',claim)).value,consumed.value);
+  assert.deepEqual(batch.q1('SELECT * FROM job_questions WHERE request_id=?',registryId),durable);
+  assert.equal(batch.q1("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND reason='question:consume:Q'",registryId).n,1);
+  // A process can stop after the question store commits and before the registry settles its key.
+  await batch.killServer();
+  const db=new DatabaseSync(batch.dbFile);
+  try {
+    assert.equal(db.prepare(`UPDATE tool_idempotency SET state='pending',
+      outcome=json_object('binding',json_extract(outcome,'$.binding')), completed_at=NULL,lease_expires_at=NULL
+      WHERE worker='dot' AND tool='consume_answer' AND key='consume'`).run().changes,1);
+  } finally {db.close();}
+  await batch.startServer();
+  assert.match((await consume('W1',{...claim,question_id:'different'})).error,/idempotency_conflict/);
+  const recovered=await consume('W1',claim);
+  assert.equal(recovered.value?.answer,'Use option A.',JSON.stringify(recovered));
+  assert.equal(recovered.value.duplicate,true);
+  assert.deepEqual(batch.q1('SELECT * FROM job_questions WHERE request_id=?',registryId),durable);
+  assert.equal(batch.q1("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND reason='question:consume:Q'",registryId).n,1);
+  response=await batch.admin('POST','/cancel',{id:registryId,reason:'fixture complete'},registryOwner);
+  assert(response.value,JSON.stringify(response));
+  assert.match((await consume('W1',claim)).error,/assignment is terminal|invalid claim/);
+  console.log('PASS batch registry question, answer, fenced replay and durable consume');
   const invalid=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'question-typo'}});adapters.push(invalid);await invalid.init();
   await assert.rejects(invalid.reset(),/DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1/);
   assert.equal(fs.existsSync(invalid.home+'/.local/share/dot-bridge/bridge.db'),false,'invalid profile opened the Store');

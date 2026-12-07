@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Public wake signal (GET /signal/<token>), offline. A real built-in-mode bridge on loopback, the real `dot-worker connect
-// signal-token` CLI over the owner socket, and a fake vendor that claims a job. No vendor traffic. Takes about a minute
-// because the endpoint's own 10 s cache and 5 s per-IP rate are not shortened for the test.
+// signal-token` CLI over the owner socket, and a fake vendor that claims a job. No vendor traffic.
+// The owned main server uses a fixture clock; all signal assertions still cross real HTTP.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,9 +15,18 @@ import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const freePort = reservedPort;
 const failures = [];
+const signalClockSource = `
+const fs = require('node:fs');
+const file = process.env.DOT_BRIDGE_SIGNAL_CLOCK_FILE;
+const RealDate = Date;
+const now = () => Number(fs.readFileSync(file, 'utf8'));
+globalThis.Date = class FixtureDate extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now()])); }
+  static now() { return now(); }
+};
+`;
 async function check(name, fn) {
   try { await fn(); console.log(`PASS ${name}`); } catch (error) { failures.push(name); console.log(`FAIL ${name}: ${String(error.message).split('\n')[0]}`); }
 }
@@ -25,6 +34,23 @@ async function check(name, fn) {
 class Bridge {
   constructor(name, authMode, workers = ['lark']) { this.name = name; this.authMode = authMode; this.workers = workers; this.home = fs.mkdtempSync(path.join(tempRoot, `sig-${name}-`)); this.config = path.join(this.home, '.config/dot-bridge'); }
   get env() { return { ...process.env, HOME: this.home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: this.authMode, DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', NODE_ENV: 'test' }; }
+  initSignalClock() {
+    this.clockFile = path.join(this.home, 'signal-clock');
+    this.clockPreload = path.join(this.home, 'signal-clock.cjs');
+    this.clockNow = Date.now();
+    this.clockStats = { advances: 0, advancedMs: 0 };
+    fs.writeFileSync(this.clockFile + '.next', String(this.clockNow), { mode: 0o600 });
+    fs.renameSync(this.clockFile + '.next', this.clockFile);
+    fs.writeFileSync(this.clockPreload, signalClockSource, { mode: 0o600 });
+  }
+  advanceClock(ms) {
+    assert(Number.isFinite(ms) && ms >= 0);
+    this.clockNow += ms;
+    this.clockStats.advances++;
+    this.clockStats.advancedMs += ms;
+    fs.writeFileSync(this.clockFile + '.next', String(this.clockNow), { mode: 0o600 });
+    fs.renameSync(this.clockFile + '.next', this.clockFile);
+  }
   cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async init() {
     this.port = await freePort(); this.pub = `http://127.0.0.1:${this.port}`;
@@ -43,7 +69,9 @@ class Bridge {
         fs.writeFileSync(path.join(this.config, 'as.json'), JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
       }
       let output = '', errors = '';
-      this.child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const env = this.clockPreload ? { ...this.env, DOT_BRIDGE_SIGNAL_CLOCK_FILE: this.clockFile } : this.env;
+      const preload = this.clockPreload ? ['--require', this.clockPreload] : [];
+      this.child = spawn(process.execPath, [...preload, 'src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
       const timer = setTimeout(() => resolve(false), 15000);
       this.child.stdout.on('data', b => { output += String(b); if (portFromListeningBanner(output)) { clearTimeout(timer); resolve(true); } });
       this.child.stderr.on('data', b => { errors += String(b); });
@@ -77,30 +105,27 @@ class Bridge {
 }
 
 const main = await new Bridge('main', 'builtin').init();
+main.initSignalClock();
 const pair = await new Bridge('pair', 'builtin', ['alpha', 'beta']).init();
+pair.initSignalClock();
+const clockedBridges = [main, pair];
 const oauthMode = await new Bridge('oauth', 'oauth').init();
 const legacyMode = await new Bridge('legacy', '').init();
 const roots = [pair.home, main.home, oauthMode.home, legacyMode.home];
 const cleanup = async () => { await main.stop(); await pair.stop(); await oauthMode.stop(); await legacyMode.stop(); for (const dir of roots) fs.rmSync(dir, { recursive: true, force: true }); };
 
 const signalUrl = (base, token) => `${base}/signal/${token}`;
-// One request every 5.5 s keeps a single client inside the per-IP rate (about 1 per 5 s).
-let lastValid = 0;
+// Advance each test server's own limiter clock between normal polls.
 async function valid(url) {
-  const wait = lastValid + 5500 - Date.now();
-  if (wait > 0) await sleep(wait);
-  lastValid = Date.now();
+  const bridge = clockedBridges.find(bridge => bridge.pub === new URL(url).origin);
+  assert(bridge, 'the request belongs to a clocked fixture');
+  bridge.advanceClock(5500);
   return fetch(url);
 }
-async function until(url, expected, limitMs = 25000) {
-  const stop = Date.now() + limitMs; let last;
-  while (Date.now() < stop) {
-    const res = await valid(url);
-    assert.equal(res.status, 200, `status ${res.status}`);
-    last = (await res.json()).work;
-    if (last === expected) return Date.now();
-  }
-  throw new Error(`work stayed ${last}, expected ${expected}`);
+async function signalBody(url) {
+  const res = await fetch(url);
+  assert.equal(res.status, 200);
+  return res.text();
 }
 
 try {
@@ -153,17 +178,15 @@ try {
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.match(res.headers.get('content-type'), /^application\/json/);
-    assert.equal(await res.text(), '{"work":false}');
+    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
   });
-  // The cache holds the answer up to 10 s, so the next flip shows within about 10 s plus one poll interval.
+  // A commit is visible on the first permitted signal read.
   const reqId = `req_sig_${randomUUID().slice(0, 8)}`;
-  await check('submitting a job for the worker makes work true within 10 s', async () => {
+  await check('submitting a job for the worker is visible on the next read', async () => {
     assert.equal(main.submit(reqId).code, 0);
-    const t0 = Date.now();
-    const at = await until(url, true);
-    assert.ok(at - t0 <= 10000 + 5600, `took ${at - t0} ms`);
+    assert.equal(await signalBody(url), '{"work":true,"ready_queued":1}', 'first poll sees the commit');
   });
-  await check('claiming it makes work false within 10 s', async () => {
+  await check('claiming it is visible on the next read', async () => {
     const vendor = new Vendor(main);
     assert.equal(main.cli(['connect', 'allow-callback', CALLBACK]).code, 0);
     main.start_window('lark');
@@ -171,9 +194,7 @@ try {
     const lark = await vendor.connect('lark', { windowOpen: true });
     const claim = await main.tool(lark.access, 'claim', { request_id: reqId, claimant: 'lark' });
     assert.equal(claim.ok, true, JSON.stringify(claim));
-    const t0 = Date.now();
-    const at = await until(url, false);
-    assert.ok(at - t0 <= 10000 + 5600, `took ${at - t0} ms`);
+    assert.equal(await signalBody(url), '{"work":false,"ready_queued":0}', 'first poll sees the claim');
   });
   await check('wrong, missing and look-alike tokens answer 404 with an empty body', async () => {
     for (const bad of ['b'.repeat(64), token.slice(0, 63), `${token}0`, token.toUpperCase(), `${token}/x`, 'x']) {
@@ -184,7 +205,6 @@ try {
     assert.equal((await fetch(`${main.pub}/signal`)).status, 404);
   });
   await check('POST with the right token is refused (405); wrong token with POST is 404', async () => {
-    await sleep(5500);
     assert.equal((await fetch(url, { method: 'POST' })).status, 405);
     assert.equal((await fetch(signalUrl(main.pub, 'c'.repeat(64)), { method: 'POST' })).status, 404);
   });
@@ -211,14 +231,20 @@ try {
     oldToken = token; url = fresh; token = freshToken;
   });
   await check('burst from one address: 429 with Retry-After; a wrong token is still 404, not 429', async () => {
-    await sleep(16000); // bucket refills to full
+    const before = main.clockStats.advancedMs;
+    main.advanceClock(16000); // refill the real server limiter
     const statuses = [];
     let retry = null;
     for (let i = 0; i < 8; i++) { const res = await fetch(url); statuses.push(res.status); if (res.status === 429) retry = res.headers.get('retry-after'); await res.text(); }
     assert.equal(statuses[0], 200);
     assert.ok(statuses.includes(429), statuses.join(','));
-    assert.ok(statuses.filter(s => s === 200).length <= 4, statuses.join(','));
+    assert.equal(statuses.filter(s => s === 200).length, 3, statuses.join(','));
     assert.match(retry ?? '', /^\d+$/);
+    main.advanceClock(4999);
+    assert.equal((await fetch(url)).status, 429, 'the bucket is still empty before a refill interval');
+    main.advanceClock(1);
+    assert.equal((await fetch(url)).status, 200, 'one refill interval admits a request');
+    assert.equal(main.clockStats.advancedMs - before, 21000);
     assert.equal((await fetch(signalUrl(main.pub, 'd'.repeat(64)))).status, 404);
   });
   await check('log lines have kind signal, status and work, and never the token or the path secret', async () => {
@@ -233,6 +259,9 @@ try {
     assert.ok(!text.includes(token) && !text.includes(oldToken), 'token in log');
     assert.ok(!text.includes('/signal/'), 'signal path in log');
   });
+
+  console.log('SIGNAL_CLOCK_STATS advances=' + main.clockStats.advances + ' advanced_ms=' + main.clockStats.advancedMs);
+  assert(main.clockStats.advancedMs >= 21000, 'fixture clock did not cover cache and limiter windows');
 
   // Per-worker tokens: a hook for one worker learns nothing about another worker's queue.
   const tokenFile = (b, w) => path.join(b.config, `signal-token.${w}`);
@@ -256,9 +285,9 @@ try {
   });
   await check("work for beta only: alpha's URL stays false, beta's turns true", async () => {
     assert.equal(pair.submit(`req_sig_${randomUUID().slice(0, 8)}`, 'beta').code, 0);
-    await until(bUrl, true);
+    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
     const res = await valid(aUrl);
-    assert.equal(await res.text(), '{"work":false}');
+    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
   });
   await check('the signal log names the worker whose token answered: alpha false, beta true', async () => {
     await valid(aUrl); await valid(bUrl);
@@ -274,8 +303,8 @@ try {
     assert.notEqual(tokenOf(fresh), tokenOf(aUrl));
     assert.equal((await fetch(aUrl)).status, 404, 'old alpha URL still works');
     assert.equal(fs.readFileSync(tokenFile(pair, 'beta'), 'utf8'), before);
-    assert.equal(await (await valid(bUrl)).text(), '{"work":true}');
-    assert.equal(await (await valid(fresh)).text(), '{"work":false}');
+    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
+    assert.equal(await (await valid(fresh)).text(), '{"work":false,"ready_queued":0}');
   });
   await pair.stop();
 
@@ -283,6 +312,8 @@ try {
   await check('a legacy single signal-token file keeps answering for the one configured worker; no new file on a repeat call', async () => {
     const solo = await new Bridge('solo', 'builtin', ['lark']).init();
     roots.push(solo.home);
+    solo.initSignalClock();
+    clockedBridges.push(solo);
     const legacyToken = 'f'.repeat(64);
     fs.writeFileSync(path.join(solo.config, 'signal-token'), `${legacyToken}\n`, { mode: 0o600 });
     try {
@@ -292,7 +323,7 @@ try {
       assert.equal(solo.cli(['connect', 'signal-token', '--worker', 'lark']).stdout.trim(), privateUrl);
       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
       assert.equal(fs.existsSync(tokenFile(solo, 'lark')), false);
-      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false}');
+      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();
       assert.notEqual(tokenOf(rotated), legacyToken);

@@ -74,6 +74,10 @@ async function cwdForProject(a) {
   return project.workspaceRoot;
 }
 
+export function destinationDeniedEvent(tool, worker, callId) {
+  return {kind:'t3_destination_denied',tool,worker,call_id:callId,reason:'no_live_destination_grant'};
+}
+
 export async function runT3Tool(name, a) {
   switch(name) {
     case 't3_thread_list':

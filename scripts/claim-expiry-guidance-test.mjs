@@ -48,6 +48,8 @@ try {
     assert.throws(()=>loadRedeliveryLimits(limitsFile),/invalid worker_heartbeat_ms/,JSON.stringify(invalid));
   }
   const valid={dot:60000,configured_worker:604800000};
+  fs.writeFileSync(limitsFile,JSON.stringify({}),{mode:0o600});
+  assert.equal(Object.hasOwn(loadRedeliveryLimits(limitsFile),'workerHeartbeatMs'),false,'missing heartbeat configuration remains absent');
   fs.writeFileSync(limitsFile,JSON.stringify({worker_heartbeat_ms:valid}),{mode:0o600});
   assert.deepEqual(loadRedeliveryLimits(limitsFile).workerHeartbeatMs,valid);
   const configured=new Store(path.join(dir,'heartbeat.db'),{now:()=>now,limits:{leaseMs:480000,workerHeartbeatMs:{dot:120000}}});
@@ -72,9 +74,13 @@ try {
     const acquisition=HANDOFF_ACQUISITION_PREFIX+first.claim_id;
     const handed=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(handed.progress_due_at,new Date(now+90000).toISOString());
-    const saved=configured.get(next),deadline=saved.claim.lease_expires_at;
+    const saved=configured.get(next),idleDeadline=saved.claim.lease_expires_at;
     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
+    assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
+    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
+    const deadline=configured.get(next).claim.lease_expires_at;
+    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
     assert.equal(configured.get(next).claim.lease_expires_at,deadline);
     const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(retry.claim_id,handed.claim_id);
@@ -87,6 +93,35 @@ try {
     assert.deepEqual(configured.workerGetHeartbeat(current,'dot','subject',handed.claim_id),{});
     assert.equal(configured.workerGetHeartbeat(current,'dot','subject',fresh.claim_id).progress_due_at,fresh.progress_due_at);
     assert.equal(configured.db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(next).n,1);
+
+    // A worker can check repeatedly on its own computer using ordinary progress.
+    // A stopped attempt sends nothing. Once its idle deadline passes, polling
+    // or a late report from that attempt must leave the replacement's lease alone.
+    const local='local-checks';
+    configured.submit({schema_version:1,request_id:local,brief:'Check in groups',inputs:[],
+      expected_output:'Each check result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+    const running=configured.claim(local,'local-run','subject',10);
+    const originalDeadline=Date.parse(configured.get(local).claim.lease_expires_at);
+    const localDeadline=()=>configured.workerGetLease(local,'dot','subject',running.claim_id).claim_lease.lease_expires_at;
+    for(let group=1;group<=15;group++){
+      now+=120000;
+      assert.equal(configured.progress(local,running.claim_id,`Finished local check group ${group}`,'subject').recorded,true);
+      assert.equal(Date.parse(localDeadline()),now+480000);
+    }
+    assert.ok(now>originalDeadline,'30 minutes of bounded check groups outlast the first lease');
+    const lastDeadline=Date.parse(localDeadline());
+    now=lastDeadline-1;
+    configured.listPending('dot');
+    assert.equal(Date.parse(localDeadline()),lastDeadline,'queue polling grants no extra time');
+    now=lastDeadline;
+    assert.ok(configured.sweepStaleLeases().includes(local),'a stopped run releases its lane at the idle deadline');
+    const resumed=configured.claim(local,'resumed-run','subject',10);
+    assert.equal(resumed.epoch,running.epoch+1);
+    now+=1;
+    const replacement=configured.get(local).claim.lease_expires_at;
+    assert.throws(()=>configured.progress(local,running.claim_id,'Late completion from old run','subject'),/claim_superseded|invalid claim/);
+    assert.equal(configured.get(local).claim.lease_expires_at,replacement);
+
   } finally {configured.db.close();}
   console.log('PASS actionable expired question, cancelled-after-expiry reason and unchanged late-output fences');
 } finally {store.db.close();fs.rmSync(dir,{recursive:true,force:true});}

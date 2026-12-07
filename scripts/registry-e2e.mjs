@@ -88,6 +88,9 @@ try {
   assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'pinned advertised tools for (stable, T3 off)');
   assert(!names.includes('owner_message'));
   const listing = async () => JSON.parse((await s.call('list_tools', {})).text);
+  const baseline = (await listing()).tools;
+  assert.deepEqual(baseline.map(t => t.name).sort(), ['ask_question', 'consume_answer', 'finish_provider_refusal']);
+  const customTools = tools => tools.filter(t => !baseline.some(b => b.name === t.name));
   const write = (tool, args, extra = {}) => s.call('call_tool_write', { tool, arguments: args, ...extra });
   const hashFor = async tool => (await listing()).tools.find(t => t.name === tool)?.schema_hash;
 
@@ -96,7 +99,7 @@ try {
   fs.writeFileSync(registrationFile, JSON.stringify(leadMessage));
   await s.dalan(['tool', 'add', '--file', registrationFile]);
   const first = await listing();
-  assert.deepEqual(first.tools, [], 'ungranted worker sees no tools');
+  assert.deepEqual(customTools(first.tools), [], 'ungranted custom tool is invisible');
   assert(Number.isSafeInteger(first.registry_version) && first.registry_version >= 1);
   const ungranted = await write('owner_message', { kind: 'question', text: 'hi' }, { schema_hash: 'a'.repeat(64), idempotency_key: 'k-ungranted' });
   const unknownCall = await write('no_such_tool', { kind: 'question', text: 'hi' }, { schema_hash: 'a'.repeat(64), idempotency_key: 'k-unknown' });
@@ -104,13 +107,14 @@ try {
   assert.match(ungranted.text, /tool_unavailable/);
   assert.equal(ungranted.text, unknownCall.text, 'unknown and ungranted are the same refusal');
   await s.dalan(['tool', 'grant', 'owner_message', 'someone-else']);
-  assert.deepEqual((await listing()).tools, [], 'a grant to another worker does not show here');
+  assert.deepEqual(customTools((await listing()).tools), [], 'a grant to another worker does not show here');
 
   // (G) the local-principal shortcut (no OAuth, legacy profile) resolves every caller to worker "dot", so dot sees only
   // what was granted to "dot". Per-agent identity for local callers is out of scope: they use the admin socket.
   const beforeGrant = await listing();
   await s.dalan(['tool', 'grant', 'owner_message', 'dot']);
   const listed = await listing();
+  listed.tools = customTools(listed.tools);
   assert(listed.registry_version > beforeGrant.registry_version, 'a grant moves the registry version');
   assert.equal(listed.tools.length, 1);
   assert.deepEqual(Object.keys(listed.tools[0]).sort(), ['class', 'description', 'input_schema', 'name', 'schema_hash']);
@@ -205,7 +209,7 @@ try {
   // (a) revoking and removing changes what the worker may call, never the served tool list.
   await s.dalan(['tool', 'revoke', 'owner_message', 'dot']);
   await s.dalan(['tool', 'revoke', 'lead_note', 'dot']);
-  assert.deepEqual((await listing()).tools, []);
+  assert.deepEqual((await listing()).tools.map(t => t.name).sort(), baseline.map(t => t.name).sort());
   await s.dalan(['tool', 'remove', 'owner_message']);
   await s.dalan(['tool', 'remove', 'lead_note']);
   assert.equal(await listBytes(), before, 'tools/list is byte-identical before and after add, grant and remove');

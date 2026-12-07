@@ -1,0 +1,85 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "Dalan owner API",
+    "version": "1.0.0",
+    "description": "Private Unix admin socket only; not a public HTTP listener. Requests and receipts reuse the existing owner operations. No authority is conferred by this prefix."
+  },
+  "servers": [{"url": "http://localhost", "description": "Logical HTTP base over the existing private owner Unix socket."}],
+  "paths": {
+    "/owner/v1/status": {
+      "get": {
+        "operationId": "ownerStatus",
+        "description": "Advisory bridge status, no new authority.",
+        "responses": {"200": {"$ref":"#/components/responses/OwnerJson"}, "default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job": {
+      "get": {
+        "operationId":"ownerJob",
+        "security":[{"ownerCapability":[]}],
+        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"}],
+        "description": "Read a job owned by the supplied original capability; use peek=1 to avoid marking it consumed.",
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job/wait": {
+      "get": {
+        "operationId":"ownerWait",
+        "security":[{"ownerCapability":[]}],
+        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"},{"name":"timeout","in":"query","schema":{"type":"integer","minimum":1,"maximum":3600,"default":300}}],
+        "description":"Wait for existing work to reach an observable stop. Timeout does not cancel the job.",
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job/preview": {
+      "post": {
+        "operationId":"ownerPreview",
+        "description":"Validate one work order and report an admission verdict. A refusal verdict is a successful preview (HTTP 200) and stores no job.",
+        "requestBody":{"$ref":"#/components/requestBodies/Submit"},
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job/submit": {
+      "post": {
+        "operationId":"ownerSubmit",
+        "description":"Submit authorized work with the existing owner's work order. Reconcile an uncertain reply under the original identity before retrying.",
+        "requestBody":{"$ref":"#/components/requestBodies/Submit"},
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job/withdraw": {
+      "post": {
+        "operationId":"ownerWithdrawQueued",
+        "security":[{"ownerCapability":[]}],
+        "description":"Request atomic queued withdrawal using the original job identity and stable command key; not cancellation of an accepted job.",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["id","command_key"],"properties":{"id":{"$ref":"#/components/schemas/JobId"},"command_key":{"type":"string","minLength":1,"maxLength":128}}}}}},
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes":{"ownerCapability":{"type":"apiKey","in":"header","name":"x-owner-capability"}},
+    "parameters":{
+      "JobId":{"name":"id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/JobId"}},
+      "Peek":{"name":"peek","in":"query","schema":{"type":"string","enum":["1"]}}
+    },
+    "requestBodies":{"Submit":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["assignment","owner_token"],
+      "properties":{"owner_token":{"type":"string","minLength":1,"maxLength":128,"writeOnly":true},
+        "command_key":{"type":"string","minLength":1,"maxLength":128},
+        "assignment":{"type":"object","required":["schema_version","request_id","brief","inputs","expected_output","execution_scope"],
+          "properties":{"schema_version":{"const":1},"request_id":{"$ref":"#/components/schemas/JobId"},"brief":{"type":"string"},
+            "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"}}}}}}}}},
+    "responses":{
+      "OwnerJson":{"description":"The corresponding existing owner result or non-mutating preview verdict.","content":{"application/json":{"schema":{"type":"object"}}}},
+      "OwnerProblem":{"description":"Fixed safe request, unavailable resource, wrong method, or unavailable service problem.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}}
+    },
+    "schemas":{
+      "JobId":{"type":"string","pattern":"^[A-Za-z0-9_-]{8,128}$"},
+      "Problem":{"type":"object","required":["type","title","status","detail"],"properties":{
+        "type":{"type":"string","enum":["urn:dalan:owner-problem:owner-not-found","urn:dalan:owner-problem:unsupported-method","urn:dalan:owner-problem:owner-store-unavailable","urn:dalan:owner-problem:invalid-owner-request"]},
+        "title":{"type":"string"},"status":{"type":"integer","enum":[400,404,405,503]},"detail":{"type":"string"}
+      },"additionalProperties":false}
+    }
+  }
+}

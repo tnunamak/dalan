@@ -11,6 +11,7 @@
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { submissionLimits, instructionBytes } from './submission-policy.mjs';
+import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
 // Exit codes of `dalan submit` (0 = stored or admissible).
@@ -41,7 +42,7 @@ const rules = [
   [/^output_paths are not allowed with --review/, m => ({ verdict: 'reject', code: 'output_paths_in_review', field: 'output_paths', message: m.input, fix: 'remove output_paths, or submit without --review' })],
   [/^output_paths require pinned repository input/, m => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: m.input, fix: 'add inputs: [{github_repo, base_sha}] to the assignment' })],
   [/^output_paths cannot be combined with input_patch/, m => ({ verdict: 'reject', code: 'output_paths_with_patch', field: 'output_paths', message: m.input, fix: 'submit the patch as its own job, or push it and pin head_sha' })],
-  [/^output_paths: (?:hard sensitive|sensitive scope)/, m => ({ verdict: 'reject', code: 'output_path_sensitive', field: 'output_paths', message: m.input, fix: 'name the new file so that it does not look like credential, auth or signing material' })],
+  [/^output_paths: (?:hard sensitive|sensitive scope)/, m => ({ verdict: 'reject', code: 'output_path_sensitive', field: 'output_paths', message: m.input, fix: 'choose an output path outside the protected locations' })],
   [/^output_paths: (.+)$/s, m => ({ verdict: 'clarify', code: 'output_path_taken', field: 'output_paths', message: m[1], fix: 'choose output paths that do not exist at the pinned revision; to change an existing file list it in scope_paths' })],
   [/^unknown repository scope; scope_paths required$/, () => ({ verdict: 'clarify', code: 'missing_scope', field: 'scope_paths', message: 'repository work needs scope_paths', fix: 'list the files or directories the worker may read (and change)' })],
   [/^structured repository assignment requires scope_paths$/, () => ({ verdict: 'clarify', code: 'missing_scope', field: 'scope_paths', message: 'a structured repository assignment needs scope_paths', fix: 'add scope_paths' })],
@@ -57,6 +58,10 @@ const rules = [
   [/^regression_test_scope: /, m => ({ verdict: 'clarify', code: 'missing_test_scope', field: 'scope_paths', message: m.input, fix: 'add a test path to scope_paths, or drop the regression-test request from expected_output' })],
   [/^BLOCKED: check prerequisites unmet: /, m => ({ verdict: 'defer', code: 'check_prerequisites_unmet', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'install the missing prerequisite on the bridge host, or submit with --execution worker', retry: true, blocking: true })],
   [/^BLOCKED: check metadata unreadable/, m => ({ verdict: 'reject', code: 'check_metadata_unreadable', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'fix the check metadata file at base_sha, or submit with --execution worker' })],
+  [/^capability_not_available: (\w+) \((adapter [\w-]+ declares (?:unknown|unsupported))\)$/, m => ({
+    verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`,
+    fix: 'choose a worker adapter and catalog profile that verify the required capability',
+  })],
   [/^capability_not_available: (\w+) \((.*)\)$/, m => /declares unsupported/.test(m[2])
     ? { verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]} ${m[2]}`, fix: 'drop this required capability or run the job where the backend supports it' }
     : { verdict: 'defer', code: 'capability_unavailable', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`, fix: 'wait until the host provides it (install the executor), or submit with --execution worker', retry: true, blocking: true }],
@@ -73,6 +78,8 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
+  if(error?.code==='context_too_large'||message==='context_too_large')
+    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:'selected local text is over 65,536 UTF-8 bytes',fix:'select a smaller Markdown or text file'}];
   const out = [];
   const lines = message.split('\n');
   if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
@@ -143,7 +150,15 @@ function malformedFields(r) {
 // assignment becomes a brief); `expanded` is what the bridge stores after it appends its allow-list or scope note. Adapter
 // additions already live in `submitted.brief`, so the actual UTF-8 bytes count in both views.
 // A malformed field yields no counts (null) and names the fields in `invalid_fields`; the compiler rejects it separately.
-export function accountBytes(submitted, expanded) {
+export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) {
+  const measure=r=>{
+    if(!privateOwnerProse||typeof r?.brief!=='string')return {r};
+    let context;
+    try{context=decodeRequesterLocalContext(r.brief);}catch{return {r};}
+    return context?{r:{...r,brief:r.brief.slice(0,r.brief.indexOf(requesterLocalContextMarker))},selected:context.manifest.byte_length}:{r};
+  };
+  const a=measure(submitted),b=measure(expanded);
+  submitted=a.r;expanded=b.r;
   const invalid = [...new Set([...malformedFields(submitted), ...malformedFields(expanded)])];
   if (invalid.length) return { brief: null, instructions: null, after_expansion: null, limits: { ...submissionLimits }, over_by: null, invalid_fields: invalid };
   const sub ={ brief: bytes(submitted?.brief), instructions: submitted ? instructionBytes({ ...submitted, brief: submitted.brief ?? '', expected_output: submitted.expected_output ?? '' }) : 0 };
@@ -153,6 +168,7 @@ export function accountBytes(submitted, expanded) {
   return {
     brief: sub.brief, instructions: sub.instructions,
     after_expansion: after,
+    ...(a.selected===undefined?{}:{selected_context_bytes:a.selected,selected_context_limit:requesterLocalContextMaxBytes}),
     limits: { ...submissionLimits },
     over_by: { brief: over(eff.brief, submissionLimits.brief), instructions: over(eff.instructions, submissionLimits.instructions) },
   };
@@ -230,7 +246,7 @@ export async function compileWorkOrder(request, deps) {
   const result = {
     verdict,
     reasons: reasons.map(publicReason),
-    bytes: accountBytes(payload, expanded),
+    bytes: accountBytes(payload, expanded,{privateOwnerProse:request.privateOwnerProse===true}),
     normalized_scope: effective ? {
       ...Object.fromEntries([['scope_paths',effective.scope_paths??[]],['output_paths',effective.output_paths??[]],['scope_excluded',effective.scope_excluded??[]]].map(([name,value])=>{const shaped=safeRepositoryPaths(value);return [name,shaped.paths]})),
       scope_path_count:listOf(effective.scope_paths).length,output_path_count:listOf(effective.output_paths).length,scope_excluded_count:listOf(effective.scope_excluded).length,
