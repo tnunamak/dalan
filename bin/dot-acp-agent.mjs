@@ -712,6 +712,24 @@ async function waitLoop(s, ctl, say, client) {
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
+    const attention = r.status === 'question' || r.status === 'blocker';
+    if (attention || (row.status === 'claimed' && (r.status === 'timeout' || r.status === 'worker_break'))) {
+      // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
+      try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
+      catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
+        if (error instanceof acp.RequestError) throw error;
+        const message = String(error?.message ?? error);
+        if (ctl.lastQuestionError !== message) {
+          ctl.lastQuestionError = message;
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
+        }
+      }
+      if (attention) {
+        await sleep(Math.min(1000, HEARTBEAT_MS), signal);
+        continue;
+      }
+    }
     if (r.status === 'worker_break') {
       breakActive = true;
       await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
@@ -733,21 +751,8 @@ async function waitLoop(s, ctl, say, client) {
       // A poll timeout is only a heartbeat. The bridge owns the job's validity window.
       continue;
     }
-    if (r.status === 'question' || r.status === 'blocker') {
-      // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
-      try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
-      catch (error) {
-        if (ctl.cancelled) return { cancelled: true };
-        if (error instanceof acp.RequestError) throw error;
-        const message = String(error?.message ?? error);
-        if (ctl.lastQuestionError !== message) {
-          ctl.lastQuestionError = message;
-          await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
-        }
-      }
-      await sleep(Math.min(1000, HEARTBEAT_MS), signal);
-      continue;
-    }
+
+
     if (r.status === 'finished') {
       const advice=safeRequesterAdvice(row.requester_advice);
       const text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
@@ -782,6 +787,8 @@ async function relayProgress(s, ctl, say, row) {
   ctl.pending.progress_count = progress.length;
   publishPending(s, ctl);
 }
+// Method-not-found is an ACP-client capability decision, not a per-job failure.
+let elicitationUnsupported = false;
 async function handleQuestions(s, ctl, say, client, notice) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
   const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
@@ -814,6 +821,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
       let response;
       try {
+        if (elicitationUnsupported) throw Object.assign(new Error('method not found'),{code:-32601});
         response = await client.request(acp.methods.client.elicitation.create, {
           sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${q.text}`,
           requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:q.text}}, required:['answer']},
@@ -821,7 +829,14 @@ async function handleQuestions(s, ctl, say, client, notice) {
       } catch (error) {
         if (ctl.cancelled) return;
         if (!Number.isInteger(error?.code)) throw error;
-        (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        if (error.code === -32601) {
+          elicitationUnsupported = true;
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        } else if (ctl.questionRetryHints?.has(q.question_id)) {
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+          continue;
+        }
+        (ctl.questionRetryHints ??= new Set()).add(q.question_id);
         const why = error?.code === -32601 ? 'this client cannot ask question' : `asking failed (${String(error?.message ?? error).slice(0,120)}) for question`;
         await say('agent_message_chunk', `Work ${rid}: ${why} ${q.question_id}. The question is still open. To answer it: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
         continue;
