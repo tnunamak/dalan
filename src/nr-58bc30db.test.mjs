@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 
@@ -9,8 +8,11 @@ test('readiness refuses a late success from a probe that ignored its timeout', a
   const source = readFileSync(new URL('./service-update.mjs', import.meta.url), 'utf8');
   const helper = source.match(/async function probeReady\([\s\S]*?\n}/)?.[0];
   assert.ok(helper);
-  const probeReady = new Function(helper + '\nreturn probeReady;')();
-  await assert.rejects(probeReady(async () => { await delay(80); return {}; }, '/fixture', {}, 20),
+  let now = 0;
+  const probeReady = new Function('performance', 'setTimeout', 'clearTimeout', helper + '\nreturn probeReady;')(
+    { now: () => now }, () => 1, () => {},
+  );
+  await assert.rejects(probeReady(async () => { now = 80; return {}; }, '/fixture', {}, 20),
     /service health check timed out/);
 });
 
