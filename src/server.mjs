@@ -167,7 +167,7 @@ let quiescing=false;
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
-  workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
@@ -1281,6 +1281,13 @@ function assertRepoAllowed(worker,assignment) {
     throw new Error(`repository ${repo} is not allowed for worker "${worker}"; update it with dalan worker allow ${worker} OWNER/REPO, or choose another worker${!fs.existsSync(workersFile)?'; no workers.json: see docs/operations.md#legacy-repository-policy-migration':''}`);
   }
 }
+function admitWorkerAdapter(worker,execution,required) {
+  const capabilities=execution==='host'?required?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name)):required;
+  const adapter=workers.workers.get(worker)?.adapter;
+  const registryQuestions=adapter==='registry-questions-v1'&&capabilities?.includes('identified_questions')
+    &&toolRegistry.hasWorkerTools(worker,questionDefinitions,{kind:'worker_question'});
+  admitAdapterCapabilities(adapter,capabilities,catalogProfile,{registryQuestions});
+}
 function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
   assertTarget(repoPolicyFor(assignment),worker);
   assertRepoAllowed(worker,assignment);
@@ -2087,15 +2094,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       const assignedWorker=storedTarget??target??'dot';
-      const requiredAdapterCapabilities=jobExecution==='host'
-        ?requiredCapabilities?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name))
-        :requiredCapabilities;
-      const admitWorkerAdapter=()=>{
-        const adapter=workers.workers.get(assignedWorker)?.adapter;
-        const registryQuestions=adapter==='registry-questions-v1'&&requiredAdapterCapabilities?.includes('identified_questions')
-          &&toolRegistry.hasWorkerTools(assignedWorker,questionDefinitions,{kind:'worker_question'});
-        admitAdapterCapabilities(adapter,requiredAdapterCapabilities,catalogProfile,{registryQuestions});
-      };
+      const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
       let order=null;
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
@@ -2105,7 +2104,7 @@ const adminServer=http.createServer(async(req,res)=>{
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
           admitExecution:(p,r)=>{
-            admitWorkerAdapter();
+            assertWorkerAdapter();
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
@@ -2159,7 +2158,7 @@ const adminServer=http.createServer(async(req,res)=>{
           if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
           if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
         }
-        admitWorkerAdapter();
+        assertWorkerAdapter();
         if(continuingSelection&&!legacyContinuing&&!candidate(assignedWorker))
           throw Object.assign(new Error('The selected worker is no longer eligible.'),{continuing_selection_code:'no_eligible_worker'});
       }
@@ -2374,7 +2373,16 @@ const adminServer=http.createServer(async(req,res)=>{
       const currentWorkers=loadEffectiveOwnerWorkers(workersFile);
       const grants=[
         ...store.db.prepare("SELECT c.*,a.relationship_id FROM claims c JOIN assignments a USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
-        ...toolRegistry.listGrants().map(row=>({...row,enforcer:'tool_registry'})),
+        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+          .all().map(({scope:rawScope,...row})=>{
+            let scope=rawScope;
+            if(rawScope!==null) {
+              try {scope=JSON.parse(rawScope);}
+              catch {scope=safeDiagnostic(rawScope,300);}
+            }
+            return {...row,worker:row.worker.startsWith('@')?row.worker.slice(1):row.worker,
+              scope,expires_at:scope?.expires_at??null,enforcer:'tool_registry'};
+          }),
         ...store.db.prepare('SELECT d.request_id,d.revision,d.approved_at,a.relationship_id FROM destination_approvals d JOIN assignments a USING(request_id)').all().map(row=>({...row,enforcer:'destination_approval',expires_at:null})),
         ...store.activeSubscriptions().map(({id,principal,worker,expires_at})=>({id,principal,worker,expires_at,enforcer:'subscription'})),
         ...store.db.prepare('SELECT request_id,relationship_id FROM assignments WHERE owner_hash IS NOT NULL').all().filter(row=>store.protocolListingLive(row.request_id)).map(row=>({...row,enforcer:'owner_capability',expires_at:store.getProtocol(row.request_id)?new Date(store.getProtocol(row.request_id).retain_until_ms).toISOString():null})),
@@ -2397,7 +2405,12 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
         const approval=await ops.approve({code:body.code,worker:body.worker,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect});
-        ensureWorkerRelationship(store.db,approval.worker);
+        try {ensureWorkerRelationship(store.db,approval.worker);}
+        catch(error) {
+          try {log({kind:'connection_relationship_enrollment_failed',worker:approval.worker,connection_id:approval.connection_id,reason:safeDiagnostic(error?.message)});}
+          catch { /* The request log must not change the committed outcome. */ }
+          return json(res,200,{...approval,relationship_warning:'Connection approved, but relationship enrollment failed. Check the bridge request log.'});
+        }
         return json(res,200,approval);
       }
       if(url.pathname==='/connect/list'&&req.method==='GET') return json(res,200,ops.list());
