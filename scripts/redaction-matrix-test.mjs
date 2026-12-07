@@ -9,7 +9,22 @@ import http from 'node:http';
 import {test} from 'node:test';
 import {spawn} from 'node:child_process';
 import {generateKeyPairSync} from 'node:crypto';
-import {registerSecret,redactLogEntry} from '../src/redaction.mjs';
+import {registerSecret,redactLogEntry,redactOutput} from '../src/redaction.mjs';
+
+test('credential fields mask whole structured values', () => {
+  const input = {
+    token: { leaf: 'sample text', nested: ['x', 'y'] },
+    session: [{ leaf: 'another sample' }],
+    request_id: { x: 1 },
+    token_count: { n: 1 },
+  };
+  assert.deepEqual(redactOutput(input), {
+    token: '[redacted secret]',
+    session: '[redacted secret]',
+    request_id: { x: 1 },
+    token_count: { n: 1 },
+  });
+});
 import {createLineMasker} from '../src/diagnostic.mjs';
 import {callTool} from '../src/mcp-stdio.mjs';
 import {portFromListeningBanner} from '../src/test-support/port.mjs';

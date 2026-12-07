@@ -522,6 +522,16 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   await legacyInstall();
   assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecStartPre is still enrolled and gains recovery');
   assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'enrolling the legacy unit kept its rewritten receipt private');
+  const beforeUninstall = fs.readFileSync(legacyReceipt, 'utf8');
+  await assert.rejects(uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
+    env, platform: 'linux', gozar: legacyGozar,
+    spawn: (_command, args) => args.includes('disable')
+      ? { status: 1, stdout: '', stderr: 'simulated stop failure' }
+      : { status: 0, stdout: '', stderr: '' },
+  }), /systemctl.*disable.*simulated stop failure/);
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh);
+  assert.equal(fs.readFileSync(legacyReceipt, 'utf8'), beforeUninstall);
+  assert.equal(fs.existsSync(legacyHome), true);
   const uninstalledLegacy = await uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
     env, platform: 'linux', gozar: legacyGozar, spawn: (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' }),
   });
