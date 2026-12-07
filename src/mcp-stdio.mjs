@@ -446,6 +446,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
   }
   return async (name,args) => {
     let mutationSent=false;
+    let pendingOffer=null;
     try {
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
@@ -492,6 +493,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+        pendingOffer={subagent_id:handle,request_id:a.request_id};
         mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
@@ -530,11 +532,14 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
-      if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message,
-        request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
-        ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
-      if(e instanceof SafeError)throw e;
-      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined})}});
+      if(e instanceof SafeError&&!pendingOffer)throw e;
+      const fields=e?.kind==='work_error'?{code:e.code,error:e.message,
+        request_certainty:mutationSent?'unconfirmed':'not_sent',
+        ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}
+        :requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined});
+      const recovery=pendingOffer&&fields.request_certainty==='unconfirmed'
+        ?{...pendingOffer,recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
+      return asResult({isError:true,value:{selected_worker:null,...fields,...recovery}});
     }
   };
 }

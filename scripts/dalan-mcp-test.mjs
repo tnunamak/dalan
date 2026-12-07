@@ -99,6 +99,31 @@ if(process.argv.includes('--continuing-fixture-only')) {
   assert.equal(postCalls[3][1].command_key,'fixture-withdraw');
   const tools=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools;
   assert.equal(tools.filter(t=>t.name.startsWith('dalan_work_')).length,6);
+  // A caller must be able to recover whether an ambiguous response precedes or follows commit.
+  for(const loss of ['before_commit','lost_reply','missing_receipt']) {
+    const key={subagent_id:ids.subagent,request_id:'fixture_recover_'+loss};
+    let posts=0;
+    const route=createRequesterWorkRoute({credential,call:async(url,opts)=>{
+      if(opts.method!=='POST')return call(url,opts);
+      assert.equal(url,'/submit'); posts++;
+      if(loss==='before_commit')throw {kind:'http',http_status:503,request_certainty:'unconfirmed'};
+      await call(url,opts);
+      if(loss==='lost_reply')throw new Error('fixture lost response');
+      return {};
+    }});
+    const reply=await route('dalan_work_offer',{subagent_id:key.subagent_id,assignment:{...assignment,request_id:key.request_id}});
+    assert.equal(reply.isError,true);
+    assert.equal(reply.structuredContent.request_certainty,'unconfirmed');
+    assert.equal(reply.structuredContent.subagent_id,key.subagent_id);
+    assert.equal(reply.structuredContent.request_id,key.request_id);
+    assert.deepEqual(reply.structuredContent.recovery,{tool:'dalan_work_recover',arguments:key});
+    if(loss!=='before_commit') {
+      const recovered=await route(reply.structuredContent.recovery.tool,reply.structuredContent.recovery.arguments);
+      assert.equal(recovered.structuredContent.status,'queued');
+    } else assert.equal(ownerJobs.has(key.request_id),false);
+    assert.equal(posts,1);
+    assert.ok(!JSON.stringify(reply).includes('fixture qualification'));
+  }
   console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
   process.exit(0);
 }
