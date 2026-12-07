@@ -79,7 +79,7 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
   if(error?.code==='context_too_large'||message==='context_too_large')
-    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:'selected local text is over 65,536 UTF-8 bytes',fix:'select a smaller Markdown or text file'}];
+    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   const out = [];
   const lines = message.split('\n');
   if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {

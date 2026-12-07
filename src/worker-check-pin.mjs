@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {realpathSync} from 'node:fs';
 import {gitEnv} from './git-env.mjs';
-import {assignmentInput,mirrorPath} from './projects.mjs';
+import {assignmentInput,mirrorPath,verifyFetchedCommit} from './projects.mjs';
 
 const oid=/^[a-f0-9]{40}$/;
 const identifier=/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
@@ -32,6 +32,8 @@ export function workerCheckPin(directory,commit,{request_id,claim_id,repository,
   const tree=treeAt(dir,commit);
   if(!tree)return reply('worker_pin_missing');
   if(git(dir,'rev-parse','--verify','HEAD')!==commit)return reply('worker_checkout_mismatch');
+  try { verifyFetchedCommit(dir,commit,'worker'); }
+  catch(error) { return reply(error.mirrorIncomplete?'worker_checkout_incomplete':'worker_checkout_verification_unavailable'); }
   const index=git(dir,'ls-files','-v','-z');
   if(index===null||index.split('\0').some(entry=>/^[Sa-z] /.test(entry))||
     git(dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none')!=='')
@@ -51,7 +53,7 @@ export function workerCheckReadiness(assignment,execution){
   if(!input)return {worker_check_readiness:{state:'worker_pin_input_unavailable',runnable:false,
     worker_action:'Pinned check receipts require one exact repository revision with no input patch.'}};
   return {worker_check_readiness:{state:'worker_runtime_pin_unverified',runnable:false,repository:input.github_repo,
-    commit:input.base_sha,worker_action:'Verify the exact pin in an already authorized checkout using verify-worker-check-pin.mjs before running any check. Return its receipt in runs[].source_pin. If the exact checkout is unavailable, give the reason in run_limit.'}};
+    commit:input.base_sha,worker_action:'Before editing or checking, verify the assigned pin and its full Git objects in an already authorized checkout using verify-worker-check-pin.mjs. If incomplete, use your approved repository route to prepare a fresh checkout of the exact pin, within the assignment scope. Return its receipt in runs[].source_pin. If preparation is unavailable, give the reason in run_limit.'}};
 }
 
 const fail=code=>Object.assign(new Error(code),{code});

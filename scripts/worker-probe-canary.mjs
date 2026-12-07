@@ -9,7 +9,7 @@ const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const hex=/^[a-f0-9]{64}$/;
 const workers=['dot','muse'];
 const stampKeys=['instructions_sha256','release_id','schema_sha256'];
-const BRIEF='Release receipt probe, read-only and no workspace. Read your own current authorized claim or get reply. If its worker_release object contains release_id, instructions_sha256 and schema_sha256, finish with a single JSON object containing exactly those three keys and their observed values. Do not copy release data from other jobs, configuration or this brief. If the three fields are unavailable, finish blocked; do not infer values. Do not start other work or change settings.';
+import {RELEASE_PROBE_BRIEF as BRIEF,RELEASE_PROBE_OUTPUT} from '../src/release-probe.mjs';
 const notBefore=(at,start)=>Number.isFinite(Date.parse(at))&&Number.isFinite(Date.parse(start))&&Date.parse(at)>=Date.parse(start);
 
 export function workerProbePlan({release_id,activated_at,principals},worker){
@@ -18,7 +18,7 @@ export function workerProbePlan({release_id,activated_at,principals},worker){
     ['local-principal','service-self-check'].includes(principals[worker].subject))
     throw Error('invalid_canary_owner_binding');
   return {request_id:'release_probe_'+hash(JSON.stringify([release_id,worker])).slice(0,44),
-    schema_version:1,brief:BRIEF,inputs:[],execution_scope:'read-only',expected_output:'Observed work release fingerprint, no credentials.'};
+    schema_version:1,brief:BRIEF,inputs:[],execution_scope:'read-only',expected_output:RELEASE_PROBE_OUTPUT};
 }
 
 export function verifyWorkerProbe(config,serving,worker,row,artifactBytes){

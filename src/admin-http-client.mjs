@@ -16,7 +16,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -66,7 +66,11 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
       res.on('end', () => {
         if (capped) return;
         clearTimeout(timer);
-        const out = Buffer.concat(chunks).toString('utf8');
+        const data = Buffer.concat(chunks);
+        if (responseType==='artifact' && res.statusCode===200) {
+          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256']});
+        }
+        const out = data.toString('utf8');
         let value;
         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
         const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
@@ -79,7 +83,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
-            isContinuingSelectionCode(value.code)?{code:value.code,...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
+            isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);
