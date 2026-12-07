@@ -619,6 +619,16 @@ export function summarizeCheckAvailability(ownerIds,named,noHost,namedMissing,re
   return {namedDetails,runnable,reason};
 }
 
+// Preflight the exact authorized objects, never a mutable ref or the other pin.
+export function assertWorkspacePins(mirror,input,readGit=git) {
+  for(const [role,pin] of [['base',input.base_sha],['head',input.head_sha]]) {
+    if(role==='head'&&(!pin||pin===input.base_sha)) continue;
+    let actual;
+    try { actual=readGit(['-C',mirror,'rev-parse','--verify',`${pin}^{commit}`]).trim(); }
+    catch { /* The operator can check the mirror without exporting Git stderr or credentials. */ }
+    if(actual!==pin) throw coded('workspace_pin_unavailable',`${role} SHA missing from local mirror; prepare the exact assignment pin on its authorized bridge repository mirror`);
+  }
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -667,8 +677,7 @@ export class Workspace {
     let mirror=saved?.claim_id===claimId?savedWorkspaceMirror(saved.path,requestId):null;
     if(!mirror||!fs.existsSync(mirror)) mirror=this.mirrorFor(input,worker);
     touch(path.join(mirror,'dot-last-used'));
-    const actual=git(['-C',mirror,'rev-parse','--verify',`${input.base_sha}^{commit}`]).trim();
-    if(actual!==input.base_sha) throw new Error('base SHA missing from local mirror');
+    assertWorkspacePins(mirror,input);
     return {a,claim,input,mirror};
   }
   ensure(requestId,claimId,subject,allowActive=false,worker='dot') {
