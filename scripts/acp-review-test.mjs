@@ -1722,6 +1722,78 @@ registerCase(116, async () => fixture(async f => {
 
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
 
+// After a persisted conflict with no row, the next prompt submits afresh: the failed
+// submit created no work, so no stale intent may answer 'not yet confirmed' for it.
+registerCase(113, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_norow';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`);
+  await waitFor(() => f.rows.has(rid), 'second prompt submits afresh');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(rid, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+// After a persisted conflict with a cancelled row, the next prompt submits afresh under
+// the next attempt id: the row is no longer live, so no stale intent may attach to it.
+registerCase(114, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json, body, rid }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    if (submits === 3) {
+      // The submit landed server-side and was then cancelled, while this side saw only conflicts.
+      f.rows.set(rid, { assignment: body.assignment, status: 'cancelled' });
+    }
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const root = 'review_conflict_cancelled';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`);
+  await waitFor(() => f.rows.has(`${root}_r2`), 'second prompt submits a fresh attempt');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(`${root}_r2`, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+// A landed submit keeps its intent: a follow-up prompt replays the saved result
+// instead of submitting again.
+registerCase(115, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url }) => { if (url.pathname === '/submit') submits++; return false; });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_landed';
+  const first = a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`);
+  await waitFor(() => f.rows.has(rid), 'submit lands');
+  assert.equal(submits, 1);
+  f.finish(rid, 'LANDED RESULT');
+  assert.equal((await bounded(first)).result?.stopReason, 'end_turn');
+  const second = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`), 5000);
+  assert.equal(second.result?.stopReason, 'end_turn');
+  assert.equal(submits, 1, 'follow-up prompt must not submit again');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
