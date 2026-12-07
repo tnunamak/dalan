@@ -28,7 +28,7 @@ for(const profile of ['stable','questions-v1','protocol-v0','legacy-v46'])for(co
     if(profile==='questions-v1'||profile==='protocol-v0') {
       const {properties,required}=tools.find(tool=>tool.name==='finish').inputSchema;
       for(const [field,schema] of Object.entries({
-        runs:{type:'array',maxItems:8,items:{type:'object'}},
+        runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},
         session:{type:'object'},
         run_limit:{type:'string',maxLength:1024},
       })) {

@@ -79,7 +79,15 @@ try {
   box=await inbox('--all'); assert.deepEqual(ids(box,'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
   const freshShell=await cli('inbox','--json'); assert.equal(freshShell.code,0,freshShell.stderr); assert.deepEqual(ids(json(freshShell),'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
   const human=await cli('inbox','--producer',producer); assert.match(human.stdout,/finished_unread {2}req_/); assert.match(human.stdout,/2 items: 2 finished_unread, 0 question, 0 undecided, 0 cancelled_unread, 0 held_wake/);
-  assert.equal(consumed(),0,'inbox recorded a consumed event');
+  const jobStatus = await cli('status','--request',a.request_id,'--json');
+  assert.equal(jobStatus.code,0,jobStatus.stderr);
+  const jobTiming = json(jobStatus);
+  assert.equal(jobTiming.request_id,a.request_id);
+  assert.equal(jobTiming.status,'finished');
+  const jobPeek = json(await cli('get',a.request_id,'--peek','--json'));
+  assert.deepEqual(jobPeek.timing,jobTiming.timing);
+  assert.equal(jobTiming.timing.ended_at,jobPeek.lifecycle_events.find(event=>event.type==='completed').at);
+  assert.equal(consumed(),0,'inbox and status must not consume the result');
   // 2. A get consumes: the item leaves the inbox, the others stay.
   assert.equal((await cli('get',a.request_id,'--json')).code,0);
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[b.request_id]); assert.equal(consumed(),1);

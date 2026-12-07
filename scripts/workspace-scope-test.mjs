@@ -22,6 +22,20 @@ try {
 
  const [id,claim]=open(['allowed.txt','src']);
  assert(ws.read(id,claim,'subject','allowed.txt').text==='ok\n','in-scope file read');
+ // An already-warm worker mirror has the base, but does not prove a distinct review head.
+ {
+  const request_id=`req_${randomUUID()}`,head='f'.repeat(40);
+  store.submit({schema_version:1,request_id,brief:'exact review fixture',inputs:[{
+   github_repo:'example-owner/fixture',base_sha:base,head_sha:head,
+  }],expected_output:'review',execution_scope:'read-only',scope_paths:['allowed.txt']},'thread','environment','owner');
+  const held=store.claim(request_id,'dot','subject',10).claim_id;
+  let error;
+  try { ws.read(request_id,held,'subject','allowed.txt'); } catch(e) { error=e; }
+  let code;
+  try { code=JSON.parse(error?.message).error; } catch { /* old Git checkout error is not a typed pin refusal */ }
+  assert(code==='workspace_pin_unavailable'&&/head SHA/.test(error.message),'present base must not stand in for missing head');
+  assert(!fs.existsSync(path.join(home,'work/worktrees',request_id)),'missing exact head creates no checkout');
+ }
  assert(ws.read(id,claim,'subject','src/a.txt').text==='a\n','file under an in-scope directory read');
  denied(()=>ws.read(id,claim,'subject','private/outside.txt'),'read');
  denied(()=>ws.read(id,claim,'subject','srcother/b.txt'),'read of a sibling that only shares a name prefix');

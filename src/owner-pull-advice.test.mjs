@@ -83,9 +83,10 @@ test('new guidance changes the instruction digest, not the declared tool schema'
     const current=createWorkerInstructionRelease(db,options);
     for(const worker of ['dot','muse']){
       const owner={...principal,worker};
-      assert.match(current.pending(owner).instructions,/list_pending supports free_slots/);
-      const prior=current.pending(owner).instructions.split('\n').slice(1).join('\n');
-      const old=createWorkerInstructionRelease(db,{...options,instructions:prior});
+      const installed=current.pending(owner).instructions;
+      assert.match(installed,/use only the live grant/);
+      assert.doesNotMatch(installed,/free_slots/,'capacity hints belong to the negotiated tool, not installed guidance');
+      const old=createWorkerInstructionRelease(db,{...options,instructions:'Read the current assignment before taking action.'});
       assert.notEqual(old.metadata.instructions_sha256,current.metadata.instructions_sha256);
       assert.equal(old.metadata.schema_sha256,current.metadata.schema_sha256);
       assert.equal(current.refusal(owner,old.metadata,'list_pending'),null);

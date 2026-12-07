@@ -13,12 +13,26 @@ process.env.HOME = path.join(root, 'home'); // the default prepared store lives 
 fs.mkdirSync(process.env.HOME, { recursive: true, mode: 0o700 });
 process.on('exit', () => { try { for (const dir of fs.readdirSync(root)) thaw(path.join(root, dir)); } catch {} fs.rmSync(root, { recursive: true, force: true }); });
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
-const { prepareGoModules, resolvePreparedGoModules, pruneGoStore, unsupportedGoModules, goModulesUnsupported } = await import('../src/prepared-go-modules.mjs');
+const { prepareGoModules, resolvePreparedGoModules, pruneGoStore, unsupportedGoModules, goModulesUnsupported, verifiedHostGoVersion } = await import('../src/prepared-go-modules.mjs');
+
+test('only a successful Go SDK probe qualifies as prepared-cache runtime', () => {
+  assert.equal(typeof verifiedHostGoVersion, 'function');
+  for (const stdout of ['Go: Unknown option: version\n', 'go1.24.1\nextra output', '']) {
+    assert.equal(verifiedHostGoVersion({ status: 0, stdout }), null);
+  }
+  assert.equal(verifiedHostGoVersion({ status: 1, stdout: 'go1.24.1\n' }), null);
+  assert.equal(verifiedHostGoVersion({ status: null, error: { code: 'ENOENT' } }), null);
+  assert.equal(verifiedHostGoVersion({ status: 0, stdout: 'go1.24.1\n' }), 'go1.24.1');
+  assert.equal(verifiedHostGoVersion({ status: 0, stdout: 'go1.25rc1\n' }), 'go1.25rc1');
+});
 const { runHostBudget } = await import('../src/host-budget.mjs');
-const hasGo = fs.existsSync('/usr/bin/go');
+// A file named go may not be the Go SDK. Do not bootstrap Go fixtures on that host.
+const sdkProbe = spawnSync('/usr/bin/go', ['env', 'GOVERSION'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', GOTOOLCHAIN: 'local' } });
+const reportedGo = sdkProbe.stdout?.trim() ?? '';
+const hasGo = sdkProbe.status === 0 && /^go\d+\.\d+(?:\.\d+|(?:beta|rc)\d+)?$/.test(reportedGo);
 const linux = process.platform === 'linux' && hasGo;
 
-const goVersion = !hasGo ? 'go1.21' : spawnSync('/usr/bin/go', ['env', 'GOVERSION'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', GOTOOLCHAIN: 'local' } }).stdout.trim();
+const goVersion = hasGo ? reportedGo : 'go1.21';
 const goLine = goVersion.replace(/^go(\d+\.\d+).*/, '$1'); // the host's own version: the toolchain never needs to switch here
 const run = (cmd, args, cwd, env = {}) => { const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: root, GOCACHE: path.join(root, 'gocache'), GOMODCACHE: path.join(root, 'gomod'), GOFLAGS: '-modcacherw', ...env } }); if (r.status !== 0) throw new Error(r.stderr || r.stdout); return r.stdout; };
 
@@ -56,7 +70,7 @@ test('unsupported go.mod shapes are named, and a plain one is not', () => {
 test('no go.mod is nothing to prepare; unprepared and unsupported are distinct errors', () => {
   const none = fs.realpathSync(fs.mkdtempSync(path.join(root, 'none-')));
   assert.equal(resolvePreparedGoModules(none), null);
-  assert.throws(() => resolvePreparedGoModules(app), { code: 'dependencies_unprepared' });
+  assert.throws(() => resolvePreparedGoModules(app), { code: hasGo ? 'dependencies_unprepared' : 'dependencies_unsupported' });
   const local = repo('local', 'module a\n\ngo 1.21\n\nreplace example.org/dep => ../dep\n');
   assert.throws(() => prepareGoModules(local), { code: 'dependencies_unsupported' });
   const work = repo('work', 'module a\n\ngo 1.21\n', { 'go.work': 'go 1.21\n\nuse .\n' });
