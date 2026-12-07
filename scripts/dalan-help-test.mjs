@@ -20,6 +20,10 @@ test('no arguments print grouped help and exit 0', () => {
   assert.match(run.stdout, /dalan help --all/);
   assert.ok(run.stdout.split('\n').length < 40, 'the first screen stays short');
   assert.ok(!run.stdout.includes('break-usage-backfill'), 'internal commands stay off the first screen');
+  assert.match(run.stdout, /^  offer\s/m);
+  assert.match(run.stdout, /^  service\s/m);
+  const all = dalan('help', '--all').stdout;
+  for (const name of ['correct-active', 'follow', 'paths']) assert.match(all, new RegExp('^  ' + name + '\\s', 'm'));
   assert.ok(!run.stdout.includes('|'), 'no jammed usage line');
 });
 
@@ -74,7 +78,7 @@ test('per-command help prints usage and does not run the command', () => {
 
 test('every command the CLI dispatches has a help entry', () => {
   const source = fs.readFileSync('bin/dot-worker.mjs', 'utf8');
-  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', 'jobs', 'events']); // bin/dalan.mjs dispatches these before the CLI loads
+  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', 'jobs', 'events', 'admission-accuracy', 'offer', 'follow', 'correct-active']); // bin/dalan.mjs dispatches these before the CLI loads (jobs/events/admission-accuracy via READ_API_COMMANDS)
   for (const line of source.match(/^ {4}case '[a-z-]+'(?:: case '[a-z-]+')*/gm)) for (const m of line.matchAll(/'([a-z-]+)'/g)) dispatched.add(m[1]);
   const documented = new Set(COMMANDS.map(c => c.name));
   for (const name of dispatched) assert.ok(documented.has(name), `${name} has no entry in src/cli-help.mjs`);
