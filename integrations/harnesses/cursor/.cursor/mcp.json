@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dalan": {
+      "command": "dalan",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

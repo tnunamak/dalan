@@ -1,0 +1,52 @@
+import { createHash } from 'node:crypto';
+import { redactOutput } from './redaction.mjs';
+
+// Call only from operations that already proved exact owner authority. The
+// server-generated marker is about this response, not data inside a report.
+export function ownerReportProjection(row, exactOwner = false) {
+  const out={...row};
+  delete out.owner_report_exact;
+  if(out.report&&!exactOwner)out.report={...out.report,summary:redactOutput(out.report.summary),result:redactOutput(out.report.result)};
+  if(Array.isArray(out.progress)&&!exactOwner)out.progress=out.progress.map(item=>({...item,note:redactOutput(item.note)}));
+  if(exactOwner&&(out.report||out.progress?.length))out.owner_report_exact=true;
+  return out;
+}
+
+// Only the selected prose is exempted; all surrounding fields use the ordinary
+// protection. Callers must independently know this was an owner-read operation.
+export function encodeRequesterResult(value, allowOwnerExact = false) {
+  if(!allowOwnerExact||value?.owner_report_exact!==true)return JSON.stringify(redactOutput(value));
+  const prose={};
+  const rest={...value};
+  for(const k of ['report_summary','report_result','blocker_text']) if(typeof rest[k]==='string') {
+    prose[k]=rest[k];delete rest[k];
+  }
+  const fields={};
+  if(rest.report) {
+    rest.report={...rest.report};
+    for(const k of ['summary','result'])if(typeof rest.report[k]==='string') {
+      fields[k]=rest.report[k];delete rest.report[k];
+    }
+  }
+  const notes=[];
+  if(Array.isArray(rest.progress))rest.progress=rest.progress.map((entry,i)=>{
+    if(typeof entry?.note!=='string')return entry;
+    const {note,...metadata}=entry;notes[i]=note;return metadata;
+  });
+  const clean=redactOutput(rest);
+  Object.assign(clean,prose);
+  if(clean.report)Object.assign(clean.report,fields);
+  if(Array.isArray(clean.progress))clean.progress.forEach((entry,i)=>{if(Object.hasOwn(notes,i))entry.note=notes[i];});
+  return JSON.stringify(clean);
+}
+
+// A worker upload cannot acquire this exemption by naming an artifact or
+// placing similarly shaped data in its result. The trusted finish transaction
+// binds the generated id and digest into the authoritative report snapshot.
+export function isExactOwnerArtifact(row,report,bytes) {
+  const ref=report?.workspace_evidence?.owner_report_artifact;
+  return row?.kind==='owner-report'&&report?.request_id===row.request_id&&
+    ref?.kind==='owner-report'&&ref.artifact_id===row.id&&ref.sha256===row.sha256&&
+    ref.size===row.size&&bytes.length===row.size&&
+    createHash('sha256').update(bytes).digest('hex')===ref.sha256;
+}

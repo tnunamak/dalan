@@ -47,12 +47,12 @@ test('canonical JSON sorts nested keys and preserves array order', () => {
   assert.throws(() => canonicalJson({ bad: Infinity }, 'bad_value'), { code: 'bad_value' });
 });
 
-test('canonical JSON follows JSON index ordering for numeric-looking keys', () => {
+test('canonical JSON orders numeric-looking keys by UTF-16 code unit', () => {
   const entries = [
     ['z', 'tail'], ['10', 'ten'], ['4294967295', 'not-an-index'],
     ['01', 'leading-zero'], ['2', 'two'], ['4294967294', 'last-index'],
   ];
-  const expected = '{"2":"two","10":"ten","4294967294":"last-index","01":"leading-zero","4294967295":"not-an-index","z":"tail"}';
+  const expected = '{"01":"leading-zero","10":"ten","2":"two","4294967294":"last-index","4294967295":"not-an-index","z":"tail"}';
   assert.equal(canonicalJson(Object.fromEntries(entries)), expected);
   assert.equal(canonicalJson(Object.fromEntries([...entries].reverse())), expected);
 });
@@ -261,7 +261,7 @@ test('canonical JSON does not normalize distinct Unicode strings', () => {
 test('canonical JSON gives numbered display rows a stable order across insertion orders', () => {
   const first = Object.fromEntries([['10', 'ten'], ['2', 'two'], ['title', 'Rows'], ['note', 'Ready']]);
   const second = Object.fromEntries([['note', 'Ready'], ['2', 'two'], ['title', 'Rows'], ['10', 'ten']]);
-  const expected = '{"2":"two","10":"ten","note":"Ready","title":"Rows"}';
+  const expected = '{"10":"ten","2":"two","note":"Ready","title":"Rows"}';
   assert.equal(canonicalJson(first), expected);
   assert.equal(canonicalJson(second), expected);
 });

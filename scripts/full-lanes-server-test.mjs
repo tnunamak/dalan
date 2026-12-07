@@ -10,7 +10,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
 const home=fs.mkdtempSync(path.join(root,'full-lanes-server-'));
-const env={...fixtureEnv(home),HOME:home,DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+const env={...fixtureEnv(home),HOME:home,DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'300000'};
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
 fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify({max_claimed_outer_assignments:8,worker_lane_capacity:8}),{mode:0o600});
 const server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});
@@ -35,16 +35,45 @@ try {
   while(!port&&!exited&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
   assert.ok(port,'isolated server did not become ready: '+errors);
   secret=fs.readFileSync(path.join(home,'.config/dalan/env'),'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
+  const submit=id=>admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)});
+  assert.equal((await submit('req_collision')).status,200);
+  // Independent acquisitions see the same ready work before either claims.
+  for (const reply of await Promise.all([rpc('list_pending'),rpc('list_pending')])) {
+    assert.equal(parse(reply).assignments[0].request_id,'req_collision');
+  }
+  const winner={next:1,claimant:'fixture-winner',acquisition_id:'collision-winner-cycle'};
+  const rival={next:1,claimant:'fixture-rival',acquisition_id:'collision-empty-cycle'};
+  const [won]=parse(await rpc('claim',winner)).claims;
+  assert.equal(won.request_id,'req_collision');
+  const stale=await rpc('claim',{request_id:won.request_id,claimant:rival.claimant,acquisition_id:'collision-named-cycle'});
+  assert.equal(stale.isError,true);
+  assert.equal(JSON.parse(stale.content[0].text).error,'claim_busy');
+  assert.deepEqual(parse(await rpc('claim',rival)).claims,[]);
+  assert.equal(parse(await rpc('list_pending')).ready_queued,0);
+
+  assert.equal((await submit('req_after_collision')).status,200);
+  const retry=await rpc('claim',rival);
+  assert.equal(retry.isError,true);
+  assert.match(retry.content[0].text,/acquisition_id was already used/);
+  const refreshed=parse(await rpc('list_pending'));
+  assert.equal(refreshed.assignments[0].request_id,'req_after_collision');
+  const [following]=parse(await rpc('claim',{...rival,acquisition_id:'collision-new-cycle'})).claims;
+  assert.equal(following.request_id,'req_after_collision');
+  const [replayed]=parse(await rpc('claim',winner)).claims;
+  assert.equal(replayed.claim_id,won.claim_id);
+  assert.equal(replayed.epoch,won.epoch);
+  for (const grant of [won,following]) {
+    parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'completed',result:'done'}));
+  }
+  console.log('PASS stale named claim keeps its refusal and a fresh batch acquires only after a re-list');
+
   for(let i=0;i<10;i++) assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment('req_full_'+i)})).status,200);
-  const listed=parse(await rpc('list_pending'));
+  const listed=parse(await rpc('list_pending',{free_slots:8}));
   assert.equal(listed.free_lanes,8);
-  // Reproduce the observed client: list, claim one by id, then follow the exact next call in the reply.
-  const first=parse(await rpc('claim',{request_id:listed.assignments[0].request_id,claimant:'fixture'}));
-  const earlyProgress=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'starting'}));
-  const held=[first,...(first.claims??[])];
-  const next=/^claim with next=(\d+) now$/.exec(first.next_action??'');
-  if(next) held.push(...parse(await rpc('claim',{next:Number(next[1]),claimant:'fixture',acquisition_id:'literal-first-cycle'})).claims);
-  assert.ok(held.length>=6,`literal reply follower should hold at least 6 claims after first claim cycle; held ${held.length}`);
+  assert.equal(listed.demand_source,'worker_declared');
+  const {claims:held}=parse(await rpc('claim',{next:listed.recommended_claims,claimant:'fixture',acquisition_id:'declared-first-cycle'}));
+  assert.equal(held.length,8);
+  const [first]=held;
   const check=(reply,free,ready)=>{
     assert.deepEqual(Object.keys(reply).slice(0,3),['next_action','free_lanes','ready_queued']);
     assert.equal(reply.free_lanes,free);
@@ -52,16 +81,14 @@ try {
   };
   check(listed,8,10);
   assert.equal(listed.next_action,'claim with next=8 now');
-  check(first,7,9);
-  check(earlyProgress,7,9);
-  assert.equal(earlyProgress.next_action,'claim with next=7 now');
   const progress=parse(await rpc('progress',{request_id:first.request_id,claim_id:first.claim_id,note:'working'}));
   check(progress,0,2);
   assert.doesNotMatch(progress.next_action,/claim with next=/);
   const finished=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
   check(finished,1,2);
-  assert.equal(finished.next_action,'claim with next=1 now');
-  const replacement=parse(await rpc('claim',{next:1,claimant:'fixture',acquisition_id:'literal-finish-cycle'}));
+  const refill=parse(await rpc('list_pending',{free_slots:1}));
+  assert.equal(refill.next_action,'claim with next=1 now');
+  const replacement=parse(await rpc('claim',{next:refill.recommended_claims,claimant:'fixture',acquisition_id:'declared-finish-cycle'}));
   check(replacement,0,1);
   assert.equal(replacement.claims.length,1);
   // Admission state wins over free capacity: never invite a claim during maintenance.
@@ -78,7 +105,7 @@ try {
   const quiesced=parse(await rpc('list_pending'));
   check(quiesced,1,1);
   assert.doesNotMatch(quiesced.next_action,/claim with next=/);
-  console.log('PASS literal batch reply follower fills eight lanes and refills after finish');
+  console.log('PASS eight declared slots fill and refill only on worker demand');
 } finally {
   if(!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;}
   fs.rmSync(home,{recursive:true,force:true});

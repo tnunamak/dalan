@@ -51,10 +51,52 @@ export function buildInbox(states,scope,{cutoff=null}={}) {
   return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(unknown.length?{unknown}:{})};
 }
 
+
+// Keep passive reads bounded without changing wait/mark-read behavior. The
+// caller supplies the non-consuming route, not a fallback to a result fetch.
+export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3}={}) {
+  const pages=[];
+  for(let i=0;i===0||i<receipts.length;i+=500) pages.push(receipts.slice(i,i+500));
+  const deadline=performance.now()+budgetMs, results=new Array(pages.length);
+  let cursor=0;
+  await Promise.all(Array.from({length:Math.min(concurrency,pages.length)},async()=>{
+    while(cursor<pages.length) {
+      const time=Math.floor(deadline-performance.now());
+      if(time<=0) return;
+      const index=cursor++, page=pages[index];
+      try {
+        const result=await readPage(page.map(x=>({id:x.id,capability:x.token})),time);
+        if(!Array.isArray(result?.states)) throw new Error('invalid inbox page');
+        const owned=new Set(page.map(x=>x.id)), states=[];
+        for(const state of result.states) if(owned.delete(state?.request_id)) states.push(state);
+        results[index]={states,missing:owned.size};
+      } catch(error) { results[index]={error}; }
+    }
+  }));
+  const states=[], failed=[];
+  let unresolved=0, resolvedPages=0;
+  for(const [index,page] of pages.entries()) {
+    const part=results[index];
+    if(part?.states) {
+      resolvedPages++;
+      for(const state of part.states) states.push(state);
+      if(!part.missing) continue;
+    }
+    failed.push(index+1);
+    unresolved+=part?.missing??page.length;
+  }
+  const partial = failed.length ? {partial_read:{failed_pages:failed,unresolved_receipts:unresolved}} : {};
+  if (resolvedPages > 0) return {states,...partial};
+  if (pages.every((_, index) => results[index]?.error?.http_status === 404)) return {legacy:true,states:[]};
+  const error = results.find(part => part?.error && part.error.http_status !== 404)?.error;
+  return {states,...partial,...(error ? {error} : {})};
+}
+
 export function formatInbox(inbox) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
-  if(!inbox.total) return hidden?`inbox empty\n${hidden}`:'inbox empty';
-  const lines=[];
+  const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
+  if(!inbox.total) return [partial||'inbox empty',hidden].filter(Boolean).join('\n');
+  const lines=partial?[partial]:[];
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+held;

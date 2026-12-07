@@ -227,7 +227,15 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore) {
 
 export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.laneCapacity??6}={}) {
   const db=store.db, nowMs=store.nowMs();
-  if(since!==null&&(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(since)||!Number.isFinite(Date.parse(since)))) throw new Error('since must be an RFC 3339 time with offset');
+  if (since !== null) {
+    const match = typeof since === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(since);
+    const [,y,m,d] = match || [];
+    const year = Number(y), month = Number(m), day = Number(d);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const lastDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    if (!match || !(day >= 1 && day <= lastDay) || !Number.isFinite(Date.parse(since)))
+      throw new Error('since must be an RFC 3339 time with offset');
+  }
   const sinceMs=since===null?nowMs-defaultWindowMs:Date.parse(since), sinceText=new Date(sinceMs).toISOString();
   if(sinceMs>=nowMs) throw new Error('since must be in the past');
   const rolledUpBefore=db.prepare('SELECT rolled_up_before FROM lifecycle_retention WHERE id=1').get().rolled_up_before;

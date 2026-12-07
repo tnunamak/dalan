@@ -37,8 +37,8 @@ export function assertPrivateDir(dir) {
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) fail(`directory ${dir} must belong to the bridge user`);
 }
 
-// Write to a new 0600 file, flush it, then rename it over the target. A crash leaves the old file or the new file, never half of one.
-export function writeAtomic(file, text) {
+// Publish a complete 0600 file. A create-only writer keeps any existing file.
+export function writeAtomic(file, text, {createOnly=false}={}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
@@ -50,7 +50,10 @@ export function writeAtomic(file, text) {
     throw error;
   }
   fs.closeSync(fd);
-  fs.renameSync(temp, file);
+  if(createOnly) {
+    try { fs.linkSync(temp, file); }
+    finally { fs.rmSync(temp, { force: true }); }
+  } else fs.renameSync(temp, file);
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }

@@ -77,7 +77,7 @@ try {
   const key=fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
   assert.equal((await admin('/lifecycle','POST',{id,type:'accepted'},{'x-operator-key':key})).value.error,'only type integrated is accepted');
   assert.equal((await admin('/lifecycle','POST',{id,type:'integrated'})).value.error,'invalid operator key');
-  assert.equal((await admin('/accept','POST',{id})).value.error,'invalid owner capability');
+  assert.equal((await admin('/accept','POST',{id})).value.code,'owner_access_unavailable');
   assert.deepEqual(events(id).map(e=>[e.type,e.actor,e.reason]),[
     ['queued','owner',null],['claimed','worker:dot','new'],['working','worker:dot',null],
     ['check_skipped','worker:dot','check_id=missing;this job has execution=none; run_check needs execution=host'],

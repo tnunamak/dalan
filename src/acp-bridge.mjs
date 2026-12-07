@@ -1,4 +1,7 @@
-import { materialize } from './patch-apply.mjs';
+import { workerRunEvidenceLines } from './worker-runs.mjs';
+import { adviceFromVerdict } from './requester-advice.mjs';
+export { workerRunEvidenceLines };
+import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
 // Bridge-facing pieces of the ACP adapter (bin/dot-acp-agent.mjs): the admin-socket client, the owner token, brief and
 // request-id rules, submit eligibility and the payload builder. Nothing here speaks ACP.
@@ -12,10 +15,12 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { submissionLimits } from './submission-policy.mjs';
-import { readOrCreateSecret, ownerToken } from '../integrations/t3/acp-kit/src/capability.mjs';
+import { isLiteralScopePath, submissionLimits, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+import { readablePath } from './path-syntax.mjs';
+import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
-import { adminSocketPathError, adminSocketPath } from './admin-socket.mjs';
+import { adminSocketPath } from './admin-socket.mjs';
+export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
 
 // Shared with external ACP adapters: integrations/t3/acp-kit.
 export { readOrCreateSecret, ownerToken, CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock };
@@ -32,81 +37,32 @@ export function paths(env = process.env) {
   };
 }
 
-// ---------------------------------------------------------------- admin socket
-export class BridgeError extends Error {
-  constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
-}
-export const transient = e => e.kind === 'transport' || e.http_status >= 500;
-
-export function adminRequest(socket, route, { method = 'GET', payload, token, signal, timeoutMs } = {}) {
-  const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
-  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
-  const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
-  const url = new URL(route, 'http://localhost');
-  const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
-  const deadlineMs = timeoutMs ?? (pollMs ? pollMs + graceMs : baseMs);
-  return new Promise((resolve, reject) => {
-    const socketPathError = adminSocketPathError(socket);
-    if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
-    const bytes = payload ? JSON.stringify(payload) : '';
-    let timer;
-    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}) };
-    const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
-      let out = '';
-      res.on('data', b => { out += b; });
-      res.on('error', fail);
-      res.on('aborted', () => fail(new Error('admin response aborted')));
-      res.on('end', () => {
-        clearTimeout(timer);
-        let value;
-        try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
-        if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode), value?.verdict ? { verdict: value.verdict, reasons: value.reasons, bytes: value.bytes, retry_after_seconds: value.retry_after_seconds } : {}));
-        else resolve(value);
-      });
-    });
-    req.on('error', fail);
-    timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
-    req.end(bytes);
-  });
-}
-
-// A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
-// Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
-// listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
-// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
-// sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
-export async function adminRequestThroughRestart(socket, route, options = {}) {
-  const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
-  const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
-  const until = Date.now() + budgetMs;
-  const read = (options.method ?? 'GET') === 'GET';
-  for (;;) {
-    try { return await adminRequest(socket, route, options); }
-    catch (e) {
-      const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
-      const quiescing = /bridge_quiescing/.test(e.message ?? '');
-      const retry = unsent || quiescing || (read && e.kind === 'transport');
-      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
-      await new Promise(resolve => setTimeout(resolve, stepMs));
-    }
-  }
-}
-
 // Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
+export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallClockMs = 30_000) {
   return new Promise(resolve => {
+    let timer, settled = false;
+    const finish = value => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+      return true;
+    };
     const req = http.request({ socketPath: socket, path: `/artifact?id=${encodeURIComponent(artifactId)}`, headers: { 'x-owner-capability': token } }, res => {
       const chunks = [];
-      res.on('data', b => chunks.push(b));
-      res.on('error', () => resolve(null));
+      res.on('data', b => { if (!settled) chunks.push(b); });
+      res.on('error', () => finish(null));
+      res.on('aborted', () => finish(null));
       res.on('end', () => {
+        if (settled) return;
         const data = Buffer.concat(chunks);
-        resolve(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
+        finish(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
       });
     });
-    req.on('error', () => resolve(null));
-    req.setTimeout(timeoutMs, () => req.destroy());
+    req.on('error', () => finish(null));
+    const expire = () => { if (finish(null)) req.destroy(); };
+    req.setTimeout(timeoutMs, expire);
+    timer = setTimeout(expire, wallClockMs);
     req.end();
   });
 }
@@ -115,8 +71,11 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000) {
 // The brief the worker sees is the prompt without the router's token line. The root decision id keys the bridge request.
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
-export function parsePrompt(prompt) {
-  const { id: root, text, brief } = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+export function parsePrompt(prompt, { worker = null } = {}) {
+  const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
+  const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')
+    ? parseIdentity(prompt, { prefix: 'muse-decision', idPattern })
+    : legacy;
   // Without a token the identity is the text after the T3 preamble, so a resend with or without a role maps to one request.
   const lines = brief.split('\n');
   let priority = 'normal', requirements = [];
@@ -127,8 +86,18 @@ export function parsePrompt(prompt) {
       if (!['normal', 'background'].includes(priority)) throw new Refusal('priority must be normal or background');
     } else requirements = line.slice(9).trim().split(/[,\s]+/).filter(Boolean);
   }
-  return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(text).slice(0, 24)}` };
+  // Anonymous retries share an identity only within the selected worker.
+  const identity = worker === null ? text : JSON.stringify([worker, text]);
+  return { brief: lines.join('\n').trim(), priority, requirements, root, requestRoot: root ?? `acp-${sha256(identity).slice(0, 24)}` };
 }
+export const nativeContinuingHandle=id=>'sg_'+sha256('native-acp-continuation-v1:'+id);
+export function parseNativeFollow(brief) {
+  if(!/^Follow-up(?:\s|$)/i.test(brief))return null;
+  const match=/^Follow-up ([-\w]{8,128})\r?\n([\s\S]+)$/i.exec(brief);
+  if(!match||!match[2].trim())throw new Refusal('Use Follow-up WORK_ID on the first line and the new task below it. No work was submitted.');
+  return {prior:match[1],brief:match[2].trim()};
+}
+
 // Attempt 1 is the root itself. After a cancelled or expired row the next attempt is `<root>_r<n>` (the bridge accepts only
 // [-\w] in a request id, so the doc's `#` separator cannot be used).
 export const attemptId = (root, n) => {
@@ -143,10 +112,11 @@ export class Refusal extends Error {
 }
 // The words a requester reads for a typed refusal: each reason with its fix, plus the byte accounting when a limit is the cause.
 export function verdictRefusal(order) {
+  const advice=adviceFromVerdict(order);
   const lines = (order.reasons ?? []).map(r => `${r.message}${r.candidates?.length ? ` (did you mean ${r.candidates.join(' or ')}?)` : ''}. Fix: ${r.fix}`);
   const retry = order.verdict === 'defer' && order.retry_after_seconds ? ` Retry in about ${Math.round(order.retry_after_seconds / 60) || 1} min.` : '';
   const failure_type=order.verdict==='defer'?'deferred':order.verdict==='clarify'?'clarification_required':'admission_refused';
-  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, failure_type_source:'bridge_work_order_verdict' });
+  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, ...(advice.length?{requester_advice:advice}:{}), failure_type_source:'bridge_work_order_verdict' });
 }
 
 export function unnamedWorkerRefusal(status, worker) {
@@ -210,10 +180,10 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
 
 const execFileAsync = promisify(execFile);
 // Async so a slow git never blocks the event loop (ACP notifications, the cancel window); each call is killed after the timeout.
-async function git(cwd, args) {
+async function git(cwd, args, { raw = false } = {}) {
   try {
     const r = await execFileAsync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
-    return { ok: true, out: r.stdout.trim(), err: r.stderr.trim() };
+    return { ok: true, out: raw ? r.stdout : r.stdout.trim(), err: r.stderr.trim() };
   } catch (e) { return { ok: false, out: (e.stdout || '').trim(), err: (e.stderr || e.message).trim() }; }
 }
 export function githubRepoOf(url) {
@@ -279,6 +249,59 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   return base ? { inputs: [{ github_repo: repo, base_sha: base, head_sha: base }], packBase: base } : { inputs: [], note: NO_REPO_NOTE };
 }
 
+// This is requester-side evidence only. Report counts without putting local paths into the assignment.
+async function omittedLocalChanges(cwd, base, packedPaths = new Set()) {
+  const revisionRange = ['HEAD', '--not', base, '--remotes=origin', '--'];
+  const [status, commits] = await Promise.all([
+    git(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { raw: true }),
+    git(cwd, ['rev-list', '--count', ...revisionRange]),
+  ]);
+  const tracked = [], untracked = [], lines = [];
+  const paths = files => {
+    const list = files.slice(0, 10).map(file => JSON.stringify(file.length > 180 ? `${file.slice(0, 179)}…` : file));
+    if (files.length > list.length) list.push(`+${files.length - list.length} more`);
+    return list.length ? `: ${list.join(', ')}` : '';
+  };
+  if (status.ok) {
+    for (const entry of status.out.split('\0').filter(Boolean)) {
+      const file = entry.slice(3);
+      if (!packedPaths.has(file)) (entry.startsWith('?? ') ? untracked : tracked).push(file);
+    }
+    for (const [label, files] of [['uncommitted', tracked], ['untracked', untracked]]) {
+      if (files.length) lines.push(`${files.length} ${label} file${files.length === 1 ? '' : 's'}${paths(files)}`);
+    }
+  } else {
+    lines.push('Uncommitted and untracked files could not be listed.');
+  }
+  if (commits.ok) {
+    const count = Number(commits.out);
+    if (count) {
+      const touched = await git(cwd, ['log', '--format=', '--name-only', '-z', '--no-renames', '--diff-merges=first-parent', ...revisionRange], { raw: true });
+      const files = touched.ok ? [...new Set(touched.out.split('\0').filter(Boolean))].sort() : null;
+      const detail = files ? ` touching ${files.length} path${files.length === 1 ? '' : 's'}${paths(files)}` : ' (changed paths unavailable)';
+      lines.push(`${count} unpushed commit${count === 1 ? '' : 's'}${detail}`);
+    }
+  } else {
+    lines.push('Unpushed commits relative to the pin could not be listed.');
+  }
+  return lines.length ? `\nLocal changes excluded from the worker's checkout and brief (commit history is excluded even when a text diff is included):\n- ${lines.join('\n- ')}` : '';
+}
+
+async function checkoutMatchesInput(cwd, input, repoOf = githubRepoOf) {
+  if (!cwd || !input) return false;
+  const origin = await git(cwd, ['remote', 'get-url', 'origin']);
+  return origin.ok && repoOf(origin.out)?.toLowerCase() === input.github_repo.toLowerCase();
+}
+
+// A correction uses the stored pin but sends a new brief without the previous packed diff.
+export async function correctionRepositoryContext(cwd, assignment) {
+  const input = assignment.inputs?.[0];
+  if (!input) return 'No repository input was submitted. The worker sees only the material in the brief.';
+  const base = input.head_sha ?? input.base_sha;
+  const omitted = await checkoutMatchesInput(cwd, input) ? await omittedLocalChanges(cwd, base) : '';
+  return `Repository input: ${input.github_repo} at pinned commit ${base}. The worker reads this commit and the brief.${omitted}`;
+}
+
 // Async end to end (git runs as child processes with timeouts), so packing never blocks ACP notifications or the cancel window.
 // A text-only worker (DOT_ACP_TEXT_ONLY=1) never gets repository inputs; builds are then refused by the no-inputs rule below.
 export const TEXT_ONLY_NOTE = 'Text-only job: there is no repository or file access. Answer from this brief alone.';
@@ -295,18 +318,50 @@ export function sizeRefusal(message, requestBytes) {
   return `${head}: ${split}; the limit is ${fmt(limit)}; cut at least ${fmt(cut)} bytes from your request${extra > 0 ? ' (pushing your local work drops the added context)' : ''}`;
 }
 export async function prepareAssignment(request, options, env = process.env) {
+  return (await prepareAssignmentWithContext(request, options, env)).assignment;
+}
+export async function prepareAssignmentWithContext(request, options, env = process.env) {
   try {
-    const assignment = await prepareUnexplained(request, options, env);
+    const prepared = await prepareUnexplained(request, options, env);
     // The bridge repeats this check; making it here too refuses before the round trip, with the same numbers.
-    const total = Buffer.byteLength(assignment.brief);
+    const total = Buffer.byteLength(prepared.assignment.brief);
     if (total > submissionLimits.brief) throw new Error(`brief: ${total} UTF-8 bytes exceeds ${submissionLimits.brief}`);
-    return assignment;
+    return prepared;
   } catch (error) {
     const text = sizeRefusal(error.message, Buffer.byteLength(request.brief));
     if (text) throw new Refusal(text);
     throw error;
   }
 }
+// Older hosts carry explicit repository intent in a marked first line. The
+// existing submission compiler still authorizes the pinned tree and paths.
+export function explicitReadIntent(brief) {
+  const lines=brief.split(/\r?\n/);
+  const markers=[];
+  let fence=null,buildMarker=false;
+  for(const [index,line] of lines.entries()) {
+    const delimiter=/^[ \t]*(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if(delimiter) {
+      if(!fence) fence=delimiter;
+      else if(delimiter[0]===fence[0]&&delimiter.length>=fence.length) fence=null;
+    } else if(!fence) {
+      if(/^[ \t]*\[dalan-read\b/i.test(line)) markers.push(index);
+      if(/^[ \t]*\[dot-build\b/i.test(line)) buildMarker=true;
+    }
+  }
+  if(!markers.length) return null;
+  const header=/^\[dalan-read\][ \t]+([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([a-f0-9]{40})[ \t]+(\S+(?:[ \t]+\S+)*)[ \t]*$/i.exec(lines[0]);
+  if(!header||markers.length!==1||markers[0]!==0||buildMarker) {
+    throw new Refusal('Use one first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.');
+  }
+  const [,repo,sha,list]=header;
+  const scope=list.split(/[ \t]+/).map(file=>file.replace(/^\.\//,''));
+  if(scope.length>200||new Set(scope).size!==scope.length||!scope.every(file=>readablePath(file)&&isLiteralScopePath(file))) {
+    throw new Refusal('The [dalan-read] line must name distinct repository-relative paths.');
+  }
+  return {repo,sha:sha.toLowerCase(),scope};
+}
+
 async function prepareUnexplained({ cwd, ...request }, options, env) {
   // A text-only worker cannot open host files, so a brief that names one would end BLOCKED after a wake-up cycle. Refuse
   // at submit, while the sender can still paste the content. URLs and repository-relative names are allowed.
@@ -316,9 +371,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
   const build = isBuild(request.brief);
+  const explicitRead = explicitReadIntent(request.brief);
   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
   // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
-  const named = namedRepoInputs(request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
+  const named = namedRepoInputs(explicitRead ? `${explicitRead.repo}@${explicitRead.sha}` : request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
   const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
   const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
   if (named?.refused) {
@@ -334,7 +390,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
     if (named?.inputs && build) {
       const actual = context.inputs[0], requested = named.inputs[0];
-      // A build's path checks below inspect the local HEAD. Do not classify paths against a different tree.
+      // The build patch must apply to the caller's own pushed checkout.
       if (!actual || context.packBase || context.note || actual.github_repo.toLowerCase() !== requested.github_repo.toLowerCase() ||
           actual.head_sha !== requested.head_sha)
         throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
@@ -342,42 +398,50 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     }
   }
   if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
-  const newFiles = [];
   // A build patch must apply to the requester's own commit: no packed local diff and no text-only fallback.
-  if (build && !buildScope(request.brief).length) throw new Refusal(BUILD_NEEDS_SCOPE);
   if (build && (!context.inputs.length || context.packBase || context.note))
     throw new Refusal(env.DOT_ACP_TEXT_ONLY === '1' ? BUILD_NEEDS_PUSHED : await buildCheckoutRefusal(cwd, options));
+  let denyPathTerms;
+  let brief=request.brief;
   if (build) {
-    const why = buildIneligible(context.inputs[0].github_repo, buildScope(request.brief));
-    if (why) throw new Refusal(why);
-    // Each listed path is a file at HEAD or a new file; a directory would widen the scope past the file bound and path terms.
-    // A path absent at HEAD is a new file the worker creates, as a local subagent would: it goes to output_paths.
-    for (const p of buildScope(request.brief)) {
-      const kind = await git(cwd, ['cat-file', '-t', `HEAD:${p}`]);
-      if (kind.out === 'tree') throw new Refusal(`[dot-build] lists a directory (${p}); list files`);
-      // Only a path git reports as absent from HEAD is a new file; any other git failure (timeout, bad object store) refuses.
-      if (!kind.ok && !/does not exist in|exists on disk, but not in|Not a valid object name|invalid object name/i.test(kind.err)) throw new Refusal(`[dot-build] could not read ${p} at HEAD: ${kind.err.slice(0, 160)}`);
-      if (!kind.ok) newFiles.push(p);
-    }
+    const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
+    if (policy.reason) throw new Refusal(policy.reason);
+    denyPathTerms = policy.terms;
+    const [marker,...body]=brief.split('\n');
+    const hints=marker.trim().split(/[ 	]+/).slice(1)
+      .filter(file=>!matchesCredentialPathTerm(file,denyPathTerms)&&!withheldRepoPath(file));
+    brief=[[BUILD_MARKER,...hints].join(' '),...body].join('\n');
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
-  const assignment = { ...buildAssignment({ ...request, inputs: context.inputs, build, newFiles, repoScope: build && buildExecution(env) === 'host' }), acp_brief_hash: sha256(request.brief) };
-  if (context.packBase) return packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE);
-  if (context.untracked && !build) return { ...assignment, brief: `${UNTRACKED_NOTE}\n\n${assignment.brief}` };
-  return context.note ? { ...assignment, brief: `${context.note}\n\n${assignment.brief}` } : assignment;
+  let assignment = { ...buildAssignment({ ...request, brief, inputs: context.inputs, build, denyPathTerms }), acp_brief_hash: sha256(request.brief), ...(explicitRead ? { scope_paths: explicitRead.scope, read_paths: explicitRead.scope } : {}) };
+  let packedPaths = new Set();
+  if (context.packBase) ({ assignment, packedPaths } = await packRepoDiff(cwd, assignment, context.packBase, NO_REPO_NOTE));
+  else if (context.untracked && !build) assignment.brief = `${UNTRACKED_NOTE}\n\n${assignment.brief}`;
+  else if (context.note) assignment.brief = `${context.note}\n\n${assignment.brief}`;
+  const input = assignment.inputs[0];
+  const base = input?.head_sha ?? context.packBase;
+  const reportLocalChanges = context.packBase || context.untracked ||
+    (named?.inputs && await checkoutMatchesInput(cwd, input, options?.repoOf));
+  const localChanges = reportLocalChanges ? await omittedLocalChanges(cwd, base, packedPaths) : '';
+  if (!input) {
+    const candidate = base ? ` The candidate pushed commit was ${base}.` : '';
+    return { assignment, repositoryContext: `No repository input was submitted.${candidate} The worker sees only the local material included in the brief.${localChanges}` };
+  }
+  const revision = named?.inputs && !build ? 'pinned' : 'pushed';
+  const visibility = context.packBase
+    ? 'The brief includes a packed text diff. Local binary, sensitive, symlink, and ignored changes are unseen.'
+    : 'The worker reads this commit and the brief. No local diff was included.';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${localChanges}` };
 }
 
 // ---------------------------------------------------------------- build tasks
 // A brief whose first line is exactly BUILD_MARKER asks the worker for a patch: implementation scope (apply_patch, run_check)
 // on the requester's pushed HEAD, task_kind "build" (the delegation gate measures acceptance of these), and a result that
 // carries the patch evidence and the verdict commands. Any other brief keeps read-only scope.
-// The marker line names the repository paths the worker may read and change: `[dot-build] src/a.py tests/test_a.py`. Implementation
-// scope admits no sensitive file in scope (--exclude-sensitive is for read-only work), so a whole-repo scope fails on any
-// repository with a .env.example; an explicit list also keeps the worker's reads, and so its usage, small.
+// Older build markers may include path hints. All builds share the pinned repository with credential paths withheld.
 export const BUILD_MARKER = '[dot-build]';
 const buildLine = /^\[dot-build\]((?:[ \t]+\S+)*)[ \t]*$/;
 export const isBuild = brief => typeof brief === 'string' && buildLine.test(brief.split('\n', 1)[0].trim());
-export const buildScope = brief => (buildLine.exec(brief.split('\n', 1)[0].trim())?.[1] ?? '').trim().split(/[ \t]+/).filter(Boolean);
 export const BUILD_NEEDS_PUSHED = 'a [dot-build] task needs a clean checkout whose HEAD is pushed to a GitHub origin; push first, or use dalan submit with an explicit base_sha';
 async function buildCheckoutRefusal(cwd, options) {
   if (!cwd || !(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return BUILD_NEEDS_PUSHED;
@@ -396,11 +460,9 @@ async function buildCheckoutRefusal(cwd, options) {
   const how = detached ? 'HEAD is detached, so if approved to publish, push it as a new branch first' : 'if approved to publish, push this branch first';
   return `a [dot-build] task needs the committed revision on origin; ${how}: git push origin ${commandArg}, then delegate again`;
 }
-export const BUILD_NEEDS_SCOPE = 'a [dot-build] line must name the files the worker may read and change, e.g. "[dot-build] src/a.py tests/test_a.py"';
 // Who may receive a build comes from the operator's owner allowlist because a parent can send a [dot-build] task without
 // the delegation gate's offer. The repo exclusion config and credential path terms add further restrictions.
 // The current and legacy environment variable names are supported; a missing owner list refuses every build.
-export const BUILD_MAX_FILES = 5;
 const glob = pattern => new RegExp(`^${pattern.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
 function configuredOwners(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -408,18 +470,22 @@ function configuredOwners(value) {
   if (owners.some(owner => !/^[a-z0-9_.-]+$/.test(owner))) return null;
   return owners;
 }
-export function buildIneligible(repo, files, env = process.env) {
+function buildRepositoryPolicy(repo, env) {
   const owners = configuredOwners(env.DALAN_ACP_BUILD_OWNERS || env.DOT_ACP_BUILD_OWNERS);
-  if (!owners) return '[dot-build] refused: DALAN_ACP_BUILD_OWNERS or DOT_ACP_BUILD_OWNERS must list authorized repository owners';
+  if (!owners) return {reason:'[dot-build] refused: DALAN_ACP_BUILD_OWNERS or DOT_ACP_BUILD_OWNERS must list authorized repository owners'};
   const name = String(repo || '').toLowerCase();
-  if (!owners.includes(name.split('/')[0])) return `[dot-build] refused: ${repo} is outside the configured owner allowlist`;
-  if (files.length > BUILD_MAX_FILES) return `[dot-build] names ${files.length} paths; at most ${BUILD_MAX_FILES}`;
+  if (!owners.includes(name.split('/')[0])) return {reason:`[dot-build] refused: ${repo} is outside the configured owner allowlist`};
   let cfg;
   try { cfg = JSON.parse(fs.readFileSync(env.DALAN_ACP_REPO_CONFIG || env.DOT_ACP_REPO_CONFIG || defaultPath(os.homedir(),'.config/dot-bridge/producer.json'), 'utf8')); }
-  catch { return '[dot-build] refused: the repo exclusion config is unreadable'; }
+  catch { return {reason:'[dot-build] refused: the repo exclusion config is unreadable'}; }
   const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
-  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return '[dot-build] refused: the repo exclusion config is malformed';
-  if (exclude.some(g => glob(g).test(name))) return `[dot-build] refused: ${repo} is excluded by the repo exclusion config`;
+  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  if (exclude.some(g => glob(g).test(name))) return {reason:`[dot-build] refused: ${repo} is excluded by the repo exclusion config`};
+  return {terms};
+}
+export function buildIneligible(repo, files, env = process.env) {
+  const {reason, terms} = buildRepositoryPolicy(repo, env);
+  if (reason) return reason;
   const hit = files.find(f => terms.some(t => f.toLowerCase().includes(t.toLowerCase())));
   if (hit) return `[dot-build] refused: ${hit} matches a credential path term`;
   return null;
@@ -437,16 +503,16 @@ export function buildExecution(env = process.env) {
   return value;
 }
 
-// repoScope: on host execution the bridge's checks run only on a whole-repository scope (src/host-execution-policy.mjs#hostCheckRefusal
-// refuses a narrow one), so a host build reads and changes the repository with sensitive paths excluded at submit, as the
-// fleet's own host builds do. The [dot-build] list still names the files the change is about and stays in the brief.
-export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, newFiles = [], repoScope = false }) {
-  const created = build ? newFiles : [];
+export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, denyPathTerms = [] }) {
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
-    ...(inputs.length ? { scope_paths: build && !repoScope ? buildScope(brief).filter(p => !created.includes(p)) : ['.'] } : {}),
-    ...(inputs.length && created.length ? { output_paths: created } : {}),
-    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.',
+    ...(inputs.length ? { scope_paths: ['.'] } : {}),
+    ...(build ? { deny_path_terms: denyPathTerms } : {}),
+    expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
+      (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
+        'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+
+        'Leave the source unchanged and do not push. Record each command and exit code in finish.runs. '+
+        'If the workspace, shell, or other required access is unavailable, report that limit and which checks did not run.' : ''),
     execution_scope: build ? 'implementation' : 'read-only', valid_until: validUntil,
   };
 }
@@ -570,33 +636,74 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
-export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent}) {
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs}) {
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
-      grantFile:path.join(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true});
-    publication=result.published ? `Branch: ${result.branch}\nDraft PR: ${result.pr_url}` : `Not published: ${result.reason}`;
-  } catch(error) { publication='Not published: '+String(error?.message ?? error).replace(/[\r\n]+/g,' '); }
+      grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
+      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
+    publication=result;
+  } catch(error) {
+    publication={published:false,reason:publicationFailureText(error),
+      remote_effect:error?.remote_effect,cleanup_pending:error?.cleanup_pending===true};
+  }
   return buildResultText(row,text,patch,proseCheck,publication);
 }
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
-  const art = ev.patch_artifact, lines = [text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`];
+  const art = ev.patch_artifact;
+  const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
+  const lines = [];
+  if (published) {
+    lines.push('Published and verified by Dalan.',
+      `Branch: ${publication.branch}`, `Draft PR: ${publication.pr_url}`,
+      `Verified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`,
+      '', 'Worker report (before publication verification):');
+  }
+  lines.push(text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`);
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);
   const skippedReason=ev.checks_skipped?.at(-1)?.reason;
   // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
+  lines.push(...workerRunEvidenceLines(row));
+  if (row.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`owner-host checks: not requested (execution=${row.host_check_availability.execution}). ${row.host_check_availability.owner_action}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
-  if (publication) lines.push(publication);
+  const remote = published ? null : publication?.remote_effect;
+  if (remote) {
+    lines.push(`Publication unverified: ${publication.reason}`);
+    const branchStatus = remote.branch_state === 'push_succeeded' ? 'Branch push succeeded'
+      : remote.branch_state === 'observed' ? 'Observed remote branch' : 'Branch push unconfirmed';
+    lines.push(`${branchStatus}: ${remote.branch}.`);
+    if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+  } else if (!published && publication) {
+    lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
+  }
+  if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
     if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
+  }
+  if (published) {
+    lines.push(`Next: review the published draft and its checks. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (publication?.reason === 'report_not_completed') {
+    lines.push(`Next: inspect the worker's outcome and evidence with dalan get ${rid} --json.`);
+    return lines.join('\n');
+  }
+  if (remote) {
+    lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
+    return lines.join('\n');
+  }
+  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(row.publication_authority?.publish_restriction)) {
+    lines.push('Next: use the owner attachment verification path. No automatic publish, plain-base apply, or ordinary acceptance is available.');
+    return lines.join('\n');
   }
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
   lines.push(`Or apply it for you: dalan apply ${rid} [--dir <checkout>] (checks the digest and base, then records applied). ${decideHint(rid)}`);

@@ -10,7 +10,7 @@ import { parseWorkers } from '../src/workers.mjs';
 const MIN=60000, LEASE=60*MIN, CAP=2, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-capacity-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE};
-const open=name=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits});
+const open=(name,options={})=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits,...options});
 const payload=id=>({schema_version:1,request_id:id,brief:`capacity ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const submit=(s,...ids)=>{for(const id of ids){s.submit(payload(id),'thread_fake','env_fake','owner');s.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id=?").run(id);}};
 const klass=(s,id)=>s.liveness().items.find(i=>i.request_id===id)?.class;
@@ -160,10 +160,11 @@ try {
 
   // Isolated policy: count worker lanes, not principals or the candidate itself.
   {
-    let cap=1, occupied=0;
+    let cap=1, occupied=0, reservation=null;
     const fixture={
       db:{isTransaction:true},
       workerMaxClaims(worker) { assert.equal(worker,'fixture'); return cap; },
+      admissionReservation(worker) { assert.equal(worker,'fixture'); return reservation; },
       liveWorkerClaims(worker,except) {
         assert.equal(worker,'fixture');
         assert.equal(except,'fixture-job');
@@ -172,10 +173,16 @@ try {
     };
     const enforce=()=>Store.prototype.assertWorkerClaimSlot.call(fixture,'fixture','fixture-job');
     assert.doesNotThrow(enforce);
+    reservation={request_id:'other-fixture-job'};
+    assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');
+    reservation={request_id:'fixture-job'};
+    assert.doesNotThrow(enforce);
     occupied=1;
     assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');
     cap=null;
     assert.doesNotThrow(enforce);
+    fixture.db.isTransaction=false;
+    assert.throws(enforce,/transaction_required/);
   }
 
   // Exercise the named cap through actual grant transitions and a fake clock.
@@ -183,31 +190,39 @@ try {
     const full=err=>{ try { const r=JSON.parse(err.message); return r.error==='capacity_full'&&r.worker==='dot'; } catch { return false; } };
     const grant=(s,id,subject,run)=>s.claim(id,subject,subject,CAP,null,'dot',run);
     for(const mode of ['resume','regrant']) {
-      const s=open('named-'+mode);
+      const s=open('named-'+mode,{resumeIdleMs:MIN});
       try {
         s.limits={...s.limits,workerMaxClaims:{dot:1}};
-        s.resumeIdleOption=MIN;
-        submit(s,'expired_a','occupying_b');
+        submit(s,'expired_a','occupying_b','waiting_c');
         const a=grant(s,'expired_a','subject_a','original-a');
         const retry=grant(s,'expired_a','subject_a','original-a');
         assert.equal(retry.duplicate,true);
         assert.equal(retry.claim_id,a.claim_id);
         assert.equal(retry.epoch,a.epoch);
         assert.equal(s.liveWorkerClaims('dot'),1);
+        assert.throws(()=>grant(s,'occupying_b','subject_b','before-expiry'),full);
+        assert.equal(s.laneState('subject_b','dot',6,CAP).free_lanes,0);
         now+=LEASE+1;
         const b=grant(s,'occupying_b','subject_b','original-b');
-        const current=()=>s.db.prepare('SELECT claim_id,epoch,state FROM claims WHERE request_id=?').get('expired_a');
+        assert.equal(s.liveWorkerClaims('dot'),1,'expiry released the lane once');
+        assert.throws(()=>grant(s,'waiting_c','subject_c','when-b-occupies'),full);
+        const current=()=>s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('expired_a');
         const before=current();
         const reactivate=mode==='resume'?()=>s.resume('expired_a','subject_a'):
           ()=>grant(s,'expired_a','subject_a','new-a');
         assert.throws(reactivate,full,mode+' cannot overfill the named worker cap');
         assert.deepEqual(current(),before,mode+' refusal must not mutate the old grant');
+        assert.equal(s.liveWorkerClaims('dot'),1,mode+' refusal must leave the occupant holding the slot');
         s.finish('occupying_b',b.claim_id,'completed','done','done','subject_b');
         const renewed=reactivate();
         assert.equal(renewed.epoch,a.epoch+1);
         if(mode==='regrant') assert.equal(renewed.resumed,true,'exercise rotateIdleClaim, not plain reclaim');
         assert.notEqual(renewed.claim_id,a.claim_id);
         assert.equal(s.liveWorkerClaims('dot'),1);
+        assert.throws(()=>grant(s,'waiting_c','subject_c','when-a-occupies'),full);
+        s.finish('expired_a',renewed.claim_id,'completed','done','done','subject_a');
+        assert.equal(s.liveWorkerClaims('dot'),0);
+        assert.equal(s.laneState('subject_c','dot',6,CAP).free_lanes,1,'finish frees exactly one lane');
       } finally { s.db.close(); }
     }
   }
@@ -223,26 +238,48 @@ try {
     const grant=id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
     try {
       submit(s,'f1','f2','f3','f4','f5','f6','f7','f8');
-      const holds=['f1','f2','f3','f4','f5','f6'].map(grant);
       const ids=()=>s.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id);
-      assert.ok(!ids().includes('f7'),'filler cannot fill the caller reserve');
-      assert.throws(()=>grant('f7'),/caller reserve/);
       const cap=()=>s.status().by_worker[worker].capacity;
-      assert.equal(cap().free_lanes_for_callers,2);
+      // No waiting caller queued: the reserve holds nothing back, so all 8 lanes are claimable by normal jobs.
       assert.equal(cap().caller_reserve,2);
-      submit(s,'c1','c2');
-      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c1','c2')").run();
-      assert.deepEqual(ids().slice(0,2),['c1','c2']);
-      grant('c1');
-      grant('c2');
-      assert.equal(cap().free_lanes_for_callers,0);
-      s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
-      assert.ok(ids().includes('f7'));
+      const holds=['f1','f2','f3','f4','f5','f6'].map(grant);
+      assert.ok(ids().includes('f7')&&ids().includes('f8'),'with no waiting caller, normal jobs may take the reserved lanes');
       grant('f7');
-      s.finish('f2',holds[1].claim_id,'completed','done','done','fixture-subject');
-      s.limits.workerCallerReserve={[worker]:0};
-      assert.ok(ids().includes('f8'));
       grant('f8');
+      assert.equal(cap().free_lanes_for_callers,0);
+      // A waiting caller queued while every lane is busy: no normal job may take the next lane that frees; the caller gets it.
+      submit(s,'c1','f9','f10');
+      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='c1'").run();
+      assert.deepEqual(ids().slice(0,1),['c1'],'the waiting caller is listed first');
+      s.finish('f1',holds[0].claim_id,'completed','done','done','fixture-subject');
+      assert.ok(!ids().includes('f9'),'the freed lane is held for the waiting caller');
+      assert.throws(()=>grant('f9'),/caller reserve/);
+      grant('c1');
+      // The caller is served: no waiting caller is left, so the next free lane goes to a normal job again.
+      s.finish('f2',holds[1].claim_id,'completed','done','done','fixture-subject');
+      assert.ok(ids().includes('f9'));
+      grant('f9');
+      // Two waiting callers hold two lanes (the reserve), not more.
+      submit(s,'c2','c3');
+      s.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id IN ('c2','c3')").run();
+      s.finish('f3',holds[2].claim_id,'completed','done','done','fixture-subject');
+      assert.throws(()=>grant('f10'),/caller reserve/);
+      grant('c2');
+      // A caller that is already running holds a lane too: with it running and every lane busy, a second waiting caller still gets the next freed lane.
+      const t=new Store(join(dir,`caller-reserve-running-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+      try {
+        const [w2]=t.workers.workers.keys();
+        t.limits={...t.limits,workerCallerReserve:{[w2]:2},...(named?{workerMaxClaims:{[w2]:8}}:{})};
+        const g=id=>t.claim(id,'fixture-worker','fixture-subject',8,null,w2,'fixture-run');
+        submit(t,'rc1','rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8','rc2');
+        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc1'").run();
+        g('rc1');
+        const rn=['rn1','rn2','rn3','rn4','rn5','rn6','rn7'].map(g);
+        t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc2'").run();
+        t.finish('rn1',rn[0].claim_id,'completed','done','done','fixture-subject');
+        assert.throws(()=>g('rn8'),/caller reserve/,'a running caller holds a lane: the freed lane is not a normal job\'s');
+        g('rc2');
+      } finally {t.db.close();}
     } finally {s.db.close();}
   }
   // END caller reserve fixture

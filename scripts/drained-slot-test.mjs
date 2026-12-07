@@ -18,7 +18,9 @@ function waiter(home, producer) {
   const child = spawn(process.execPath, ['bin/dot-worker.mjs', 'wait', '--drained', '--producer-thread', producer, '--timeout', '60'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const state = { child, exited: false, code: null, stdout: '' };
   child.stdout.on('data', chunk => { state.stdout += chunk; });
-  child.on('exit', code => { state.exited = true; state.code = code; });
+  state.exit = new Promise(resolve => child.once('exit', code => {
+    state.exited = true; state.code = code; resolve();
+  }));
   return state;
 }
 
@@ -35,15 +37,27 @@ test('a replacement runs after a waiter died at the moment it took the slot', as
     const slot = slots()[0];
     assert.ok(slot, 'the first waiter took the slot');
     first.child.kill('SIGKILL');
-    while (!first.exited) await sleep(10);
+    await first.exit;
     // What an earlier waiter left when it died right after it created its removal lock.
     fs.mkdirSync(path.join(dir, `${slot}.lock`));
     replacement = waiter(home, 'producer-a');
-    await sleep(2500);
+    const slotPath = path.join(dir, slot);
+    const replacementOwnsSlot = () => {
+      try {
+        return fs.readdirSync(slotPath).some(entry => entry.startsWith(`${replacement.child.pid}-`));
+      } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      }
+    };
+    const deadline = performance.now() + 5000;
+    while (!replacement.exited && !replacementOwnsSlot() && performance.now() < deadline) await sleep(25);
     assert.equal(replacement.exited, false, `the replacement ran; it exited with code ${replacement.code}: ${replacement.stdout}`);
+    assert.ok(replacementOwnsSlot(), 'the replacement installed its own waiter entry');
     assert.doesNotMatch(replacement.stdout, /already_running/);
   } finally {
     for (const w of [first, replacement]) if (w && !w.exited) w.child.kill('SIGKILL');
+    await Promise.all([first.exit, replacement?.exit]);
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
