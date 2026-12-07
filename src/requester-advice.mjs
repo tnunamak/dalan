@@ -96,7 +96,7 @@ export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasO
 export function requesterErrorFields(error,{mutationSent=false, action}={}) {
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
   }
 
