@@ -19,6 +19,8 @@ import {
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
+// ACP hosts may reflow the reserved continuation command.
+const isContinuation = text => text.trim().replace(/\s+/g, ' ') === CONTINUE_PROMPT;
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
 const HEARTBEAT_MS = num('DOT_ACP_HEARTBEAT_MS', 30_000);
 const IN_FLIGHT_CAP = num('DOT_ACP_INFLIGHT_CAP', 10);
@@ -598,7 +600,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending) {
       // Attached already (a steer, or T3's continuation prompt after a restart): do not submit; report what was not sent.
       const steerText = text.trim();
-      if (!correctionRetry && steerText && steerText !== CONTINUE_PROMPT && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
+      if (!correctionRetry && steerText && !isContinuation(steerText) && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
       try { ctl.pending = await acquire(s, parsed, ctl); }
@@ -940,7 +942,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
-        const followUp = text.trim() !== CONTINUE_PROMPT;
+        const followUp = !isContinuation(text);
         const insideGrace = Date.now() < intent.not_before;
         const kept = intent.bridge
           ? (await askGraceBridge(intent, followUp && insideGrace ? 'keep' : 'state', ctl.abort.signal)).kept
@@ -959,7 +961,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
           return { stopReason: 'end_turn' };
         }
-        if ((!ctl.pending && text.trim() === CONTINUE_PROMPT) || ctl.pending?.cancel_requested) {
+        if ((!ctl.pending && isContinuation(text)) || ctl.pending?.cancel_requested) {
           await say('agent_message_chunk', s.cancelledRid
             ? `Wait for work ${s.cancelledRid} was cancelled.\n`
             : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
@@ -976,13 +978,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       if (!ctl.pending && s.cancelledRid && s.keyedWithdrawal &&
-          (text.trim()===CONTINUE_PROMPT||recovery===s.cancelledRid)) {
+          (isContinuation(text)||recovery===s.cancelledRid)) {
         const original=await readRow(s.cancelledRid,ctl.abort.signal);
         if(isKeyedWithdrawal(original,s.cancelledRid))
           throw refuse(withdrawalText(s.cancelledRid),{failure_type:'owner_cancelled',failure_type_source:'bridge_observed_transition'});
         throw refuse('The bridge could not confirm the original withdrawal. No new work was submitted.',{failure_type:'adapter_error'});
       }
-      if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
+      if (!ctl.pending && s.cancelledRid && isContinuation(text)) {
         await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
         return { stopReason: 'cancelled' };
       }
@@ -1132,9 +1134,8 @@ function completedReplay(s, text, recovery) {
   const exact=recovery??text.trim();
   const explicitFollow=/^Follow-up(?:\s|$)/i.test(parsePrompt(text,{worker:WORKER}).brief.trim());
   if(explicitFollow)return null;
-  return s.completed.findLast(item=>item.work_id===exact||
-    (!item.continuing&&!item.decisionAttachment&&!recovery&&text.includes(item.work_id))) ??
-    (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
+  return s.completed.findLast(item=>item.work_id===exact) ??
+    (isContinuation(text) && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
 const cancellationRetries = new Map();
 function retryWithdrawal(s, rid) {
