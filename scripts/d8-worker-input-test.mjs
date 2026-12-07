@@ -23,7 +23,7 @@ test('implementation directory withholds sensitive files in its workspace', asyn
   try {
     git('init', '-q'); git('add', '-f', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture');
     const base = git('rev-parse', 'HEAD');
-    process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+    process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
     const { validateSubmission } = await import('../src/submission-policy.mjs');
     const { Store } = await import('../src/store.mjs');
     const { Workspace } = await import('../src/workspace.mjs');
