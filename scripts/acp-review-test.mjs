@@ -1722,6 +1722,71 @@ registerCase(116, async () => fixture(async f => {
 
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
 
+// A cancelled turn stops emitting notices: each case cancels during the awaited step before a notice.
+registerCase(109, async () => fixture(async f => {
+  const rid = 'review_cancel_heartbeat', entered = deferred(), release = deferred();
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/owner-states') return false;
+    entered.resolve(); await release.promise;
+    json(res, { states: [{ status: 'queued' }] }); return true;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during a heartbeat`);
+  await bounded(entered.promise);
+  a.cancel(sid); release.resolve();
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_thought_chunk'), /worker (queued|bridge unreachable|status unavailable)/,
+    'no heartbeat notice after the cancel');
+}));
+registerCase(110, async () => fixture(async f => {
+  const rid = 'review_cancel_progress';
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during buffered progress`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  f.rows.get(rid).progress = Array.from({ length: 5000 }, (_, i) =>
+    ({ note: `Buffered progress ${i} ${'x'.repeat(200)}`, created_at: '2026-01-01T00:00:00Z' }));
+  await waitFor(() => a.rawText('agent_message_chunk').includes('Buffered progress 0 '), 'buffered progress relay');
+  a.cancel(sid);
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_message_chunk'), /Buffered progress 4999 /,
+    'buffered progress stops at the cancel');
+  assert.ok((a.rawText('agent_message_chunk').match(/Buffered progress \d+ /g) ?? []).length < 5000);
+}));
+registerCase(111, async () => fixture(async f => {
+  const rid = 'review_cancel_observations';
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+    json(res, { status: 'queued', admission: { note: 'x'.repeat(500000) } }); return true;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during the admission notice`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  await sleep(50);
+  a.cancel(sid);
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_message_chunk'), /patch for .* matches the working tree/,
+    'no observation notice after the cancel');
+}));
+registerCase(112, async () => fixture(async f => {
+  const rid = 'review_cancel_expired', entered = deferred(), release = deferred(); let held = false;
+  f.hook(async ({ url }) => {
+    if (url.pathname !== '/get' || f.rows.get(rid)?.status !== 'cancelled') return false;
+    if (!held) { held = true; entered.resolve(); }
+    await release.promise; return false;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel as the work expires`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  const row = f.rows.get(rid); row.status = 'cancelled'; row.cancelled_reason = 'expired';
+  await bounded(entered.promise);
+  a.cancel(sid); release.resolve();
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_thought_chunk'), /expired unclaimed; resubmitting/,
+    'no expiry notice after the cancel');
+  assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
