@@ -21,7 +21,7 @@ try {
   assert.equal(preview.status,200);assert.ok(!(preview.body.reasons??[]).some(r=>r.code==='queue_full'),JSON.stringify(preview.body));
   // A wrong target token at the cap is refused before any queue verdict; the queue_depth threshold also skips a valid target.
   const forged=await h.admin('/submit-preview',{delivery:'none',owner_token:R.owner,assignment:R.assignment,max_queued:1,supersedes:{target_id:A.id,target_token:'wrong-target'}});
-  assert.equal(forged.body.verdict,'reject',JSON.stringify(forged.body));assert.deepEqual(forged.body.reasons.map(r=>r.message),['invalid owner capability']);
+  assert.equal(forged.status,400);assert.equal(forged.body.code,'owner_access_unavailable');assert.equal(forged.body.verdict,undefined);
   const depth=await h.admin('/submit-preview',{delivery:'none',owner_token:R.owner,assignment:R.assignment,defer_queued:1,supersedes:{target_id:A.id,target_token:A.owner}});
   assert.equal(depth.status,200);assert.ok(!(depth.body.reasons??[]).some(r=>r.code==='queue_depth'),JSON.stringify(depth.body));
   const accepted=await replace(R,A,{refuse_defer:true});

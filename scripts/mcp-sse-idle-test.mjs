@@ -9,7 +9,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { listenFixtureLoopback, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { acceptsMcpEventStream, beginMcpEventStream, mcpResponseText } from '../src/mcp-sse.mjs';
 import { createBuiltinHttpServer } from '../src/builtin-http.mjs';
@@ -153,11 +153,17 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   const home = path.join(root, 'trial-home'); fs.mkdirSync(home, { recursive: true });
   const env = { ...process.env, HOME: home, PATH: `${delayBin}${path.delimiter}${process.env.PATH}`, NODE_ENV: 'test', NODE_OPTIONS: nodeOptions,
     DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3,
-    DALAN_TRIAL_SSE: process.env.MCP_SSE_TEST_DISABLE === '1' ? '0' : '1', DALAN_PORT: '0' };
+    DALAN_TRIAL_SSE: process.env.MCP_SSE_TEST_DISABLE === '1' ? '0' : '1' };
   const inline = "import {main} from './src/server.mjs'; await main({loopbackOnly:true});";
-  service = launch(['--input-type=module', '-e', inline], env);
-  await waitForReady(service, 'trial server');
-  const port=portFromListeningBanner(service.output());
+  const { port } = await reservedPort({ start: async candidate => {
+    service = launch(['--input-type=module', '-e', inline], { ...env, DALAN_PORT: String(candidate) });
+    try { await waitForReady(service, 'trial server'); }
+    catch (error) {
+      await stop(service);
+      if (!/EADDRINUSE/.test(service.errors())) throw error;
+      throw Object.assign(error, { code: 'EADDRINUSE' });
+    }
+  } });
   const secret = fs.readFileSync(defaultPath(home, '.config/dot-bridge/env'), 'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)?.[1];
   check(secret, 'server path secret missing');
 
@@ -170,7 +176,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
     const stream = beginMcpEventStream(res);
     setTimeout(() => stream.finish(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { resultType: 'complete', protocolVersion: '2025-11-25' } })), 5);
   });
-  await new Promise(resolve => chainBackend.listen(0, '127.0.0.1', resolve));
+  await listenFixtureLoopback(chainBackend);
   // This provider has no access outside the fixture. Gozar supplies the real middle hop.
   const sdkRoot = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'sg-'));
   const registry = await fakeRegistry({ id: 'edge-' + randomUUID().slice(0, 8), kinds: ['attached'],
@@ -188,7 +194,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
         res.on('close', () => forward.destroy());
         req.pipe(forward);
       });
-      await new Promise(resolve => publicRelay.listen(0, '127.0.0.1', resolve));
+      await listenFixtureLoopback(publicRelay);
       return { handle: 'relay', origin };
     } },
     { kind: 'process-runtime', operation: 'read', async handle() { return { present: publicRelay?.listening === true }; } },
@@ -265,7 +271,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
     req.pipe(upstream);
     res.once('close', () => { clear(); upstream.destroy(); });
   });
-  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  await listenFixtureLoopback(proxy);
   const proxyPort = proxy.address().port;
   const rpcId = 'slow-read-1';
   const delayedResult = await request({ port: proxyPort, pathname: `/${secret}/mcp`, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },

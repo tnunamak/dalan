@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {createA2aRequester} from './a2a-requester.mjs';
+
+const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',client_id:'fixture',connection_id:'a',worker:'requester'},
+  b={...a,subject:'owner-b',connection_id:'b'};
+const e=(method,params)=>({jsonrpc:'2.0',id:17,method,params});
+const send=(id,text,contextId)=>e('message/send',{message:{messageId:id,role:'user',parts:[{kind:'text',text}],...(contextId?{contextId}:{})}});
+function fixture(){
+  const db=new DatabaseSync(':memory:'), jobs=new Map(), offers=[];let lose=false,revoked=false;
+  const admin=async (route,{token,payload})=>{
+    if(route==='/submit'){
+      const id=payload.assignment.request_id,old=jobs.get(id);
+      if(old)assert.deepEqual(old.payload,payload);
+      else{
+        offers.push(id);
+        jobs.set(id,{status:'queued',request_id:id,subagent_id:payload.subagent_id,payload,token});
+      }
+      if(lose){lose=false;throw Error('synthetic missed reply');}
+      return {request_id:id,subagent_id:payload.subagent_id};
+    }
+    const id=payload?.id??new URL(route,endpoint).searchParams.get('id'),row=jobs.get(id);
+    if(!row||row.token!==token)throw Error('inert denied');
+    if(route==='/cancel')row.status='cancelled';
+    return row;
+  };
+  const make=()=>createA2aRequester({db,endpoint,worker:'worker',credential:c=>'synthetic-cap-'+c,admin,
+    authorize:p=>!!p&&!revoked&&['a','b'].includes(p.connection_id)});
+  return {db,jobs,offers,make,lost:()=>{lose=true},revoke:()=>{revoked=true}};
+}
+test('legacy SDK preserves task, context and result across lost reply and restart, denies foreign bindings',async()=>{
+  const f=fixture();
+  try{
+    f.lost();
+    let entry=f.make();
+    const first=await entry.dispatch(send('stable-op','The inert request'),a);
+    assert.equal(first.error,undefined,JSON.stringify(first));
+    assert.equal(first.result.status.state,'submitted');
+    const {id,contextId}=first.result;
+    assert.equal(f.offers.length,1);
+    entry=f.make();
+    assert.equal((await entry.dispatch(send('stable-op','The inert request'),a)).result.id,id);
+    assert.equal(f.offers.length,1);
+    assert.ok((await entry.dispatch(send('stable-op','different intent'),a)).error);
+    assert.equal(f.offers.length,1);
+    assert.ok((await entry.dispatch(e('tasks/get',{id}),b)).error);
+    assert.ok((await entry.dispatch(send('alien','no scope',contextId),b)).error);
+    f.jobs.get(id).status='finished';
+    f.jobs.get(id).report={late:0,outcome:'completed',receipt_id:'original-receipt',result:'exact evidence\r\n'};
+    const completed=await entry.dispatch(e('tasks/get',{id}),a);
+    assert.equal(completed.result.artifacts[0].parts[0].text,'exact evidence\r\n');
+    assert.equal(completed.result.metadata.receipt_id,'original-receipt');
+    const follow=await entry.dispatch(send('next-op','Follow on same context',contextId),a);
+    assert.equal(follow.result.contextId,contextId);
+    assert.notEqual(follow.result.id,id);
+    assert.equal(f.jobs.get(follow.result.id).payload.follows.prior_id,id);
+    const cancel=await entry.dispatch(e('tasks/cancel',{id:follow.result.id}),a);
+    assert.equal(cancel.result.status.state,'canceled');
+    assert.equal(cancel.result.metadata.compute_stopped,false);
+    f.revoke();
+    await assert.rejects(entry.dispatch(e('tasks/get',{id}),a));
+  }finally{f.db.close();}
+});
+test('Gemini profile uses documented native bearer/card fields; v1 SDK sees same task and denies no principal',async()=>{
+  const f=fixture();
+  try{
+    const profile=readFileSync(new URL('../integrations/harnesses/gemini/dalan.md',import.meta.url),'utf8').split('---')[1];
+    assert.match(profile,/^kind: remote$/m);assert.match(profile,/^name: dalan$/m);
+    assert.match(profile,/^agent_card_url: https:.*\/a2a\/agent-card$/m);
+    assert.match(profile,/^  type: http\n  scheme: Bearer\n  token: \$DALAN_A2A_REQUESTER_BEARER$/m);
+    const entry=f.make();
+    assert.equal(entry.card().securitySchemes.bearer.scheme,'bearer');
+    assert.equal(entry.card('1.0').supportedInterfaces[0].protocolVersion,'1.0');
+    const legacy=await entry.dispatch(send('synthetic-op','Dalan fake deployment proof'),a);
+    const v1=await entry.dispatch(e('GetTask',{id:legacy.result.id}),a,'1.0');
+    assert.equal(v1.error,undefined,JSON.stringify(v1));
+    assert.equal(v1.result.contextId,legacy.result.contextId);
+    await assert.rejects(entry.dispatch(e('GetTask',{id:legacy.result.id}),null,'1.0'));
+  }finally{f.db.close();}
+});
+test('initial unknown acceptance can later recover by GET without resubmitting',async()=>{
+  const db=new DatabaseSync(':memory:');
+  let saved, available=false, offers=0;
+  try{
+    const entry=createA2aRequester({db,endpoint,worker:'fixture',credential:c=>'synthetic-'+c,authorize:p=>p===a,
+      admin:async(route,{payload})=>{
+        if(route==='/submit'){
+          offers++;
+          saved={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+          throw Error('transport dropped reply');
+        }
+        if(!available)throw Error('read momentarily unavailable');
+        return saved;
+      }});
+    const unknown=await entry.dispatch(send('original-operation','one initial offer'),a);
+    assert.equal(unknown.result.metadata.acceptance,'unconfirmed');
+    available=true;
+    const known=await entry.dispatch(e('tasks/get',{id:unknown.result.id}),a);
+    assert.equal(known.result.metadata.acceptance,undefined);
+    assert.equal(known.result.contextId,unknown.result.contextId);
+    assert.equal(offers,1);
+  }finally{db.close();}
+});

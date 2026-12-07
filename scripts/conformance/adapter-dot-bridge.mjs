@@ -72,7 +72,11 @@ export const ERROR_MAP = [
   [/invalid owner capability|legacy request requires operator adoption/, 'FORBIDDEN'],
   [/^NOT_DUE:/, 'NOT_DUE'], // adapter-observed: the scheduler tick left an unexpired lease in place
 ];
-const mapError = message => { for (const [re, code] of ERROR_MAP) if (re.test(message)) return { code, mapped: true }; return { code: `NATIVE:${message}`, mapped: false }; };
+const mapError = (message, errorCode) => {
+  if (errorCode === 'owner_access_unavailable') return { code: 'FORBIDDEN', mapped: true };
+  for (const [re, code] of ERROR_MAP) if (re.test(message)) return { code, mapped: true };
+  return { code: `NATIVE:${message}`, mapped: false };
+};
 
 function request({ socketPath, port, method = 'GET', pathName, headers = {}, body, signal }) {
   return new Promise((resolve, reject) => {
@@ -199,7 +203,10 @@ export class DotBridgeAdapter {
       const error = `invalid admin JSON (HTTP ${r.status})`;
       return this.note({ kind: 'admin', method, path: pathName, status: r.status, error }, { error });
     }
-    if (r.status >= 400) return this.note({ kind: 'admin', method, path: pathName, status: r.status, error: j.error }, { error: j.error ?? r.text });
+    if (r.status >= 400) return this.note(
+      { kind: 'admin', method, path: pathName, status: r.status, error: j.error },
+      { error: j.error ?? r.text, errorCode: j.code },
+    );
     return this.note({ kind: 'admin', method, path: pathName, status: r.status, result: trim(j) }, { value: j });
   }
   note(entry, ret) { this.trace.push(entry); return ret; }
@@ -304,7 +311,7 @@ export class DotBridgeAdapter {
     if (res.unsupported) return { status: 'UNSUPPORTED', reason: res.unsupported, ...base };
     const { fresh } = this.newEvents(ctx.job);
     if (res.adapterError) return { status: 'ERROR', reply: { ok: false, code: `ADAPTER:${res.error}` }, events: fresh, ...base };
-    if (res.error !== undefined) { const m = mapError(res.error); return { status: 'OK', reply: { ok: false, code: m.code }, events: fresh, errorMapped: m.mapped, nativeError: res.error, ...base }; }
+    if (res.error !== undefined) { const m = mapError(res.error, res.errorCode); return { status: 'OK', reply: { ok: false, code: m.code }, events: fresh, errorMapped: m.mapped, nativeError: res.error, ...base }; }
     return { status: 'OK', reply: { ok: true, value: res.value }, events: fresh, ...base };
   }
   rev(job) {

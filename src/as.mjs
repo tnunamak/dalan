@@ -226,7 +226,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (!store.reserveRegistration()) return reject(429, 'temporarily_unavailable', 'Registration limit reached. Reuse the client this worker already registered. If you cannot, ask the owner to run dalan connect reset, then retry.');
       if (Number(ctx.get('content-length')) > 8192) return reject(413, 'invalid_client_metadata', 'Registration body exceeds 8192 bytes.');
       const normalized = await normalizeRegistration(ctx.req);
-      if (normalized === 'too_large') { ctx.req.destroy(); return; }
+      if (normalized === 'too_large') return reject(413, 'invalid_client_metadata', 'Registration body exceeds 8192 bytes.');
       if (normalized === 'invalid') return reject(400, 'invalid_request', 'The registration body must be a UTF-8 JSON object.');
       let bytes = 0;
       const count = chunk => { bytes += chunk.length; if (bytes > 8192) ctx.req.destroy(); };

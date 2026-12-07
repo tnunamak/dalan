@@ -18,8 +18,8 @@ const T3_NAMES = new Set(['t3_thread_list','t3_thread_read','t3_thread_wait','t3
 const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', ...T3_NAMES]);
 const FORBIDDEN_KIND = /(delete|overwrite|unlink|truncate|wipe|destroy|remove)/i;
 const FORBIDDEN_WORD = /^(delete|overwrite|remove|unlink|truncate|wipe|destroy|rm|rmdir|erase|replace)$/i;
-// The longest a handler may run (the t3-post command timeout), and the lease a pending reservation holds: that timeout plus
-// a margin. A crashed call leaves a pending row; once its lease passes, a retry under the same key takes the row over.
+// A pending reservation keeps its lease for the handler timeout plus a margin. Expiry allows a read to run again.
+// An unresolved write keeps its reservation unless its handler can repeat the same durable operation safely.
 export const HANDLER_TIMEOUT_MS = 15_000;
 const LEASE_MARGIN_MS = 30_000;
 export const LIMITS = Object.freeze({ resultBytes: 32768, callsPerMinute: 30, admissionPerMinute: 120, idempotencyKeyMax: 128, idempotencyTtlMs: 7 * 86_400_000, idempotencyLeaseMs: HANDLER_TIMEOUT_MS + LEASE_MARGIN_MS });
@@ -37,6 +37,10 @@ export const schemaHash = ({ name, description, input_schema, class: toolClass, 
 const leaseMs = impl => (impl?.timeoutMs ?? HANDLER_TIMEOUT_MS) + LEASE_MARGIN_MS;
 const iso = ms => new Date(ms).toISOString();
 const workerName = worker => typeof worker === 'string' ? worker : worker?.name;
+// Older dispatchers ignore scope on ordinary grants. The reserved key never matches an authenticated worker.
+const scopedGrantWorker = worker => '@' + worker;
+const publicGrantWorker = worker => worker.startsWith('@') ? worker.slice(1) : worker;
+const grantScope = row => row.scope === null ? null : JSON.parse(row.scope);
 const configStrings = (value, out = []) => {
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(v => configStrings(v, out));
@@ -44,10 +48,9 @@ const configStrings = (value, out = []) => {
   return out;
 };
 
-// `now` defaults to Date.now for the bare registry. The server passes the Store's monotonic clock, so within one running
-// bridge process a wall-clock step cannot shorten or stretch a lease; lease expiry is not compared across processes.
+// Reuse the Store's monotonic clock so a wall-clock step cannot shorten or stretch a lease in a running bridge.
 // `hooks.afterIdempotencyLookup` is a test seam that pauses a call between its lookup and its reservation.
-export function createToolRegistry({ store, now = Date.now, handlers = {}, audit = null, callsPerMinute = LIMITS.callsPerMinute, admissionPerMinute = LIMITS.admissionPerMinute, hooks = {} }) {
+export function createToolRegistry({ store, now = store.nowMs, handlers = {}, audit = null, callsPerMinute = LIMITS.callsPerMinute, admissionPerMinute = LIMITS.admissionPerMinute, hooks = {} }) {
   const db = store.db;
   const windows = new Map();
   const record = entry => {
@@ -65,10 +68,34 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   // so a changed description, schema, class, handler kind or config (target thread, argv template) or grant set moves it.
   // A handler kind that declares an effect class (impl.effectClass) fixes the class of every tool that uses it. A stored row
   // whose class disagrees (written by an older build, or by hand) is served and enforced as the declared class.
-  const toolClass = row => handlers[JSON.parse(row.handler).kind]?.effectClass ?? row.class;
+  const handlerFor = row => handlers[JSON.parse(row.handler).kind];
+  const toolClass = row => handlerFor(row)?.effectClass ?? row.class;
+  const readGrant = (tool, worker) => db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
+  const currentGrant = (row, worker) => {
+    if (typeof worker !== 'string' || !WORKER.test(worker)) return null;
+    const grant = db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
+      .get(row.name, worker, scopedGrantWorker(worker));
+    if (!grant || grant.worker === worker) return grant;
+    if (!handlerFor(row)?.authorizeGrant || toolClass(row) !== 'read') return null;
+    const scope = grantScope(grant);
+    return scope && Date.parse(scope.expires_at) > now() ? grant : null;
+  };
+  const authorizedGrant = (row, worker, args) => {
+    const grant = currentGrant(row, worker);
+    if (!grant) return null;
+    const scope = grant.worker === scopedGrantWorker(worker) ? grantScope(grant) : null;
+    if (scope && !handlerFor(row).authorizeGrant(scope, args)) return null;
+    return { scope };
+  };
+  function hasScopedReadGrant(tool, worker, args) {
+    const row = getTool(tool);
+    return !!row && row.enabled === 1 && toolClass(row) === 'read' &&
+      authorizedGrant(row, worker, args)?.scope != null;
+  }
   const callerHash = (row, worker) => sha256(canonical({
     name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema), class: toolClass(row), handler: JSON.parse(row.handler),
-    caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker=? ORDER BY tool').all(worker),
+    caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker IN (?,?) ORDER BY tool,worker')
+      .all(worker,scopedGrantWorker(worker)),
   }));
   // Owner views retain the registration/audit definition hash; only worker views pin caller grants.
   // Never bind an absent owner caller to the worker-specific SQLite query.
@@ -143,12 +170,30 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
-    if(scope !== undefined && scope !== null && (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) || scope.threads.some(id=>typeof id!=='string'||!id||id.length>128))) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
-    if(scope!==undefined && scope!==null && JSON.parse(row.handler).kind!=='t3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
+    const impl = handlerFor(row);
+    const restricted = scope != null && typeof impl?.prepareGrant === 'function' && toolClass(row) === 'read';
+    if (scope != null && !restricted) {
+      if (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) ||
+          scope.threads.some(id=>typeof id!=='string'||!id||id.length>128)) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
+      if (JSON.parse(row.handler).kind !== 't3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
+    }
     atomically(() => {
-      if (kind === 'grant' && scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
-      else if (kind === 'grant') db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
-      else { db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?').run(name, worker); dropQueued(name, worker); }
+      const reserved = scopedGrantWorker(worker);
+      const remove = db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?');
+      if (kind === 'revoke') {
+        remove.run(name, worker);
+        remove.run(name, reserved);
+        dropQueued(name, worker);
+      } else if (restricted) {
+        const bound = impl.prepareGrant({ worker, scope });
+        remove.run(name, worker);
+        db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at')
+          .run(name, reserved, iso(now()), JSON.stringify(bound));
+      } else {
+        if (readGrant(name, reserved)) refuse('invalid_tool', 'revoke the assignment grant before adding a worker-wide grant');
+        if (scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
+        else db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
+      }
       bump();
       record({ kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash });
     });
@@ -159,14 +204,29 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   function list() {
     return db.prepare('SELECT * FROM registered_tools ORDER BY name').all().map(row => ({
       ...view(row), handler: JSON.parse(row.handler), enabled: row.enabled === 1, created_at: row.created_at,
-      workers: db.prepare('SELECT worker FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => g.worker),
+      workers: db.prepare('SELECT worker FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => publicGrantWorker(g.worker)),
       uncertain: db.prepare('SELECT count(*) n FROM tool_outbox WHERE tool=? AND sent_at IS NULL AND uncertain_at IS NOT NULL').get(row.name).n,
     }));
   }
+  function availableWorkerTools(name) {
+    if (typeof name !== 'string' || !WORKER.test(name)) return [];
+    return db.prepare("SELECT t.* FROM registered_tools t WHERE t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' AND EXISTS (SELECT 1 FROM tool_grants g WHERE g.tool=t.name AND g.worker IN (?,?)) ORDER BY t.name")
+      .all(name, scopedGrantWorker(name)).filter(row => currentGrant(row, name));
+  }
   function listTools(worker) {
     const name = workerName(worker);
-    const tools = typeof name !== 'string' ? [] : db.prepare("SELECT t.* FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')!='t3_control' ORDER BY t.name").all(name).map(row => view(row, name));
-    return { registry_version: registryVersion(), tools };
+    return { registry_version: registryVersion(), tools: availableWorkerTools(name).map(row => view(row, name)) };
+  }
+  function hasWorkerTools(worker, definitions, handler) {
+    const available=new Map(availableWorkerTools(workerName(worker)).map(row=>[row.name,row]));
+    return definitions.every(definition=>{
+      const row=available.get(definition.name);
+      if(!row||toolClass(row)!=='write'||canonical(JSON.parse(row.handler))!==canonical(handler)) return false;
+      const actual=JSON.parse(row.input_schema), expected=compileSchema(definition.inputSchema);
+      // An older registration can retain optional protocol fields after a catalog switch.
+      return canonical([...(actual.required??[])].sort())===canonical([...(expected.required??[])].sort())
+        &&Object.entries(expected.properties).every(([key,schema])=>canonical(actual.properties?.[key])===canonical(schema));
+    });
   }
   function lastChange() {
     const row = db.prepare("SELECT at,kind,tool,worker,schema_hash FROM tool_registry_log WHERE kind IN ('register','remove','grant','revoke','enable','disable') ORDER BY id DESC LIMIT 1").get();
@@ -214,7 +274,7 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
   // The one enforcement function. Order: per-worker admission budget, exact lookup, grant, class, schema hash, idempotency, arguments, rate limit,
   // handler. Unknown, ungranted and disabled tools share one refusal (tool_unavailable) so a worker cannot enumerate
   // tools it cannot use. The handler takes its target and config only from the registry row.
-  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key }) {
+  async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, context = null }) {
     const name = workerName(worker);
     if (!admit(name)) throw new RegistryError('rate_limited', 'too many calls; retry later');
     let digest = null;
@@ -230,28 +290,89 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
       const seconds = Math.max(1, Math.ceil((Date.parse(stored?.lease_expires_at ?? '') - now()) / 1000) || 1);
       done('replay_unfinished', new RegistryError('in_progress', `an earlier call with this idempotency_key is in progress; retry later with the same key in about ${seconds} s`));
     };
-    const unavailable = outcome => done(outcome, new RegistryError('tool_unavailable', 'tool unavailable'));
-    if (!row || JSON.parse(row.handler).kind==='t3_control') unavailable('unknown_tool');
-    if (typeof name !== 'string' || !db.prepare('SELECT 1 FROM tool_grants WHERE tool=? AND worker=?').get(row.name, name)) unavailable('not_granted');
-    if (row.enabled !== 1) unavailable('disabled');
-    if (callClass !== toolClass(row)) done('wrong_class', new RegistryError('wrong_class', 'wrong class for this tool; see list_tools'));
-    const stale = () => done('stale_registry', new RegistryError('stale_registry', 'call list_tools again'));
-    if (pinnedHash === undefined ? toolClass(row) === 'write' : pinnedHash !== callerHash(row, name)) stale();
-    const keyError = keyProblem(key, toolClass(row) === 'write');
+    const uncertain = () => done('outcome_uncertain', new RegistryError('outcome_uncertain', 'an earlier write may have taken effect; check its destination before using a new key'));
+    const unavailable = outcome => ({ outcome, error: new RegistryError('tool_unavailable', 'tool unavailable') });
+    const stale = () => ({ outcome: 'stale_registry', error: new RegistryError('stale_registry', 'call list_tools again') });
+    const authorize = (current, previousHash) => {
+      if (!current || JSON.parse(current.handler).kind === 't3_control') return unavailable('unknown_tool');
+      const grant = authorizedGrant(current, name, args);
+      if (!grant) return unavailable('not_granted');
+      const { scope } = grant;
+      if (current.enabled !== 1) return unavailable('disabled');
+      const cls = toolClass(current);
+      if (callClass !== cls) return { outcome: 'wrong_class', error: new RegistryError('wrong_class', 'wrong class for this tool; see list_tools') };
+      const hash = callerHash(current, name);
+      if ((pinnedHash === undefined ? cls === 'write' : pinnedHash !== hash) || (previousHash !== undefined && previousHash !== hash)) return stale();
+      return { hash, scope };
+    };
+    const deny = ({ outcome, error }) => { if (error) done(outcome, error); };
+    const initial = authorize(row);
+    deny(initial);
+    const keyError = keyProblem(key, callClass === 'write');
     if (keyError) done('invalid_arguments', new RegistryError('invalid_arguments', keyError));
+    const config = JSON.parse(row.handler);
+    const impl = handlers[config.kind];
+    if (impl?.requireCurrentRead && key !== undefined)
+      done('invalid_arguments', new RegistryError('invalid_arguments', 'omit idempotency_key for live reads'));
+    const call = { tool: row.name, worker: name, args, config, now, idempotencyKey: key, context, grantScope: initial.scope };
+    const assertArguments = () => {
+      const errors = validateValue(JSON.parse(row.input_schema), args);
+      if (errors.length) done('invalid_arguments', new RegistryError('invalid_arguments', errors.slice(0, 5).join('; ')));
+    };
+    const claimAuthority = () => {
+      try { return { binding: sha256(canonical([impl.authorizeReplay(call), digest, row.schema_hash])) }; }
+      catch (error) { return { outcome: error.code ?? 'authorization_failed', error }; }
+    };
+    let binding;
+    if (impl?.authorizeReplay) {
+      // Claim-scoped receipts contain owner data. Check the live grant before any cached
+      // response, and bind reservation and receipt to the authenticated caller and payload.
+      assertArguments();
+      const scoped = claimAuthority();
+      deny(scoped);
+      binding = scoped.binding;
+    }
+    const latestAuthority = () => {
+      const authority = authorize(getTool(row.name), initial.hash);
+      if (authority.error || binding === undefined) return authority;
+      const scoped = claimAuthority();
+      if (scoped.error || scoped.binding === binding) return scoped;
+      if (impl.requireCurrentRead)
+        return { outcome: 'authorization_failed', error: new RegistryError('authorization_failed', 'the claim changed during the read') };
+      return { outcome: 'idempotency_conflict', error: new RegistryError('idempotency_conflict', 'the call no longer belongs to the same claim authority') };
+    };
+    const mayRetakePending = callClass === 'read' || (impl?.recoverPendingWrite === true && binding !== undefined);
+    const checkBinding = outcome => {
+      if (binding !== undefined && binding !== outcome?.binding)
+        done('idempotency_conflict', new RegistryError('idempotency_conflict', 'the key already belongs to a different call'));
+    };
+    const pending = binding===undefined?null:JSON.stringify({binding});
+    const replay = outcome => {
+      checkBinding(outcome);
+      done('replayed');
+      return { ok: true, result: outcome.result, replayed: true };
+    };
+    const readKey = () => db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
     if (key !== undefined) {
-      // Retention runs from completion; a row without completed_at (pending, or from an older build) uses created_at.
-      db.prepare('DELETE FROM tool_idempotency WHERE COALESCE(completed_at, created_at) < ?').run(iso(now() - LIMITS.idempotencyTtlMs));
+      // Age completed receipts only. Expiring an unresolved write would allow it to execute twice.
+      db.prepare("DELETE FROM tool_idempotency WHERE state='done' AND COALESCE(completed_at, created_at) < ?").run(iso(now() - LIMITS.idempotencyTtlMs));
       for (;;) {
-        const stored = db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
+        const stored = readKey();
         const paused = hooks.afterIdempotencyLookup?.(stored);
         if (paused) await paused;
+        deny(latestAuthority());
         if (stored?.state === 'pending') {
-          // A live lease means the earlier call may still be running. An expired (or pre-lease, NULL) lease is taken over below.
+          if (binding !== undefined) checkBinding(JSON.parse(stored.outcome));
           if (leaseLive(stored)) inProgress(stored);
+          if (!mayRetakePending) {
+            const current = readKey();
+            if (current?.state !== 'pending' || current.lease_expires_at !== stored.lease_expires_at) continue;
+            uncertain();
+          }
         } else if (stored) {
           const outcome = JSON.parse(stored.outcome);
-          if (outcome.ok) { done('replayed'); return { ok: true, result: outcome.result, replayed: true }; }
+          if (outcome.ok) return replay(outcome);
+          checkBinding(outcome);
           if (!outcome.retryable) done('replayed_failure', new RegistryError(outcome.code, outcome.message));
           // Free exactly the row we read (outcome, reservation time, lease and completion time). If another caller already
           // replaced it, this changes nothing and we read again instead of erasing theirs.
@@ -260,33 +381,40 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
         break;
       }
     }
-    const schema = JSON.parse(row.input_schema);
-    const errors = validateValue(schema, args);
-    if (errors.length) done('invalid_arguments', new RegistryError('invalid_arguments', errors.slice(0, 5).join('; ')));
+    if (!impl?.authorizeReplay) assertArguments();
     if (rateLimited(`${row.name}\0${name}`)) done('rate_limited', new RegistryError('rate_limited', 'too many calls; retry later'));
-    const config = JSON.parse(row.handler);
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
-    const lease = iso(now() + leaseMs(handlers[config.kind]));
+    const lease = iso(now() + leaseMs(impl));
     const mine = 'WHERE worker=? AND tool=? AND key=? AND state=\'pending\' AND lease_expires_at=?';
-    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(outcome), iso(now()), name, row.name, key, lease); };
-    // Reserve the key atomically. A fresh key is decided by the primary key. An expired pending row is taken over by a
-    // conditional UPDATE, so of two concurrent takers (even in another process) exactly one changes the row.
+    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(binding===undefined?outcome:{...outcome,binding}), iso(now()), name, row.name, key, lease); };
+    // Authorize and claim in one transaction. No handler runs with authority from before the lookup pause.
     if (key !== undefined) {
       const stamp = iso(now());
-      const taken = db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)")
-        .run(lease, stamp, name, row.name, key, stamp).changes === 1;
-      if (!taken && db.prepare('INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,\'pending\',NULL,?,?) ON CONFLICT DO NOTHING').run(name, row.name, key, stamp, lease).changes === 0) {
-        const current = db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
+      const reservation = atomically(() => {
+        const authority = latestAuthority();
+        if (authority.error) return authority;
+        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR outcome=?)")
+          .run(lease, stamp, name, row.name, key, stamp, pending, pending).changes === 1;
+        if (taken) return {};
+        const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING")
+          .run(name, row.name, key, pending, stamp, lease).changes === 1;
+        return inserted ? {} : { blocked: true };
+      });
+      deny(reservation);
+      if (reservation.blocked) {
+        const current = readKey();
         // The winner may already have finished: replay its result rather than report it as in progress.
         const finished = current?.state === 'done' ? JSON.parse(current.outcome) : null;
-        if (finished?.ok) { done('replayed'); return { ok: true, result: finished.result, replayed: true }; }
+        if (finished?.ok) return replay(finished);
+        if (binding !== undefined && current) checkBinding(JSON.parse(current.outcome));
+        if (!mayRetakePending && current?.state === 'pending' && !leaseLive(current)) uncertain();
         inProgress(current);
       }
     }
-    let result;
+    let result, recordRead;
     try {
-      result = await handlers[config.kind].run({ tool: row.name, worker: name, args, config, now, idempotencyKey: key });
+      result = await impl.run({ ...call, recordOnRead: fn => { recordRead = fn; } });
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
@@ -297,7 +425,16 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
       settle({ ok: false, code: 'handler_failed', message, retryable: error?.notDelivered === true });
       done('handler_failed', new RegistryError('handler_failed', message));
     }
+    // Replies containing current private data may not outlive the grant that permitted the read.
+    if (impl?.requireCurrentRead) deny(latestAuthority());
     const capped = capResult(result);
+    // Record delivery evidence only after the final authority check and with the exact reply intact.
+    if (impl?.requireCurrentRead && recordRead) {
+      if (JSON.stringify(capped) !== JSON.stringify(result)) {
+        done('handler_failed', new RegistryError('handler_failed', 'live read reply was altered'));
+      }
+      recordRead();
+    }
     settle({ ok: true, result: capped });
     done('ok');
     return { ok: true, result: capped };
@@ -328,6 +465,35 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
       }
     });
   }
+  // Provision the built-in definitions and each worker's grant once. A removal or revocation
+  // stays in force after restart, and an existing owner tool keeps its name and grants.
+  function initializeWorkerTools(specs, workers) {
+    return atomically(()=>{
+      const conflicts=[];
+      const names=[...workers];
+      const seeded=db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?');
+      const mark=db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)');
+      for(const spec of specs) {
+        const key=`worker_tool:${spec.name}`, existing=getTool(spec.name);
+        if(existing && JSON.parse(existing.handler).kind!==spec.handler.kind) {
+          conflicts.push(spec.name);
+          continue;
+        }
+        if(!seeded.get(key)) {
+          if(!existing) register(spec);
+          mark.run(key);
+        }
+        if(!getTool(spec.name)) continue;
+        for(const worker of names) {
+          const grantKey=`${key}:${worker}`;
+          if(seeded.get(grantKey)) continue;
+          grant(spec.name,worker);
+          mark.run(grantKey);
+        }
+      }
+      return conflicts;
+    });
+  }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.
     const row=db.prepare("SELECT g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
@@ -345,7 +511,14 @@ export function createToolRegistry({ store, now = Date.now, handlers = {}, audit
     }
     return threads;
   }
-  return { register, remove, grant, revoke, list, listTools, registryVersion, callTool, setEnabled, lastChange, initializeT3Grants, t3Threads };
+  function listGrants() {
+    return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+      .all().map(row => {
+        const scope = grantScope(row);
+        return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
+      });
+  }
+  return { register, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

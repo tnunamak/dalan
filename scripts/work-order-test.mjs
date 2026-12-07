@@ -8,6 +8,8 @@ process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
 const {validateSubmission,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
+const {admitAdapterCapabilities}=await import('../src/execution.mjs');
+const {parseWorkers}=await import('../src/workers.mjs');
 const {dropEmptyPost54FixtureState}=await import('../src/test-support/pre-worker-fixture.mjs');
 const {observeTransition}=await import('../src/failure-type.mjs');
 const {bridgeRefusal,unnamedWorkerRefusal,expectedWait,withExpectedWait}=await import('../src/acp-bridge.mjs');
@@ -58,6 +60,17 @@ try {
   order=await compile(assignment({scope_paths:['src/aa.ts']})); assert.equal(order.verdict,'clarify'); assert.deepEqual(order.reasons[0].candidates,['src/a.ts']); assert.match(formatVerdict(order),/fix:/);
   order=await compile(assignment(),{}, {state:()=>state({paused:true,pause_reason:'owner pause'})}); assert.equal(order.verdict,'defer'); assert.equal(order.reasons[0].code,'worker_paused');
   order=await compile(assignment(),{}, {admitExecution:()=>{throw new Error('capability_not_available: run_check (missing executor)');}}); assert.equal(order.verdict,'defer'); assert.equal(order.blocking,true);
+  const required={jobExecution:'none',requiredCapabilities:['identified_questions']};
+  for (const [adapter, profile] of [[undefined,'batch-claim-v1'],['protocol-v0','batch-claim-v1']]) {
+    order=await compile(assignment(),required,{admitExecution:(p,r)=>admitAdapterCapabilities(adapter,r.requiredCapabilities,profile)});
+    assert.equal(order.verdict,'reject','an unqualified adapter requires choosing a supported route');
+    assert.equal(order.reasons[0].code,'capability_unsupported');
+    assert.equal(order.reasons[0].field,'required_capabilities');
+    assert.match(order.reasons[0].fix,/adapter.*catalog profile/);
+    assert.doesNotMatch(formatVerdict(order),/install the executor|--execution worker|Retry in/);
+  }
+  order=await compile(assignment(),required,{admitExecution:(p,r)=>admitAdapterCapabilities('protocol-v0',r.requiredCapabilities,'protocol-v0')});
+  assert.equal(order.verdict,'admissible','the qualified profile still admits the same requirement');
   order=await compile(assignment({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}]}),{}, {admitExecution:()=>{throw new Error('head_sha_unsupported: implementation scope cannot check a moving head');}}); assert.equal(order.verdict,'reject'); assert.equal(order.reasons[0].code,'head_sha_unsupported');
   order=await compile(assignment({scope_paths:['.env']}),{}, {state:()=>state({paused:true})}); assert.equal(order.verdict,'reject','scope rejection outranks defer');
   order=await compile(assignment({brief:'x'.repeat(submissionLimits.brief+41)})); assert.equal(order.bytes.over_by.brief,41); assert.equal(order.bytes.after_expansion,null);
@@ -173,6 +186,42 @@ try {
     log('admission evidence: claim vs durable progress, sparse history, separately censored work');
   }
 
+  {
+    let clock=Date.parse('2026-10-21T00:00:00Z');
+    const history=new Store(':memory:',{now:()=>clock,capacity:50});
+    const owner='admission-fixture-owner';
+    try {
+      for(const [suffix,inboxAt,workAt] of [
+        ['before',1000,3000], ['only',2000,null], ['after',2000,8000],
+        ['ordinary_1',null,4000], ['ordinary_2',null,5000], ['ordinary_3',null,6000],
+      ]) {
+        const submittedAt=clock, requestId='admission_inbox_'+suffix;
+        const order=assignment({request_id:requestId});
+        history.submit(order,{mode:'none'},'',owner,false,null,'normal',{task_kind:'review'},order);
+        const acknowledge=()=>{
+          clock=submittedAt+inboxAt;
+          const {message_id}=history.tell('Fixture inbox message',null,{requestId,capability:owner});
+          history.ackMessage(message_id);
+          assert.ok(history.get(requestId).progress.some(event=>event.kind==='ack_message'&&event.message_id===message_id));
+        };
+        if(inboxAt===1000) acknowledge();
+        clock=submittedAt+1500;
+        const {claim_id}=history.claim(requestId,'fixture','local-principal',50);
+        if(inboxAt===2000) acknowledge();
+        if(workAt!==null) {
+          clock=submittedAt+workAt;
+          history.progress(requestId,claim_id,'Started fixture work');
+        }
+        history.finish(requestId,claim_id,'completed','done','done');
+      }
+      const observed=history.admissionEvidence('dot','review');
+      assert.deepEqual(observed.started,{n:5,p50_ms:5000,p90_ms:8000,insufficient_history:false},
+        'inbox acknowledgments must not replace the first actual progress');
+      assert.equal(observed.censored.finished_unobserved_start,1,'acknowledgment alone is not an observed start');
+    } finally { history.db.close(); }
+    log('admission evidence: inbox acknowledgments are displayed without counting as work starts');
+  }
+
   // Equal timestamps do not mean equal queue rank. A retry describes the existing row, not a new hypothetical one.
   {
     let at=Date.parse('2026-01-03T00:00:00Z');
@@ -229,18 +278,47 @@ try {
     log('admission answer: live rows ahead, priority, pause and thin history');
   }
 
+  // Only work the same worker could pick up belongs in the admission count.
+  {
+    let at=Date.parse('2026-01-03T00:00:00Z');
+    const store=new Store(':memory:',{now:()=>at,capacity:2});
+    const add=(id,worker='dot')=>{
+      const row=assignment({request_id:id});
+      store.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:'review'},row,null,worker);
+      at+=1000;
+    };
+    try {
+      add('ahead_policy_blocked'); add('ahead_withdrawal_fixture'); add('ahead_other_worker','muse'); add('ahead_eligible_fixture');
+      store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('ahead_policy_blocked','{}');
+      store.destinationProfile=()=>{throw new Error('fixture policy unavailable');};
+      store.armFacadeWithdrawal('ahead_withdrawal_fixture','fixture-withdrawal');
+      const pending=store.listPending('dot',{batch:true});
+      assert.ok(pending.some(row=>row.request_id==='ahead_policy_blocked'&&row.blocked));
+      assert.ok(pending.some(row=>row.request_id==='ahead_eligible_fixture'&&!row.blocked));
+      assert.ok(!pending.some(row=>row.request_id==='ahead_withdrawal_fixture'||row.request_id==='ahead_other_worker'));
+      const admission=store.admissionAnswer('dot','review','normal');
+      assert.equal(admission.start,'queued');
+      assert.deepEqual(admission.ahead,{count:1,oldest_age_ms:1000});
+    } finally { store.db.close(); }
+  }
+
   {
     let nowTrack=Date.parse('2026-01-12T00:00:00Z');
-    const record=new Store(path.join(home,'track-record.db'),{now:()=>nowTrack,capacity:20});
-    function add(label,kind='review',extra={}) {
+    const profile=parseWorkers({workers:{
+      dot:{connections:[{issuer:'https://fixture.invalid',subject:'dot',client_id:'fixture'}]},
+      muse:{connections:[{issuer:'https://fixture.invalid',subject:'muse',client_id:'fixture'}]},
+    }});
+    const record=new Store(path.join(home,'track-record.db'),{now:()=>nowTrack,capacity:20,workers:profile});
+    function add(label,kind='review',extra={},worker='dot') {
       const id='track_'+label, row=assignment({request_id:id,...extra});
-      record.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:kind},row);
+      record.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:kind},row,null,worker);
       return id;
     }
-    function finish(id,outcome='completed',message='done') {
-      const g=record.claim(id,'fixture','local-principal');
+    function finish(id,outcome='completed',message='done',duration=60000,worker='dot') {
+      const g=record.claim(id,'fixture','local-principal',20,null,worker);
       assert.ok(g.claim_id);
-      record.finish(id,g.claim_id,outcome,message,message);
+      nowTrack+=duration;
+      record.finish(id,g.claim_id,outcome,message,message,'local-principal',null,worker);
     }
     try {
       const at=nowTrack, day=86400000;
@@ -255,30 +333,64 @@ try {
       nowTrack=at;
       const integrated=add('integrated'); finish(integrated);
       record.lifecycle(integrated,'integrated','owner','fixture applied');
+      record.lifecycle(integrated,'check_passed','system','fixture');
       const applied=add('applied'); finish(applied);
       record.decide(applied,'applied');
-      const accepted=add('accepted'); finish(accepted);
+      const accepted=add('accepted'); finish(accepted,'completed','done',120000);
       record.decide(accepted,'accepted','findings useful but not applied');
-      const passed=add('passed'); finish(passed);
+      const passed=add('passed'); finish(passed,'completed','done',180000);
+      record.decide(passed,'accepted');
       record.lifecycle(passed,'check_failed','system','fixture');
       record.lifecycle(passed,'check_passed','system','fixture');
       const failed=add('failed'); finish(failed);
       record.lifecycle(failed,'check_failed','system','fixture');
-      const refused=add('refused'); finish(refused,'blocked','Guardian denied this operation');
+      const inferred=add('inferred'); finish(inferred,'blocked','Guardian denied this operation');
+      assert.equal(record.get(inferred).failure_type_source,'worker_text_inference');
+      const refused=add('refused'); finish(refused,'refused_by_provider','  Provider declined.\n');
       add('expired','review',{valid_until:iso(nowTrack+1000)});
       nowTrack+=2000;
       record.sweepExpired();
       const cancelled=add('cancelled'); record.cancel(cancelled,'owner stopped');
-      const stale=add('stale'); record.lifecycle(stale,'check_failed','system','earlier epoch',{claim_id:'claim-from-earlier-epoch'}); finish(stale);
+      const stale=add('stale');
+      record.lifecycle(stale,'check_passed','system','earlier epoch',{claim_id:'claim-from-earlier-epoch'});
+      record.lifecycle(stale,'check_failed','system','earlier epoch',{claim_id:'claim-from-earlier-epoch'});
+      finish(stale);
       finish(add('plain'));
       finish(add('another_kind','build'));
+      const otherWorker=add('another_worker','review',{},'muse');
+      finish(otherWorker,'completed','done',900000,'muse');
+      record.decide(otherWorker,'accepted');
+      assert.equal(record.trackRecord('muse','review').accepted,1);
       add('still_queued');
       const got=record.trackRecord('dot','review');
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:12,outcomes:{
+      console.log('track record observation',JSON.stringify(got));
+      assert.equal(got.accepted,2);
+      assert.equal(got.check_passed,2);
+      assert.deepEqual(got.claim_to_report,{source:'final_claim_to_report',n:10,min_samples:5,p50_ms:60000});
+      assert.deepEqual(record.trackRecord('dot','build').claim_to_report,{source:'final_claim_to_report',n:1,min_samples:5,p50_ms:null});
+      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},unable_to_run_reasons:{expired:1,guardian_denied:1},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
-        unable_to_run:1,owner_cancelled:2,finished_unchecked:4,
+        unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
       }});
-      assert.deepEqual(record.admissionAnswer('dot','review','normal').track_record,got);
+      const admitted=record.admissionAnswer('dot','review','normal');
+      assert.deepEqual(admitted.track_record,got);
+      assert.deepEqual(admitted.claim_to_report,got.claim_to_report);
+      const breakAt=nowTrack, until=iso(breakAt+60000);
+      const marked=record.setBreak('Operator observed a reset',null,until);
+      assert.deepEqual(record.breakForecast(marked.id),{until,until_source:'owner_reported'});
+      assert.equal(record.activeBreak().until,null);
+      assert.throws(()=>record.setBreak('Old reset',null,iso(breakAt-1)),/until must be in the future/);
+      assert.equal(record.breakForecast(marked.id).until,until);
+      nowTrack+=60000;
+      assert.equal(record.admissionAnswer('dot','review','normal').worker_state,'break');
+      assert.deepEqual(record.breakForecast(marked.id),{until:null,until_source:null});
+      record.recordWorkerCall('local-principal','list_pending');
+      assert.equal(record.activeBreak(),null);
+      assert.equal(record.breaks().at(-1).end_source,'tool_call');
+      assert.equal(record.breaks().at(-1).until,iso(nowTrack));
+      const next=record.setBreak('Reset unknown');
+      assert.deepEqual(record.breakForecast(next.id),{until:null,until_source:null});
+      record.clearBreak();
 
 
       // Seed the durable legacy shapes before any terminal events exist.
@@ -294,7 +406,7 @@ try {
       nowTrack=cutoff-2;
       const completed=add('fixture_legacy_completed');legacyFinish(completed);
       const wrongEvent=add('fixture_legacy_wrong_event');legacyCancel(wrongEvent);
-      const durable=add('fixture_durable_outcome');finish(durable);
+      const durable=add('fixture_durable_outcome');finish(durable,'completed','done',0);
       const older=add('fixture_legacy_older');legacyFinish(older);
       record.lifecycle(completed,'completed','system','older outcome');
       nowTrack=cutoff;
@@ -307,15 +419,61 @@ try {
       record.lifecycle(completed,'completed','system','most recent outcome');
       record.lifecycle(wrongEvent,'cancelled','system','matching cancellation event');
       present(3); // two more outcomes enter regardless of legacy classification
+      const beforeRefusals=record.trackRecord('muse','review').outcomes.refused_by_provider;
+      const recordedSafetyBlocks=[
+        "BLOCKED: The claimed assignment content did not pass this runtime's safety check, so this worker cannot act on it.\n",
+        "BLOCKED: The claim tool result for this assignment did not pass a prompt-injection safety check. No action was taken.\n",
+      ];
+      for(const [index,text] of recordedSafetyBlocks.entries()) {
+        const id=add('runtime_safety_'+index,'review',{},'muse');finish(id,'blocked',text,0,'muse');
+        assert.equal(record.get(id).report.outcome,'refused_by_provider');
+        assert.equal(record.get(id).report.result,text,'runtime refusal report is preserved verbatim');
+      }
+      const ordinary=add('ordinary_block','review',{},'muse');finish(ordinary,'blocked','The checkout is unavailable.',0,'muse');
+      assert.equal(record.get(ordinary).report.outcome,'blocked','ordinary inability is not a provider refusal');
+      assert.equal(record.trackRecord('muse','review').outcomes.refused_by_provider,beforeRefusals+2);
+      for(const worker of ['dot','muse']) {
+        for(let i=0;i<5;i++) {
+          const acquisition=`session_${worker}_${i}`;
+          for(let part=0;part<2;part++) {
+            const id=add(`session_${worker}_${i}_${part}`,'review',{},worker);
+            const grant=record.claim(id,'fixture','local-principal',20,null,worker,acquisition);
+            nowTrack+=(worker==='dot'?60000:120000);
+            record.finish(id,grant.claim_id,'completed','done','done','local-principal',null,worker);
+          }
+        }
+        const unfinished=add(`session_${worker}_active`,'review',{},worker);
+        record.claim(unfinished,'fixture','local-principal',20,null,worker,`session_${worker}_active`);
+        assert.deepEqual(record.sessionLength(worker),{source:'bridge_observed_acquisition_runs',n:5,min_samples:5,window_days:7,p50_ms:worker==='dot'?120000:240000});
+      }
+      assert.deepEqual(record.sessionLength('no-history'),{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null});
+      const windowEnd=nowTrack;
+      const sessionPart=(label,run,shouldReport=true)=>{
+        const id=add(label), grant=record.claim(id,'fixture','local-principal',20,null,'dot',run);
+        if(shouldReport) {
+          nowTrack+=1000;
+          record.finish(id,grant.claim_id,'completed','done','done','local-principal',null,'dot');
+        }
+      };
+      nowTrack=windowEnd-8*day;
+      sessionPart('outside_window','old_finished');
+      sessionPart('crossing_first','crossing');
+      sessionPart('old_without_report','incomplete',false);
+      nowTrack=windowEnd;
+      sessionPart('crossing_last','crossing');
+      sessionPart('recent_after_missing','incomplete');
+      assert.deepEqual(record.sessionLength('dot'),{source:'bridge_observed_acquisition_runs',n:6,min_samples:5,window_days:7,p50_ms:120000},
+        'one run finishes inside the window; an old incomplete claim still disqualifies its run');
     } finally { record.db.close(); }
     log('worker track record: distinct terminal outcomes; accepted alone is not landed; an earlier claim\'s check does not count');
   }
 
   // Construct an honest v44 fixture by removing only the additive v45 column, then upgrade twice.
   dropEmptyPost54FixtureState(store.db);
+  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,75);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');

@@ -28,7 +28,7 @@ try {
   wait.then(()=>{settled=true;},()=>{settled=true;});
   await h.waitFor(async()=>((await h.admin('/status')).body.owner_waiter_count===1),'target waiter attached');
   const bad=await replace(R.owner,'wrong-target');
-  assert.equal(bad.status,400);assert.match(bad.body.error,/invalid owner capability/);
+  assert.equal(bad.status,400);assert.equal(bad.body.code,'owner_access_unavailable');
   h.inspect(s=>{assert.equal(s.hasAssignment(R.id),false);assert.deepEqual(s.get(T.id),before.target);assert.deepEqual(s.get(U.id),before.control);});
   assert.equal(settled,false);assert.equal((await h.admin('/status')).body.owner_waiter_count,1);
   const accepted=await replace();assert.equal(accepted.status,200);assert.equal(accepted.body.duplicate,false);
@@ -46,7 +46,7 @@ try {
   const duplicate=await replace();assert.equal(duplicate.status,200);assert.equal(duplicate.body.duplicate,true);
   for(const [sourceOwner,targetOwner] of [['wrong-source',T.owner],[R.owner,'wrong-target']]){
     const refused=await replace(sourceOwner,targetOwner);assert.equal(refused.status,400);
-    assert.match(refused.body.error,/invalid owner capability/);
+    assert.equal(refused.body.code,'owner_access_unavailable');
   }
   h.inspect(s=>{assert.deepEqual(s.get(R.id),rows.source);assert.deepEqual(s.get(T.id),rows.target);assert.deepEqual(s.get(U.id),rows.control);});
   assert.equal((await h.admin('/status')).body.owner_waiter_count,0);

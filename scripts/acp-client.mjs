@@ -37,7 +37,7 @@ export function startAdapter(env, cwd = process.cwd()) {
     loadSession: (sessionId, cwd) => send('session/load', { sessionId, cwd, mcpServers: [] }),
     prompt: (sessionId, text) => send('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }),
     promptBlocks: (sessionId, prompt) => send('session/prompt', { sessionId, prompt }),
-    cancel: sessionId => notify('session/cancel', { sessionId }),
+    cancel: (sessionId, meta = undefined) => notify('session/cancel', { sessionId, ...(meta ? { _meta: meta } : {}) }),
     rawText: type => updates.filter(u => u.sessionUpdate === type).map(u => u.content.text).join(''),
     // Legacy result assertions omit admission/cancel notices and the closing decision hint; rawText retains all chunks.
     text: type => updates.filter(u => u.sessionUpdate === type && !/^(?:Work |requester_interrupted:)/.test(u.content.text)).map(u => u.content.text).join('').replace(/\n\ndecide: (?:dalan|dot-worker) decide \S+ accepted\|applied\|useful_no_change\|useful_negative\|not_useful/g, ''),

@@ -6,7 +6,7 @@ Prove that a local Claude Code requester can hand off bounded work, recover a qu
 
 ## Setup
 
-Freeze this sheet at revision 919ed1c8a81b123d6617bb2e8e395e6e142e3769 before running anything; record the actual checkout SHA separately and correct any mismatch before starting.
+Freeze this sheet at revision e4bad12768abee7d114a23922cf6594e82c07123 before running anything; record the actual checkout SHA separately and correct any mismatch before starting.
 Use Node 24 or newer, installed Dalan, and an interactive Claude Code session.
 Complete the selected performer's sign-in once.
 Record its exact worker name, bridge home, database path as BRIDGE_DB, versions and granted scope.

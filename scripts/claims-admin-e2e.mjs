@@ -17,7 +17,7 @@ let port=null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const pass=message=>console.log(`PASS ${message}`);
 const payload=id=>({schema_version:1,request_id:id,brief:'claims admin test',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
-const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_T3_DRY_RUN:'1'};
+const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_T3_DRY_RUN:'1'};
 const cli=(...args)=>new Promise(done=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let out='',err='';c.stdout.on('data',b=>out+=b);c.stderr.on('data',b=>err+=b);const parse=t=>{try{return JSON.parse(t);}catch{return t.trim();}};c.on('close',code=>done({code,out,err,value:out.trim()?parse(out):parse(err)}));});
 const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),...headers}},res=>{let t='';res.on('data',b=>t+=b);res.on('end',()=>done({status:res.statusCode,value:JSON.parse(t)}));});req.on('error',fail);req.end(bytes);});
 let service=null,side=null;
@@ -56,13 +56,31 @@ try {
   assert.equal((await cli('claims','--bogus')).code,1);
   pass('dot-worker claims lists request, holder, epoch and lease');
 
-  // get does not extend the lease; a claim_id-authenticated call does
+  // Read through the known operator path: this job was seeded directly in Store.
+  const authority = row => [row.claim_id,row.subject,row.epoch,row.state,row.last_claim_activity_at,row.lease_deadline_at];
+  backdate(id,30*60000);
+  const beforePassive=claimRow(id);
+  const passive=await cli('claims','--json');
+  assert.equal(passive.code,0,passive.err);
+  const shown=passive.value.claims.find(value=>value.request_id===id);
+  assert.ok(shown,'operator claims must include the exact fixture grant');
+  assert.deepEqual([shown.claim_id,shown.subject,shown.epoch,shown.last_activity_at,shown.lease_expires_at],
+    [beforePassive.claim_id,beforePassive.subject,beforePassive.epoch,beforePassive.last_claim_activity_at,beforePassive.lease_deadline_at]);
+  assert.deepEqual(authority(claimRow(id)),authority(beforePassive),'operator read changed lease or authority');
+  const liveGet=await tool('get',{request_id:id,claim_id:c1.claim_id});
+  assert.equal(liveGet.error,undefined);
+  assert.equal(liveGet.request_id,id);
+  assert.equal(liveGet.status,'claimed');
+  const renewed=claimRow(id);
+  assert.deepEqual(authority(renewed).slice(0,4),authority(beforePassive).slice(0,4));
+  assert.equal(renewed.lease_ms,beforePassive.lease_ms);
+  assert.ok(Date.parse(renewed.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
+  assert.ok(Date.parse(renewed.lease_deadline_at)>Date.parse(beforePassive.lease_deadline_at),'worker get did not renew the exact lease');
   backdate(id,30*60000);let lease=claimRow(id).last_claim_activity_at;
-  await tool('get',{request_id:id});
-  assert.equal(claimRow(id).last_claim_activity_at,lease,'get extended the lease');
-  await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
+  const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
+  assert.equal(progressed.recorded,true,JSON.stringify(progressed));
   assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(lease),'progress did not extend the lease');
-  pass('get leaves the lease alone; progress extends it');
+  pass('operator claims is passive; exact worker get and progress renew activity');
 
   // expired lease: listed as expired, then another claimant takes over; the stale holder is fenced at the MCP boundary
   backdate(id,3600000+1000);
@@ -75,6 +93,11 @@ try {
   const taken=await tool('claim',{request_id:id,claimant:'second-process'});
   assert.equal(taken.epoch,2);assert.notEqual(taken.claim_id,c1.claim_id);
   backdate(id,10*60000);lease=claimRow(id).last_claim_activity_at;
+  const beforeStaleRead=authority(claimRow(id));
+  const staleGet=await tool('get',{request_id:id,claim_id:c1.claim_id});
+  assert.equal(staleGet.error,undefined);
+  assert.equal(staleGet.request_id,id);
+  assert.deepEqual(authority(claimRow(id)),beforeStaleRead,'superseded worker read changed replacement authority');
   assert.match((await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'stale'})).error,/claim_superseded/);
   assert.match((await tool('finish',{request_id:id,claim_id:c1.claim_id,outcome:'completed',summary:'stale',result:'stale'})).error,/claim_superseded/);
   assert.equal(claimRow(id).last_claim_activity_at,lease,'stale claim_id extended the new holder lease through the server');
