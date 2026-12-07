@@ -1093,9 +1093,11 @@ function plainClaimGuidance(free, waiting) {
   if(waiting>0) return `${free} of your lanes are free and ${waiting} jobs are waiting. Claim again now, and keep claiming until free_lanes is 0 or no job is waiting. Start every job you claim in this turn.`;
   return claimMoreGuidance;
 }
-// A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
-const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
+// The hint counts claims touched in the last three minutes, not every lane occupied by a live lease.
+const hintWindow='claims touched in the last 3 minutes';
+const hintExplanation=n=>`The worker hint targets ${n} ${hintWindow}; older held jobs still occupy lanes. Send progress at least every 2 minutes.`;
+const hintGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`Hold at most ${n} ${hintWindow}; claim only from the current list. ${hintExplanation(n)} free_lanes is the bridge's limit, not your target.`;
+const hintMoreGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`If you hold fewer than ${n} ${hintWindow} and work is queued, claim more now; at ${n}, finish one first. ${hintExplanation(n)}`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
 const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
