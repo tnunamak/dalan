@@ -29,12 +29,21 @@ const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const fail = message => { throw new TypeError(message); };
 const hash = text => createHash('sha256').update(text, 'utf8').digest('hex');
 
+const MAX_JSON_TEXT_BYTES = 1024 * 1024;
+const MAX_JSON_OBJECT_KEYS = 256;
+const MAX_JSON_KEY_BYTES = 256;
+function chargeText(budget, bytes) {
+  budget.textBytes += bytes;
+  if (budget.textBytes > MAX_JSON_TEXT_BYTES) fail('JSON input exceeds text byte budget');
+}
+
 // Copy only data descriptors; toJSON and accessors are never evaluated.
-function jsonData(value, ancestors = new Set(), budget = { nodes: 0 }, depth = 0) {
+function jsonData(value, ancestors = new Set(), budget = { nodes: 0, textBytes: 0 }, depth = 0) {
   if (++budget.nodes > 20000 || depth > 24) fail('JSON input exceeds bounds');
   if (value === null || typeof value === 'boolean') return value;
   if (typeof value === 'string') {
     if (value.length > 50000) fail('JSON string exceeds bounds');
+    chargeText(budget, Buffer.byteLength(value));
     return value;
   }
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -42,26 +51,38 @@ function jsonData(value, ancestors = new Set(), budget = { nodes: 0 }, depth = 0
   if (ancestors.has(value)) fail('cyclic JSON input');
   const array = Array.isArray(value), proto = Object.getPrototypeOf(value);
   if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) fail('plain JSON data required');
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (Reflect.ownKeys(descriptors).some(key => typeof key !== 'string')) fail('JSON symbol keys are unsupported');
-  for (const [key, descriptor] of Object.entries(descriptors)) {
-    if (!Object.hasOwn(descriptor, 'value') || (!descriptor.enumerable && !(array && key === 'length'))) fail('JSON data descriptors required; no accessors');
+  const size = array ? Object.getOwnPropertyDescriptor(value, 'length').value : 0;
+  if (array && size > 1000) fail('dense bounded JSON array required');
+  const keys = Reflect.ownKeys(value);
+  if (array && keys.length !== size + 1) fail('dense bounded JSON array required');
+  if (!array && keys.length > MAX_JSON_OBJECT_KEYS) fail('JSON object exceeds key count');
+  const fields = new Map();
+  for (const key of keys) {
+    if (typeof key !== 'string') fail('JSON symbol keys are unsupported');
     if (['__proto__', 'constructor', 'prototype'].includes(key)) fail('unsafe JSON key');
+    if (!array) {
+      if (key.length > MAX_JSON_KEY_BYTES) fail('JSON key exceeds byte limit');
+      const bytes = Buffer.byteLength(key);
+      if (bytes > MAX_JSON_KEY_BYTES) fail('JSON key exceeds byte limit');
+      chargeText(budget, bytes);
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !Object.hasOwn(descriptor, 'value') || (!descriptor.enumerable && !(array && key === 'length'))) fail('JSON data descriptors required; no accessors');
+    fields.set(key, descriptor.value);
   }
   ancestors.add(value);
   let result;
   if (array) {
-    const size = descriptors.length.value;
-    if (size > 1000 || Object.keys(descriptors).length !== size + 1) fail('dense bounded JSON array required');
     result = [];
     for (let n = 0; n < size; n++) {
-      if (!Object.hasOwn(descriptors, n)) fail('dense JSON array required');
-      result.push(jsonData(descriptors[n].value, ancestors, budget, depth + 1));
+      const key = String(n);
+      if (!fields.has(key)) fail('dense JSON array required');
+      result.push(jsonData(fields.get(key), ancestors, budget, depth + 1));
     }
   } else {
     result = {};
-    for (const key of Object.keys(descriptors).sort(compare)) {
-      result[key] = jsonData(descriptors[key].value, ancestors, budget, depth + 1);
+    for (const key of keys.sort(compare)) {
+      result[key] = jsonData(fields.get(key), ancestors, budget, depth + 1);
     }
   }
   ancestors.delete(value);

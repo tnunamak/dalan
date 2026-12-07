@@ -2,7 +2,7 @@
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 // Preparation expiry at store level with an injected clock: valid_until mirrored on submit and by migration 27, the sweep
 // (queued only, claimed and valid_until-less rows untouched, lifecycle/notifications/watches, pause-independent), live queue
-// counts for list_pending, status, the throttle and the background cap, queued_expired and the 'expired' liveness class,
+// counts for list_pending, status, the throttle and the explicit owner queue cap, queued_expired and the 'expired' liveness class,
 // assignment_expired on claim, /admission-style lookups, re-preparation identities and truthful duplicate metrics, and
 // tool_error_message in the mcp_outcome log line.
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -24,7 +24,7 @@ let now=Date.parse('2026-10-09T16:00:00.000Z');
 const iso=ms=>new Date(ms).toISOString();
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:6,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000};
 const payload=(id,validUntil)=>({schema_version:1,request_id:id,brief:`expiry test ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only',...(validUntil!==undefined?{prepared_at:iso(now-MIN),valid_until:validUntil}:{})});
-const fresh=(name,options={})=>{const s=new Store(join(home,`${name}.db`),{now:()=>now,capacity:6,backgroundMaxInFlight:2,limits,...options});s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+48*HOUR).toISOString());return s;};
+const fresh=(name,options={})=>{const s=new Store(join(home,`${name}.db`),{now:()=>now,capacity:6,limits,...options});s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+48*HOUR).toISOString());return s;};
 const queuedCount=st=>st.counts.find(x=>x.status==='queued')?.count??0;
 try {
   // submit mirrors valid_until; live counts and lists before and after expiry
@@ -36,9 +36,9 @@ try {
     s.submit(payload('exp_bad_1','not a time'),{mode:'none'},'','owner');
     const row=id=>s.db.prepare('SELECT valid_until,cancelled_reason FROM assignments WHERE request_id=?').get(id);
     assert(row('exp_bg_1').valid_until===iso(now+10*MIN)&&row('exp_none_1').valid_until===null&&row('exp_bad_1').valid_until===null,'valid_until mirror: '+JSON.stringify([row('exp_bg_1'),row('exp_none_1'),row('exp_bad_1')]));
-    s.cancel('exp_bad_1'); // keep the background cap at the two rows under test
-    let threw=null;try{s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background');}catch(e){threw=e.message;}
-    assert(threw==='background_capacity_full','cap before expiry: '+threw);
+    s.cancel('exp_bad_1'); // keep the explicit owner queue cap at the two rows under test
+    let threw=null;try{s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background',null,undefined,2);}catch(e){threw=e.message;}
+    assert(/^worker queue is full/.test(threw??''),'cap before expiry: '+threw);
     // a normal live row hides background ones; let it finish first so background rows are listable
     const c=s.claim('exp_none_1','dot','local-principal',6);s.finish('exp_none_1',c.claim_id,'completed','done','ok');
     assert(s.listPending().map(x=>x.request_id).join()==='exp_bg_1,exp_bg_2','listed before expiry');
@@ -50,8 +50,8 @@ try {
     assert(st.queued_expired.count===1&&st.queued_expired.oldest_expired_at===iso(now-5*MIN),'queued_expired: '+JSON.stringify(st.queued_expired));
     assert(/ queued=1 queued_expired=1 /.test(explainStatus(st)),'explain lacks queued_expired=1: '+explainStatus(st));
     assert(!/queued_expired=/.test(explainStatus({...st,queued_expired:{count:0,oldest_expired_at:null}})),'explain shows queued_expired=0');
-    // the expired row frees the background cap before the sweep runs, so the drainer and the bridge agree
-    assert(s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background').status==='queued','expired row held background cap room');
+    // the expired row frees the explicit owner queue cap before the sweep runs, so the drainer and the bridge agree
+    assert(s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background',null,undefined,2).status==='queued','expired row held explicit owner queue cap room');
     // liveness: 'expired', never alive_not_claiming, and outside the other classes
     s.db.prepare("UPDATE notifications SET state='delivered',attempt_started_at=? WHERE kind='event'").run(iso(now-60*MIN));
     s.recordWorkerCall('local-principal','list_pending');
@@ -67,7 +67,7 @@ try {
     threw=null;try{s.claim('exp_bg_1','dot','local-principal',6);}catch(e){threw=e.message;}
     assert(/^assignment_expired: /.test(threw),'claim of an expired-cancelled row: '+threw);
     s.refuseExpired('exp_bg_2'); // live: no throw
-    log('valid_until mirrored on submit; list_pending, lane hints, status counts, throttle queued and the background cap exclude expired rows; queued_expired and explain; expired liveness class; assignment_expired on claim');
+    log('valid_until mirrored on submit; list_pending, lane hints, status counts, throttle queued and the explicit owner queue cap exclude expired rows; queued_expired and explain; expired liveness class; assignment_expired on claim');
   }
 
   // the sweep

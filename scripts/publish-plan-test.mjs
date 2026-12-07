@@ -70,7 +70,7 @@ test('D1: valid, invalid and repeated accepted plans invoke zero capability spie
     apply() { attempts.push(name); throw new Error(name); },
     construct() { attempts.push(name); throw new Error(name); },
   });
-  const sandbox = { createHash };
+  const sandbox = { createHash, Buffer: { byteLength: Buffer.byteLength } };
   for (const name of ['fetch', 'XMLHttpRequest', 'WebSocket', 'process', 'require', 'Deno', 'Bun',
     'resolveCredentials', 'networkMutation', 'spawn', 'exec', 'writeFile', 'repositoryMutation', 'setTimeout', 'setInterval']) {
     sandbox[name] = trap(name);
@@ -303,4 +303,32 @@ test('D7: planning preserves decision/report/artifact input snapshots and create
   assert.doesNotMatch(source, /(?:server|store)\.mjs/);
   // Existing server/store/manifest files are deliberately not changed or executed by this test.
   // Additive diff review and the existing suite remain the integration evidence.
+});
+
+test('wide planner objects are rejected before inspecting descriptors', () => {
+  const input = fixture();
+  const fields = Object.fromEntries(Array.from({length:257}, (_, i) => [`extra_${i}`, false]));
+  let inspected = 0;
+  input.presentation = new Proxy(fields, {
+    getOwnPropertyDescriptor(target, key) {
+      inspected++;
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  assert.throws(() => createPublicationPlan(input), /JSON object exceeds key count/);
+  assert.equal(inspected, 0);
+});
+
+test('planner bounds key size and aggregate UTF-8 text across values and keys', () => {
+  const input = fixture();
+  input.presentation['é'.repeat(129)] = true;
+  assert.throws(() => createPublicationPlan(input), /JSON key exceeds byte limit/);
+  delete input.presentation['é'.repeat(129)];
+
+  input.presentation.extra = Array(9).fill('界'.repeat(40_000));
+  assert.throws(() => createPublicationPlan(input), /JSON input exceeds text byte budget/);
+  input.presentation.extra = Array.from({length:20}, (_, n) => Object.fromEntries(
+    Array.from({length:250}, (_, i) => [`${n}_${i}_${'a'.repeat(220)}`, true]),
+  ));
+  assert.throws(() => createPublicationPlan(input), /JSON input exceeds text byte budget/);
 });
