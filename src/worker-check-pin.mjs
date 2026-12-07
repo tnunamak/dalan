@@ -53,7 +53,7 @@ export function workerCheckReadiness(assignment,execution){
   if(!input)return {worker_check_readiness:{state:'worker_pin_input_unavailable',runnable:false,
     worker_action:'Pinned check receipts require one exact repository revision with no input patch.'}};
   return {worker_check_readiness:{state:'worker_runtime_pin_unverified',runnable:false,repository:input.github_repo,
-    commit:input.base_sha,worker_action:'Before editing or checking, verify the assigned pin and its full Git objects in an already authorized checkout using verify-worker-check-pin.mjs. If incomplete, use your approved repository route to prepare a fresh checkout of the exact pin, within the assignment scope. Return its receipt in runs[].source_pin. If preparation is unavailable, give the reason in run_limit.'}};
+    commit:input.base_sha,worker_action:'This is check advice, not a patch gate. Use authorized scoped reads to prepare and return a patch against this exact revision, even without a verified checkout. Only a check receipt bound to the pin requires verification: use verify-worker-check-pin.mjs in an already authorized checkout and return the receipt in runs[].source_pin. Report which checks ran and which you could not run, with the reason in run_limit.'}};
 }
 
 const fail=code=>Object.assign(new Error(code),{code});
