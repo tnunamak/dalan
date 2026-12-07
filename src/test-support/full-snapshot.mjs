@@ -8,13 +8,19 @@ import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 
 // Not scoped to one assignment, and written by background timers or by call accounting that runs before any claim
-// check (worker_calls and worker_activity count every authenticated call, refused or not).
-const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','integration_verifications',
-  'learned_limits','lifecycle_daily','lifecycle_retention','operator_state','protocol_delivery_attempts','schema_migrations',
+// check. An authenticated call can record activity and end its own worker's break even if the claim is refused.
+// ordinary_rewake_capacity is keyed by worker, subject and connection, and gets pruned independently of jobs.
+const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
+  'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls']);
 // Not scoped to one assignment, but a claim-bound tool call must never write them.
-const unscopedCompared=new Set(['relationships','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
-  'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta']);
+const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+  'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
+  'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
+  'worker_instruction_receipts','worker_instruction_session_events']);
+
+// Only these two attachment tables use work as the assignment foreign identity.
+const workScoped=new Set(['local_attachment_bindings','local_attachment_receipts']);
 
 export function fullSnapshot(db,id) {
   const out={};
@@ -26,7 +32,7 @@ export function fullSnapshot(db,id) {
     const order=/WITHOUT\s+ROWID/i.test(sql??'')
       ?info.filter(column=>column.pk>0).sort((a,b)=>a.pk-b.pk).map(column=>quote(column.name)).join(',')
       :'rowid';
-    const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':null;
+    const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':workScoped.has(name)&&columns.includes('work')?'work':null;
     if(key) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE ${key}=? ORDER BY ${order}`).all(id); continue; }
     if(unscopedCompared.has(name)) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${order}`).all(); continue; }
     if(!unscopedIgnored.has(name)) throw new Error(`full snapshot cannot scope table ${name}: add a request_id/job column or list it`);
@@ -53,5 +59,6 @@ export function fileSnapshot(root,id) {
 
 // Names of the columns that differ between two rows (or [] when equal).
 export function changedColumns(before,after) {
-  return Object.keys({...before,...after}).filter(key=>!isDeepStrictEqual(before?.[key],after?.[key]));
+  return Object.keys({...before,...after}).filter(key=>
+    Object.hasOwn(before??{},key)!==Object.hasOwn(after??{},key)||!isDeepStrictEqual(before?.[key],after?.[key]));
 }

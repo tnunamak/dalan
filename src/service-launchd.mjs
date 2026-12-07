@@ -19,7 +19,10 @@ const SESSION_TYPES = ['Aqua', 'Background'];
 const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
 const fail = message => { throw new Error(message); };
 
-export const launchdLabels = unit => ({ service: `org.dalan.${unit}`, update: `org.dalan.${unit}-update` });
+export const launchdLabels = unit => {
+  if (typeof unit !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.@-]*$/.test(unit)) fail('invalid LaunchAgent unit name');
+  return { service: `org.dalan.${unit}`, update: `org.dalan.${unit}-update` };
+};
 export const launchAgentsDir = (env = process.env) => path.join(env.HOME || os.homedir(), 'Library', 'LaunchAgents');
 const agentPath = (node) => [...new Set([path.dirname(node), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'])].join(':');
 const xml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -36,6 +39,7 @@ const plist = (label, body) => ['<?xml version="1.0" encoding="UTF-8"?>',
   `<!-- ${MARKER}. Remove with: dalan service uninstall -->`, '<plist version="1.0">', body, '</plist>', ''].join('\n');
 
 export function servicePlist({ unit, node, home, port, enableWorkspace = false, enableT3 = false }) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) fail('LaunchAgent port must be an integer from 1 to 65535');
   const current = path.join(home, 'current');
   assertSafe({ home, node, current });
   const { service } = launchdLabels(unit);

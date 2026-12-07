@@ -6,6 +6,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {Store} from '../src/store.mjs';
+import {seedWorkerRepos,updateWorkerRepoPolicy} from '../src/workers.mjs';
 import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
 
 if(!process.argv.includes('--store-only')) await import('./require-host-checks.mjs');
@@ -109,15 +110,29 @@ try {
   if(!process.argv.includes('--store-only')) {
   const repo=path.join(temp,'fixture');fs.mkdirSync(repo);
   git(['init','-q'],repo);git(['config','user.email','fixture@example.invalid'],repo);git(['config','user.name','Fixture'],repo);
+  const repoName='example-owner/fixture';
   const budget={cpu_ms:3000,wall_ms:30000,memory_bytes:192*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
   const slow=`process.title=${JSON.stringify(marker)};require('node:child_process').spawn('/usr/bin/sleep',['25']);setInterval(()=>process.stdout.write('OLD_OUTPUT'),100);`;
   fs.writeFileSync(path.join(repo,'hello.txt'),'base\n');
-  fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:{argv:['/runtime/node','-e',slow],timeout_ms:30000,output_bytes:8192,host_budget:budget},positive:{argv:['/usr/bin/true'],timeout_ms:5000,output_bytes:8192,host_budget:budget}}}));
   git(['add','.'],repo);git(['commit','-qm','fixture'],repo);const base=git(['rev-parse','HEAD'],repo);
-  adapter=new DotBridgeAdapter({serverEnv:{DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo}});
+  const workersFile=path.join(temp,'workers.json');
+  const policyFixture=new Store(':memory:');
+  try { seedWorkerRepos(workersFile,policyFixture.db); }
+  finally { policyFixture.db.close(); }
+  updateWorkerRepoPolicy(workersFile,'dot','allow',repoName);
+  adapter=new DotBridgeAdapter({serverEnv:{DALAN_WORKERS_FILE:workersFile,DALAN_HOST_CHECKS:'1',XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR??`/run/user/${process.getuid()}`,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS??`unix:path=/run/user/${process.getuid()}/bus`,DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo}});
   await adapter.init();await adapter.reset();
+  const config=path.join(adapter.home,'.config/dot-bridge');
+  const checks={
+    default:{argv:['/runtime/node','-e',slow],timeout_ms:30000,output_bytes:8192,host_budget:budget},
+    positive:{argv:['/usr/bin/true'],timeout_ms:5000,output_bytes:8192,host_budget:budget},
+  };
+  fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({[repoName]:{checks}}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({
+    version:1,checks:Object.keys(checks).map(checkId=>({repo:repoName,check_id:checkId})),
+  }),{mode:0o600});
   const job='effect-job',id=adapter.requestId(job),cap=adapter.ownerToken(job);
-  const payload={...assignment(id),execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:'example-owner/fixture',base_sha:base}]};
+  const payload={...assignment(id),execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:repoName,base_sha:base}]};
   const submitted=await adapter.admin('POST','/submit',{assignment:payload,delivery:'none',execution:'host',owner_token:cap});assert.ok(!submitted.error,submitted.error);
   const first=await adapter.mcp('W1','claim',{request_id:id,claimant:'first',acquisition_id:'first'});assert.ok(first.value,first.error);
   const old=first.value.claim_id;

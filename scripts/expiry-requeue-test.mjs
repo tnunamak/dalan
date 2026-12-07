@@ -5,6 +5,7 @@
 // status reports queued_expired_requeued. Written first, before the sweep change; each block asserts the new behaviour.
 // Seeded queue history: five claimed jobs for worker 'dot', kind read-only, with zero wait each, so defaultValidUntil has the
 // 5 samples QUEUE_WINDOW needs and its p90 yields the 15-minute floor window.
+import { deepStrictEqual } from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,45 @@ const fresh=(name,options={})=>{const s=new Store(join(home,`${name}.db`),{now:(
 const seed=(s,n)=>{for(let i=0;i<n;i++){const id=`seed_${i}`;s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');s.claim(id,'dot','local-principal',6);}};
 const asLearned=(s,id)=>s.db.prepare("UPDATE assignments SET valid_until_source='queue_p90' WHERE request_id=?").run(id);
 try {
+  // Renewing between selection and abandonment leaves the current lease in place.
+  {
+    const s=fresh('stale-fence-renew');
+    s.submit(payload('renewed_job'),{mode:'none'},'','owner');
+    const grant=s.claim('renewed_job','worker','local-principal',6);
+    now+=HOUR+1;
+    const abandon=s.abandon.bind(s);
+    s.abandon=(id,options)=>{
+      const deadline=now+HOUR;
+      s.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
+        .run(iso(deadline),s.leaseBootId,s.monotonicDeadlineFor(deadline),id);
+      return abandon(id,options);
+    };
+    assert(!s.sweepStaleLeases().includes('renewed_job'),'renewed lease was incorrectly swept');
+    assert(s.get('renewed_job').status==='claimed','renewed job did not keep its claim');
+    assert(s.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get('renewed_job').claim_id===grant.claim_id,'renewed claim identity changed');
+    s.abandon=abandon;
+    now+=HOUR+1;
+    assert(s.sweepStaleLeases().includes('renewed_job'),'unchanged expired lease was not swept');
+    assert(s.get('renewed_job').status==='queued','unchanged expired lease was not requeued');
+    s.db.close();
+    log('stale sweep skips a renewal and still sweeps an unchanged expiry');
+  }
+
+  // The same request can have a new grant by the time the sweep acts.
+  {
+    const s=fresh('stale-fence-epoch');
+    s.submit(payload('replaced_job'),{mode:'none'},'','owner');
+    const grant=s.claim('replaced_job','worker','local-principal',6);
+    const fence=s.db.prepare('SELECT claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms FROM claims WHERE request_id=?').get('replaced_job');
+    now+=HOUR+1;
+    const next=s.resume('replaced_job');
+    assert(next.epoch===grant.epoch+1,'fixture did not replace the grant');
+    assert(s.abandon('replaced_job',{actor:'system',reason:'lease_expired',fence})===null,'old epoch did not skip safely');
+    assert(s.get('replaced_job').status==='claimed','old epoch withdrew the replacement claim');
+    assert(s.abandon('replaced_job')?.status==='queued','manual abandonment did not remain available');
+    s.db.close();
+    log('stale fence cannot withdraw a replacement, but manual abandonment still works');
+  }
   // A1. Learned deadline requeues instead of cancelling.
   {
     const s=fresh('a1');
@@ -147,6 +187,8 @@ try {
   // and it lists ahead of a newer job. Before, the old eligible_since survived the requeue and re-marked it at once.
   {
     const s=fresh('window');seed(s,5);
+    // The seeded claims only supply queue history. Release them: a worker still holding live claims is busy, and a busy worker's listings are not refusals.
+    for(const c of s.db.prepare("SELECT request_id,claim_id FROM claims WHERE request_id LIKE 'seed_%'").all()) s.finish(c.request_id,c.claim_id,'completed','done','done');
     s.submit(payload('window_job',iso(now+HOUR)),{mode:'none'},'','owner');asLearned(s,'window_job');
     s.recordListed(s.listPending('dot'),6);
     now+=11*MIN; s.recordListed(s.listPending('dot'),6);
@@ -162,6 +204,64 @@ try {
     const order=s.listPending('dot').filter(x=>x.kind==='assignment').map(x=>x.request_id);
     assert(order.indexOf('window_job')<order.indexOf('newer_job'),'F3b order: '+JSON.stringify(order));
     s.db.close();log('F3b expiry requeue restarts the claimable window');
+  }
+
+  // F3c. Heartbeats can prove a claim is live, not suppress queue skip detection forever.
+  {
+    const s=fresh('busy-window');seed(s,1);
+    const id='waiting_behind_heartbeat', active=s.get('seed_0').claim.claim_id;
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    const row=()=>s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+    const listed=()=>s.recordListed(s.listPending('dot'),5);
+    listed();
+    for(let i=0;i<6;i++) {
+      now+=10*MIN;s.progress('seed_0',active,'still working');
+      if(i<5) { listed(); assert(row().eligible_since===null&&row().skipped_at===null,'F3c: a normally busy worker must not skip'); }
+    }
+    listed();
+    assert(row().eligible_since===iso(now)&&row().skipped_at===null,'F3c: a live heartbeat must not indefinitely suppress eligibility');
+    now+=10*MIN;s.progress('seed_0',active,'still working');listed();
+    assert(row().skipped_at!==null,'F3c: waiting job never marked skipped');
+    assert(s.liveWorkerClaims('dot')===1,'F3c: skip accounting must not revoke a live claim');
+    s.db.close();log('F3c heartbeat-only live claim cannot stall skip accounting indefinitely');
+  }
+
+  // A claim that began workspace work remains busy beyond its first lease.
+  {
+    const s=fresh('active-workspace');seed(s,1);
+    const id='waiting_behind_workspace', active=s.get('seed_0').claim;
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    s.recordToolActivity('seed_0','local-principal',active.worker,'read_file',{workspace:true});
+    for(let i=0;i<7;i++) {
+      now+=10*MIN;
+      s.progress('seed_0',active.claim_id,'still working');
+      s.recordListed(s.listPending(),5);
+      const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+      assert(row.eligible_since===null&&row.skipped_at===null,'workspace activity must keep the waiting job unskipped');
+    }
+    s.db.close();log('active workspace claim protects waiting jobs after the first lease');
+  }
+
+  // Explicitly continuing an expired heartbeat-only claim starts a fresh grace window.
+  {
+    const s=fresh('resumed-grace');seed(s,1);
+    const id='waiting_behind_resume';
+    s.submit(payload(id,iso(now+3*HOUR)),{mode:'none'},'','owner');
+    now+=HOUR+MIN;
+    const resumed=s.resume('seed_0','local-principal');
+    assert(resumed.epoch===2,'fixture must use the explicit resume path');
+    for(let i=0;i<6;i++) {
+      s.progress('seed_0',resumed.claim_id,'still working');
+      s.recordListed(s.listPending(),5);
+      const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
+      assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
+      now+=10*MIN;
+    }
+    s.progress('seed_0',resumed.claim_id,'still working');
+    s.recordListed(s.listPending(),5);
+    assert(s.db.prepare('SELECT eligible_since FROM assignments WHERE request_id=?').get(id).eligible_since===iso(now),
+      'a resumed heartbeat-only claim must not suppress eligibility forever');
+    s.db.close();log('explicit resume grants one fresh lease of queue grace');
   }
 
   // F6. Requeue preserves pending notifications and legacy armed watches; final cancel suppresses them.
@@ -205,11 +305,17 @@ try {
     for(const id of ['mg_queued','mg_claimed','mg_finished']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
     const c=s.claim('mg_claimed','dot','local-principal',6),f=s.claim('mg_finished','dot','local-principal',6);
     s.finish('mg_finished',f.claim_id,'completed','done','ok');
-    const snapshot=()=>JSON.stringify([s.db.prepare('SELECT request_id,payload,payload_hash,status,created_at,valid_until FROM assignments ORDER BY request_id').all(),s.db.prepare('SELECT * FROM claims ORDER BY request_id').all().map(({lease_boot_id,lease_deadline_monotonic_ms,...row})=>row),s.db.prepare('SELECT * FROM reports ORDER BY request_id').all()]);
+    // DROP and ADD may reorder SQLite columns without changing the saved data.
+    const snapshot=()=>({
+      assignments:s.db.prepare('SELECT request_id,payload,payload_hash,status,created_at,valid_until FROM assignments ORDER BY request_id').all(),
+      claims:s.db.prepare('SELECT * FROM claims ORDER BY request_id').all().map(({lease_boot_id,lease_deadline_monotonic_ms,...row})=>row),
+      reports:s.db.prepare('SELECT * FROM reports ORDER BY request_id').all(),
+    });
     const before=snapshot();
     s.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===75&&snapshot()===before,'F6 v58 rows changed');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'F6 expected schema 76');
+    deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
     s=new Store(file,{now:()=>now,limits});assert(s.get('mg_queued').expiry_requeues===0&&s.get('mg_finished').report.outcome==='completed','F6 reopen lost data');s.db.close();
@@ -219,7 +325,7 @@ try {
   // migration 59 on a fresh database: column present, existing rows default to 0.
   {
     const s=fresh('migration');
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===75,'schema 75 after migration 59');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'schema 76 after migration 59');
     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);

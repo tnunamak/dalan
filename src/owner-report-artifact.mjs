@@ -1,14 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {redactSinkText,splitFields} from './redaction.mjs';
 
 export const OWNER_REPORT_ARTIFACT_LIMIT=8*1024*1024;
-const clean=value=>redactSinkText(value);
 
 const preparedReports=new WeakMap();
-// Preparing a document performs redaction exactly once. Storage accepts only
-// this process-local capability, not arbitrary bytes claiming to be prepared.
+// Preparing the exact owner-only document returns a process-local capability.
+// It is not an external delivery format and is never served before owner auth.
 // New documents carry the neutral id; the original id is still accepted so documents written earlier stay valid.
 export const ownerReportFormat='dalan-owner-report';
 const ownerReportFormats=[ownerReportFormat,'dot-bridge-owner-report'];
@@ -19,14 +17,10 @@ export function prepareOwnerReportArtifact(doc) {
   if(!closed(doc,['format','version','summary','result','progress'])||!ownerReportFormats.includes(doc.format)||doc.version!==1||
     typeof doc.summary!=='string'||typeof doc.result!=='string'||!Array.isArray(doc.progress))invalid();
   for(const row of doc.progress) if(!closed(row,['sequence','at','text'])||!Number.isSafeInteger(row.sequence)||row.sequence<1||typeof row.at!=='string'||typeof row.text!=='string')invalid();
-  // A report whose raw text is already over the limit is refused before the split check, which reads all of it.
+  // Bound the authenticated archive without applying a log preview limit to prose.
   const rawTexts=[doc.summary,doc.result,...doc.progress.flatMap(row=>[row.at,row.text])];
   if(rawTexts.reduce((n,text)=>n+Buffer.byteLength(text),0)>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
-  // One split check over every text the worker wrote: a credential split between summary, result and progress is
-  // masked. Timestamps come from the bridge and take no part.
-  const [summary,result,...texts]=splitFields([doc.summary,doc.result,...doc.progress.map(row=>row.text)]).map(clean);
-  const progress=doc.progress.map((row,i)=>({sequence:row.sequence,at:clean(row.at),text:texts[i]}));
-  const encoded=Buffer.from(JSON.stringify({format:doc.format,version:doc.version,summary,result,progress})+'\n');
+  const encoded=Buffer.from(JSON.stringify({format:doc.format,version:doc.version,summary:doc.summary,result:doc.result,progress:doc.progress})+'\n');
   if(encoded.length>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
   const prepared=Object.freeze({size:encoded.length,sha256:createHash('sha256').update(encoded).digest('hex')});
   preparedReports.set(prepared,encoded);
