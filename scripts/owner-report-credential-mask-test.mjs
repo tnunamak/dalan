@@ -1,5 +1,4 @@
-// A worker can put a credential-shaped string in its finish report. The owner reads it masked over HTTP; the
-// database keeps the exact text so a retried finish with the same body is still the same finish.
+// Exact replay is private to the original owner; the worker view is still masked. Fixture values are synthetic.
 import assert from 'node:assert/strict';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
@@ -17,11 +16,17 @@ try {
   const stored = adapter.q('SELECT summary,result FROM reports WHERE request_id=?', id)[0];
   assert.ok(stored.result.includes(TOKEN), 'the database keeps the exact text');
   const got = ok(await adapter.admin('GET', `/get?id=${id}&peek=1`, undefined, owner));
-  assert.ok(!JSON.stringify(got).includes(TOKEN), 'owner get leaks the token');
-  assert.ok(got.report.result.includes('the key is '), 'the rest of the text is kept');
+  assert.equal(got.report.result,finish.result);
+  assert.equal(got.report.summary,finish.summary);
+  assert.equal(got.owner_report_exact,true);
+  const worker=ok(await adapter.mcp('W1','get',{request_id:id}));
+  assert.ok(!JSON.stringify(worker).includes(TOKEN),'worker get must not expose exact owner report');
   const waited = ok(await adapter.admin('GET', `/wait?id=${id}&timeout=1&peek=1`, undefined, owner));
-  assert.ok(!JSON.stringify(waited).includes(TOKEN), 'owner wait leaks the token');
+  assert.equal(waited.report_summary,finish.summary);
+  assert.equal(waited.report_result,finish.result);
+  const wrong=await adapter.admin('GET', `/get?id=${id}&peek=1`,undefined,'wrong-owner-token');
+  assert.ok(!JSON.stringify(wrong).includes(TOKEN),'wrong owner cannot read exact report');
   const again = await adapter.mcp('W1', 'finish', finish);
   assert.equal(again.error, undefined, 'a retried finish with the same body is still recognised');
-  console.log('owner report credential mask: ok');
+  console.log('owner report exact replay and worker masking: ok');
 } finally { await adapter.close(); }

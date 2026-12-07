@@ -17,8 +17,10 @@ const scratch = fs.mkdtempSync(path.join(scratchBase, 'tool-registry-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 let counter = 0;
+// Single-connection cases exercise real SQLite in memory. Reopen and multi-connection
+// cases below use separate file-backed Store instances.
 function fixture({ handlers = {}, clock, callsPerMinute } = {}) {
-  const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
+  const store = new Store(':memory:');
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
   const calls = [];
   const echo = { run: async ({ args }) => { calls.push(args); return { echoed: args }; } };
@@ -48,6 +50,43 @@ test('unknown tool, not granted, disabled', async () => {
   assert.equal(await code(dispatch(registry, { worker: 'dot', tool: 'echo_tool', class: 'read', args: { text: 'x' } })), 'tool_unavailable');
   assert.deepEqual(registry.listTools('dot').tools, []);
   registry.revoke('echo_tool', 'dot');
+});
+
+test('a live read rechecks its grant and claim after collecting the reply', async () => {
+  for (const transition of ['revoke ordinary grant', 'end claim', 'revoke assignment grant', 'expire assignment grant']) {
+    let release,entered;
+    const gathering=new Promise(resolve=>{entered=resolve;});
+    const resume=new Promise(resolve=>{release=resolve;});
+    let claimLive=true, receipts=0;
+    const {registry,time}=fixture({handlers:{echo:{requireCurrentRead:true,
+      prepareGrant({scope}) { return scope; },
+      authorizeGrant(scope,args) { return scope.work===args.text; },
+      authorizeReplay() {
+        if(!claimLive) throw new RegistryError('assignment_refused','claim is no longer live');
+        return ['fixture-claim',1];
+      },
+      async run({recordOnRead}) {
+        entered();
+        await resume;
+        recordOnRead(()=>{ receipts++; });
+        return {text:'private fixture data'};
+      },
+    }}});
+    registry.register(spec());
+    const expiresAt=time.ms+1000;
+    const scope=transition.endsWith('assignment grant') ? {work:'fixture',expires_at:new Date(expiresAt).toISOString()} : undefined;
+    registry.grant('echo_tool','dot',scope);
+    const input={worker:'dot',tool:'echo_tool',class:'read',args:{text:'fixture'}};
+    assert.equal(await code(registry.callTool({...input,idempotency_key:'cached-result'})),'invalid_arguments');
+    const result=code(registry.callTool(input));
+    await gathering;
+    if (transition === 'end claim') claimLive=false;
+    else if (transition === 'expire assignment grant') time.ms=expiresAt;
+    else registry.revoke('echo_tool','dot');
+    release();
+    assert.equal(await result,transition==='end claim'?'assignment_refused':'tool_unavailable',transition);
+    assert.equal(receipts,0,'a revoked read leaves no delivery receipt');
+  }
 });
 
 test('class must match in both directions', async () => {
@@ -169,7 +208,7 @@ const postSchema = { type: 'object', properties: { kind: { type: 'string', enum:
 const postSpec = (extra = {}) => ({ name: 'owner_message', description: 'Message the owner', class: 'write', inputSchema: postSchema, handler: { kind: 't3_post', thread_id: 'thread-lead' }, ...extra });
 const postFixture = () => {
   const posts = [];
-  const store = new Store(path.join(scratch, `class-${counter++}.db`));
+  const store = new Store(':memory:');
   const t3 = createT3PostHandler({ store, post: async p => { posts.push(p); } });
   const registry = createToolRegistry({ store, handlers: { t3_post: t3 } });
   return { store, registry, posts };
@@ -237,7 +276,7 @@ test('registering a name discards unsent rows left under it', () => {
 
 test('queued rows the timer can never deliver are pruned, so hasHeld cannot stay true', async () => {
   const posts = [];
-  const store = new Store(path.join(scratch, `prune-${counter++}.db`));
+  const store = new Store(':memory:');
   const t3 = createT3PostHandler({ store, post: async p => { posts.push(p); } });
   const registry = createToolRegistry({ store, handlers: { t3_post: t3 } });
   registry.register(postSpec());
@@ -270,7 +309,7 @@ test('owner_message: kinds, length, fixed thread, sender label, one per 10 minut
   const posts = []; let failNext = null;
   const post = async p => { if (failNext) { const e = failNext; failNext = null; throw e; } posts.push(p); };
   let time = Date.parse('2026-11-05T00:00:00Z');
-  const store = new Store(path.join(scratch, `lead-${counter++}.db`));
+  const store = new Store(':memory:');
   const t3 = createT3PostHandler({ store, post, now: () => time });
   const registry = createToolRegistry({ store, now: () => time, handlers: { t3_post: t3 } });
   registry.register({ name: 'owner_message', description: 'Message the owner', class: 'write',
@@ -326,11 +365,16 @@ test('registering or removing a tool leaves the served tools/list byte for byte 
     fs.writeFileSync(specFile, JSON.stringify({ name: 'cli_tool', description: 'x', class: 'write', inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question', 'blocker'] }, text: { type: 'string', maxLength: 2000 } }, required: ['kind', 'text'] }, handler: { kind: 't3_post', thread_id: 'thread-x' } }));
     const before = await listBytes();
     assert(before.length > 100);
+    const baseline = cli('list', '--json'); assert.equal(baseline.status, 0, baseline.stderr);
+    const baselineTools = JSON.parse(baseline.stdout).tools;
+    const baselineNames = baselineTools.map(t => t.name);
+    assert.deepEqual(baselineNames.sort(), ['ask_question', 'consume_answer', 'fetch_scoped_input', 'finish_provider_refusal']);
+    assert.deepEqual(baselineTools.find(t => t.name === 'fetch_scoped_input').workers, []);
     let r = cli('add', '--file', specFile, '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
     r = cli('grant', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
     r = cli('list', '--json'); assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(JSON.parse(r.stdout).tools.map(t => t.name), ['cli_tool']);
-    assert.deepEqual(JSON.parse(r.stdout).tools[0].workers, ['dot']);
+    assert.deepEqual(JSON.parse(r.stdout).tools.map(t => t.name).sort(), [...baselineNames, 'cli_tool'].sort());
+    assert.deepEqual(JSON.parse(r.stdout).tools.find(t => t.name === 'cli_tool').workers, ['dot']);
     const during = await listBytes();
     r = cli('revoke', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
     r = cli('remove', 'cli_tool', '--json'); assert.equal(r.status, 0, r.stderr);
@@ -366,7 +410,7 @@ test('default delivery spawns t3-post: argv, stdin message, exit 3 keeps queue, 
   const fake = fakeT3Post();
   await withPath(fake.dir, async () => {
     let time = Date.parse('2026-11-05T00:00:00Z');
-    const store = new Store(path.join(scratch, `t3p-${counter++}.db`));
+    const store = new Store(':memory:');
     const t3 = createT3PostHandler({ store, now: () => time });
     const registry = createToolRegistry({ store, now: () => time, handlers: { t3_post: t3 } });
     registry.register({ name: 'owner_message', description: 'Message the owner', class: 'write',
@@ -410,7 +454,7 @@ test('default delivery spawns t3-post: argv, stdin message, exit 3 keeps queue, 
 });
 
 test('default delivery: spawn failure and timeout keep the message; sender name is sanitised', async () => {
-  const store = new Store(path.join(scratch, `t3p-${counter++}.db`));
+  const store = new Store(':memory:');
   const t = (opts) => createT3PostHandler({ store, now: () => Date.parse('2026-11-05T00:00:00Z'), ...opts });
   await assert.rejects(() => t({ command: 'no-such-t3-post-cmd' }).run(callArgs()));
   const fake = fakeT3Post();
@@ -424,7 +468,7 @@ test('default delivery: spawn failure and timeout keep the message; sender name 
   assert.equal(ok.argv()[0][1], 'Do-T-Worker---', 'only characters t3-post accepts');
 });
 test('the owner_message budget is shared by every t3_post tool', async () => {
-  const store = new Store(path.join(scratch, `t3p-${counter++}.db`));
+  const store = new Store(':memory:');
   const handler = createT3PostHandler({ store, now: () => Date.parse('2026-11-05T00:00:00Z'), post: async () => {}, hourlyCap: 2 });
   const as = (tool, worker) => ({ ...callArgs(worker), tool });
   await handler.run(as('owner_message', 'w1'));
@@ -717,7 +761,7 @@ test('a call whose first attempt is still inside its lease is not run twice', as
 
 test('a handler never takes its target from arguments', async () => {
   const posts = [];
-  const store = new Store(path.join(scratch, `target-${counter++}.db`));
+  const store = new Store(':memory:');
   const registry = createToolRegistry({ store, handlers: { t3_post: createT3PostHandler({ store, post: async p => { posts.push(p); } }) } });
   registry.register({ name: 'owner_message', description: 'Message the owner', class: 'write', handler: { kind: 't3_post', thread_id: 'thread-fixed' },
     inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question', 'blocker'] }, text: { type: 'string', maxLength: 2000 }, thread_id: { type: 'string', maxLength: 64 }, threadId: { type: 'string', maxLength: 64 } }, required: ['kind', 'text'] } });
@@ -773,7 +817,7 @@ function leadFixture(opts = {}) {
   const posts = []; const behaviour = { fail: null };
   const post = async p => { if (behaviour.fail) throw behaviour.fail; posts.push(p); };
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
-  const store = new Store(path.join(scratch, `lead-${counter++}.db`));
+  const store = new Store(':memory:');
   const t3 = createT3PostHandler({ store, post, now: () => time.ms, ...opts });
   const registry = createToolRegistry({ store, now: () => time.ms, handlers: { t3_post: t3 }, callsPerMinute: 1000 });
   registry.register({ name: 'owner_message', description: 'Message the owner', class: 'write',
@@ -890,7 +934,7 @@ test('t3_post never falls back to owner posting: a failing t3-post leaves every 
   for (const name of ['t3code', 't3', 'curl', 'wget', 't3-send']) fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho ${name} >> '${log}'\nexit 0\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(dir, 't3-post'), '#!/bin/sh\ncat >/dev/null\nexit 3\n', { mode: 0o755 });
   await withPath(dir, async () => {
-    const store = new Store(path.join(scratch, `nofb-${counter++}.db`));
+    const store = new Store(':memory:');
     const handler = createT3PostHandler({ store, now: () => Date.parse('2026-11-05T00:00:00Z') });
     const registry = createToolRegistry({ store, handlers: { t3_post: handler } });
     registry.register({ name: 'owner_message', description: 'm', class: 'write', handler: { kind: 't3_post', thread_id: 'thread-lead' },
@@ -1064,7 +1108,7 @@ test('lease: a database with the old table shape gains the column and an old pen
   first.db.close();
   const store = new Store(dbPath);
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='lease_expires_at'").get());
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 75);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 76);
   let runs = 0;
   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
   registry.register(spec()); registry.grant('echo_tool', 'dot');
@@ -1097,10 +1141,10 @@ test('lease: a done row without completed_at falls back to created_at for the TT
 
 test('t3_post: a timeout of 0 or over the handler maximum is rejected; the lease follows the real timeout', async () => {
   const { HANDLER_TIMEOUT_MS } = await import('../src/tool-registry.mjs');
+  const store = new Store(':memory:');
   for (const timeoutMs of [0, -1, HANDLER_TIMEOUT_MS + 1, NaN, '5']) {
-    assert.throws(() => createT3PostHandler({ store: new Store(path.join(scratch, `bridge-${counter++}.db`)), timeoutMs }), /timeoutMs/, String(timeoutMs));
+    assert.throws(() => createT3PostHandler({ store, timeoutMs }), /timeoutMs/, String(timeoutMs));
   }
-  const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
   const handler = createT3PostHandler({ store, timeoutMs: 5000, post: async () => {} });
   assert.equal(handler.timeoutMs, 5000);
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
@@ -1115,7 +1159,7 @@ test('t3_post: a timeout of 0 or over the handler maximum is rejected; the lease
 });
 
 test('t3_post: a retry whose outbox row is already marked sent reuses the receipt and does not post again', async () => {
-  const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
+  const store = new Store(':memory:');
   const posts = [];
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
   const handler = createT3PostHandler({ store, now: () => time.ms, post: async p => { posts.push(p); } });
@@ -1132,7 +1176,7 @@ test('t3_post: a retry whose outbox row is already marked sent reuses the receip
 
 test('t3_post: the same key with different content is refused; the same content returns the receipt', async () => {
   for (const state of ['sent', 'queued']) {
-    const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
+    const store = new Store(':memory:');
     const posts = [];
     const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
     let failPost = state === 'queued';
@@ -1154,7 +1198,7 @@ test('t3_post: the same key with different content is refused; the same content 
 });
 
 test('t3_post: an outbox row from an older build (no digest) keeps the old reuse behaviour', async () => {
-  const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
+  const store = new Store(':memory:');
   store.db.prepare("INSERT INTO tool_outbox(tool,worker,kind,text,created_at,sent_at,thread_id,idempotency_key) VALUES('owner_message','dot','question','old','2026-11-05T00:00:00.000Z','2026-11-05T00:00:01.000Z','t1','legacy')").run();
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_outbox') WHERE name='args_digest'").get());
   const handler = createT3PostHandler({ store, now: () => Date.parse('2026-11-05T01:00:00Z'), post: async () => assert.fail('no post') });
@@ -1195,7 +1239,7 @@ test('lease: losing the takeover race to a call that already finished replays it
 function outboxFixture() {
   const posts = []; let failing = true;
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
-  const store = new Store(path.join(scratch, `ob-${counter++}.db`));
+  const store = new Store(':memory:');
   const t3 = createT3PostHandler({ store, now: () => time.ms, post: async p => { if (failing) throw new Error('down'); posts.push(p); } });
   const registry = createToolRegistry({ store, now: () => time.ms, handlers: { t3_post: t3 } });
   const register = thread => registry.register({ name: 'owner_message', description: 'Message the owner', class: 'write', handler: { kind: 't3_post', thread_id: thread },

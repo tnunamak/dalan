@@ -8,6 +8,16 @@ The bridge process must be able to resolve both `t3code` (submit and delivery ru
 
 By default, result delivery selects `steer_active` for the latest active run; if no active run exists, it selects `queue_after_active` when a queued run exists and `start_immediately` otherwise. The ordinary delivery path verifies the stored thread and environment binding before dispatch. The pinned receiver implementation does not reject a same-key payload mismatch, so the bridge relies on the immutable job/effect body staying unchanged.
 
+## Acknowledge a result as its requester
+
+After the result notice reaches your T3 thread, use the event ID in its `[dot-bridge event …]` marker. Fetch the exact report with `dalan get REQUEST_ID --json` and take the receipt ID from `report.receipt_id`. Use the bridge home that submitted the job.
+
+```sh
+dalan acknowledge-result REQUEST_ID --event EVENT_ID --receipt REPORT_RECEIPT_ID --json
+```
+
+The command returns the acknowledgment and its timestamp. If the reply is interrupted, repeat the same command with the same IDs. With `dalan get`, you can see the original event, delivery attempt, transport delivery, and requester acknowledgment separately.
+
 ## Focused mock check
 
 From a source checkout installed with `npm ci`, run `node scripts/t3-result-delivery-test.mjs`; the npm package does not include this test script. The mock persists a receiver receipt, message, run and effect, drops the first response, then accepts a retry from a second transport session. It verifies one persisted effect and stable IDs, but it does not prove behavior against a real receiver.

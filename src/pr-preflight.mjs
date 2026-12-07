@@ -37,7 +37,9 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   prInput(assignment, now());
   if (!remote || !['open', 'closed'].includes(remote.state) || typeof remote.draft !== 'boolean' || !fullSha.test(remote.head?.sha ?? '')) throw Object.assign(new Error('pr_head_unknown: incomplete GitHub observation'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
   if (remote.state !== 'open' || remote.merged === true) throw new Error('PR is no longer open');
-  if (remote.head.sha !== input.head_sha) throw new Error('pr_head_mismatch: pinned revision moved');
+  if (remote.head.sha !== input.head_sha) throw Object.assign(new Error('pr_head_mismatch: pinned revision moved'), {
+    prHeadMismatch: { pinned: input.head_sha, observed: remote.head.sha },
+  });
   return { github_repo: input.github_repo, pr_number: input.pr_number, head_sha: remote.head.sha, draft: remote.draft, checked_at: new Date(now()).toISOString() };
 }
 

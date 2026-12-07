@@ -48,7 +48,7 @@ try {
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,arguments_) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:arguments_}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
   async function submit() { const request_id=`req_${randomUUID()}`,payload={schema_version:1,request_id,brief:'wait test',inputs:[],expected_output:'wait outcome',execution_scope:'read-only'};const result=await run([process.execPath,'bin/dalan.mjs','submit','--thread',threadId,'--stdin','--json'],JSON.stringify(payload));assert.equal(result.code,0,result.stderr);const claim=await rpc('claim',{request_id,claimant:'wait-test'});return {request_id,claim_id:claim.claim_id}; }
-  async function finish(item,summary='done',result='done') { await rpc('finish',{...item,outcome:'completed',summary,result}); }
+  async function finish(item,summary='done',result='done') { return rpc('finish',{...item,outcome:'completed',summary,result}); }
   async function sentPayloads() {
     let text;
     try { text=await readFile(join(home,'sent.jsonl'),'utf8'); }
@@ -69,15 +69,21 @@ try {
 
   async function waitAttached() { await waitFor(()=>new Promise((resolve,reject)=>{const req=http.get({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/status'},res=>{let out='';res.on('data',b=>out+=b);res.on('end',()=>resolve(JSON.parse(out).owner_waiter_count===1));});req.on('error',reject);}), 'owner waiter attachment'); }
 
-  const completed=await submit(),completeWait=start([process.execPath,'bin/dalan.mjs','wait',completed.request_id,'--timeout','5']);await waitAttached();await finish(completed);const complete=await completeWait.done;assert.equal(complete.code,0,complete.stderr);assert.equal(JSON.parse(complete.stdout).status,'finished');assert.equal(await sentCount(),0,'finished waiter also sent T3 message');
+  const completed=await submit(),completeWait=start([process.execPath,'bin/dalan.mjs','wait',completed.request_id,'--timeout','5']);await waitAttached();const exact='Original owner text ☕\r\n';const sealed=await finish(completed,'done',exact);const complete=await completeWait.done;assert.equal(complete.code,0,complete.stderr);const completedBody=JSON.parse(complete.stdout);assert.equal(completedBody.status,'finished');assert.equal(completedBody.request_id,completed.request_id);assert.ok(sealed.receipt_id);assert.equal(completedBody.receipt_id,sealed.receipt_id);assert.equal(completedBody.report_result,exact);assert.equal(await sentCount(),0,'finished waiter also sent T3 message');
 
   const blocked=await submit(),blockWait=start([process.execPath,'bin/dalan.mjs','wait',blocked.request_id,'--timeout','5']);await waitAttached();await rpc('progress',{...blocked,note:'QUESTION: choose a format',blocker:true});const blocker=await blockWait.done;assert.equal(blocker.code,3,blocker.stderr);assert.equal(JSON.parse(blocker.stdout).status,'question');assert.equal(await sentCount(),0,'blocker waiter also sent T3 message');
   await run([process.execPath,'bin/dalan.mjs','cancel',blocked.request_id,'--json']);
 
   const cancelled=await submit(),cancelWait=start([process.execPath,'bin/dalan.mjs','wait',cancelled.request_id,'--timeout','5']);await waitAttached();const receipt=await run([process.execPath,'bin/dalan.mjs','cancel',cancelled.request_id,'--json']);assert.equal(receipt.code,0,receipt.stderr);const cancelledResult=await cancelWait.done;assert.equal(cancelledResult.code,4,cancelledResult.stderr);assert.equal(JSON.parse(cancelledResult.stdout).status,'cancelled');
 
-  const timedOut=await submit(),timeout=await run([process.execPath,'bin/dalan.mjs','wait',timedOut.request_id,'--timeout','1']);assert.equal(timeout.code,124,timeout.stderr);assert.equal(JSON.parse(timeout.stdout).status,'timeout');
-  await run([process.execPath,'bin/dalan.mjs','cancel',timedOut.request_id,'--json']);
+  const timedOut=await submit(),timeout=await run([process.execPath,'bin/dalan.mjs','wait',timedOut.request_id,'--timeout','1']);assert.equal(timeout.code,124,timeout.stderr);const idle=JSON.parse(timeout.stdout);assert.equal(idle.status,'timeout');assert.equal(idle.request_id,timedOut.request_id);
+  for(const key of ['receipt_id','report_result','observed_turns','observed_tokens'])assert.equal(Object.hasOwn(idle,key),false);
+  const later=await finish(timedOut,'done',exact);
+  const original=await run([process.execPath,'bin/dalan.mjs','wait',timedOut.request_id,'--timeout','1']);
+  const originalBody=JSON.parse(original.stdout);
+  assert.equal(originalBody.request_id,timedOut.request_id);
+  assert.equal(originalBody.receipt_id,later.receipt_id);
+  assert.equal(originalBody.report_result,exact);
 
   const baseline=await sentPayloads();
   const raced=await submit(),raceWait=start([process.execPath,'bin/dalan.mjs','wait',raced.request_id,'--timeout','5']);

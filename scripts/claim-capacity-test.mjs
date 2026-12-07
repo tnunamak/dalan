@@ -160,10 +160,11 @@ try {
 
   // Isolated policy: count worker lanes, not principals or the candidate itself.
   {
-    let cap=1, occupied=0;
+    let cap=1, occupied=0, reservation=null;
     const fixture={
       db:{isTransaction:true},
       workerMaxClaims(worker) { assert.equal(worker,'fixture'); return cap; },
+      admissionReservation(worker) { assert.equal(worker,'fixture'); return reservation; },
       liveWorkerClaims(worker,except) {
         assert.equal(worker,'fixture');
         assert.equal(except,'fixture-job');
@@ -171,6 +172,10 @@ try {
       },
     };
     const enforce=()=>Store.prototype.assertWorkerClaimSlot.call(fixture,'fixture','fixture-job');
+    assert.doesNotThrow(enforce);
+    reservation={request_id:'other-fixture-job'};
+    assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');
+    reservation={request_id:'fixture-job'};
     assert.doesNotThrow(enforce);
     occupied=1;
     assert.throws(enforce,error=>JSON.parse(error.message).error==='capacity_full');
@@ -188,15 +193,19 @@ try {
       const s=open('named-'+mode,{resumeIdleMs:MIN});
       try {
         s.limits={...s.limits,workerMaxClaims:{dot:1}};
-        submit(s,'expired_a','occupying_b');
+        submit(s,'expired_a','occupying_b','waiting_c');
         const a=grant(s,'expired_a','subject_a','original-a');
         const retry=grant(s,'expired_a','subject_a','original-a');
         assert.equal(retry.duplicate,true);
         assert.equal(retry.claim_id,a.claim_id);
         assert.equal(retry.epoch,a.epoch);
         assert.equal(s.liveWorkerClaims('dot'),1);
+        assert.throws(()=>grant(s,'occupying_b','subject_b','before-expiry'),full);
+        assert.equal(s.laneState('subject_b','dot',6,CAP).free_lanes,0);
         now+=LEASE+1;
         const b=grant(s,'occupying_b','subject_b','original-b');
+        assert.equal(s.liveWorkerClaims('dot'),1,'expiry released the lane once');
+        assert.throws(()=>grant(s,'waiting_c','subject_c','when-b-occupies'),full);
         const current=()=>s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('expired_a');
         const before=current();
         const reactivate=mode==='resume'?()=>s.resume('expired_a','subject_a'):
@@ -210,6 +219,10 @@ try {
         if(mode==='regrant') assert.equal(renewed.resumed,true,'exercise rotateIdleClaim, not plain reclaim');
         assert.notEqual(renewed.claim_id,a.claim_id);
         assert.equal(s.liveWorkerClaims('dot'),1);
+        assert.throws(()=>grant(s,'waiting_c','subject_c','when-a-occupies'),full);
+        s.finish('expired_a',renewed.claim_id,'completed','done','done','subject_a');
+        assert.equal(s.liveWorkerClaims('dot'),0);
+        assert.equal(s.laneState('subject_c','dot',6,CAP).free_lanes,1,'finish frees exactly one lane');
       } finally { s.db.close(); }
     }
   }

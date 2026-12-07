@@ -14,6 +14,8 @@ import { generateKeyPairSync, sign, randomUUID, randomBytes, createHash } from '
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Store } from '../src/store.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
@@ -851,6 +853,90 @@ try {
     assert.deepEqual(dbRead(server, 'SELECT id,worker FROM subscriptions ORDER BY worker').map(r => r.worker), ['dot', 'lark']);
   });
 
+  await check('a live HTTP admission holds the last lane for its own request', async () => {
+    const busy=[];
+    const request=(id,worker,opts=[])=>{
+      const reply=server.submit(id,worker,opts);
+      assert.equal(reply.code,0,reply.stderr);
+      return JSON.parse(reply.stdout);
+    };
+    const claim=(id,bearer=T.dot)=>server.tool(bearer,'claim',{request_id:id,claimant:'reservation-fixture'});
+    const finish=async (id,claimId)=>{
+      const reply=await server.tool(T.dot,'finish',{request_id:id,claim_id:claimId,outcome:'completed',summary:'fixture',result:'fixture'});
+      assert.equal(reply.ok,true,reply.error);
+    };
+    for(let i=0;i<2;i++) {
+      const id=rid('busy');
+      request(id,'dot');
+      const result=await claim(id);
+      assert.equal(result.ok,true,result.error);
+      busy.push([id,result.value.claim_id]);
+    }
+    const first=rid('reserve'),next=rid('waiting');
+    assert.equal(request(first,'dot',['--dry-run','--caller-waiting']).admission.start,'queued');
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    const admitted=request(first,'dot',['--caller-waiting']).admission;
+    assert.equal(admitted.start,'now');
+    assert.ok(Date.parse(admitted.reserved_until)>Date.now());
+    const replay=request(first,'dot',['--caller-waiting']);
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.admission.reserved_until,admitted.reserved_until);
+    assert.equal(request(next,'dot',['--caller-waiting']).admission.start,'queued');
+    const listed=await server.tool(T.dot,'list_pending');
+    assert.equal(listed.ok,true,listed.error);
+    assert.equal(listed.value.free_lanes,0);
+    assert.equal(listed.value.reserved_request_id,first);
+    assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
+    const wrongWorker=await claim(first,T.lark);
+    assert.equal(wrongWorker.ok,false);
+    assert.match(wrongWorker.error,/assignment not found/);
+    const rival=await claim(next);
+    assert.equal(rival.ok,false);
+    assert.match(rival.error,/capacity_full/);
+    let holder;
+    if(process.env.DALAN_CATALOG_PROFILE==='batch-claim-v1') {
+      assert.equal(listed.value.next_action,'claim with next=1 now');
+      const args={next:8,claimant:'reservation-fixture',acquisition_id:rid('reservation-batch')};
+      const batch=await server.tool(T.dot,'claim',args);
+      assert.equal(batch.ok,true,batch.error);
+      assert.deepEqual(batch.value.claims.map(job=>job.request_id),[first]);
+      holder=batch.value.claims[0];
+      const replay=await server.tool(T.dot,'claim',args);
+      assert.equal(replay.ok,true,replay.error);
+      assert.deepEqual(replay.value.claims.map(job=>job.claim_id),[holder.claim_id]);
+    } else {
+      const result=await claim(first);
+      assert.equal(result.ok,true,result.error);
+      holder=result.value;
+    }
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    await finish(first,holder.claim_id);
+    const admittedNext=await claim(next);
+    assert.equal(admittedNext.ok,true,admittedNext.error);
+    await finish(next,admittedNext.value.claim_id);
+    for(const [id,claimId] of busy) await finish(id,claimId);
+    const quiesce=on=>new Promise((resolve,reject)=>{
+      const socketPath=adminSocketPath(path.dirname(server.dbPath));
+      const operator=fs.readFileSync(defaultPath(server.home,'.config/dot-bridge/operator.key'),'utf8').trim();
+      const req=http.request({socketPath,path:'/quiesce',method:'POST',headers:{'content-type':'application/json','x-operator-key':operator}},res=>{
+        let body='';
+        res.on('data',chunk=>body+=chunk);
+        res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(body)}));
+      });
+      req.on('error',reject);
+      req.end(JSON.stringify({on}));
+    });
+    const beforeRestart=rid('before-restart'),duringRestart=rid('during-restart');
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'now');
+    assert.equal((await quiesce(true)).code,200);
+    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    assert.equal((await quiesce(false)).code,200);
+    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
+    for(const id of [beforeRestart,duringRestart]) assert.equal(server.cli(['cancel',id]).code,0);
+  });
+
   const ids = { a: rid('a'), a2: rid('a2'), b: rid('b'), b2: rid('b2'), p: rid('p'), none: rid('none') };
   await check('submit --worker: unknown names are refused with the configured names; a retry naming another worker conflicts', async () => {
     const unknown = server.submit(rid('x'), 'nobody');
@@ -873,9 +959,10 @@ try {
 
   await check('events: each worker\'s subscription hears only about its own jobs', async () => {
     for (let i = 0; i < 80 && !(hooks.some(h => h.sub === subscribed.dot && h.request_id === ids.a) && hooks.some(h => h.sub === subscribed.lark && h.request_id === ids.b)); i++) await sleep(100);
-    await sleep(1500);
     const heard = sub => hooks.filter(h => h.sub === sub).map(h => h.request_id);
     assert.ok(heard(subscribed.dot).includes(ids.a) && heard(subscribed.lark).includes(ids.b), 'owners were not woken');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id IN (?,?)', subscribed.dot, ids.b, ids.b2).map(row => row.request_id), [], 'dot must not have queued another worker\'s wake');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id IN (?,?,?)', subscribed.lark, ids.a, ids.a2, ids.none).map(row => row.request_id), [], 'lark must not have queued another worker\'s wake');
     for (const mine of [ids.b, ids.b2]) assert.ok(!heard(subscribed.dot).includes(mine), `worker heard ${mine}`);
     for (const theirs of [ids.a, ids.a2, ids.none]) assert.ok(!heard(subscribed.lark).includes(theirs), `lark heard ${theirs}`);
   });
@@ -885,9 +972,9 @@ try {
   server.submit(ids.p, 'grok');
   await check('a late subscriber is replayed nothing of other workers\' jobs and hears only its own', async () => {
     for (let i = 0; i < 80 && !hooks.some(h => h.sub === subscribed.grok && h.request_id === ids.p); i++) await sleep(100);
-    await sleep(1500);
     const heard = sub => hooks.filter(h => h.sub === sub).map(h => h.request_id).filter(Boolean);
     assert.deepEqual(heard(subscribed.grok), [ids.p]);
+    assert.deepEqual(dbRead(server, 'SELECT subscription_id FROM notifications WHERE request_id=? AND subscription_id IN (?,?)', ids.p, subscribed.dot, subscribed.lark).map(row => row.subscription_id), [], 'the queued job must not enter another worker\'s outbox');
     assert.ok(!heard(subscribed.dot).includes(ids.p) && !heard(subscribed.lark).includes(ids.p));
   });
 
@@ -991,10 +1078,12 @@ try {
     const note = server.cli(['note', ids.b, 'only', 'for', 'lark', '--json']); assert.equal(note.code, 0, note.stderr);
     const told = JSON.parse(server.cli(['tell', '--worker', 'lark', 'psst', 'lark', '--json']).stdout), plain = JSON.parse(server.cli(['tell', 'for', 'the', 'dot', '--json']).stdout);
     for (let i = 0; i < 80 && !(hooks.some(h => h.sub === subscribed.lark && h.message_id === told.message_id) && hooks.some(h => h.sub === subscribed.dot && h.message_id === plain.message_id)); i++) await sleep(100);
-    await sleep(1000);
     const heard = sub => hooks.filter(h => h.sub === sub);
     assert.ok(heard(subscribed.lark).some(h => h.message_id === told.message_id) && !heard(subscribed.dot).some(h => h.message_id === told.message_id), 'tell --worker lark');
     assert.ok(heard(subscribed.dot).some(h => h.message_id === plain.message_id) && !heard(subscribed.lark).some(h => h.message_id === plain.message_id), 'plain tell goes to the worker');
+    assert.deepEqual(dbRead(server, 'SELECT message_id FROM notifications WHERE subscription_id=? AND message_id=?', subscribed.dot, told.message_id).map(row => row.message_id), [], 'lark tell must not enter dot\'s outbox');
+    assert.deepEqual(dbRead(server, 'SELECT message_id FROM notifications WHERE subscription_id=? AND message_id=?', subscribed.lark, plain.message_id).map(row => row.message_id), [], 'plain tell must not enter lark\'s outbox');
+    assert.deepEqual(dbRead(server, 'SELECT request_id FROM notifications WHERE subscription_id=? AND request_id=?', subscribed.dot, ids.b).map(row => row.request_id), [], 'owner note for lark must not enter dot\'s outbox');
     assert.equal(heard(subscribed.dot).filter(h => h.request_id === ids.b).length, 0, 'owner note for the lark woke the worker');
     const listedBy = async worker => (await server.tool(T[worker], 'list_pending')).value.assignments.filter(a => a.kind === 'message').map(a => a.message_id);
     assert.deepEqual(await listedBy('lark'), [told.message_id]); assert.deepEqual(await listedBy('dot'), [plain.message_id]);
@@ -1448,13 +1537,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,75);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,75);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1462,7 +1551,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,75);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1480,7 +1569,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 75',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 76',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1511,7 +1600,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 75',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,75);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,76);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

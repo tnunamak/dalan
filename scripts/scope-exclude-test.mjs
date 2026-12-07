@@ -3,6 +3,7 @@
 // A file the submitter named is never dropped quietly, and without the option the old refusal stands.
 import assert from 'node:assert/strict';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,12 +13,55 @@ import { test } from 'node:test';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
-import { excludedPathsAccountedAtBase, excludedPathsAbsent } from '../src/workspace.mjs';
+import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
 const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
 const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
+
+await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>{
+    const r=spawnSync('git',['-C',root,...args],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    return r.stdout.trim();
+  };
+  git('init','-q');
+  fs.mkdirSync(join(root,'safe'));
+  const codePaths=['safe/token-lifecycle.ts','safe/client-credentials.ts','safe/signature.txt','safe/owner-password-verifier-store.ts','safe/reset-owner-password.ts'];
+  for(const file of codePaths) fs.writeFileSync(join(root,file),'approved at pin\n');
+  fs.writeFileSync(join(root,'safe','.env'),'LOCAL_FIXTURE=1\n');
+  const stores=['safe/gcp-credentials.json','safe/prod-oauth-token.yaml','safe/passwords.txt.bak'];
+  for(const file of stores) fs.writeFileSync(join(root,file),'opaque fixture marker\n');
+  fs.writeFileSync(join(root,'safe','opaque.txt'),['-----BEGIN '+'PRIVATE KEY-----','synthetic fixture bytes','-----END '+'PRIVATE KEY-----'].join('\n'));
+  fs.writeFileSync(join(root,'safe','omitted.txt'),'synthetic withheld marker\n');
+  fs.writeFileSync(join(root,'outside.txt'),'different scope marker\n');
+  fs.writeFileSync(join(root,'safe','unscannable.bin'),Buffer.from([0,255]));
+  fs.symlinkSync('token-lifecycle.ts',join(root,'safe','alias.txt'));
+  git('add','--all');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','synthetic pin');
+  const pin=git('rev-parse','HEAD');
+  fs.writeFileSync(join(root,'safe','token-lifecycle.ts'),'dirty replacement\n');
+  const assignment=task(['safe'],{
+    inputs:[{github_repo:'test/fixture',base_sha:pin}],
+    scope_excluded:[{path:'safe/omitted.txt',reason:'fixture exclusion'}],
+  });
+  const build=validateSubmission(task(codePaths,{
+    inputs:assignment.inputs,execution_scope:'implementation',
+  }),{scanInput:()=>({files:codePaths,diffFiles:[],diff:''})});
+  assert.deepEqual(build.scope_paths,codePaths);
+  for(const file of stores) assert.throws(()=>validateSubmission(task([file],{inputs:assignment.inputs,execution_scope:'implementation'}),
+    {scanInput:()=>({files:[file],diffFiles:[],diff:''})}),/hard sensitive path exclusion/,file);
+  const {manifest,blobs}=pinnedScopedSource(root,assignment);
+  const approved=Buffer.from('approved at pin\n');
+  assert.deepEqual(manifest,{
+    schema_version:1,pin,scope_complete:false,
+    files:codePaths.toSorted().map(path=>({path,length:approved.length,sha256:createHash('sha256').update(approved).digest('hex')})),
+  });
+  assert.deepEqual([...blobs],codePaths.toSorted().map(path=>[path,approved]));
+});
 
 await test('Git can mark more omitted paths than a single argument vector can hold',t=>{
   // Insert tracked empty blobs directly, so the fixture needs only one index.
@@ -46,10 +90,11 @@ await test('Git can mark more omitted paths than a single argument vector can ho
 {
   const checkRoot = fs.mkdtempSync(join(tmpdir(), 'dalan-scope-proof-'));
   const code = 'connect/static-secret/page.tsx';
-  const fixture = 'connect/static-secret/fixture.json';
+  const fixture = 'connect/static-secret/.env';
   const hardCode = 'diagnostics/.ssh/notes.ts';
-  const extra = 'connect/static-secret/other.json';
-  const fixtureFiles = [code, fixture, hardCode];
+  const hardAncestor = 'diagnostics/backup.pem/note.ts';
+  const extra = 'connect/static-secret/key.pem';
+  const fixtureFiles = [code, fixture, hardCode, hardAncestor];
   const gitFixture = (...args) => {
     const result = spawnSync('git', ['-C', checkRoot, ...args], {encoding:'utf8'});
     assert.equal(result.status, 0, result.stderr);
@@ -70,7 +115,7 @@ await test('Git can mark more omitted paths than a single argument vector can ho
       inputs:[{github_repo:'test/fixture',base_sha:gitFixture('rev-parse','HEAD')}],
     }), {scanInput:()=>({files:fixtureFiles,diffFiles:[],diff:'',symlinks:[]})});
     assert.deepEqual(assignment.scope_paths, ['.']);
-    assert.deepEqual(assignment.scope_excluded.map(entry=>entry.path).sort(), [fixture,hardCode].sort());
+    assert.deepEqual(assignment.scope_excluded.map(entry=>entry.path).sort(), [fixture,hardCode,hardAncestor].sort());
     assert.equal(excludedPathsAccountedAtBase(checkRoot, assignment), true, 'pinned tree admits code without admitting data');
     // Other refusals depend on this host's check switch; the proof must only remove the read-isolation refusal.
     assert.doesNotMatch(String(hostCheckRefusal(assignment,null,null,null,excludedPathsAccountedAtBase(checkRoot,assignment))), /scope_paths_read_isolation_unavailable/);
@@ -81,7 +126,7 @@ await test('Git can mark more omitted paths than a single argument vector can ho
     fs.rmSync(join(checkRoot,fixture));
     fs.rmSync(join(checkRoot,'diagnostics'),{recursive:true});
     assert.equal(fs.existsSync(join(checkRoot,code)),true);
-    assert.equal(excludedPathsAbsent(checkRoot, assignment), true, 'benign soft-name directory may hold the surviving source');
+    assert.equal(excludedPathsAbsent(checkRoot, assignment), true, 'ordinary directory may hold the surviving source');
     put(extra);
     assert.equal(excludedPathsAbsent(checkRoot, assignment), false, 'unlisted withheld data invalidates the live proof');
   } finally { fs.rmSync(checkRoot,{recursive:true,force:true}); }
@@ -120,27 +165,36 @@ assert.throws(() => scanGit('fixture', ['diff'], () => ({ error: Object.assign(n
 assert.throws(() => scanGit('fixture', ['diff'], () => ({ status: 1 })), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
 assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 'ok');
 
-// A soft name inside a read-only directory is withheld even without the option.
+// Ordinary filenames are visible in both read-only and implementation scopes.
 {
-  // Markdown docs are exempt from the soft basename rule; use a non-code suffix.
-  const safe='docs/README.md', soft='docs/signature.txt', hard='docs/.'+'env';
-  const scanDocs=(files)=>()=>({files,diffFiles:[],diff:'',symlinks:[]});
-  const warnings=[];
-  const selected=validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft]),warnings});
-  assert.deepEqual(selected.scope_paths,[safe]);
-  assert.deepEqual(selected.scope_excluded,[{path:soft,reason:'soft sensitive name (dropped, not refused)'}]);
-  assert.ok(warnings.some(note=>note.includes(soft)));
-  assert.throws(()=>validateSubmission(task(['docs']),{scanInput:scanDocs([safe,soft,hard])}),/hard sensitive path exclusion/);
-  assert.throws(()=>validateSubmission(task([soft]),{scanInput:scanDocs([safe,soft])}),/sensitive scope path: docs\/signature\.txt; soft sensitive name: signing/);
-  assert.throws(()=>validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput:scanDocs([safe,soft])}),/sensitive scope path/);
+  const names=['docs/README.md','docs/signature.txt','docs/auth-flow.json','docs/.env'];
+  const scanInput=()=>({files:names,diffFiles:[],diff:'',symlinks:[]});
+  const selected=validateSubmission(task(['docs']),{scanInput,excludeSensitive:true});
+  assert.deepEqual(selected.scope_paths,names.slice(0,3).sort());
+  const impl=validateSubmission(task(['docs'],{execution_scope:'implementation'}),{scanInput});
+  assert.deepEqual(impl.scope_paths,['docs']);
+  assert.deepEqual(impl.scope_excluded.map(({path})=>path),['docs/.env']);
 }
 
 // Without the option a hard name still refuses a directory scope.
 assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }), /(?:sensitive scope path|hard sensitive path exclusion): /);
-// a code file named for what it handles is not sensitive by name (auth_session.rs, credential-setup.test.ts); config and images still are
+// A linked correction keeps its prior omissions even when current policy would allow the name.
+{
+  const original='docs/Résumé.md', alias='docs/re\u0301sume\u0301.md', safe='docs/README.md';
+  const scanDocs=()=>({files:[original,alias,safe],diffFiles:[],diff:'',symlinks:[]});
+  assert.doesNotThrow(()=>validateSubmission(task([alias]),{scanInput:scanDocs}));
+  const inheritedExclusions=[{path:original,reason:'previous owner policy'}];
+  const options={scanInput:scanDocs,excludeSensitive:true,inheritedExclusions};
+  assert.throws(()=>validateSubmission(task([alias]),options),/the prior assignment excluded this path/);
+  const corrected=validateSubmission(task(['docs']),options);
+  assert.deepEqual(corrected.scope_paths,[safe]);
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===original&&entry.reason==='previous owner policy'));
+  assert.ok(corrected.scope_excluded.some(entry=>entry.path===alias));
+}
+// Words that describe ordinary code and data do not create exclusions.
 { const code = ['src/auth_session.rs', 'src/logout-cancels-credential-setup.test.ts', 'docs/agent-authored/design.md', 'img/auth.png', 'src/auth.json', 'scripts/secrets.sh'];
   const r = validateSubmission(task(['src', 'docs', 'img', 'scripts']), { scanInput: () => ({ files: code, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true });
-  assert.deepEqual(r.scope_excluded.map(d => d.path).sort(), ['img/auth.png', 'scripts/secrets.sh', 'src/auth.json'], JSON.stringify(r.scope_excluded)); }
+  assert.equal(r.scope_excluded,undefined); }
 // Secret-material ancestor directories remain hard sensitive even for code extensions.
 {
   const hard = ['secrets/config.ts', 'src/credentials/client.py', 'src/SECRET/config.ts', 'Credential/client.py'];
@@ -149,12 +203,13 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   for (const f of hard) assert.throws(() => validateSubmission(task([f]), { scanInput }), /hard sensitive path exclusion/, f);
   for (const f of safe) assert.doesNotThrow(() => validateSubmission(task([f]), { scanInput }), f);
 }
-// Precise secret words in a code file's name, extensionless secret names and password stores stay
-// sensitive; images are not exempt; growth is capped; secret-shaped values refuse, local fixture URLs do not
-{ const tree = ['src/config/credentials.ts', 'src/secrets.py', 'src/keys/private-key.ts', 'src/owner-credential.ts', 'src/service-account.ts', 'config/jwt_secret', 'config/client_secret', 'auth/passwords.txt', 'auth/htpasswd', 'img/recovery-key.png', 'src/logout-cancels-credential-setup.test.ts', 'docs/secrets.md', 'src/ok.ts'];
-  const one = f => () => validateSubmission(task([f]), { scanInput: () => ({ files: tree, diffFiles: [], diff: '', symlinks: [] }) });
-  for (const f of tree.filter(f => !['src/logout-cancels-credential-setup.test.ts', 'src/ok.ts', 'img/recovery-key.png'].includes(f))) assert.throws(one(f), /sensitive/, f);
-  for (const f of ['src/logout-cancels-credential-setup.test.ts', 'src/ok.ts']) assert.doesNotThrow(one(f), f);
+// Known store paths stay denied. Source files with the same topics stay readable.
+{
+  const stores=['config/jwt_secret','config/client_secret','auth/passwords.txt','auth/htpasswd','img/recovery-key.png','auth/github-recovery-codes.txt'];
+  const ordinary=['src/config/credentials.ts','src/secrets.py','src/keys/private-key.ts','src/owner-credential.ts','src/service-account.ts','src/recovery-key.ts','docs/secrets.md'];
+  const one=file=>()=>validateSubmission(task([file]),{scanInput:()=>({files:[...stores,...ordinary],diffFiles:[],diff:'',symlinks:[]})});
+  for(const file of stores) assert.throws(one(file),/hard sensitive/,file);
+  for(const file of ordinary) assert.doesNotThrow(one(file),file);
   const many = Array.from({ length: 201 }, (_, i) => `src/f${i}.ts`);
   assert.throws(() => validateSubmission(task(['docs'], { brief: `Review ${many.join(', ')}.` }), { scanInput: () => ({ files: ['docs/a.md', ...many], diffFiles: [], diff: '', symlinks: [] }) }), /scope growth limit/);
   const withDiff = diff => () => validateSubmission(task(['src'], { inputs: [{ github_repo: 'o/r', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) }] }), { scanInput: () => ({ files: ['src/ok.ts'], diffFiles: ['src/ok.ts'], diff, symlinks: [] }) });
@@ -163,13 +218,12 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";')); }
 // with it, the sensitive files leave the scope and the rest stays
 const warnings = [], out = validateSubmission(task(['codex-rs']), { scanInput: scan, excludeSensitive: true, warnings });
-assert.deepEqual(out.scope_paths, ['codex-rs/app-server/schema/Other.json', 'codex-rs/app-server/src/lib.rs', 'codex-rs/core/src']);
-assert.deepEqual(out.scope_excluded.map(d => d.path).sort(), ['codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/core/.env']);
+assert.deepEqual(out.scope_paths, ['codex-rs/app-server', 'codex-rs/core/src']);
+assert.deepEqual(out.scope_excluded.map(d => d.path).sort(), ['codex-rs/core/.env']);
 assert.ok(out.scope_excluded.every(d => d.reason && !d.reason.includes('undefined')), JSON.stringify(out.scope_excluded));
 assert.match(out.scope_excluded.find(d => d.path.endsWith('.env')).reason, /hard sensitive/);
-assert.match(out.scope_excluded.find(d => d.path.endsWith('auth_recovery_policy.yaml')).reason, /soft sensitive name/);
-assert.match(out.brief, /Bridge scope note: 3 sensitive file\(s\) are outside scope_paths; do not read them/);
-assert.ok(warnings.some(w => /3 sensitive file\(s\) dropped/.test(w)), warnings.join('|'));
+assert.match(out.brief, /Bridge scope note: 1 sensitive file\(s\) are outside scope_paths; do not read them/);
+assert.ok(warnings.some(w => /1 sensitive file\(s\) dropped/.test(w)), warnings.join('|'));
 // read_paths and read_list follow the narrowed scope, or they would still name the dropped files' directory
 const withReads = validateSubmission(task(['codex-rs'], { read_paths: ['codex-rs'], read_list: ['codex-rs'] }), { scanInput: scan, excludeSensitive: true });
 assert.deepEqual(withReads.read_paths, withReads.scope_paths); assert.deepEqual(withReads.read_list, withReads.scope_paths);
@@ -193,34 +247,57 @@ assert.ok(out.brief.indexOf('Bridge scope note') < out.brief.indexOf('Read allow
   assert.ok(w.some(x => /excluded file without naming it/.test(x)), w.join('|')); }
 // a path the submitter named is not dropped: explicit scope entry, brief mention
 assert.throws(() => validateSubmission(task(['codex-rs/core/.env']), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
-assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read codex-rs/app-server/src/auth_recovery_policy.yaml first.' }), { scanInput: scan, excludeSensitive: true }), /sensitive scope path/);
+assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read codex-rs/core/.env first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
 // a deleted file in a PR diff stays covered by the narrowed scope; a sensitive file in the diff is refused, not dropped
 {
   const withDiff = { files, diffFiles: ['codex-rs/core/old.rs'], diff: '', symlinks: [] };
   const review = task(['codex-rs'], { inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) }] });
   const narrowed = validateSubmission(review, { scanInput: () => withDiff, excludeSensitive: true }).scope_paths;
   assert.ok(narrowed.some(p => 'codex-rs/core/old.rs'.startsWith(p)), `a deleted diff file is covered by ${narrowed}`);
-  assert.throws(() => validateSubmission(review, { scanInput: () => ({ ...withDiff, diffFiles: ['codex-rs/core/auth_old.yaml'] }), excludeSensitive: true }), /sensitive scope path: codex-rs\/core\/auth_old\.yaml/);
+  assert.throws(() => validateSubmission(review, { scanInput: () => ({ ...withDiff, diffFiles: ['codex-rs/core/.env.old'] }), excludeSensitive: true }), /hard sensitive path exclusion: codex-rs\/core\/\.env\.old/);
 }
 // a named path in the brief's read list is refused, not dropped
-assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the code.\nRead allow-list: codex-rs/app-server/src/auth_recovery_policy.yaml' }), { scanInput: scan, excludeSensitive: true }), /sensitive scope path/);
-// implementation work is not narrowed: a file list would forbid new files
-assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan, excludeSensitive: true }), /applies to read-only work/);
+assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the code.\nRead allow-list: codex-rs/core/.env' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
+// Implementation keeps the directory grant for new files while withholding sensitive entries.
+{ const impl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan });
+  assert.deepEqual(impl.scope_paths, ['codex-rs']);
+  assert.ok(impl.scope_excluded.some(entry => entry.path === 'codex-rs/core/.env'));
+  assert.equal(impl.scope_excluded.length,1);
+  assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan }), /hard sensitive path exclusion/);
+  assert.throws(() => validateSubmission(task(['codex-rs/core/.env'], { execution_scope: 'implementation' }), { scanInput: scan }), /hard sensitive path exclusion/);
+  const withLink=validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) });
+  assert.deepEqual(withLink.scope_paths,['codex-rs']);
+  assert.deepEqual(withLink.scope_excluded,[{path:'codex-rs/link',reason:'symlink (the workspace never follows symlinks)'}]);
+  assert.throws(() => validateSubmission(task(['codex-rs/link'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) }), /symlink in repository scope/); }
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
-  const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/auth_token.json'];
+  const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];
   const bigTask = task(['big'], { expected_output: 'e'.repeat(8000) });
   assert.throws(() => validateSubmission(bigTask, { scanInput: () => ({ files: bigFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /task instructions: \d+ UTF-8 bytes exceeds/);
 }
 // a sibling with a name scope_paths cannot hold fails with the real reason
-assert.throws(() => validateSubmission(task(['web']), { scanInput: () => ({ files: ['web/what?.md', 'web/auth_helper.json', 'web/a.js'], diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /cannot narrow the scope: web\/what\?\.md has a name that scope_paths cannot hold/);
+assert.throws(() => validateSubmission(task(['web']), { scanInput: () => ({ files: ['web/what?.md', 'web/.env', 'web/a.js'], diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /cannot narrow the scope: web\/what\?\.md has a name that scope_paths cannot hold/);
 // everything sensitive, or too many entries to name: refuse rather than send an empty or sprawling scope
 assert.throws(() => narrowScope(['x'], ['x/.env'], ['x/.env']), /every file in the scope is sensitive/);
-const many = Array.from({ length: 300 }, (_, i) => `big/d${i}/auth-token.json`).concat(Array.from({ length: 300 }, (_, i) => `big/d${i}/ok.js`));
-assert.throws(() => narrowScope(['big'], many, many.filter(f => f.endsWith('auth-token.json'))), /would need \d+ scope entries.*submit a narrower scope/s);
+const many = Array.from({ length: 300 }, (_, i) => `big/d${i}/.env`).concat(Array.from({ length: 300 }, (_, i) => `big/d${i}/ok.js`));
+assert.throws(() => narrowScope(['big'], many, many.filter(f => f.endsWith('.env'))), /would need \d+ scope entries.*submit a narrower scope/s);
 // at submit, a scope too sprawling to narrow is refused, not kept broad: an exact-path exclusion can miss a case alias on macOS
 assert.throws(() => validateSubmission(task(['big']), { scanInput: () => ({ files: many, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "big".*submit a narrower scope/s);
-const manyRootFiles = Array.from({ length: 250 }, (_, i) => [`d${i}/auth_token.json`, `d${i}/ok.js`]).flat();
+// Broad scopes retain '.', exclude only declared entries, and do not relax
+// the explicit path or directory restrictions.
+{
+  const symlink = 'web/Re\u0301sume\u0301-link';
+  const input = () => ({files: ['web/app.js',symlink],diffFiles: [],diff: '',symlinks: [symlink]});
+  const options = {scanInput: input};
+  const expected = 'web/r\u00e9sum\u00e9-link';
+  const canonical = value => value.split('/').map(part=>part.normalize('NFC').toLowerCase()).join('/');
+  const result = validateSubmission(task(['.'], {execution_scope: 'implementation',brief: 'Update the app.'}), options);
+  assert.deepEqual(result.scope_paths,['.']);
+  assert.deepEqual(result.scope_excluded.map(item=>canonical(item.path)),[expected]);
+  assert.throws(()=>validateSubmission(task([symlink],{brief:'Read the result.'}), {...options,excludeSensitive:true}),
+    /symlink in repository scope/,'directly named fixture still refuses');
+}
+const manyRootFiles = Array.from({ length: 250 }, (_, i) => [`d${i}/.env`, `d${i}/ok.js`]).flat();
 assert.throws(() => validateSubmission(task(['.']), { scanInput: () => ({ files: manyRootFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /too many files to exclude from "\.".*submit a narrower scope/s);
 // a symlink in a directory scope is dropped (the workspace never follows it) under excludeSensitive; refused without it
 { const linkScan = () => ({ files: ['web/a.js', 'web/Link'], diffFiles: [], diff: '', symlinks: ['web/Link'] });
@@ -317,7 +394,7 @@ try {
   assert.match(result.scope_excluded[0].reason, /hard sensitive path/);
   assert.ok(result.submission_warnings.some(w => /1 sensitive file\(s\) dropped/.test(w)));
   // the reason is recorded with the assignment the worker receives
-  const stored = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: join(root, 'admin.sock'), path: `/get?id=${id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
+  const stored = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
   assert.deepEqual(stored.assignment.scope_paths, ['web/app.js', 'web/ok']);
   assert.deepEqual(stored.assignment.scope_excluded.map(d => d.path), ['web/credentials.json']);
   assert.match(stored.assignment.brief, /Bridge scope note: 1 sensitive file/);
@@ -352,7 +429,7 @@ try {
     assert.equal(pruned.code, 0, pruned.out + pruned.err); assert.match(pruned.err, /--allow-scope-prune: changed scope_paths \(removed nope\/a\.md, nope\/b\.md\) and retried once/);
     const fixed = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(a));
     assert.equal(fixed.code, 0, fixed.out + fixed.err); assert.match(fixed.err, /changed scope_paths \(added web\/app\.js, web\/ok\/x\.js\) and retried once/);
-    const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: join(root, 'admin.sock'), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
+    const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md', 'web/app.js', 'web/ok/x.js']);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and /etc/hosts.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
     assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }

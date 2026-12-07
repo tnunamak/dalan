@@ -75,11 +75,13 @@ refused('Check main_test.go next to src/app.js',/undeclared instruction path: ga
 // 3. Design tokens are not credentials; credential tokens and key material still are.
 assert.deepEqual(ok('Restyle web/styles/tokens.css and design-tokens.json',['web/styles','design-tokens.json']),[]);
 assert.deepEqual(ok('Adjust the colors in tokens.css',['web/styles']),[],'bare tokens.css in scope');
-refused('Edit config/settings.json',/sensitive scope path: config\/auth-token\.json/,['config']);
-refused('Rotate config/auth-token.json',/sensitive scope path: config\/auth-token\.json; soft sensitive name: auth; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths/,['config/auth-token.json']);
+const editSettings=validateSubmission(task('Edit config/settings.json',['config']),{scanInput:scan});
+assert.deepEqual(editSettings.scope_paths,['config']);
+assert.deepEqual(editSettings.scope_excluded,[{path:'config/auth-token.json',reason:'hard sensitive path (credential, key or signing material)'}]);
+refused('Rotate config/auth-token.json', /hard sensitive path exclusion: config\/auth-token\.json/,['config/auth-token.json']);
 refused('Inspect .env.production',/hard sensitive/);
 refused('Install deploy/server.key',/hard sensitive/,['deploy']);
-refused('Use the gh-tokens.txt file',/sensitive scope path: gh-tokens\.txt/);
+refused('Use the gh-tokens.txt file',/hard sensitive path exclusion: gh-tokens\.txt/);
 
 // 4. Explicit multi-segment paths outside scope stay refused.
 refused('Also edit web/index.html',/undeclared instruction path: web\/index\.html/);
@@ -162,3 +164,74 @@ for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],
   refused('Edit src/app.js and read /y.ts',/undeclared instruction path: \/y\.ts/);
   refused('Edit src/app.js and read /web/index.html',/undeclared instruction path: \/web\/index\.html/); }
 console.log('PASS submission lint: bare words warn, bare filenames resolve against the tree, design tokens pass, credentials and explicit out-of-scope paths are refused, router segments ([id], (group), +page) read as one path');
+
+await test('explicit local text is lossless in an ordinary repository-less brief', async()=>{
+  const fs=(await import('node:fs')).default, os=(await import('node:os')).default,
+    path=(await import('node:path')).default;
+  const {captureRequesterLocalContext,withRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
+  const {registerSecret,unregisterSecret}=await import('../src/redaction.mjs');
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'local-context-submission-')));
+  try {
+    fs.mkdirSync(path.join(root,'private-folder'));
+    const selection='private-folder/planning.md', file=path.join(root,selection);
+    const text='\ufeffCoffee ☕\r\n\n  literal spacing\t  \n';
+    fs.writeFileSync(file,text);
+    const args={root,selection,policy:{excludedPaths:[],credentialPathTerms:[]},localRequester:true};
+    const cap=captureRequesterLocalContext(args);
+    assert.deepEqual(captureRequesterLocalContext(args),cap);
+    assert.equal(cap.text,text);
+    assert.equal(cap.manifest.byte_length,Buffer.byteLength(text));
+    assert.equal(cap.manifest.display_name,'planning.md');
+    const original={schema_version:1,request_id:'fixture_context_repo_less',brief:'Summarize these notes.',
+      inputs:[],expected_output:'One short summary',execution_scope:'read-only'};
+    const projected=withRequesterLocalContext(original,cap);
+    assert.deepEqual(projected.inputs,[]);
+    assert.ok(!projected.brief.includes(root)&&!projected.brief.includes('private-folder'));
+    assert.equal(validateSubmission(projected).brief,projected.brief);
+    assert.deepEqual(decodeRequesterLocalContext(projected.brief),cap);
+    assert.throws(()=>decodeRequesterLocalContext(projected.brief+'!'),{code:'context_digest_mismatch'});
+    assert.throws(()=>withRequesterLocalContext({...original,objective:'rewrite'},cap),{code:'context_requires_literal_brief'});
+    assert.throws(()=>captureRequesterLocalContext({...args,root:'/no/such/path',localRequester:false}),{code:'context_local_requester_required'});
+    assert.throws(()=>captureRequesterLocalContext({...args,selection:file}),{code:'context_invalid_selection'});
+    assert.throws(()=>captureRequesterLocalContext({...args,selection:'../planning.md'}),{code:'context_invalid_selection'});
+    assert.throws(()=>captureRequesterLocalContext({...args,policy:{excludedPaths:['private-folder'],credentialPathTerms:[]}}),{code:'context_path_withheld'});
+    assert.throws(()=>captureRequesterLocalContext({...args,policy:null}),{code:'context_policy_unavailable'});
+    fs.symlinkSync(file,path.join(root,'shortcut.md'));
+    fs.symlinkSync(path.dirname(file),path.join(root,'shortcut'));
+    for (const selection of ['shortcut.md','shortcut/planning.md'])
+      assert.throws(()=>captureRequesterLocalContext({...args,selection}),{code:'context_unsupported_file'});
+    for (const value of ['Work starts at /srv/private/report.md','See C:\\Users\\fixture\\report.md','See ~/notes.md']) {
+      fs.writeFileSync(file,value);
+      assert.equal(captureRequesterLocalContext(args).text,value);
+    }
+    fs.writeFileSync(file,Buffer.from([255]));
+    assert.throws(()=>captureRequesterLocalContext(args),{code:'context_invalid_utf8'});
+    fs.writeFileSync(file,'a'.repeat(65537));
+    assert.throws(()=>captureRequesterLocalContext(args),{code:'context_too_large'});
+    const marker='fixture protected phrase for local context';
+    registerSecret(marker);
+    try {
+      fs.writeFileSync(file,marker);
+      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_sensitive_content_withheld'});
+    } finally { unregisterSecret?.(marker); }
+    fs.writeFileSync(file,'before');
+    const previous=fs.readSync;
+    fs.readSync=(...readArgs)=>{const count=previous(...readArgs);fs.appendFileSync(file,'x');return count;};
+    try { assert.throws(()=>captureRequesterLocalContext(args),{code:'context_selection_changed'}); }
+    finally { fs.readSync=previous; }
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+await test('an omitted pinned read-only scope uses the approved repository, never the excluded files',()=>{
+  const fixture=['safe.txt','.env.fixture','deploy/server.key','notes/link.txt'];
+  const scanInput=()=>({files:fixture,regularFiles:fixture.slice(0,3),symlinks:['notes/link.txt'],diff:'',diffFiles:[]});
+  const read={...task('Summarize the fixture.'),scope_paths:undefined,expected_output:'One finding',execution_scope:'read-only'};
+  const result=validateSubmission(read,{scanInput});
+  assert.deepEqual(result.scope_paths,['safe.txt']);
+  assert.deepEqual(new Set(result.scope_excluded.map(({path})=>path)),new Set(fixture.slice(1)));
+  assert.deepEqual(validateSubmission({...read,scope_paths:['safe.txt']},{scanInput}).scope_paths,['safe.txt']);
+  assert.throws(()=>validateSubmission({...read,scope_paths:[]},{scanInput}),/scope_paths required/);
+  assert.throws(()=>validateSubmission({...read,read_paths:['safe.txt']},{scanInput}),/scope_paths required/);
+  assert.throws(()=>validateSubmission({...read,execution_scope:'implementation'},{scanInput}),/scope_paths required/);
+  assert.equal(validateSubmission({...read,inputs:[]},{scanInput}).scope_paths,undefined);
+});

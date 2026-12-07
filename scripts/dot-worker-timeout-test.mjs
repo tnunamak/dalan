@@ -4,6 +4,7 @@ import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
+import {adminRequestContext,requesterTransportFields,safeRequesterAdvice} from '../src/requester-advice.mjs';
 
 // The CLI entry point has side effects on load; evaluate only its transport
 // and long-poll helpers with a local fake request object and no socket/service.
@@ -22,6 +23,7 @@ function fakeSocket(writeFileSync=()=>{}) {
     socket:'/tmp/synthetic-admin.sock',
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
+    adminRequestContext,requesterTransportFields,safeRequesterAdvice,
     receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
@@ -44,7 +46,7 @@ test('ordinary admin requests time out on a stalled fake socket by default',asyn
   const pending=fake.request('/status');
   assert.equal(fake.timer()?.ms,30000);
   fake.timer().expire();
-  await assert.rejects(pending,{code:'ETIMEDOUT',kind:'transport'});
+  await assert.rejects(pending,{code:'owner_response_unavailable',request_certainty:'not_sent',kind:'transport'});
 });
 
 test('assignment wait opts out of the default timeout and resolves only on response',async()=>{
@@ -75,7 +77,7 @@ test('explicit positive admin timeout is preserved',async()=>{
   const pending=fake.request('/status','GET',null,{},15);
   assert.equal(fake.timer()?.ms,15);
   fake.timer().expire();
-  await assert.rejects(pending,{code:'ETIMEDOUT',kind:'transport'});
+  await assert.rejects(pending,{code:'owner_response_unavailable',request_certainty:'not_sent',kind:'transport'});
 });
 
 test('a legacy refill poll leaves finished results untouched when non-consuming reads are unverified',async()=>{

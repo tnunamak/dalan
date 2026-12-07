@@ -24,7 +24,7 @@ import { authorizationServerMetadataUrl, verifyPublicReady, watchPublicIdentity 
 import { registerChild, sweepChildren } from '../src/child-registry.mjs';
 import { writeRouteSetting } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { listenFixtureLoopback, reservedPort } from '../src/test-support/port.mjs';
 
 // BEGIN isolated owner check error
 test('invalid owner check is an error while an absent check is not', () => {
@@ -53,6 +53,17 @@ fs.mkdirSync(tempRoot, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(tempRoot, 'dhost-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+// The child finishing is the barrier; clear the losing deadline so a fast
+// transition does not keep the test process alive for the rest of the budget.
+async function withHostedDeadline(child, ms, message) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
+    return await Promise.race([child, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const CHATGPT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 const URL_LINE = /^(https:\/\/fake-\d+\.route\.invalid\/[0-9a-f]{64}\/mcp)$/m;
@@ -82,9 +93,9 @@ function fakeRoute({ legacyOnExpose } = {}) {
       forward.on('error', () => { res.writeHead(502); res.end(); });
       req.pipe(forward);
     });
-    await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+    const relayPort = await listenFixtureLoopback(relay);
     record.servers.push(relay);
-    relays.set(new URL(origin).host, relay.address().port); record.hosts.push(new URL(origin).host);
+    relays.set(new URL(origin).host, relayPort); record.hosts.push(new URL(origin).host);
   };
   for (const name of ['expose', 'ensureRoute']) {
     const original = gozar[name];
@@ -303,8 +314,8 @@ test('a blocked report with the right phrase is not a completed demo', async () 
     const { requestId, phrase } = await run.prompt();
     const call = await openSession(url, token);
     const { claim_id } = await call('claim', { request_id: requestId, claimant: 'x' });
-    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase }).catch(() => null);
-    await sleepMs(3500);
+    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase });
+    await run.until(/not as the demo asked \(outcome blocked\)/);
     assert.doesNotMatch(run.out, /Hosted worker completed the demo/);
   } finally { await run.close(); }
 });
@@ -652,13 +663,25 @@ test('handoff text: the same text for the same inputs, with no unfilled value an
 });
 
 test('a trial states its local shutdown limit and attempts route cleanup when the limit expires; a saved route has no timer', async () => {
-  const run = await hostedRun('trial-time', { trialMs: 2 * 60_000, clock: virtualClock() });
+  const trialMs = 2 * 60_000;
+  let now = 0, pollSleeps = 0;
+  const trialClock = {
+    now: () => now,
+    sleep: async ms => {
+      assert.equal(ms, tryInternals.POLL_MS, 'only the hosted trial poll loop should advance this clock');
+      pollSleeps++;
+      assert.ok(pollSleeps <= 2, 'the poll loop should stop after reaching the virtual trial deadline');
+      now = pollSleeps === 1 ? tryInternals.DIAGNOSE_AFTER_MS : trialMs;
+    },
+  };
+  const run = await hostedRun('trial-time', { trialMs, clock: trialClock });
   const done = await run.finished;
   assert.match(run.out, /^This trial has a local shutdown limit of 2 min; the temporary link can stop earlier or without warning\./m);
   assert.ok(run.out.indexOf('local shutdown limit') < run.out.indexOf('Connector name:'));
   assert.match(done.error?.message ?? '', /The temporary trial reached its 2 min shutdown limit\. Route cleanup will be attempted\./);
   assert.match(run.out, /Local shutdown limit: \d+ (h \d+ )?min\./, 'reminders show the local shutdown limit');
   assert.equal(run.route.stopped, 1, 'cleanup closes the session route exactly once');
+  assert.equal(pollSleeps, 2, 'one poll reaches the reminder and the next reaches expiry');
   const real = await hostedRun('real-no-timer', { route: savedSetting('real-no-timer'), clock: virtualClock(), fetchImpl: async () => { throw new Error('fetch failed'); } });
   await real.finished; await real.close();
   assert.doesNotMatch(real.out, /shutdown limit|Temporary trial/);
@@ -689,12 +712,25 @@ test('a saved durable route reuses one home, so its address and sign-in survive 
 });
 
 test('the shutdown limit also ends an unanswered approval question and attempts cleanup', async () => {
-  const run = await hostedRun('expire-prompt', { trialMs: 6000 });
-  await approveAs(run, { answer: null });
-  await run.until(/Approve this connection\? \[y\/N\] /);
-  const done = await run.finished;
-  assert.match(done.error?.message ?? '', /The temporary trial reached its .* shutdown limit\. Route cleanup will be attempted/);
-  assert.equal(run.route.stopped, 1);
+  const trialMs = 6000;
+  let expire, cancelled = false;
+  const timer = Symbol('trial expiry');
+  const clock = {
+    now: () => 0,
+    sleep: sleepMs,
+    setTimeout(callback, delay) { assert.equal(delay, trialMs); expire = callback; return timer; },
+    clearTimeout(handle) { assert.equal(handle, timer); cancelled = true; },
+  };
+  const run = await hostedRun('expire-prompt', { trialMs, clock });
+  try {
+    await approveAs(run, { answer: null });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    expire();
+    const done = await withHostedDeadline(run.finished, 5000, 'expiry did not interrupt approval');
+    assert.match(done.error?.message ?? '', /The temporary trial reached its .* shutdown limit\. Route cleanup will be attempted/);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(cancelled, true);
+  } finally { await run.close(); }
 });
 
 test('a run that loses the home lock removes nothing of the winner', async () => {
@@ -880,7 +916,7 @@ test('route loss during approval revokes connections and closes bridge and gate'
     await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
     for (let i = 0; (run.out.match(/Approve this connection\?/g) ?? []).length < 2; i++) { assert.ok(i < 200); await sleepMs(25); }
     run.route.die();
-    const result = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('hosted run stayed alive'); })]);
+    const result = await withHostedDeadline(run.finished, 5000, 'hosted run stayed alive');
     assert.match(result.error?.message ?? '', /The temporary demo link stopped responding\. The connector cannot use this URL; the trial is stopping\./);
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(path.join(run.home, '.config/dalan/as.sqlite'), { readOnly: true });
@@ -897,7 +933,7 @@ test('a route whose address changes ends the trial as changed and prints a fresh
   try {
     await run.handoff();
     run.gozar.fake.change(run.route.id, { published: 'https://fake-777.route.invalid', state: 'address_changed' });
-    const done = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('the trial stayed alive after the address changed'); })]);
+    const done = await withHostedDeadline(run.finished, 5000, 'the trial stayed alive after the address changed');
     assert.match(done.error?.message ?? '', /The temporary demo link changed its address\./);
     assert.match(tryInternals.formatTryError(done.error, run.errorContext), /Start fresh with:/);
     assert.equal(run.route.stopped, 1);
@@ -919,7 +955,7 @@ test('two public identity failures interrupt an unanswered approval and ignore l
     const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
     await run.until(/Approve this connection\? \[y\/N\] /);
     failIdentity = true;
-    const done = await Promise.race([run.finished, sleepMs(5000).then(() => { throw new Error('identity loss did not interrupt the approval question'); })]);
+    const done = await withHostedDeadline(run.finished, 5000, 'identity loss did not interrupt the approval question');
     assert.match(done.error?.message ?? '', /temporary demo link stopped responding/);
     assert.equal(failedChecks, 2, 'two consecutive 502 identity checks mark the route lost');
     assert.equal(run.route.stopped, 1, 'the lost route is cleaned up once');

@@ -5,7 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { defaultPath } from './paths.mjs';
@@ -18,6 +18,69 @@ const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const TIMEOUT = 30_000;
 const fail = message => { throw new Error(message); };
 const MAX_TARBALL_BYTES = 200 * 1024 * 1024;
+
+function splitSystemdWords(value) {
+  const words = [];
+  let word = '', quote = null;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (char === '\\' && i + 1 < value.length) { word += char + value[++i]; continue; }
+    if (quote) {
+      if (char === quote) quote = null;
+      else word += char;
+    } else if (char === '"' || char === "'") quote = char;
+    else if (/\s/.test(char)) { if (word) { words.push(word); word = ''; } }
+    else word += char;
+  }
+  if (quote) fail('systemd returned an invalid service environment');
+  if (word) words.push(word);
+  return words;
+}
+
+function unescapeSystemdValue(value) {
+  return value.replace(/\\(x[0-9a-fA-F]{2}|[\\nrtse])/g, (_, code) => {
+    if (code[0] === 'x') return String.fromCharCode(Number.parseInt(code.slice(1), 16));
+    return ({ '\\': '\\', n: '\n', r: '\r', t: '\t', s: ' ', e: '\x1b' })[code];
+  });
+}
+
+function effectiveServiceEnvironment(receipt, options = {}) {
+  if (receipt.platform === 'darwin' || !receipt.unit) return {};
+  const unit = String(receipt.unit).endsWith('.service') ? String(receipt.unit) : `${receipt.unit}.service`;
+  if (!/^[A-Za-z0-9_.@-]+\.service$/.test(unit)) fail('invalid service unit name in receipt');
+  let output;
+  try {
+    output = (options.execFileSync ?? execFileSync)('systemctl', ['--user', 'show', '--property=Environment', '--value', unit], {
+      encoding: 'utf8', timeout: 10_000, env: { ...process.env, LC_ALL: 'C' },
+    });
+  } catch { fail('could not read the effective service environment'); }
+  const result = {};
+  for (const assignment of splitSystemdWords(String(output))) {
+    const equals = assignment.indexOf('=');
+    if (equals < 1) continue;
+    const name = assignment.slice(0, equals);
+    if (Object.hasOwn(CATALOG_SETTINGS, name)) result[name] = unescapeSystemdValue(assignment.slice(equals + 1));
+  }
+  return result;
+}
+
+// Only settings that shape the tool catalog reach the candidate; paths, ports, credentials and every other unit value stay behind.
+const CATALOG_SETTINGS = Object.freeze({
+  DALAN_CATALOG_PROFILE: ['stable', 'questions-v1', 'protocol-v0', 'legacy-v46', 'batch-claim-v1'],
+  DALAN_GOZAR_SERVICE: ['0', '1'],
+  DALAN_ENABLE_T3_TOOLS: ['0', '1'],
+  DALAN_ENABLE_WORKSPACE: ['0', '1'],
+});
+
+function catalogSettings(serviceEnv) {
+  const result = {};
+  for (const [key, value] of Object.entries(serviceEnv ?? {})) {
+    if (!Object.hasOwn(CATALOG_SETTINGS, key)) continue;
+    if (!CATALOG_SETTINGS[key].includes(value)) fail(`service unit sets an unsupported ${key}`);
+    result[key] = value;
+  }
+  return result;
+}
 
 // npm 12 refuses a remote tarball URL as a dependency (allow-remote defaults to none), so the updater fetches the tarball itself,
 // checks every byte against the registry's sha512 integrity, and hands npm only a local file. Works the same on npm 10, 11 and 12.
@@ -249,7 +312,7 @@ export async function stopChild(child, { termTimeoutMs = 3000, killTimeoutMs = 5
   return await killWait || child.exitCode !== null || child.signalCode !== null || child.spawned === false;
 }
 
-async function requireCatalogGuard(repo, env, receipt, options) {
+async function requireCatalogGuard(repo, env, receipt, options, stopProbe) {
   const child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   let spawnError = null, closed = false;
@@ -268,7 +331,7 @@ async function requireCatalogGuard(repo, env, receipt, options) {
     if (!closed) fail('candidate did not enforce the service catalog pin before timeout');
     if (/MCP listening|admin socket/.test(stdout)) fail('candidate announced a listener before enforcing the service catalog pin');
     if (child.exitCode === 0 || !stderr.includes('service catalog guard mismatch')) fail('candidate did not reject the mismatched service catalog pin');
-  } finally { await stopChild(child); }
+  } finally { await stopProbe(child); }
 }
 
 // Only fixed diagnostics authored by this module; never propagate socket or filesystem data.
@@ -284,20 +347,31 @@ const SAFE_CANDIDATE_PROBE_FAILURES = new Set([
 ]);
 
 export async function probeCandidate(home, receipt, repo, options = {}) {
-  const scratchBase = path.join(os.homedir(), '.tmp');
+  const scratchBase = options.scratchBase ?? path.join(os.homedir(), '.tmp');
   fs.mkdirSync(scratchBase, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(scratchBase, 'dalan-candidate-'));
   fs.chmodSync(scratch, 0o700);
   let child;
+  let settled = true, succeeded = false;
+  const stopProbe = async candidate => {
+    if (!(await stopChild(candidate, options.stopBounds))) settled = false;
+  };
   try {
     prepareProbeConfig(home, scratch);
-    const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: receipt.enable_workspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: receipt.enable_t3 ? '1' : '0' };
+    const serviceEnv = await (options.serviceEnvironment?.(receipt) ?? effectiveServiceEnvironment(receipt, options));
+    const inherited = catalogSettings(serviceEnv);
+    const env = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production',
+      DALAN_ENABLE_WORKSPACE: receipt.enable_workspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: receipt.enable_t3 ? '1' : '0',
+      ...inherited,
+      HOME: scratch, DALAN_HOME: scratch, DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0',
+    };
     const configDir = defaultPath(scratch, '.config/dot-bridge');
     const pinFile = path.join(configDir, 'service-catalog.json');
     const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
     fs.writeFileSync(pinFile, JSON.stringify({ version, catalogs: {} }), { mode: 0o600, flag: 'wx' });
-    try { await requireCatalogGuard(repo, env, receipt, options); }
-    finally { fs.rmSync(pinFile, { force: true }); }
+    try { await requireCatalogGuard(repo, env, receipt, options, stopProbe); }
+    finally { if (settled) fs.rmSync(pinFile, { force: true }); }
     child = (options.spawn ?? spawn)(receipt.node ?? process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env, stdio: ['ignore', 'ignore', 'ignore'] });
     let spawnError = null, closed = false;
     child.on('error', error => { spawnError = error; });
@@ -318,10 +392,17 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     if (!result) fail(lastSafeProbeFailure
       ? `candidate service did not pass its self-check: ${lastSafeProbeFailure}`
       : 'candidate service did not pass its self-check before timeout');
+    succeeded = true;
     return result;
   } finally {
-    await stopChild(child);
-    fs.rmSync(scratch, { recursive: true, force: true });
+    await stopProbe(child);
+    if (settled) fs.rmSync(scratch, { recursive: true, force: true });
+    else {
+      const warning = 'Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.';
+      if (succeeded) fail(warning);
+      // Preserve the original typed failure and do not print a private path.
+      console.warn(warning);
+    }
   }
 }
 
