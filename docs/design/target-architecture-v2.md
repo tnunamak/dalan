@@ -187,6 +187,9 @@ Dalan reports facts about its own work. Fleet-level measures (delegation share p
 | Uncertain deliveries | Deliveries with no observed host receipt | Delivery records (new) |
 | Route share | Work and deliveries per requester route (T3 child, MCP, CLI) and per wake path | `requester_route` and delivery adapter columns (new) |
 
+The requester forecast exposes `track_record.could_not_check` for build cohorts. Its denominator is one finished, non-late build report per request for the selected worker, kind, and report-time window. It uses persisted check outcomes from the final claim (or claimless bridge outcomes) and explicit worker run receipts on that report, never commands or claims made solely in prose. Only runs explicitly declared as `kind: check` count as worker-attested checks. A `source_validation` receipt confirms checkout provenance, not a test. A check may carry its own source pin as provenance. Old untyped receipts remain in the result, excluded from the check tally and disclosed as `unclassified_worker_runs` (builds with at least one untyped receipt). The worker's declaration remains an attestation, not independent bridge verification. Any passing evidence excludes the build from the count, regardless of conflicting failures. Without a pass, a completed check failure outranks unavailable evidence; setup errors, interruptions, skips and worker limits count as unavailable. A legacy bare bridge failure is still failure evidence, but a row with no retained evidence means no **recorded** check, not proof that no one ran one. `no_changes` and duplicate automatic attempts alone supply no outcome. Passing buckets separate bridge-only, worker-only and both; label totals are evidence presence per build and may overlap. The overall track record is unchanged.
+
+
 ## 9. Workaround ledger
 
 Each workaround names the missing capability it supplies and what removes it.
@@ -399,6 +402,8 @@ Persist the complete original native answer attempt before send: command key, ex
 **Falsifier.** Manual hidden-state repair, parent chat injection labeled native completion, an unlinked replacement labeled the same child, or discarded uncertainty fails parity even if the patch is useful. No new qualification is claimed by writing this mapping. Prior-art regression cuts also apply: `reference/prior-art/TRANSFERRED_FAILURE_CASES.md`, “Waiting for an answer blocks the only path”, “A native resume re-executes code” and the retention-eviction/interior-event-loss rows require reentrant answer admission, stable effect identity and explicit reconciliation when history is missing. `REUSE_DECISIONS.md`, “Dependency boundary”, keeps optional connectors outside core and defers package extraction to a real consumer.
 
 ### B7 parity walk and pass conditions
+
+For active continuing work, use `dalan_work_correct` (or CLI `dalan correct-active`) with its original subagent ID, prior request ID, and a new assignment with a stable request ID. The bridge queues a linked replacement and atomically revokes the prior grant. Use the same IDs and assignment to reconcile an uncertain reply. Ordinary `dalan_correct` remains a revision without withdrawal. Active correction alone does not confirm physical stop or immediate same-session pickup.
 
 Record references below as fields of a **new per-route** compatibility record (CR); the packet template is not a pass. The historical qualification ledger remains unchanged until evidence is evaluated against its actual rubric. Live admission, permissions and renewal for actual `dot`/Muse remain separate observations under R33 D07/D08 and BUILD_SPEC §9.
 
