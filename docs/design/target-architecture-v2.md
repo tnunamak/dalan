@@ -187,6 +187,9 @@ Dalan reports facts about its own work. Fleet-level measures (delegation share p
 | Uncertain deliveries | Deliveries with no observed host receipt | Delivery records (new) |
 | Route share | Work and deliveries per requester route (T3 child, MCP, CLI) and per wake path | `requester_route` and delivery adapter columns (new) |
 
+The requester forecast exposes `track_record.could_not_check` for build cohorts. Its denominator is one finished, non-late build report per request for the selected worker, kind, and report-time window. It uses persisted check outcomes from the final claim (or claimless bridge outcomes) and explicit worker run receipts on that report, never commands or claims made solely in prose. Only runs explicitly declared as `kind: check` count as worker-attested checks. A `source_validation` receipt confirms checkout provenance, not a test. A check may carry its own source pin as provenance. Old untyped receipts remain in the result, excluded from the check tally and disclosed as `unclassified_worker_runs` (builds with at least one untyped receipt). The worker's declaration remains an attestation, not independent bridge verification. Any passing evidence excludes the build from the count, regardless of conflicting failures. Without a pass, a completed check failure outranks unavailable evidence; setup errors, interruptions, skips and worker limits count as unavailable. A legacy bare bridge failure is still failure evidence, but a row with no retained evidence means no **recorded** check, not proof that no one ran one. `no_changes` and duplicate automatic attempts alone supply no outcome. Passing buckets separate bridge-only, worker-only and both; label totals are evidence presence per build and may overlap. The overall track record is unchanged.
+
+
 ## 9. Workaround ledger
 
 Each workaround names the missing capability it supplies and what removes it.

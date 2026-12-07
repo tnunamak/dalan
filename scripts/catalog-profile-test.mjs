@@ -51,7 +51,7 @@ try {
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
-  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'}},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
   function withoutFinishEvidence(catalog) {
     const tools=structuredClone(catalog.tools);
     const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
