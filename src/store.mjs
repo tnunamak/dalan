@@ -400,6 +400,7 @@ export class Store {
   constructor(file, options={}) {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
+    this.admitClaimCapabilities=options.admitClaimCapabilities??null;
     this.destinationProfile=options.destinationProfile??null;
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -3583,6 +3584,8 @@ export class Store {
       this.touchHeldClaim(id,old.claim_id,subject,worker); this.markNotesSeen(id,subject,worker);
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker),...this.destinationClaimFields(id)};
     }
+    // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
+    if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
