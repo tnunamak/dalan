@@ -92,6 +92,17 @@ try {
     } finally { request.destroy(); await response.catch(() => {}); }
 
   });
+  await check('oversized chunked registration receives 413', async () => {
+    start(); owner('reset');
+    const response = await new Promise((resolve, reject) => {
+      const request = http.request(`${base}/reg`, { method: 'POST', headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' } }, res => {
+        res.resume(); res.on('end', () => resolve(res.statusCode));
+      });
+      request.on('error', reject);
+      request.end(JSON.stringify({ client_name: 'x'.repeat(9000) }));
+    });
+    assert.equal(response, 413);
+  });
   await check('P1-1 oversized client metadata refused', async () => {
     start();
     assert.equal((await register({ client_name: 'x'.repeat(40960) })).status, 413, '40 KiB client body was accepted');

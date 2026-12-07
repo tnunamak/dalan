@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Catalog v2 gate: worker tools are gone, every tool carries annotations, and three fixed tools
+// Catalog v2 gate: every native tool carries annotations, and three fixed tools
 // (list_tools, call_tool_read, call_tool_write) dispatch to the server-side tool registry.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -70,13 +70,41 @@ try {
   for (const name of ['list_tools', 'call_tool_read', 'call_tool_write']) assert(byName[name].description.length < 300, `${name} description is short`);
   for (const description of tools.map(t => t.description)) assert(!/extension|capabilities|owner_message/i.test(description), 'descriptions never mention extensions or registered tools');
 
-  // Dispatch goes to the registry; an unregistered store lists nothing.
+  // Workers discover only the default built-ins through the registry, even with T3 authority enabled.
   const listed = await call('list_tools', {});
   assert.equal(listed.isError, false, listed.text);
   const parsedList = JSON.parse(listed.text);
   assert.deepEqual(Object.keys(parsedList).sort(), ['registry_version', 'tools']);
   assert(Number.isSafeInteger(parsedList.registry_version));
-  assert.deepEqual(parsedList.tools, []);
+  const string = { type: 'string', maxLength: 8000 };
+  const grant = { request_id: string, claim_id: string };
+  const question = { ...grant, question_id: { type: 'string', minLength: 1, maxLength: 128 } };
+  const expectedBuiltins = [
+    {
+      name: 'ask_question',
+      properties: {
+        ...question,
+        text: { type: 'string', minLength: 1, maxLength: 4096 },
+        purpose: { ...string, enum: ['clarification', 'human_decision', 'authentication', 'tool_permission'] },
+      },
+      required: ['request_id', 'claim_id', 'question_id', 'text'],
+    },
+    { name: 'consume_answer', properties: question, required: ['request_id', 'claim_id', 'question_id'] },
+    {
+      name: 'finish_provider_refusal',
+      properties: { ...grant, result: { ...string, minLength: 1 } },
+      required: ['request_id', 'claim_id', 'result'],
+    },
+  ];
+  assert.deepEqual(parsedList.tools.map(tool => tool.name), expectedBuiltins.map(tool => tool.name));
+  for (const [index, { name, properties, required }] of expectedBuiltins.entries()) {
+    const tool = parsedList.tools[index];
+    assert.deepEqual(Object.keys(tool).sort(), ['class', 'description', 'input_schema', 'name', 'schema_hash']);
+    assert.equal(tool.class, 'write', name);
+    assert(tool.description.length > 0, name);
+    assert.match(tool.schema_hash, /^[a-f0-9]{64}$/, name);
+    assert.deepEqual(tool.input_schema, { type: 'object', properties, required, additionalProperties: false }, name);
+  }
   for (const name of ['call_tool_read', 'call_tool_write']) {
     const unknown = await call(name, { tool: 'nope', arguments: {}, schema_hash: 'a'.repeat(64), idempotency_key: 'k' });
     assert.equal(unknown.isError, true, `${name} unknown tool is an error result`);

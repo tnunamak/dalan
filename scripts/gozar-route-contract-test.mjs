@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import {
   FROZEN_CODES as DALAN_CODES, RouteError, approvalFor, buildQuery, canonicalHost, dalanRequirements, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError,
-  closeExactRoute, normalizeRequestHost, pickCandidate, resolveGozar, startSessionRoute, targetFor,
+  closeExactRoute, monitorRoute, normalizeRequestHost, pickCandidate, resolveGozar, startSessionRoute, targetFor,
 } from '../src/gozar-routes.mjs';
 import { FROZEN_CODES, FakeGozarError, createFakeGozar, requestChecks } from '../src/test-support/gozar-fake.mjs';
 import { parseTryArgs } from '../src/try.mjs';
@@ -200,7 +200,6 @@ test('the route watch reports a changed address as rotated and a lost route as l
     [{ state: 'address_changed', published: 'https://other.route.invalid' }, 'rotated'],
     [{ state: 'lost', published: null }, 'lost'],
     [{ state: 'unverified', published: null, routeState: 'expired' }, 'lost'],
-    [{ state: 'unverified', published: null, expiresAt: { known: true, value: '2000-01-01T00:00:00Z' } }, 'lost'],
   ]) {
     const gozar = createFakeGozar();
     const route = await startSessionRoute({ gozar, query: buildQuery({ home: HOME, target: targetFor(8799), usage: { kind: 'session', lifetimeMs: 5000 } }), consent: yes });
@@ -209,6 +208,23 @@ test('the route watch reports a changed address as rotated and a lost route as l
     assert.equal(route.endedBecause(), reason);
     await route.stop();
   }
+});
+
+test('a local clock jump does not end a route the provider still reports active', async t => {
+  const origin = 'https://fixture.route.invalid';
+  const handle = { kind: 'session', id: 'fixture', generation: 1 };
+  const route = { origin, handle, state: 'usable', published: origin, verification: { status: 'verified' },
+    expiresAt: { known: true, value: '2030-01-01T00:00:00Z' } };
+  t.mock.method(Date, 'now', () => Date.parse('2031-01-01T00:00:00Z'));
+  const gozar = { async *watchRoutes() {
+    yield { type: 'snapshot', route };
+    yield { type: 'terminal', route: { ...route, routeState: 'expired' } };
+  } };
+  const observed = monitorRoute({ gozar, home: HOME, view: route, remove: false });
+  const published = [];
+  await observed.watchPublished(value => published.push(value));
+  assert.deepEqual(published, [true], 'the provider snapshot remained active until it reported expiry');
+  assert.equal(await observed.exited, 'lost');
 });
 
 test('a nonterminal first watch snapshot can reprove the same route before a terminal release', async () => {

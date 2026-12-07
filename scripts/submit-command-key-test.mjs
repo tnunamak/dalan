@@ -96,7 +96,50 @@ if(process.argv[2]==='--race-child') {
         await Promise.allSettled(children.map(child=>child.done));
       }
     }
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,75);
+    {
+      const handle='sg_'+ 'a'.repeat(24), other='sg_'+ 'b'.repeat(24);
+      const rootOwner='owner fixture A', otherOwner='owner fixture B', childOwner='owner fixture C';
+      const first=assignment('req_subagent_first'), later=assignment('req_subagent_later');
+      const unrelated=assignment('req_subagent_other');
+      const continuing=(job,key,{owner=rootOwner,id=handle,credential,worker,follows}={})=>s.submit(
+        job,{mode:'none'},null,owner,false,null,'normal',null,job,null,worker,null,'none',null,null,
+        key,null,null,null,null,null,null,follows,undefined,{id,credential});
+      const original=continuing(first,'first');
+      assert.equal(original.subagent_id,handle);
+      assert.deepEqual(continuing(first,'first'),{...original,duplicate:true});
+      assert.equal(continuing(unrelated,'other',{id:other,owner:otherOwner}).subagent_id,other);
+      assert.throws(()=>continuing(later,'later',{owner:otherOwner}),/subagent_unavailable/);
+      assert.throws(()=>continuing(first,'first',{id:other,credential:otherOwner}),/subagent_unavailable/);
+      assert.throws(()=>submit(s,first,'first',{owner:rootOwner}),/subagent_unavailable/);
+      assert.throws(()=>continuing(later,'later',{worker:'muse'}),/subagent_unavailable/);
+      assert.equal(s.hasAssignment(later.request_id),false);
+      assert.throws(()=>s.subagentHistory(handle,otherOwner),/subagent_unavailable/);
+      assert.throws(()=>s.subagentHistory(other,rootOwner),/subagent_unavailable/);
+      assert.throws(()=>continuing(later,'later',{owner:childOwner,credential:rootOwner,
+        follows:{prior_id:unrelated.request_id,owner_token:otherOwner}}),/subagent_unavailable/);
+
+      const grabbed=s.claim(first.request_id,'fixture runner','fixture subject',8);
+      const result=s.finish(first.request_id,grabbed.claim_id,'completed','original summary','the original contents','fixture subject');
+      const child=continuing(later,'later',{owner:childOwner,credential:rootOwner});
+      assert.equal(child.subagent_id,handle);
+      s.db.close();
+      s=new Store(file);
+      const history=s.subagentHistory(handle,rootOwner);
+      assert.deepEqual(history.work.map(({request_id})=>request_id),[first.request_id,later.request_id]);
+      assert.equal(history.work[0].report.receipt_id,result.receipt_id);
+      assert.equal(history.work[0].report.result,'the original contents');
+      assert.equal(s.subagentHistory(handle,rootOwner,0,1).work.length,1);
+      const cursor=s.subagentHistory(handle,rootOwner,0,1).next_after;
+      assert.equal(s.subagentHistory(handle,rootOwner,cursor,1).work[0].request_id,later.request_id);
+      assert.deepEqual(continuing(later,'later',{owner:childOwner,credential:rootOwner}),{...child,duplicate:true});
+      assert.throws(()=>continuing({...later,brief:'changed'},'later',{owner:childOwner,credential:rootOwner}),/KEY_CONFLICT/);
+      assert.throws(()=>s.owner(later.request_id,rootOwner),/invalid owner capability/);
+      assert.throws(()=>s.subagentHistory(handle,childOwner),/subagent_unavailable/);
+      assert.equal(submit(s,assignment('req_subagent_legacy'),'legacy').subagent_id,undefined);
+      console.log('PASS continuing subagent history: callers isolated; exact replay and original result survive restart');
+    }
+
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
     console.log('submit-command-key-test ok: exact durable receipt, intent and owner binding, legacy compatibility, atomic rollback, 12 concurrent SQLite writers');
   } finally { s.db.close(); fs.rmSync(root,{recursive:true,force:true}); }
 }

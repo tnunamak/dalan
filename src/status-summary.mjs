@@ -25,8 +25,14 @@ function workerLine(name, w, { now, oldestMs }) {
   const connection = [(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
+  const push=w.event_subscription;
+  const reason={revoked:'last subscription revoked',expired:'last subscription expired',
+    callback_auth_failures:'callback authentication refused',rotation_blocked:'signing-key rotation pending',
+    polling_observed_push_unverified:'polling observed',unmanaged:'unmanaged route'}[push?.state];
+  const alert=push?.queued_without_verified_subscription?
+    `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`];
+    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
 }
 
@@ -41,6 +47,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
+    const hint = offer.last_observed_hint?.recommended_claims;
+    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
+  }
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);

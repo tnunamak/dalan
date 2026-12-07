@@ -11,7 +11,7 @@ import { createNoneDestination } from '../src/destinations/none.mjs';
 import { createDestinations, destinationName, registerDestination, validT3ThreadId } from '../src/destinations/index.mjs';
 import { parseDelivery } from '../src/delivery.mjs';
 import { Store } from '../src/store.mjs';
-import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, classifyThread, generationDrift } from '../src/t3.mjs';
+import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, createArgs, threadSendArgs, waitArgs, classifyThread, generationDrift } from '../src/t3.mjs';
 import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
 
 {
@@ -598,6 +598,11 @@ await row('metadata process: inspect only, fail-closed identity and lifecycle; t
       const outcome=await reconcileMarker(thread,environment,'evt_fixture');
       assert.notEqual(outcome.state,'confirmed','marker evidence must be exact, user-authored, untruncated and environment-bound');
     }
+    assert.throws(() => readArgs({ thread: 'fixture', turns: 1.5 }), /--turns requires/);
+    assert.throws(() => createArgs({ max_chars: '4000' }), /--max-chars requires/);
+    assert.throws(() => threadSendArgs({ thread: 'fixture', timeout: -1 }), /--timeout requires/);
+    assert.throws(() => waitArgs({ thread: 'fixture', timeout: 0 }), /--timeout requires/);
+    assert.deepEqual(readArgs({ thread: 'fixture', turns: 2 }).slice(-2), ['--turns', '2']);
     assert.deepEqual(readArgs({thread,detail:'answers',turns:1,max_chars:100}),
       ['threads','read','--thread',thread,'--detail','answers','--turns','1','--max-chars','100']);
   } finally {

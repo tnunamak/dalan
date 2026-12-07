@@ -1,0 +1,151 @@
+import {createHash} from 'node:crypto';
+import {TaskState} from '@a2a-js/sdk';
+import {TaskNotFoundError,TaskNotCancelableError,UnsupportedOperationError,RequestMalformedError} from '@a2a-js/sdk/errors';
+import {JsonRpcTransportHandler,ServerCallContext} from '@a2a-js/sdk/server';
+import {LegacyJsonRpcTransportHandler} from '@a2a-js/sdk/compat/v0_3/server';
+const hash=text=>createHash('sha256').update(text).digest('hex');
+const allowedId=/^[A-Za-z0-9_.:-]{1,128}$/;
+const invalid=()=>new RequestMalformedError('A single bounded text message and stable message ID are required.');
+const unsupported=()=>new UnsupportedOperationError('Only text submission, task status, and cancellation are supported.');
+
+export function createA2aRequester({db,endpoint,worker,authorize,credential,admin,redact=x=>x}) {
+  const uri=new URL(endpoint);
+  if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
+  const cardFields={name:'Dalan',description:'Offer scoped text work and retrieve its original durable result.',version:'1',
+    capabilities:{streaming:false,pushNotifications:false},
+    defaultInputModes:['text/plain'],defaultOutputModes:['text/plain'],
+    skills:[{id:'dalan',name:'Dalan',description:'Scoped text assignments with durable receipts.',tags:['delegation']}]};
+  const card={...cardFields,supportedInterfaces:[{url:uri.href,protocolBinding:'JSONRPC',protocolVersion:'1.0'}],
+    securitySchemes:{bearer:{scheme:{$case:'httpAuthSecurityScheme',value:{scheme:'bearer'}}}},
+    securityRequirements:[{schemes:{bearer:{list:[]}}}]};
+  const legacyCard={...cardFields,url:uri.href,preferredTransport:'JSONRPC',protocolVersion:'0.3.0',
+    securitySchemes:{bearer:{type:'http',scheme:'bearer'}},security:[{bearer:[]}]};
+  db.exec(`CREATE TABLE IF NOT EXISTS inbound_a2a_contexts(
+    context_id TEXT PRIMARY KEY, principal_key TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS inbound_a2a_tasks(
+    task_id TEXT PRIMARY KEY, context_id TEXT NOT NULL, principal_key TEXT NOT NULL,
+    op_key TEXT NOT NULL, intent_hash TEXT NOT NULL, prior_task TEXT, submitted INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(principal_key,op_key)
+  );`);
+  const actor=ctx=>ctx.state.get('verifiedPrincipal');
+  const allowed=p=>authorize(p)===true;
+  const principalKey=p=>hash(JSON.stringify([p.issuer,p.subject,p.client_id,p.connection_id,p.worker]));
+  function ownerKey(ctx){
+    const p=actor(ctx);if(!allowed(p))throw new TaskNotFoundError();
+    return principalKey(p);
+  }
+  function task(key,id){
+    if(typeof id!=='string'||!allowedId.test(id))throw new TaskNotFoundError();
+    const row=db.prepare('SELECT * FROM inbound_a2a_tasks WHERE task_id=? AND principal_key=?').get(id,key);
+    if(!row)throw new TaskNotFoundError();
+    return row;
+  }
+  const contextOwner=(key,id)=>{
+    if(!db.prepare('SELECT 1 FROM inbound_a2a_contexts WHERE context_id=? AND principal_key=?').get(id,key))throw new TaskNotFoundError();
+  };
+  const token=row=>credential(row.context_id);
+  const view=(row,state,report=null,meta={})=>{
+    const result=report?redact(report.result):null;
+    return {id:row.task_id,contextId:row.context_id,status:{state},artifacts:report?
+      [{artifactId:report.receipt_id,parts:[{content:{$case:'text',value:result}}]}]:[],
+      metadata:{...meta,...(report?{receipt_id:report.receipt_id,result_redacted:result!==report.result}:{})}};
+  };
+  async function inspect(row){
+    let got;
+    try{got=await admin('/get?id='+encodeURIComponent(row.task_id)+'&peek=1',{token:token(row)});}
+    catch{if(!row.submitted)return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'unconfirmed'});throw new TaskNotFoundError();}
+    if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
+    if(!row.submitted)db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(row.task_id);
+    if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{compute_stopped:false});
+    if(got.status==='finished'){
+      const rep=got.report;
+      if(!rep||rep.late||typeof rep.result!=='string'||typeof rep.receipt_id!=='string')return view(row,TaskState.TASK_STATE_FAILED);
+      return view(row,rep.outcome==='completed'?TaskState.TASK_STATE_COMPLETED:TaskState.TASK_STATE_FAILED,rep);
+    }
+    return view(row,got.status==='claimed'?TaskState.TASK_STATE_WORKING:TaskState.TASK_STATE_SUBMITTED);
+  }
+  async function inspectFor(ctx,row){
+    const result=await inspect(row);
+    if(!allowed(actor(ctx)))throw new TaskNotFoundError();
+    return result;
+  }
+  const handler={
+    getAgentCard:async()=>card,
+    getAuthenticatedExtendedAgentCard:async()=>{throw unsupported()},
+    async sendMessage(params,ctx){
+      const key=ownerKey(ctx),msg=params.message??{},op=msg.messageId;
+      const part=msg.parts?.[0]?.content, text=part?.$case==='text'?part.value:null;
+      if(typeof op!=='string'||!allowedId.test(op)||msg.parts?.length!==1||typeof text!=='string'||
+        !text.trim()||text.includes('\0')||Buffer.byteLength(text)>8192||msg.taskId||msg.referenceTaskIds?.length)throw invalid();
+      const requested=msg.contextId||null;
+      if(requested&&(typeof requested!=='string'||!/^sg_[A-Za-z0-9_-]{22,80}$/.test(requested)))throw new TaskNotFoundError();
+      const contextId=requested??'sg_'+hash(JSON.stringify([key,op,'context']));
+      const taskId='a2a_'+hash(JSON.stringify([key,op,'task'])).slice(0,40);
+      const digest=hash(JSON.stringify([requested,text,worker]));
+      let existing=db.prepare('SELECT * FROM inbound_a2a_tasks WHERE principal_key=? AND op_key=?').get(key,op);
+      if(existing&&existing.intent_hash!==digest)throw invalid();
+      if(!existing){
+        let prior=null;
+        if(requested){
+          contextOwner(key,contextId);
+          prior=db.prepare('SELECT * FROM inbound_a2a_tasks WHERE context_id=? AND principal_key=? ORDER BY rowid DESC LIMIT 1').get(contextId,key);
+          if(!prior?.submitted|| (await inspectFor(ctx,prior)).status.state!==TaskState.TASK_STATE_COMPLETED)throw unsupported();
+          // Inspect awaited an authority boundary. Recheck the exact latest task.
+          const latest=db.prepare('SELECT task_id FROM inbound_a2a_tasks WHERE context_id=? AND principal_key=? ORDER BY rowid DESC LIMIT 1').get(contextId,key);
+          if(latest?.task_id!==prior.task_id)throw unsupported();
+        }
+        if(!requested)db.prepare('INSERT OR IGNORE INTO inbound_a2a_contexts VALUES(?,?)').run(contextId,key);
+        db.prepare('INSERT OR IGNORE INTO inbound_a2a_tasks(task_id,context_id,principal_key,op_key,intent_hash,prior_task) VALUES(?,?,?,?,?,?)')
+          .run(taskId,contextId,key,op,digest,prior?.task_id??null);
+        existing=task(key,taskId);
+        if(existing.intent_hash!==digest||!allowed(actor(ctx)))throw invalid();
+      }
+      if(!existing.submitted){
+        const owner=token(existing);
+        let admitted;
+        try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,
+          command_key:existing.task_id,worker,execution:'worker',delivery:'none',
+          assignment:{schema_version:1,request_id:existing.task_id,brief:text,inputs:[],scope_paths:[],
+            execution_scope:'read-only',expected_output:'A text result.'},
+          ...(existing.prior_task?{follows:{prior_id:existing.prior_task,prior_token:owner}}:{})}}); }
+        catch(e){
+          if(e.kind==='http'&&e.request_certainty==='declined')throw invalid();
+          // A lost reply may have been a commit. Verify the exact original
+          // receipt/handle before selecting a state; never create another task.
+          try { admitted=await admin('/get?id='+encodeURIComponent(existing.task_id)+'&peek=1',{token:owner}); } catch {}
+        }
+        if(!allowed(actor(ctx)))throw new TaskNotFoundError();
+        if(admitted?.request_id===existing.task_id&&admitted.subagent_id===existing.context_id){
+          db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(existing.task_id);
+          existing=task(key,existing.task_id);
+        }
+      }
+      return inspectFor(ctx,existing);
+    },
+    async getTask(params,ctx){return inspectFor(ctx,task(ownerKey(ctx),params.id));},
+    async cancelTask(params,ctx){
+      const row=task(ownerKey(ctx),params.id);
+      if(!row.submitted)throw new TaskNotCancelableError();
+      try{await admin('/cancel',{method:'POST',token:token(row),payload:{id:row.task_id}});}
+      catch{throw new TaskNotCancelableError();}
+      if(!allowed(actor(ctx)))throw new TaskNotFoundError();
+      return inspectFor(ctx,row);
+    },
+    sendMessageStream:async function*(){throw unsupported()},
+    resubscribe:async function*(){throw unsupported()},
+    listTasks:async()=>{throw unsupported()},
+    createTaskPushNotificationConfig:async()=>{throw unsupported()},
+    getTaskPushNotificationConfig:async()=>{throw unsupported()},
+    listTaskPushNotificationConfigs:async()=>{throw unsupported()},
+    deleteTaskPushNotificationConfig:async()=>{throw unsupported()},
+  };
+  const v1=new JsonRpcTransportHandler(handler), legacy=new LegacyJsonRpcTransportHandler(handler);
+  return {allowed,card:version=>version==='1.0'?card:legacyCard,async dispatch(body,principal,version){
+    if(!allowed(principal))throw new TaskNotFoundError();
+    if(version!==undefined&&!['1.0','0.3','0.3.0'].includes(version))throw unsupported();
+    const legacyMode=version!=='1.0';
+    const context=new ServerCallContext({requestedVersion:legacyMode?'0.3':'1.0',state:new Map([['verifiedPrincipal',principal]])});
+    return (legacyMode?legacy:v1).handle(body,context);
+  }};
+}
