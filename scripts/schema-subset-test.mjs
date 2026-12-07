@@ -129,3 +129,32 @@ test('every admitted form finishes fast on an 8,000 character adversarial input'
     }
   }
 });
+
+test('rejects minimum bounds above the effective maximum', () => {
+  for (const [schema, message] of [
+    [{type: 'string', minLength: 12, maxLength: 4}, /minLength.*maxLength/],
+    [{type: 'string', minLength: SUBSET_LIMITS.defaultString + 1}, /minLength.*maxLength/],
+    [{type: 'array', items: {type: 'boolean'}, minItems: 12, maxItems: 4}, /minItems.*maxItems/],
+    [{type: 'array', items: {type: 'boolean'}, minItems: SUBSET_LIMITS.defaultArray + 1}, /minItems.*maxItems/],
+    [{type: 'number', minimum: 2, maximum: 1}, /minimum.*maximum/],
+    [{type: 'integer', minimum: 1.2, maximum: 1.8}, /minimum.*maximum/],
+  ]) assert.match(refuses(schema), message);
+  assert.deepEqual(errorsFor({type: 'integer', minimum: 1.2, maximum: 2}, 2), []);
+});
+
+test('measures schema size in serialized UTF-8 bytes', () => {
+  const schema = {type: 'string', description: '界'.repeat(6000)};
+  assert.ok(JSON.stringify(schema).length < SUBSET_LIMITS.schemaBytes);
+  assert.ok(Buffer.byteLength(JSON.stringify(schema)) > SUBSET_LIMITS.schemaBytes);
+  assert.match(refuses(schema), /schema is too large/);
+});
+
+test('enforces the UTF-8 argument byte cap independently of character limits', () => {
+  const schema = compileSchema({type: 'array', items: {type: 'string'}});
+  const value = ['界'.repeat(8000), '界'.repeat(8000), '界'.repeat(5000)];
+  value[2] += 'a'.repeat(SUBSET_LIMITS.maxBytes - Buffer.byteLength(JSON.stringify(value)));
+  assert.equal(Buffer.byteLength(JSON.stringify(value)), SUBSET_LIMITS.maxBytes);
+  assert.deepEqual(validateValue(schema, value), []);
+  value[2] += 'a';
+  assert.deepEqual(validateValue(schema, value), [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`]);
+});

@@ -28,9 +28,9 @@ try {
   const completed=a.requestId('rel_completed'), cap2=a.ownerToken('rel_completed');assert((await submit(completed,cap2)).value);
   const claim2=(await a.mcp('W1','claim',{request_id:completed,claimant:'W1',acquisition_id:'second',lease_ms:60000})).value;assert(claim2);
   assert((await a.mcp('W1','finish',{request_id:completed,claim_id:claim2.claim_id,outcome:'completed',summary:'done',result:'preserved'})).value);
-  cli('relationships','end','rel_fixture');
   const receipts=()=>JSON.stringify(['assignments','job_questions','reports'].map(t=>a.q(`SELECT * FROM ${t} WHERE request_id IN (?,?,?) ORDER BY rowid`,running,completed,expiredRequest)));
   const before=receipts();
+  cli('relationships','end','rel_fixture');
   assert.match((await submit(a.requestId('rel_after'),a.ownerToken('rel_after'))).error,/relationship_ended/);
   assert.match((await submit(a.requestId('rel_explicit'),a.ownerToken('rel_explicit'),'rel_fixture')).error,/relationship_ended/);
   const preview=await a.admin('POST','/submit-preview',{assignment:payload(a.requestId('rel_preview')),delivery:'none',owner_token:a.ownerToken('rel_preview')});

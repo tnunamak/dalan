@@ -1,9 +1,9 @@
+import {attemptKey,collectWorkTiming,WORK_TIMING_TYPES} from './work-timing.mjs';
 const ms=value=>typeof value==='number'?value:Date.parse(value??'');
 const workers=['dot','muse'];
 const workerSet=new Set(workers);
-const endings=new Set(['completed','cancelled','abandoned','detach','revoke_grant','withdraw_work']);
 const isProbe=id=>/^release_probe_[a-f0-9]{44}$/.test(id);
-const identity=(row)=>JSON.stringify([row.request_id,row.claim_id,row.epoch]);
+const identity=attemptKey;
 const dayMs=86_400_000;
 const elapsed=(a,b)=>Math.max(0,b-a);
 const clean=Math.round;
@@ -16,27 +16,17 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   const output=Object.fromEntries(workers.map(w=>[w,{claimed_ms:0,attributed_closed_attempts:0,attributed_active_attempts:0,unknown_attempt_ends:0}]));
   const byJob=new Map(jobs.map(j=>[j.request_id,j]));
   const active=new Map(claims.filter(c=>c.state==='active').map(c=>[identity(c),c]));
-  const started=new Map(), terminal=new Map(), finalJob=new Map();
-  for(const e of events){
-    if(e.source!=='live'||!Number.isFinite(ms(e.at)))continue;
-    const at=ms(e.at),k=identity(e);
-    if(e.type==='claimed'&&e.claim_id&&Number.isInteger(e.epoch)){
-      const prior=started.get(k);
-      if(!prior||at<ms(prior.at))started.set(k,e);
-    }
-    if(endings.has(e.type)&&(!['detach','revoke_grant','withdraw_work'].includes(e.type)||e.outcome==='done')){
-      if(e.claim_id)terminal.set(k,Math.min(terminal.get(k)??Infinity,at));
-      if(['completed','cancelled','withdraw_work'].includes(e.type))finalJob.set(e.request_id,Math.min(finalJob.get(e.request_id)??Infinity,at));
-    }
-  }
   const fleetFiller=new Set(handoffs.filter(h=>h.kind==="fleet_filler"&&typeof h.request_id==="string").map(h=>h.request_id));
-  const grouped=new Map();let excluded=0,unattributed=0;
-  for(const [key,entry] of started){
-    const begin=ms(entry.at), job=byJob.get(entry.request_id), worker=entry.worker;
+  const grouped=new Map(), observed=new Map();let excluded=0,unattributed=0;
+  const timing=collectWorkTiming(events);
+  for(const row of Object.values(output))Object.assign(row,{observed_substantive_ms:0,unknown_substantive_starts:0});
+  const add=(groups,key,lo,hi)=>{ if(hi>lo){const list=groups.get(key)??[];list.push([lo,hi]);groups.set(key,list);} };
+  for(const [requestId,attempts] of timing.byJob)for(const entry of attempts){
+    const key=entry.key, begin=entry.claimed, job=byJob.get(requestId), worker=entry.worker;
     if(!workerSet.has(worker)||begin>=end)continue;
-    const claim=active.get(key), seenEnd=Math.min(terminal.get(key)??Infinity,finalJob.get(entry.request_id)??Infinity);
+    const claim=active.get(key), seenEnd=entry.end;
     if(seenEnd<=start)continue;
-    if(isProbe(entry.request_id)||job?.classification==='fleet_filler'||fleetFiller.has(entry.request_id)){excluded++;continue;}
+    if(isProbe(requestId)||job?.classification==='fleet_filler'||fleetFiller.has(requestId)){excluded++;continue;}
     if(job?.caller_waiting!==1||!job?.owner_bound){unattributed++;continue;}
     // Active time is a lease interval, not evidence someone was computing.
     // An old attempt without a known close or current active lease stays unknown.
@@ -46,17 +36,23 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
     const lo=Math.max(start,begin), hi=Math.min(end,close);
     if(hi<=lo)continue;
     output[worker][Number.isFinite(seenEnd)?'attributed_closed_attempts':'attributed_active_attempts']++;
-    const groupKey=JSON.stringify([worker,entry.request_id]),group=grouped.get(groupKey)??[];
-    group.push([lo,hi]);grouped.set(groupKey,group);
+    const groupKey=JSON.stringify([worker,requestId]);
+    add(grouped,groupKey,lo,hi);
+    const substantive=entry.started;
+    if(!Number.isFinite(substantive))output[worker].unknown_substantive_starts++;
+    else add(observed,groupKey,Math.max(lo,substantive),hi);
   }
-  for(const [k,intervals] of grouped){
+  for(const [groups,field] of [[grouped,'claimed_ms'],[observed,'observed_substantive_ms']])for(const [k,intervals] of groups){
     const worker=JSON.parse(k)[0];
     intervals.sort((a,b)=>a[0]-b[0]);
     let lo=intervals[0][0],hi=intervals[0][1],total=0;
     for(const [a,b] of intervals.slice(1)){if(a>hi){total+=elapsed(lo,hi);lo=a;hi=b;}else hi=Math.max(hi,b);}
-    output[worker].claimed_ms+=total+elapsed(lo,hi);
+    output[worker][field]+=total+elapsed(lo,hi);
   }
-  for(const row of Object.values(output))row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
+  for(const row of Object.values(output)){
+    row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
+    row.observed_substantive_slot_hours=clean(row.observed_substantive_ms/3600)/1000;
+  }
   const counts={observed_eligible:0,verified_dalan:0,observed_local:0,unknown_route:0,denominator:null};
   const unique=new Map();
   for(const row of handoffs){
@@ -86,8 +82,8 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
     OR EXISTS(SELECT 1 FROM continuing_subagent_jobs s WHERE s.request_id=a.request_id) AS offer
     FROM assignments a`).all().map(j=>({request_id:j.request_id,caller_waiting:j.caller_waiting,owner_bound:j.bound===1,durable_offer:j.offer===1}));
   const events=db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
-    FROM lifecycle_events WHERE source='live' AND type IN ('claimed','completed','cancelled','abandoned','detach','revoke_grant','withdraw_work')
+    FROM lifecycle_events WHERE source='live' AND type IN (${WORK_TIMING_TYPES})
     AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
-  const claims=db.prepare("SELECT request_id,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
+  const claims=db.prepare("SELECT request_id,worker,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
   return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
 }

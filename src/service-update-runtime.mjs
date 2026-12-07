@@ -262,6 +262,15 @@ export async function probeService(home, _receipt, options = {}) {
   return value;
 }
 
+export async function sealServiceRestart(home) {
+  const cwd=fileURLToPath(new URL('../',import.meta.url));
+  const budget=Number(process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS??300000);
+  if(!Number.isSafeInteger(budget)||budget<1000)fail('DALAN_UPGRADE_DRAIN_TIMEOUT_MS must be an integer of at least 1000');
+  await run(process.execPath,['scripts/upgrade-drain.mjs','--until-quiescent'],{
+    cwd,env:{...process.env,HOME:home,DALAN_HOME:home},timeout:budget+20000,
+  });
+}
+
 function checkLoopback(port, timeout = 1500) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host: '127.0.0.1', port });
