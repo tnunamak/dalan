@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import {redactSinkText,redactLogEntry,maskText,registerSecret} from '../src/redaction.mjs';
 import {prepareOwnerReportArtifact,ownerReportArtifactBytes,ownerReportFormat} from '../src/owner-report-artifact.mjs';
 
+import {ownerReportProjection,encodeRequesterResult} from '../src/owner-report-return.mjs';
+
 const SECRET='safeDemoCredential9';
 registerSecret(SECRET);
 // The JSON escape for "s" (backslash, u, 0, 0, 7, 3) written out so the literal secret never appears in the text.
@@ -12,9 +14,7 @@ const sinks={
   redactSinkText,
   maskText,
   redactLogEntry,
-  ownerReportArtifact:text=>JSON.parse(ownerReportArtifactBytes(prepareOwnerReportArtifact({
-    format:ownerReportFormat,version:1,summary:'s',result:text,progress:[],
-  })).toString()).result,
+  ordinaryReport:text=>JSON.parse(encodeRequesterResult(ownerReportProjection({report:{summary:'s',result:text}},false))).report.result,
 };
 for(const [name,sink] of Object.entries(sinks)) {
   test(`${name}: registered secret with one JSON-escaped character is masked`,() => {
@@ -52,4 +52,12 @@ for(const [name,sink] of Object.entries(sinks)) {
 test('clean JSON text with escapes keeps its original formatting',() => {
   const text='{ "note" : "caf\\u00e9",  "n": [1, 2] }';
   assert.equal(redactSinkText(text),text);
+});
+
+test('prepared owner archive preserves JSON prose bytes including inert escapes; ordinary return does not',()=>{
+  const text=`{"message":"${escaped}"}`;
+  const document={format:ownerReportFormat,version:1,summary:'s',result:text,progress:[]};
+  const prepared=prepareOwnerReportArtifact(document);
+  assert.equal(JSON.parse(ownerReportArtifactBytes(prepared)).result,text);
+  assert(!encodeRequesterResult({report:{summary:'s',result:text}},false).includes(escaped));
 });

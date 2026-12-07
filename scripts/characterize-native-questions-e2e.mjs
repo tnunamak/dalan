@@ -97,6 +97,13 @@ if (process.argv[2] === '--answer-racer') {
       assert.equal(state.reports.length, 1, proof);
       assert.equal(state.reports[0].outcome, 'completed', proof);
     });
+    const finished = rows(id);
+    store.db.close(); store = open();
+    check('F10 consumed state survives restart', id, proof => {
+      assert.deepEqual(rows(id), finished, proof);
+      assert.notEqual(rows(id).job_questions[0].consumed_at, null, proof);
+      assert.equal(rows(id).assignments[0].status, 'finished', proof);
+    });
 
     const raceId = 'questions-independent-answer', raceGrant = job(raceId);
     ask(raceId, raceGrant);

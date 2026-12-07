@@ -19,6 +19,8 @@ function safeInspection(id = ID) {
     HostConfig: {
       Privileged: false,
       CgroupnsMode: 'private',
+      UsernsMode: '',
+      Runtime: 'runc',
       CapAdd: ['SYS_ADMIN'],
       Devices: null,
       DeviceRequests: null,

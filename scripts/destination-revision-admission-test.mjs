@@ -22,11 +22,11 @@ const profile=(destination=declaration(),repos=['acme/project'],builtinConnectio
 const assignment=id=>({schema_version:1,request_id:id,brief:'CANARY destination fixture',
   inputs:[],expected_output:'fixture',execution_scope:'read-only'});
 const disclose=(p,a=assignment('req_disclose'))=>workerConfig.destinationDisclosure(p,'alpha','worker',a);
-function fixture(t,{declared=true}={}) {
+function fixture(t,{declared=true,durable=false}={}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'destination-admission-'));
   let current=profile(declared?declaration():null),now=Date.now();
-  const file=path.join(dir,'bridge.db');
-  const store=new Store(file,{workers:current,destinationProfile:()=>current,now:()=>now,resumeIdleMs:1});
+  const file=path.join(dir,'bridge.db'),database=durable?file:':memory:';
+  const store=new Store(database,{workers:current,destinationProfile:()=>current,now:()=>now,resumeIdleMs:1});
   t.after(()=>{if(store.db.isOpen)store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   return {dir,file,store,set:p=>{current=p;},clock:ms=>{now+=ms;},get current(){return current;}};
 }
@@ -165,7 +165,7 @@ test('stale/missing approval stores no assignment or wake; notices are not appro
 });
 
 test('compatible A to B refuses durably with old/new difference; no epoch is granted',t=>{
-  const f=fixture(t),id='req_destination_drift',A=disclose(f.current);submit(f,id);
+  const f=fixture(t,{durable:true}),id='req_destination_drift',A=disclose(f.current);submit(f,id);
   f.set(profile(declaration('Provider B')));
   const result=refusal(()=>claim(f,id),'destination_changed'),got=f.store.get(id);
   assert.equal(result.approved.revision,A.revision);
@@ -233,7 +233,7 @@ for(const mode of ['takeover','reclaim','idle-rotation','resume']) test('fresh e
 });
 
 test('bound job fails closed without current declaration/resolver after restart',t=>{
-  const f=fixture(t),id='req_destination_restart';submit(f,id);
+  const f=fixture(t,{durable:true}),id='req_destination_restart';submit(f,id);
   const restarted=new Store(f.file,{workers:profile(null)});
   try {refusal(()=>restarted.claim(id,'run','subject',100,null,'alpha','acq',10),'destination_configuration_invalid');}
   finally {restarted.db.close();}
@@ -283,7 +283,7 @@ test('undeclared jobs/workers preserve legacy behavior without fabricated approv
 });
 
 test('unbound queued job requires approval when the current worker declares a destination',t=>{
-  const f=fixture(t,{declared:false}),id='req_destination_unbound';submit(f,id,null);
+  const f=fixture(t,{declared:false,durable:true}),id='req_destination_unbound';submit(f,id,null);
   f.set(profile());
   const details=refusal(()=>claim(f,id),'destination_approval_required');
   assert.match(details.message,/Ask the owner to cancel and resubmit/);
@@ -497,8 +497,8 @@ test('protocol replay keeps its native receipt; refused fresh epoch creates no r
   assert.equal(f.store.get(id).destination_changed.error,'destination_changed');
 });
 
-function builtinFixture(t) {
-  const f=fixture(t),dir=fs.mkdtempSync(path.join(os.tmpdir(),'destination-auth-'));
+function builtinFixture(t,{durable=false}={}) {
+  const f=fixture(t,{durable}),dir=fs.mkdtempSync(path.join(os.tmpdir(),'destination-auth-'));
   const auth=new AsStore(path.join(dir,'auth.db'));
   t.after(()=>{if(auth.db.isOpen)auth.close();fs.rmSync(dir,{recursive:true,force:true});});
   // Resolve on every admission, as server.currentRepoPolicy does, not from a startup ID snapshot.
@@ -783,7 +783,7 @@ test('live connection membership is worker-specific at claim admission',t=>{
 });
 
 for(const change of ['live','revoked','missing-grant','expired','replacement']) test('durable auth and queued approval after restart: '+change,t=>{
-  const {f,auth,approve}=builtinFixture(t),a=approve('restart-a'),id='req_restart_'+change;
+  const {f,auth,approve}=builtinFixture(t,{durable:true}),a=approve('restart-a'),id='req_restart_'+change;
   submit(f,id);
   let b;
   if(change==='revoked')auth.revokeGrant(a.grantId,'fixture');
@@ -838,7 +838,7 @@ const grantRows=(f,id)=>({claims:f.store.db.prepare('SELECT request_id,claimant,
   events:f.store.db.prepare('SELECT * FROM protocol_events WHERE request_id=?').all(id)});
 
 for(const native of [false,true]) test('worker with no destination: a replacement connection cannot recover '+(native?'a native receipt':'a duplicate grant'),t=>{
-  const {f,auth,approve}=builtinFixture(t),a=approve('undeclared-a'),id='req_undeclared_replace_'+native;
+  const {f,auth,approve}=builtinFixture(t,{durable:true}),a=approve('undeclared-a'),id='req_undeclared_replace_'+native;
   f.set(profile(null,['acme/project'],worker=>auth.liveConnectionIds(worker)));
   submit(f,id,null,native?nativeJob:{});
   const ctx=native?{key:'claim',revision:1}:null;

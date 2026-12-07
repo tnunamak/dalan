@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { installService } from '../src/service.mjs';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
 import { probeService, probeCandidate } from '../src/service-update-runtime.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = path.join(os.homedir(), '.tmp');
@@ -75,16 +78,18 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
   function packageFixture(version, changed) {
     const candidate = path.join(home, 'versions', version, 'node_modules/@tnunamak/dalan');
     fs.mkdirSync(candidate, { recursive: true });
-    for (const dir of ['src', 'packages/job-core', 'scripts/lib', 'scripts/live-trial', 'integrations/t3/acp-kit/src', 'docs']) {
-      fs.cpSync(path.join(repo, dir), path.join(candidate, dir), { recursive: true, filter: source => !source.includes('/node_modules') && !source.includes('/__pycache__') });
+    for (const relative of ['../src/', '../packages/job-core/', '../scripts/lib/', '../scripts/live-trial/', '../integrations/t3/acp-kit/src/', '../docs/']) {
+      const source = fileURLToPath(new URL(relative, import.meta.url));
+      const destination = path.join(candidate, path.relative(repo, source));
+      fs.cpSync(source, destination, { recursive: true, filter: file => !file.includes('/node_modules') && !file.includes('/__pycache__') });
     }
     fs.symlinkSync(path.join(repo, 'node_modules'), path.join(candidate, 'node_modules'));
     fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version, type: 'module' }));
     if (changed) {
       const file = path.join(candidate, 'src/server.mjs');
       const original = fs.readFileSync(file, 'utf8');
-      // Change an actual exposed descriptor while preserving its name and schema.
-      const at = original.indexOf('// During an update, refuse a changed catalog');
+      // Change an exposed descriptor before the server builds its discovery catalog.
+      const at = original.indexOf('const advertisedTools=');
       assert(at > 0);
       fs.writeFileSync(file, original.slice(0, at) + "tools[0]={...tools[0],description:tools[0].description+' Changed release description.'};\n" + original.slice(at));
     }
@@ -97,16 +102,31 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await start();
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
+    const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
+    const candidateVersion = `${major}.${minor}.${patch + 1}`;
+    const nextVersion = `${major}.${minor}.${patch + 2}`;
+    const laterVersion = `${major}.${minor}.${patch + 3}`;
     assert.deepEqual(Object.keys((await probeService(home, receipt)).catalogs).sort(), ['fern', 'muse']);
     const assignment = path.join(root, 'queued-job.json'), requestId = 'req_update_journey';
     fs.writeFileSync(assignment, JSON.stringify({ schema_version: 1, request_id: requestId,
       brief: 'Keep this queued job across an update.', inputs: [], expected_output: 'one report', execution_scope: 'read-only' }));
     cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment]);
-    assert.equal(cli(['get', requestId]).status, 'queued');
-    const candidate = packageFixture('0.9.0', true);
+    // cli get uses the original fixture owner's locally recorded receipt; never print it.
+    const observeOwnedJob = () => {
+      const job = cli(['get', requestId]);
+      return { requestId: job.request_id, worker: job.target_worker, status: job.status };
+    };
+    const expectedOwnedJob = { requestId, worker: 'fern', status: 'queued' };
+    const assertOwnedJob = (observed) =>
+      assert.deepEqual(observed, expectedOwnedJob, 'update must preserve the authorized job identity');
+    assert.throws(() => assertOwnedJob({ ...expectedOwnedJob, worker: 'muse' }),
+      /update must preserve the authorized job identity/);
+    assertOwnedJob(observeOwnedJob());
+    const candidate = packageFixture(candidateVersion, true);
+    const next = packageFixture(nextVersion, true);
     const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
     const seams = {
-      latestRelease: async () => release('0.9.0'), installRelease: async () => candidate,
+      latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
       probeCandidate: async (...args) => {
         let diagnostic = '';
         try { return await probeCandidate(...args, { spawn: (command, argv, options) => {
@@ -119,7 +139,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
         if (action === 'daemon-reload') return;
         if (action === 'stop') return stop();
         assert.equal(action, 'restart');
-        if (failRestart && fs.realpathSync(path.join(home, 'current')).includes('/0.9.1/')) {
+        if (failRestart && fs.realpathSync(path.join(home, 'current')) === next) {
           fs.writeFileSync(path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel'), 'corrupted');
           throw new Error('injected restart failure after state mutation');
         }
@@ -132,44 +152,67 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal((await probeService(home, receipt)).version, originalVersion);
     const applied = await updateService({ home, yes: true }, seams);
     assert.equal(applied.outcome, 'updated');
-    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, '0.9.0');
-    assert.equal(serviceStatus({ home }).version, '0.9.0');
-    assert.equal(cli(['get', requestId]).status, 'queued', 'the update retains queued work and its owner receipt');
-    const next = packageFixture('0.9.1', true);
+    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
+    assert.equal(serviceStatus({ home }).version, candidateVersion);
+    assertOwnedJob(observeOwnedJob());
     const sentinel = path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel');
     fs.writeFileSync(sentinel, 'saved'); failRestart = true;
     const obstructedResult = path.join(home, 'update-result.json');
     fs.rmSync(obstructedResult);
     fs.mkdirSync(obstructedResult);
     try {
-      await assert.rejects(updateService({ home }, { ...seams, latestRelease: async () => release('0.9.1'), installRelease: async () => next }), /injected restart failure/);
+      await assert.rejects(updateService({ home }, { ...seams, latestRelease: async () => release(nextVersion), installRelease: async () => next }), /injected restart failure/);
     } finally { fs.rmdirSync(obstructedResult); }
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'saved');
     assert.equal(fs.realpathSync(path.join(home, 'current')), candidate);
-    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, '0.9.0');
-    assert.equal(serviceStatus({ home }).version, '0.9.0');
-    assert.equal(cli(['get', requestId]).status, 'queued', 'rollback retains queued work and its owner receipt');
+    assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
+    assert.equal(serviceStatus({ home }).version, candidateVersion);
+    // Use the fixture's own admin socket and a literal invalid capability:
+    // never read or print the actual stored owner capability.
+    const denied = await new Promise((resolve, reject) => {
+      const request = http.get({
+        socketPath: adminSocketPath(defaultPath(home, '.local/share/dot-bridge')),
+        path: '/get?' + new URLSearchParams({ id: requestId }),
+        headers: { 'x-owner-capability': 'wrong-owner-fixture-control' },
+      }, response => {
+        const parts = [];
+        response.on('data', part => parts.push(part));
+        response.on('error', reject);
+        response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(parts).toString('utf8') }));
+      });
+      request.on('error', reject);
+      request.setTimeout(3000, () => request.destroy(new Error('fixture admin refusal timed out')));
+    });
+    assert.equal(denied.status, 400);
+    const deniedData = JSON.parse(denied.body);
+    assert.equal(deniedData.error, 'The original work is unavailable to this requester.');
+    assert.equal(deniedData.code, 'owner_access_unavailable');
+    assert.equal(deniedData.requester_advice?.[0]?.code, 'owner_access_unavailable');
+    assert.deepEqual(Object.keys(deniedData).sort(), ['cause_code','code','error','request_certainty','requester_advice'],
+      'coarse refusal must not include assignment fields');
+    assert(!denied.body.includes(requestId), 'refusal must not include the retained request');
+    assertOwnedJob(observeOwnedJob());
     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
     fs.mkdirSync(obstructedResult);
     try {
-      const checked = await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') });
+      const checked = await updateService({ home, check: true }, { ...seams, latestRelease: async () => release(nextVersion) });
       assert.equal(checked.outcome, 'update_available');
-      assert.equal(checked.latest_version, '0.9.1');
+      assert.equal(checked.latest_version, nextVersion);
       assert.match(checked.warnings?.[0] ?? '', /update-result\.json/);
-      const current = await updateService({ home }, { ...seams, latestRelease: async () => release('0.9.0') });
+      const current = await updateService({ home }, { ...seams, latestRelease: async () => release(candidateVersion) });
       assert.equal(current.outcome, 'up_to_date');
       assert.match(current.warnings?.[0] ?? '', /update-result\.json/);
     } finally { fs.rmdirSync(obstructedResult); }
-    assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release('0.9.1') })).warnings, undefined);
+    assert.equal((await updateService({ home, check: true }, { ...seams, latestRelease: async () => release(nextVersion) })).warnings, undefined);
     // A check that throws records exactly one failure result in place of the stale one, and status shows it.
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'update_available');
     await assert.rejects(updateService({ home, check: true }, { ...seams, latestRelease: async () => { throw new Error('registry unreachable'); } }), /registry unreachable/);
     const failedCheck = JSON.parse(fs.readFileSync(obstructedResult, 'utf8'));
     assert.equal(failedCheck.outcome, 'failed');
-    assert.equal(failedCheck.error, 'registry unreachable');
+    assert.equal(failedCheck.phase, 'check_release');
     assert.equal(serviceStatus({ home }).last_result.outcome, 'failed');
     // A check that started before an update finished must not overwrite the completed update's status.
-    // The check parks inside the registry lookup, the update runs to 0.9.1, and only then is the check
+    // The check parks inside the registry lookup, the update switches to the next version, and only then is the check
     // allowed to finish; its 'update_available' result is newer work than nothing, but older than the
     // completed update, so the status file must still say the update completed.
     failRestart = false;
@@ -183,11 +226,11 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       },
     });
     await checkStarted;
-    const raced = await updateService({ home, yes: true, retry: true }, { ...seams, latestRelease: async () => release('0.9.1'), installRelease: async () => next });
+    const raced = await updateService({ home, yes: true, retry: true }, { ...seams, latestRelease: async () => release(nextVersion), installRelease: async () => next });
     assert.equal(raced.outcome, 'updated');
-    assert.equal(serviceStatus({ home }).version, '0.9.1');
+    assert.equal(serviceStatus({ home }).version, nextVersion);
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
-    resolveCheckLatest(release('0.9.2'));
+    resolveCheckLatest(release(laterVersion));
     const racingChecked = await racingCheck;
     assert.equal(racingChecked.outcome, 'update_available');
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');

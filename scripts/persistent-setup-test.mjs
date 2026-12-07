@@ -478,7 +478,7 @@ try {
     slowUrl=/--retry-public-check --worker slow --public-url (https:\/\/\S+) --port 18796/.exec(error.message)?.[1] ?? '';
     return slowUrl!=='';
   });
-  assert.match(publicFailure,/left in place/);
+  assert.match(publicFailure,/Home retained; service unit retained/);
   assert.match(publicFailure,/--remove --worker slow --home .* --purge-home/);
   const slowSecret=/^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/m.exec(fs.readFileSync(path.join(defaultPath(slowHome,'.config/dot-bridge'),'env'),'utf8'))[1];
   assert.equal(fs.existsSync(path.join(slowHome,'resource-url')),false,'unverified routes withhold the connector URL');

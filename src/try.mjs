@@ -279,7 +279,7 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: Date.now, sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
+export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
   const interactive = hosted.interactive ?? Boolean(input.isTTY && out.isTTY);
@@ -430,9 +430,12 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     return true;
   };
 
-  let cleaned = false;
+  let cleaned = false, startupCleanupFailed = false;
   try {
-    await cleanupTrial(); // state left by a run that was killed
+    if (!await cleanupTrial()) {
+      startupCleanupFailed = true;
+      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above, then retry ${cli} try --home ${shellHome}.`);
+    }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
     if (demoRepo.bare) baseEnv.DALAN_GITHUB_URL_DALAN_DEMO_HELLO = demoRepo.bare;
@@ -634,7 +637,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   } finally {
     lines.close();
     await stop();
-    cleaned = await cleanupTrial();
+    if (!startupCleanupFailed) cleaned = await cleanupTrial();
   }
   say(`Stopped. Trial home kept at ${home}; delete it to start over.${cleaned ? ' The demo grant and files are removed.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);

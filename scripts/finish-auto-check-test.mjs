@@ -41,9 +41,28 @@ const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_
 // Inject a one-shot cleanup failure in the fixture server only, on its private digest scratch.
 const cleanupFault = path.join(home, 'throw-on-digest-cleanup');
 const cleanupMarker = path.join(home, 'digest-cleanup-threw');
-const installCleanupFault = `
+const retryFixture = path.join(home, 'retry-check-request');
+const installFixtureControls = `
   import fs from 'node:fs';
   import path from 'node:path';
+  import { Workspace } from ${JSON.stringify(new URL('../src/workspace.mjs', import.meta.url).href)};
+
+  const retryFixture = ${JSON.stringify(retryFixture)};
+  const retriesHere = requestId => fs.existsSync(retryFixture) && fs.readFileSync(retryFixture, 'utf8') === requestId;
+  const check = Workspace.prototype.check;
+  const checkBeforeFinish = Workspace.prototype.checkBeforeFinish;
+  Workspace.prototype.check = async function(requestId, ...args) {
+    if (!retriesHere(requestId)) return check.call(this, requestId, ...args);
+    const previous = this.checkResponseOptions;
+    this.checkResponseOptions = {responseMs: 1000};
+    try { return await check.call(this, requestId, ...args); }
+    finally { this.checkResponseOptions = previous; }
+  };
+  Workspace.prototype.checkBeforeFinish = function(requestId, claimId, subject, worker, options) {
+    return checkBeforeFinish.call(this, requestId, claimId, subject, worker,
+      retriesHere(requestId) ? {waitMs: 2500} : options);
+  };
+
   const marker = ${JSON.stringify(cleanupMarker)};
   const trigger = ${JSON.stringify(cleanupFault)};
   const remove = fs.rmSync;
@@ -56,7 +75,7 @@ const installCleanupFault = `
     }
     return remove(target, options);
   };`;
-const service = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(installCleanupFault), 'src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
+const service = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(installFixtureControls), 'src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
 let ready = false, stderr = '';
 let stdout = '';
 service.stdout.on('data', b => { stdout += String(b); port = portFromListeningBanner(stdout); if (port) ready = true; });
@@ -198,14 +217,18 @@ try {
   console.log('PASS an out-of-scope diff stores scope_violation, not the raw error');
 
   // 6. A check that is still running when the wait ends stops this finish with a retryable error; the next finish takes the result.
-  // check() answers 'running' after 20 s; the wait budget (24 s here, 330 s by default) covers that time, so the wait ends 4 s later.
-  writeCheck('setTimeout(()=>console.log("SLOW_CHECK_DONE"),30000)',60000);
+  // Use shorter response and finish budgets for these two requests only. The
+  // guest still outlives both budgets and completes inside the real sandbox.
+  writeCheck('setTimeout(()=>console.log("SLOW_CHECK_DONE"),5000)');
   const g=submit('host'),gClaim=await claimJob(g);
+  fs.writeFileSync(retryFixture,g,{mode:0o600});
   await call('apply_patch',{request_id:g,claim_id:gClaim,patch:patch('hello.txt')});
   const early=await finishRaw(g,gClaim);
   assert(early.isError,'a check still running after the wait must stop the finish '+JSON.stringify(early).slice(0,300)+JSON.stringify(events(g)));
   assert.match(early.content[0].text,/default check is still running; call finish again/);
   assert(!reported(g),'no report while the check runs');
+  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='running'",g)[0].n,1);
+  fs.unlinkSync(retryFixture);
   for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",g).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
   await finish(g,gClaim);
   assert(reported(g),'the retried finish stores the report');
@@ -268,13 +291,16 @@ try {
   console.log('PASS scratch cleanup failure after recording the check does not strand finish');
 
   // 12. A late failing automatic check is recorded once; retry does not restart it.
-  writeCheck('setTimeout(()=>process.exit(3),30000)',60000);
+  writeCheck('setTimeout(()=>process.exit(3),5000)');
   const late=submit('host'),lateClaim=await claimJob(late);
+  fs.writeFileSync(retryFixture,late,{mode:0o600});
   await call('apply_patch',{request_id:late,claim_id:lateClaim,patch:patch('late.txt')});
   const lateEarly=await finishRaw(late,lateClaim);
   assert(lateEarly.isError,JSON.stringify(lateEarly));
   assert.match(lateEarly.content[0].text,/default check is still running; call finish again/);
   assert(!reported(late),'no report while the late check runs');
+  assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='running'",late)[0].n,1);
+  fs.unlinkSync(retryFixture);
   for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",late).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
   await finish(late,lateClaim);
   assert(reported(late),'retry stores exactly one report after the failure');
