@@ -521,20 +521,29 @@ function inertChild() {
   return Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
 }
 
-test('local trial still cleans files when stopping the child throws', { timeout: 20_000 }, async () => {
+test('local trial retains its files when the child stop cannot be confirmed', { timeout: 20_000 }, async t => {
   const lines = [];
+  let started = false, cleanupAttempted = false;
   const { home, args } = inertLocalTrial('stop-error', {
     out: { write: text => lines.push(text) },
     spawnServer() {
+      started = true;
       const child = inertChild();
       child.kill = () => { throw new Error('fixture stop failure'); };
       queueMicrotask(() => child.stdout.write('MCP listening\n'));
       return child;
     },
   });
+  const remove = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (started && file === path.join(home, 'demo')) cleanupAttempted = true;
+    return remove(file, ...args);
+  });
   await assert.rejects(runTry(args), /ENOENT.*env/);
   assert.match(lines.join(''), /Could not confirm the trial bridge stopped/);
-  assert.equal(fs.existsSync(path.join(home, 'demo')), false);
+  assert.equal(started, true, 'the trial reached the child stop path');
+  assert.equal(cleanupAttempted, false, 'do not remove the demo while the child may still be running');
+  assert.doesNotMatch(lines.join(''), /The demo grant and files are removed/);
 });
 
 test('local trial refuses startup if stale demo cleanup failed', async t => {
