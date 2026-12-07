@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic review reproductions: isolated adapters and a controllable admin socket, never the live service.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync } from 'node:fs';
@@ -1777,6 +1778,86 @@ for (const [finding, shape] of [[109, 'missing'], [110, 'cancelled']]) {
     assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
   }));
 }
+
+registerCase(117, async () => fixture(async f => {
+  const rid = 'review_conflicting_owner_row';
+  const next = 'review_after_owner_conflict';
+  const winnerBrief = 'The other session won this request ID.';
+  f.hook(async ({url, res, json, body, rid: requestId}) => {
+    if (url.pathname !== '/submit' || requestId !== rid) return false;
+    // The owner's competing row is committed after our empty read and before this submit.
+    const {acp_brief_hash: _loserHash, ...assignment} = body.assignment;
+    f.rows.set(rid, {assignment: {...assignment, brief: winnerBrief}, status:'queued'});
+    json(res, {error:'request_id conflict'}, 409);
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const first = await bounded(a.prompt(sid, '[dot-decision:' + rid + ']\nLosing brief.'));
+  assert.match(first.error?.message ?? '', /already used with a different brief/);
+  assert.equal((await f.state(sid))?.pending ?? null, null,
+    'a definitive competing row does not leave the losing intent in the session');
+  assert.equal(f.rows.get(rid).assignment.brief, winnerBrief);
+  const follow = a.prompt(sid, '[dot-decision:' + next + ']\nIndependent work.');
+  await waitFor(() => f.rows.has(next), 'new unrelated submission');
+  f.finish(next, 'NEXT RESULT');
+  assert.equal((await bounded(follow)).result?.stopReason, 'end_turn');
+  assert.equal(f.rows.get(rid).status, 'queued', 'the competing row remains untouched');
+}));
+
+registerCase(118, async () => fixture(async f => {
+  const rid = 'review_observation_build', artifactId = 'art_review_observation';
+  const interrupted = 'review_observation_interrupted', next = 'review_observation_next';
+  const target = 'review-patch.txt';
+  const patch = Buffer.from('diff --git a/' + target + ' b/' + target + '\n--- a/' + target +
+    '\n+++ b/' + target + '\n@@ -1 +1 @@\n-before\n+after\n');
+  const hex = createHash('sha256').update(patch).digest('hex');
+  const initialized = spawnSync('git', ['-C', f.cwd, 'init', '-q'], { encoding:'utf8' });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  await writeFile(join(f.cwd, target), 'after\n');
+  const alreadyPresent = spawnSync('git', ['-C', f.cwd, 'apply', '--reverse', '--check'], {input:patch, encoding:'utf8'});
+  assert.equal(alreadyPresent.status, 0, alreadyPresent.stderr);
+  const entered = deferred(), release = deferred();
+  let artifactReads = 0;
+  f.hook(async ({url, res, rid: requestId}) => {
+    if (url.pathname.includes('artifact')) {
+      artifactReads++;
+      res.writeHead(200, {'content-type':'application/octet-stream', 'x-artifact-sha256':hex});
+      res.end(patch);
+      return true;
+    }
+    if (url.pathname === '/get' && requestId === interrupted) {
+      entered.resolve();
+      await release.promise;
+    }
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const stateDir = join(f.home, 'state');
+  await mkdir(stateDir, { recursive:true });
+  await writeFile(join(stateDir, sid + '.json'), JSON.stringify({
+    id:sid, cwd:f.cwd, pending:null, builds:[{ rid, artifact_id:artifactId, observed:false }], completed:[],
+  }), {mode:0o600});
+  const first = a.prompt(sid, '[dot-decision:' + interrupted + ']\nPause before the observation flush.');
+  const notice = 'patch for ' + rid + ' matches the working tree';
+  try {
+    await bounded(entered.promise);
+    assert.equal(artifactReads, 1, 'exact patch was fetched before the blocked acquire');
+    a.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
+    assert.equal((await bounded(first)).result?.stopReason, 'cancelled');
+    assert.ok(!a.rawText('agent_message_chunk').includes(notice));
+    assert.deepEqual((await f.state(sid))?.builds.map(item => item.rid), [rid],
+      'interrupted turn must not retire an unobserved notice');
+  } finally {
+    release.resolve();
+  }
+  const following = a.prompt(sid, '[dot-decision:' + next + ']\nResume after interruption.');
+  await waitFor(() => f.rows.has(next), 'next acquisition');
+  f.finish(next, 'FOLLOWING RESULT');
+  assert.equal((await bounded(following)).result?.stopReason, 'end_turn');
+  assert.equal(a.rawText('agent_message_chunk').split(notice).length - 1, 1);
+  assert.equal(artifactReads, 2, 'the next turn rediscovered the pending notice');
+  assert.deepEqual((await f.state(sid))?.builds, []);
+}));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
