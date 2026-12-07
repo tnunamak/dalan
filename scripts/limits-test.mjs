@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from '../src/limits.mjs';
+import { loadMainThreadIds, t3ReadToolsOff } from '../src/limits.mjs';
 import { loadCapacity } from '../src/projects.mjs';
 import { loadRedeliveryLimits } from '../src/store.mjs';
 
@@ -12,7 +12,6 @@ const file = path.join(dir, 'limits.json');
 const write = (value, mode = 0o600) => { fs.writeFileSync(file, JSON.stringify(value), { mode }); fs.chmodSync(file, mode); };
 try {
   assert.deepEqual(loadMainThreadIds(file), [], 'missing file defaults to []');
-  assert.equal(loadBackgroundMaxInFlight(file), 4, 'missing background cap defaults');
   assert.equal(t3ReadToolsOff(file), false, 'missing file: read tools on');
   write({ t3_read_tools: 'off' }); assert.equal(t3ReadToolsOff(file), true);
   write({ t3_read_tools: 'on' }); assert.equal(t3ReadToolsOff(file), false);
@@ -101,9 +100,5 @@ try {
   assert.equal(loadCapacity(file), 1);
   write({ max_claimed_outer_assignments: 0 });
   assert.throws(() => loadCapacity(file), /invalid max_claimed_outer_assignments/);
-  write({ background_max_in_flight: 2 });
-  assert.equal(loadBackgroundMaxInFlight(file), 2, 'custom background cap');
-  write({ background_max_in_flight: 0 });
-  assert.throws(() => loadBackgroundMaxInFlight(file), /invalid background_max_in_flight/);
   console.log('PASS main_thread_ids validation');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
