@@ -55,17 +55,18 @@ test('failed leftover cleanup does not start another trial', async () => {
   const home=path.join(parent,'trial');
   const input=new PassThrough(),out=new PassThrough();
   input.end();out.resume();
-  const remove=fs.rmSync;
-  let starts=0;
+  const remove=fs.rmSync, exitCode=process.exitCode;
+  let starts=0, demoRemovals=0;
   fs.rmSync=(target,options)=>{
-    if(target===path.join(home,'demo')) throw new Error('synthetic leftover cleanup failure');
+    if(target===path.join(home,'demo')) { demoRemovals++; throw new Error('synthetic leftover cleanup failure'); }
     return remove(target,options);
   };
   try {
     await assert.rejects(runTry({argv:['--home',home],input,out,pickPort:async()=>9876,
       spawnServer(){starts++;throw new Error('unexpected fixture start');}}),/Previous trial cleanup failed/);
     assert.equal(starts,0);
-  } finally { fs.rmSync=remove;remove(parent,{recursive:true,force:true}); }
+    assert.equal(demoRemovals,1,'closing cleanup does not retry the failed startup cleanup');
+  } finally { fs.rmSync=remove;process.exitCode=exitCode;remove(parent,{recursive:true,force:true}); }
 });
 test('interactive public mode rejects local callbacks before hosted setup', async () => {
   let chooseCalls = 0, hostedCalls = 0;
@@ -150,7 +151,20 @@ function startTry(args, { cwd = runCwd, env = {} } = {}) {
   };
   run.stop = async () => { child.kill('SIGINT'); return run.exit; };
   // Resolves with the exit, or fails if the command is still running after `ms`: used to prove it stops by itself.
-  run.exitsWithin = (ms, why) => Promise.race([run.exit, new Promise((_, reject) => setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`)); }, ms))]);
+  run.exitsWithin = async (ms, why) => {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`still running after ${ms} ms: ${why}\nstdout:\n${scrub(run.stdout)}`));
+      }, ms);
+    });
+    try {
+      return await Promise.race([run.exit, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   return run;
 }
 
@@ -544,43 +558,113 @@ test('a second signal during the stop does not cut the cleanup short', { timeout
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');
 });
 
-test('ended input stops try after the demo, reuses the home and port, and keeps a reused home private', { timeout: 90_000 }, async () => {
+// Five stage watchdogs can use 210 seconds; leave time for setup and cleanup
+// so a stage-specific error, not the parent timeout, names the failure.
+test('one persisted trial home cleans up on EOF, rejects route changes and reuses its private port', { timeout: 240_000 }, async t => {
   const home = path.join(tmp, 'eof');
   const port = await reservedPort();
-  const first = startTry(['--home', home, '--port', String(port)]);
-  first.child.stdin.end();
-  const exit = await first.exitsWithin(60_000, 'input ended before the demo finished');
-  assert.equal(exit.code, 0, first.stderr);
-  assert.match(first.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job; the repository grant works and a second repository is refused\./);
-  assert.match(first.stdout, /Input ended, so nobody can approve a worker\. Stopping the bridge. To connect your worker, run:\n/);
-  assert.deepEqual(commandLines(first.stdout).map(argvOf).filter(argv => argv[0] === 'node'), [['node', path.resolve(dalanBin), 'try', '--home', home]], 'the command that connects your own client');
-  // The repository step: refused before any grant, then granted exactly one repository and finished by the real claim path.
-  const profile = JSON.parse(fs.readFileSync(path.join(home, '.config/dalan/workers.json'), 'utf8'));
-  assert.deepEqual(profile.workers.local.repos, [], 'the demo grant is revoked when the command exits');
-  const audit = fs.readFileSync(path.join(home, '.config/dalan/workers-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(audit.map(e => e.after.repos), [['dalan-demo/hello'], []], 'the grant and its revocation are both audited');
-  assert.ok(!fs.existsSync(path.join(home, 'demo')), 'the demo repository is removed');
-  assert.deepEqual(fs.readdirSync(home).filter(name => /^req_.*\.json$/.test(name)), [], 'request files are removed');
-  // Worker guidance for clients that load instruction files (opencode's "instructions"): kept with the URL file, private.
-  const guide = path.join(home, 'worker-instructions.md');
-  assert.equal(fs.statSync(guide).mode & 0o777, 0o600);
-  const guideText = fs.readFileSync(guide, 'utf8');
-  assert.equal(guideText, WORKER_INSTRUCTIONS, 'the one shared guidance text');
-  assert.match(guideText, /There is no `execute` tool/);
-  assert.match(guideText, /Never write a tool call as text/);
-  assert.ok(await portClosed(port));
+  const other = await reservedPort();
+  const asJson = path.join(home, '.config/dalan/as.json');
+  let routeIdentity;
 
-  // Loosen the home and the log, then run again without --port: the stored port is reused and the modes are tightened.
-  fs.chmodSync(home, 0o755);
-  fs.chmodSync(path.join(home, 'server.log'), 0o644);
-  const again = startTry(['--home', home]);
-  again.child.stdin.end();
-  assert.equal((await again.exitsWithin(60_000, 'second run')).code, 0, again.stderr);
-  assert.match(again.stdout, new RegExp(`Bridge up on http://127\\.0\\.0\\.1:${port}`));
-  assert.equal(fs.statSync(home).mode & 0o777, 0o700);
-  assert.equal(fs.statSync(path.join(home, 'server.log')).mode & 0o777, 0o600);
-  for (const file of fs.readdirSync(home).filter(name => name.endsWith('.json'))) assert.equal(fs.statSync(path.join(home, file)).mode & 0o777, 0o600, file);
-  assert.ok(await portClosed(port));
+  await t.test('EOF finishes the demo, revokes its grant, removes owned files and frees the port', async () => {
+    const first = startTry(['--home', home, '--port', String(port)]);
+    first.child.stdin.end();
+    const exit = await first.exitsWithin(60_000, 'input ended before the demo finished');
+    assert.equal(exit.code, 0, first.stderr);
+    assert.match(first.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job; the repository grant works and a second repository is refused\./);
+    assert.match(first.stdout, /Input ended, so nobody can approve a worker\. Stopping the bridge\. To connect your worker, run:\n/);
+    assert.deepEqual(commandLines(first.stdout).map(argvOf).filter(argv => argv[0] === 'node'), [['node', path.resolve(dalanBin), 'try', '--home', home]], 'the command that connects your own client');
+    // The repository step: refused before any grant, then granted exactly one repository and finished by the real claim path.
+    const profile = JSON.parse(fs.readFileSync(path.join(home, '.config/dalan/workers.json'), 'utf8'));
+    assert.deepEqual(profile.workers.local.repos, [], 'the demo grant is revoked when the command exits');
+    const audit = fs.readFileSync(path.join(home, '.config/dalan/workers-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(audit.map(e => e.after.repos), [['dalan-demo/hello'], []], 'the grant and its revocation are both audited');
+    assert.ok(!fs.existsSync(path.join(home, 'demo')), 'the demo repository is removed');
+    assert.deepEqual(fs.readdirSync(home).filter(name => /^req_.*\.json$/.test(name)), [], 'request files are removed');
+    // Worker guidance for clients that load instruction files (opencode's "instructions"): kept with the URL file, private.
+    const guide = path.join(home, 'worker-instructions.md');
+    assert.equal(fs.statSync(guide).mode & 0o777, 0o600);
+    const guideText = fs.readFileSync(guide, 'utf8');
+    assert.equal(guideText, WORKER_INSTRUCTIONS, 'the one shared guidance text');
+    assert.match(guideText, /There is no `execute` tool/);
+    assert.match(guideText, /Never write a tool call as text/);
+    assert.ok(await portClosed(port));
+    routeIdentity = fs.readFileSync(asJson, 'utf8');
+  });
+
+  await t.test('a changed or busy port is refused on the saved route without mutation or another listener', async () => {
+    assert.ok(routeIdentity, 'the first run persisted its route identity');
+    const changed = startTry(['--home', home, '--port', String(other)]);
+    changed.child.stdin.end();
+    const changedExit = await changed.exitsWithin(30_000, 'a different port on a reused home');
+    assert.equal(changedExit.code, 1, changed.stdout);
+    assert.match(changed.stderr, new RegExp(`tied to port ${port}`));
+    assert.doesNotMatch(changed.stdout, /tied to port/, 'the refusal is written to stderr');
+    assert.doesNotMatch(changed.stderr, /NEW_DIR|NEW_PORT/);
+    await assertNewHomeCommand(argvOf(commandLines(changed.stderr).at(-1)), path.resolve(dalanBin), { port: other });
+    assert.doesNotMatch(changed.stdout, /Bridge up/, 'no bridge was started on the new port');
+    assert.equal(fs.readFileSync(asJson, 'utf8'), routeIdentity, 'the saved public URL did not change');
+    assert.ok(await portClosed(other), 'the refused port has no listener');
+
+    // The tied port is occupied by another process: the message must retain the conflict and saved route.
+    const blocker = await listenOn(port);
+    try {
+      const busy = startTry(['--home', home]);
+      busy.child.stdin.end();
+      const busyExit = await busy.exitsWithin(30_000, 'the tied port is in use');
+      assert.equal(busyExit.code, 1, busy.stderr);
+      assert.match(busy.stderr, new RegExp(`port ${port} is in use`));
+      assert.match(busy.stderr, new RegExp(`tied to port ${port}`));
+      assert.doesNotMatch(busy.stdout, /port .* is in use|tied to port/, 'the refusal is written to stderr');
+      assert.doesNotMatch(busy.stderr, /choose another with --port|NEW_DIR|NEW_PORT/);
+      await assertNewHomeCommand(argvOf(commandLines(busy.stderr).at(-1)), path.resolve(dalanBin));
+      assert.equal(fs.readFileSync(asJson, 'utf8'), routeIdentity, 'the saved public URL did not change');
+      assert.ok(await portClosed(other), 'the refusal did not bind another port');
+
+      // When the port holder is this home's own bridge (its admin socket answers), preserve its files.
+      const dataRoot = spawnSync(process.execPath, [dalanBin, 'paths', '--data-root'], { env: cleanEnv({ DALAN_HOME: home }), cwd: runCwd, encoding: 'utf8' }).stdout.trim();
+      const adminPath = path.join(dataRoot, 'admin.sock');
+      fs.rmSync(adminPath, { force: true });
+      const admin = net.createServer(socket => socket.destroy());
+      await new Promise((resolve, reject) => { admin.once('error', reject); admin.listen(adminPath, resolve); });
+      fs.mkdirSync(path.join(home, 'demo'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'demo', 'in-use'), '');
+      try {
+        const own = startTry(['--home', home]);
+        own.child.stdin.end();
+        const ownExit = await own.exitsWithin(30_000, 'this home already runs');
+        assert.equal(ownExit.code, 1, own.stderr);
+        assert.equal(own.stdout, `Dalan trial. Home: ${home}\n`, 'only the trial heading is written to stdout');
+        assert.equal(own.stderr, `dalan: the trial bridge for this home is already running on http://127.0.0.1:${port}. Use it from another terminal (export DALAN_HOME='${home}'), or stop it with Ctrl-C in its terminal first.\n`);
+        assert.ok(fs.existsSync(path.join(home, 'demo', 'in-use')), 'the running trial files are untouched');
+        assert.equal(fs.readFileSync(asJson, 'utf8'), routeIdentity, 'the saved public URL did not change');
+      } finally {
+        await new Promise(resolve => admin.close(resolve));
+        fs.rmSync(adminPath, { force: true });
+      }
+    } finally {
+      await new Promise((resolve, reject) => blocker.close(error => error ? reject(error) : resolve()));
+      assert.ok(await portClosed(port), 'the occupied-port fixture is closed before rebind');
+    }
+  });
+
+  await t.test('same-home EOF restart reuses the route port and restores private modes', async () => {
+    // Loosen the home and log, then rely on the stored route rather than a new --port.
+    fs.chmodSync(home, 0o755);
+    fs.chmodSync(path.join(home, 'server.log'), 0o644);
+    const again = startTry(['--home', home]);
+    again.child.stdin.end();
+    const exit = await again.exitsWithin(60_000, 'same-home restart');
+    assert.equal(exit.code, 0, again.stderr);
+    assert.match(again.stdout, new RegExp(`Bridge up on http://127\\.0\\.0\\.1:${port}`));
+    assert.match(again.stdout, /Input ended, so nobody can approve a worker\. Stopping the bridge\./);
+    assert.equal(fs.readFileSync(asJson, 'utf8'), routeIdentity, 'the same route identity was reused');
+    assert.equal(fs.statSync(home).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(home, 'server.log')).mode & 0o777, 0o600);
+    for (const file of fs.readdirSync(home).filter(name => name.endsWith('.json'))) assert.equal(fs.statSync(path.join(home, file)).mode & 0o777, 0o600, file);
+    assert.ok(await portClosed(port));
+  });
 });
 
 test('one command finishes a demo job, then pairs, runs and accepts a second client', { timeout: 120_000 }, async () => {
@@ -710,56 +794,6 @@ test('an unsupported Node version or platform stops the dalan command with one l
   }
 });
 
-test('a trial home that already runs on one port refuses a different --port and says how to start a separate trial', { timeout: 120_000 }, async () => {
-  const home = path.join(tmp, 'tied');
-  const [port, other] = [await reservedPort(), await reservedPort()];
-  const first = startTry(['--home', home, '--port', String(port)]);
-  first.child.stdin.end();
-  assert.equal((await first.exitsWithin(60_000, 'first run on the tied home')).code, 0, first.stderr);
-  const asJson = path.join(home, '.config/dalan/as.json');
-  const before = fs.readFileSync(asJson, 'utf8');
-
-  const changed = startTry(['--home', home, '--port', String(other)]);
-  changed.child.stdin.end();
-  const exit = await changed.exitsWithin(30_000, 'a different port on a reused home');
-  assert.equal(exit.code, 1, changed.stdout);
-  assert.match(changed.stderr, new RegExp(`tied to port ${port}`));
-  assert.doesNotMatch(changed.stderr, /NEW_DIR|NEW_PORT/);
-  await assertNewHomeCommand(argvOf(commandLines(changed.stderr).at(-1)), path.resolve(dalanBin), { port: other });
-  assert.doesNotMatch(changed.stdout, /Bridge up/, 'no bridge was started on the new port');
-  assert.equal(fs.readFileSync(asJson, 'utf8'), before, 'the saved public URL did not change');
-  assert.ok(await portClosed(other));
-
-  // The same port is still fine to name. If another process holds it, the advice is about the tied home, not "choose another --port".
-  const blocker = await listenOn(port);
-  try {
-    const busy = startTry(['--home', home]);
-    busy.child.stdin.end();
-    assert.equal((await busy.exitsWithin(30_000, 'the tied port is in use')).code, 1);
-    assert.match(busy.stderr, new RegExp(`port ${port} is in use`));
-    assert.match(busy.stderr, new RegExp(`tied to port ${port}`));
-    assert.doesNotMatch(busy.stderr, /choose another with --port|NEW_DIR|NEW_PORT/);
-    await assertNewHomeCommand(argvOf(commandLines(busy.stderr).at(-1)), path.resolve(dalanBin));
-
-    // When the port holder is this home's own bridge (its admin socket answers), say so and how to use it.
-    const dataRoot = spawnSync(process.execPath, [dalanBin, 'paths', '--data-root'], { env: cleanEnv({ DALAN_HOME: home }), cwd: runCwd, encoding: 'utf8' }).stdout.trim();
-    // The stopped first run left its socket file behind; a running bridge would hold a fresh one.
-    fs.rmSync(path.join(dataRoot, 'admin.sock'), { force: true });
-    const admin = net.createServer(socket => socket.destroy());
-    await new Promise((resolve, reject) => { admin.once('error', reject); admin.listen(path.join(dataRoot, 'admin.sock'), resolve); });
-    // A running trial's demo files stay: this command must not clean up the trial it found running.
-    fs.mkdirSync(path.join(home, 'demo'), { recursive: true });
-    fs.writeFileSync(path.join(home, 'demo', 'in-use'), '');
-    try {
-      const own = startTry(['--home', home]);
-      own.child.stdin.end();
-      assert.equal((await own.exitsWithin(30_000, 'this home already runs')).code, 1);
-      assert.equal(own.stderr, `dalan: the trial bridge for this home is already running on http://127.0.0.1:${port}. Use it from another terminal (export DALAN_HOME='${home}'), or stop it with Ctrl-C in its terminal first.\n`);
-      assert.ok(fs.existsSync(path.join(home, 'demo', 'in-use')), 'the running trial\'s files are untouched');
-    } finally { await new Promise(resolve => admin.close(resolve)); }
-  } finally { blocker.close(); }
-});
-
 test('the local-filesystem refusal names the alternate trial command', { skip: process.platform !== 'linux' && 'the refusal reads statfs magic numbers on Linux only' }, async () => {
   const { acquireAsOwner } = await import('../src/as-files.mjs');
   const dir = path.join(tmp, 'as-fs');
@@ -778,7 +812,12 @@ const waitPoints = [
   ['acceptance', async run => { run.input.write('y\n'); }],
   ['the bridge stays up', async run => { run.input.write('y\n'); }],
 ];
-const settleWithin = (promise, ms) => Promise.race([promise, sleepMs(ms).then(() => 'hung')]);
+async function settleWithin(promise, ms) {
+  let timer;
+  const deadline = new Promise(resolve => { timer = setTimeout(resolve, ms, 'hung'); });
+  try { return await Promise.race([promise, deadline]); }
+  finally { clearTimeout(timer); }
+}
 for (const [name, advance] of waitPoints) {
   test(`the bridge dying while try waits at ${name} ends in recovery, not a hang`, { timeout: 120_000, skip: process.platform !== 'linux' && 'finds the bridge process through /proc' }, async () => {
     const cli = path.resolve(dalanBin);

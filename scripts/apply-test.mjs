@@ -217,12 +217,13 @@ const home = path.join(base, 'home'), root = path.join(home, '.local/share/dot-b
 fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
 const RID = 'req_applycli0001', ART = 'art_applycli0001';
 fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('hex') + '.json'), JSON.stringify({ request_id: RID, token: 't'.repeat(32), body: 'x', delivery: 'none' }) + '\n');
-let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', correctionLandsDuringDownload = false, corrected = false;
+let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', reportOutcome = 'completed', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, assignment: { inputs: [{ base_sha: 'f'.repeat(40), github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
+  if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: 'f'.repeat(40), github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -302,6 +303,7 @@ try {
   git(checkout,'remote','set-url','origin',remote);
   const gitBin = path.join(base,'materialize-git'), ghBin = path.join(base,'materialize-gh');
   const trace = path.join(base,'materialize-gh.log'), fail = path.join(base,'fail-materialize-push');
+  const pull = path.join(base,'draft-pull');
   const createFails = path.join(base,'fail-after-draft-created');
   const executable = (to, contents) => fs.writeFileSync(to, '#!'+process.execPath+'\n'+contents, {mode:0o700});
   executable(gitBin,`
@@ -312,16 +314,21 @@ try {
     process.exit(child.status ?? 1);
   `);
   executable(ghBin,`
-    const fs=require('node:fs');
+    const fs=require('node:fs'),{execFileSync}=require('node:child_process');
     const args=process.argv.slice(2);
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+      fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:args[args.indexOf('--head')+1],base:args[args.indexOf('--base')+1]}));
       // The draft is created, but the create call itself reports failure.
       if(fs.existsSync(${JSON.stringify(createFails)})) process.exit(1);
       console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(args[0]==='pr' && args[1]==='list' && fs.existsSync(${JSON.stringify(createFails)})) {
       console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(args[0]==='api' && args[1]==='repos/example-owner/example-repo/pulls/1') {
+      const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
+      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
+      console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
     } else process.exit(1);
   `);
   const materialize = (...flags) => new Promise(resolve => {
@@ -529,10 +536,15 @@ try {
   r = await run('decide', RID, 'maybe'); assert.notEqual(r.code, 0); assert.match(r.stderr, /unknown decision 'maybe'/);
   r = await run('decide', RID, 'useful_no_change', '--note', 'confirmed the design', '--json'); assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(decided.at(-1), { id: RID, decision: 'useful_no_change', note: 'confirmed the design', token: 't'.repeat(32) });
-  // get (human output) ends with the decide line on stderr for a finished result
+  // get (human output) ends with the decide line on stderr for a completed report
   r = await run('get', RID); assert.equal(r.code, 0, r.stderr);
   assert.equal(r.stderr.trim().split('\n').at(-1), `decide: node '${fs.realpathSync(new URL('../bin/dot-worker.mjs', import.meta.url).pathname)}' decide ${RID} accepted|applied|useful_no_change|useful_negative|not_useful`);
   r = await run('get', RID, '--json'); assert.doesNotMatch(r.stderr, /decide:/, '--json keeps stderr clean');
+  reportOutcome = 'blocked';
+  r = await run('get', RID); assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).report.outcome, 'blocked');
+  assert.doesNotMatch(r.stderr, /decide:/, 'a blocked report does not ask for acceptance');
+  reportOutcome = 'completed';
   getStatus = 'queued'; r = await run('get', RID); assert.doesNotMatch(r.stderr, /decide:/, 'only a finished result asks for a decision');
   console.log('apply-test ok');
 } finally { server.close(); fs.rmSync(base, { recursive: true, force: true }); }

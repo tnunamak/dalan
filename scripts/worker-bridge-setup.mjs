@@ -643,24 +643,72 @@ function repointUnit(o, { platform, env, log }) {
   const names = linux ? [`dot-bridge-${o.worker}.service`] : [`${launchLabel(o.worker)}.plist`];
   const present = names.map(n => path.join(unitDir, n)).filter(f => fs.existsSync(f));
   if (!present.length) fail(`no service unit for worker ${o.worker} in ${unitDir}; nothing to repoint`);
+  // Split a Linux ExecStart value into tokens, keeping each token's span so only the script token is rewritten.
+  // Quoted tokens may contain spaces; an unterminated quote is a refusal, not a guess.
+  const execTokens = (value, file) => {
+    const tokens = [];
+    for (let i = 0; i < value.length;) {
+      while (i < value.length && /[ \t]/.test(value[i])) i += 1;
+      if (i >= value.length) break;
+      const start = i, quote = value[i] === '"' || value[i] === "'" ? value[i] : '';
+      if (quote) {
+        const end = value.indexOf(quote, i + 1);
+        if (end < 0) fail(`${file} has an unterminated quote in ExecStart; refusing to guess what to change`);
+        if (end + 1 < value.length && !/[ \t]/.test(value[end + 1])) fail(`${file} has joined ExecStart tokens; refusing to guess what to change`);
+        tokens.push({ start, end: end + 1, quote, value: value.slice(i + 1, end) });
+        i = end + 1;
+      } else {
+        while (i < value.length && !/[ \t]/.test(value[i])) i += 1;
+        tokens.push({ start, end: i, quote, value: value.slice(start, i) });
+      }
+    }
+    return tokens;
+  };
+  // Compute every file's new text before writing any of them: a refused repoint leaves its original unit intact,
+  // and the working directory never moves without the script argument moving with it.
   const changes = present.map(file => {
     const text = fs.readFileSync(file, 'utf8');
     if (!text.includes(MARKER)) fail(`${file} was not created by worker-bridge-setup; refusing to change it`);
-    const match = linux ? /^WorkingDirectory=(\S+)$/m.exec(text) : /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
-    if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
-    if (!linux && match[1] !== o.repo && !text.includes(`<string>${path.join(match[1], 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(match[1], 'src/server.mjs')}; refusing to guess what to change`);
-    return { file, text, old: match[1] };
+    let old, next = text;
+    if (linux) {
+      if (/\\[ \t]*\r?\n/.test(text)) fail(`${file} uses continued directives; refusing unsupported service syntax`);
+      const directories=[...text.matchAll(/^[ \t]*WorkingDirectory[ \t]*=[ \t]*(.*)$/gm)];
+      const starts=[...text.matchAll(/^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$/gm)];
+      if(directories.length!==1||!directories[0][1].trim()) fail(`${file} needs one WorkingDirectory; refusing ambiguous service settings`);
+      if(starts.length!==1||!starts[0][1].trim()) fail(`${file} needs one ExecStart; refusing ambiguous service settings`);
+      const rawOld=directories[0][1].trim();
+      old=(rawOld.startsWith('"')&&rawOld.endsWith('"'))||(rawOld.startsWith("'")&&rawOld.endsWith("'")) ? rawOld.slice(1,-1) : rawOld;
+      const exec=starts[0][1],tokens=execTokens(exec,file);
+      // Validate even when the directory already matches: a partial update may still start old code.
+      let scriptIndex=1;
+      if(path.basename(tokens[0]?.value??'')==='env') {
+        if(!tokens[1]||path.basename(tokens[1].value)!=='node') fail(`${file} starts through an unsupported env form; refusing to guess what to change`);
+        scriptIndex=2;
+      } else if(path.basename(tokens[0]?.value??'')!=='node') fail(`${file} does not start node directly; refusing to guess what to change`);
+      const script=tokens[scriptIndex],oldScript=path.join(old,'src/server.mjs');
+      if(!script||(script.value!==oldScript&&script.value!=='src/server.mjs')) fail(`${file} runs a script other than ${oldScript}; refusing to guess what to change`);
+      let execNext=exec;
+      if(script.value===oldScript) {
+        const newScript=path.join(o.repo,'src/server.mjs'),quote=script.quote||(/[ \t]/.test(newScript)?'"':'');
+        execNext=exec.slice(0,script.start)+quote+newScript+quote+exec.slice(script.end);
+      }
+      next=text.replace(/^[ \t]*WorkingDirectory[ \t]*=.*$/m,()=>`WorkingDirectory=${o.repo}`).replace(/^[ \t]*ExecStart[ \t]*=.*$/m,()=>`ExecStart=${execNext}`);
+    } else {
+      const match = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
+      if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
+      old = match[1];
+      if (old !== o.repo && !text.includes(`<string>${path.join(old, 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(old, 'src/server.mjs')}; refusing to guess what to change`);
+      if (old !== o.repo) {
+        next = text.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
+          .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
+      }
+    }
+    return { file, text, old, next };
   });
-  for (const { file, text, old } of changes) {
-    let next = text;
+  for (const { file, text, old, next: computed } of changes) {
+    let next = computed;
     // Change the code directory and the script argument only. HOME, the environment, the interpreter and the log paths can
     // name a path below the old code directory; they are not code paths and stay as they are.
-    if (old !== o.repo) {
-      next = linux
-        ? next.replace(/^WorkingDirectory=.*$/m, () => `WorkingDirectory=${o.repo}`)
-        : next.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
-          .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);
-    }
     // A plist from an older release lacks the session types that let launchd load it into the user domain.
     const addSessionTypes = !linux && !next.includes('<key>LimitLoadToSessionType</key>');
     if (addSessionTypes) {
@@ -671,7 +719,7 @@ function repointUnit(o, { platform, env, log }) {
     const tmp = `${file}.repoint-${process.pid}`;
     fs.writeFileSync(tmp, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });
     fs.renameSync(tmp, file);
-    log(old === o.repo ? `Updated ${file}: added the launchd session types (${SESSION_TYPES.join(', ')})` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
+    log(old === o.repo ? `Updated ${file}: ${addSessionTypes ? `added the launchd session types (${SESSION_TYPES.join(', ')})` : 'normalized service settings'}` : `Repointed ${file}: ${old} -> ${o.repo}${addSessionTypes ? '; added the launchd session types' : ''}`);
   }
   const [userDomain] = launchDomains(process.getuid?.());
   log(linux
@@ -727,14 +775,18 @@ function verifyRetryTarget(o, { platform, env }) {
 
 // `--start` returns as soon as the service manager accepts the unit, but the bridge needs a moment more before its admin
 // socket answers. Commands run in that gap fail with `connect ENOENT .../admin.sock`, so --start waits for a real connection.
-const connectsOnce = socketPath => spawnSync(process.execPath, ['-e',
-  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000)", socketPath], { stdio: 'ignore' }).status === 0;
+const connectsOnce = (socketPath, remainingMs) => spawnSync(process.execPath, ['-e',
+  "const s=require('node:net').connect(process.argv[1]);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1))", socketPath],
+  { stdio: 'ignore', timeout: Math.max(1, Math.min(2000, Math.floor(remainingMs))) }).status === 0;
 export function waitForAdminSocket({ socketPath, timeoutMs = 30000, intervalMs = 250, probe = connectsOnce, now = Date.now, sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }) {
   const deadline = now() + timeoutMs;
   for (;;) {
-    if (probe(socketPath)) return true;
-    if (now() >= deadline) return false;
-    sleep(intervalMs);
+    const remaining = deadline - now();
+    if (remaining <= 0) return false;
+    if (probe(socketPath, remaining)) return now() < deadline;
+    const afterProbe = deadline - now();
+    if (afterProbe <= 0) return false;
+    sleep(Math.min(intervalMs, afterProbe));
   }
 }
 function waitForStartedBridge(o, env, platform, waitForSocket) {
@@ -771,7 +823,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
 
   if (o.retryPublicCheck) {
     const { url, secret, urlFile, configDir } = verifyRetryTarget(o, { platform, env });
-    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent });
+    return publishWorkerRoute({ o, env, gozar: suppliedGozar, url, secret, urlFile, configDir, log, consent, platform });
   }
 
   // Check everything before the first write so a refusal leaves nothing behind.
@@ -844,7 +896,7 @@ function runUnlocked(argv, { platform = process.platform, env = process.env, log
     return;
   }
   const secret = /^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
-  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent });
+  return publishWorkerRoute({ o, env, gozar: suppliedGozar, url: o.publicUrl, secret, urlFile, configDir, log, consent, platform });
 }
 
 function readWorkerRouteReference(home, file) {
@@ -864,32 +916,54 @@ export function workerRouteReference(home, retained, view, custody) {
   };
 }
 
-export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic }) {
-  const reference = path.join(configDir, 'route-reference.json');
-  let ref = readReference(o.home, reference);
-  const home = ref?.home ?? gozarHomeFor(env);
-  const custody = ref?.custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, home);
-  const target = o.lan ? `${o.lan.address}:${o.lan.port}` : `127.0.0.1:${o.port}`;
-  const external = !ref?.handle || ref.handle.kind === 'external';
-  const remember = value => {
-    const next = { ...value, custody };
-    write(reference, JSON.stringify(next));
-    ref = next;
+export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, configDir, log, consent = routeConsent(log), readReference = readWorkerRouteReference, write = writeAtomic, observeRoute = observeRetainedRoute, platform = process.platform }) {
+  const retainedInstall = () => {
+    const dir = unitDirFor(platform, env);
+    const unit = dir && path.join(dir, platform === 'darwin' ? `${launchLabel(o.worker)}.plist` : `dot-bridge-${o.worker}.service`);
+    const entry = file => {
+      if (!file) return undefined;
+      try { return fs.lstatSync(file, { throwIfNoEntry: false }); }
+      catch { return undefined; } // A failed stat cannot establish retention or replace the verification error.
+    };
+    return { homeRetained: entry(o.home)?.isDirectory() === true, serviceRetained: entry(unit)?.isFile() === true };
   };
-  gozar ??= await resolveGozar({ env, home, custody });
-  const observed = ref && await observeRetainedRoute(gozar, ref);
-  const view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
-    gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
-    consent, remember, recovery: ref, external: true,
-  });
-  if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
-  if (external) requireExternalRoute(view, url, target);
-  if (!isPublished(view) || view.published !== url) {
-    const error = routeFailure(view, `Gozar could not verify the public route. The service and home were left in place. Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
-    if (error.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
+  let phase = 'route_preparation';
+  let view, retained;
+  try {
+    const reference = path.join(configDir, 'route-reference.json');
+    let ref = readReference(o.home, reference);
+    const home = ref?.home ?? gozarHomeFor(env);
+    const custody = ref?.custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, home);
+    const target = o.lan ? `${o.lan.address}:${o.lan.port}` : `127.0.0.1:${o.port}`;
+    const external = !ref?.handle || ref.handle.kind === 'external';
+    const remember = value => {
+      const next = { ...value, custody };
+      write(reference, JSON.stringify(next));
+      ref = next;
+    };
+    gozar ??= await resolveGozar({ env, home, custody });
+    const observed = ref && await observeRoute(gozar, ref);
+    view = observed?.state === 'recorded' ? observed.view : await ensureDurableRoute({
+      gozar, query: buildQuery({ home, origin: url, target, address: 'stable', usage: { kind: 'durable', routeId: `dalan-${o.worker}` } }),
+      consent, remember, recovery: ref, external: true,
+    });
+    if (!ref?.handle || (!ref.operationId && view.operationId)) remember(workerRouteReference(home, ref, view, custody));
+    phase = 'public_verification';
+    if (external) requireExternalRoute(view, url, target);
+    if (!isPublished(view) || view.published !== url) {
+      retained = retainedInstall();
+      const status = `Home ${retained.homeRetained ? 'retained' : 'not confirmed'}; service unit ${retained.serviceRetained ? 'retained' : 'not confirmed'}.`;
+      const error = routeFailure(view, `Gozar could not verify the public route. ${status} Retry the check with: ${publicRetryCommand(o, url)}. To remove this install: ${recoveryCommand(o)}`);
+      if (error.nextAction) log(error.nextAction.instructions ?? error.nextAction.label);
+      throw error;
+    }
+  } catch (error) {
+    error.partialSetup = {
+      phase, ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
+    };
     throw error;
   }
-  // This is the final atomic write; failures before it own no published URL file.
+  // The last atomic write occurs only after public verification succeeds.
   write(urlFile, `${view.published}/${secret}/mcp\n`);
   log(`Resource URL file (private, mode 0600): ${urlFile}`);
 }
@@ -947,5 +1021,12 @@ function runLocked(argv, seams, parsed) {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await run(process.argv.slice(2)); }
-  catch (e) { console.error(`worker-bridge-setup: ${e.message}`); process.exit(1); }
+  catch (e) {
+    console.error(`worker-bridge-setup: ${e.message}`);
+    if (['route_preparation', 'public_verification'].includes(e.partialSetup?.phase)) {
+      const { homeRetained, serviceRetained } = e.partialSetup;
+      console.error(`worker-bridge-setup: partial setup: home ${homeRetained ? 'retained' : 'not retained'}; service unit ${serviceRetained ? 'retained' : 'not retained'}; resource URL not rewritten.`);
+    }
+    process.exit(1);
+  }
 }

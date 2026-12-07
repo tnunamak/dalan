@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import {defaultPath} from '../src/paths.mjs';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
@@ -20,7 +21,7 @@ function listeningPort(stdout) {
   assert.ok(Number.isInteger(port)&&port>0&&port<=65535,'server reported an invalid bound port');
   return port;
 }
-export async function harness(label,{legacyHome=false}={}) {
+export async function harness(label,{legacyHome=false,isolatedServiceHome=false}={}) {
   const home=await mkdtemp(join(tmpdir(),'dalan-bridge-'+label+'-'));
   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
@@ -29,6 +30,7 @@ export async function harness(label,{legacyHome=false}={}) {
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
     PATH:join(home,'bin')+':'+process.env.PATH};
   // Bind in the child, rather than releasing a probe's port before startup.
+  if(isolatedServiceHome)env.DALAN_HOME=home;
   env.DOT_BRIDGE_PORT='0';
   await mkdir(join(home,'bin'),{recursive:true});
   await writeFile(join(home,'bin/package.json'),'{"type":"commonjs"}');
@@ -66,7 +68,7 @@ export async function harness(label,{legacyHome=false}={}) {
   async function admin(route,payload,headers={}) {
     return new Promise((done,reject)=>{
       const body=payload?JSON.stringify(payload):'';
-      const req=http.request({socketPath:defaultPath(home,'.local/share/dot-bridge/admin.sock'),path:route,
+      const req=http.request({socketPath:adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),path:route,
         method:payload?'POST':'GET',headers:{...headers,'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
         let text='';res.on('data',b=>text+=b);res.on('end',()=>{try{done({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}});
       });

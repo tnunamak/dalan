@@ -161,6 +161,27 @@ try {
     assert.ok(kept.includes('0.6.0') && kept.includes('0.7.0')); assert.ok(kept.length <= 3);
   }
   {
+    const changed = { codex: [{ name: 'different', inputSchema: { type: 'object' } }] };
+    const f = fixture({ probeCandidate: async () => ({ version: '0.7.0', catalogs: changed }) });
+    const versions = path.join(f.home, 'versions');
+    const oldVersionDir = path.join(versions, '0.6.0');
+    const liveVersionDir = path.join(versions, '0.6.0-devbuild');
+    fs.renameSync(oldVersionDir, liveVersionDir);
+    const liveRepo = path.join(liveVersionDir, 'node_modules', '@tnunamak', 'dalan');
+    fs.unlinkSync(path.join(f.home, 'current'));
+    fs.symlinkSync(path.relative(f.home, liveRepo), path.join(f.home, 'current'));
+    const receiptPath = path.join(f.home, '.config', 'dot-bridge', 'service-install.json');
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+    receipt.repo = liveRepo;
+    fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+    for (const v of ['0.8.0', '0.9.0']) fs.mkdirSync(path.join(versions, v), { recursive: true });
+    const result = await updateService({ home: f.home }, f.seams);
+    assert.equal(result.outcome, 'connector_refresh_required');
+    assert.equal(fs.existsSync(liveVersionDir), true, 'pruning retains the directory containing current and receipt.repo');
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(liveRepo));
+    assert.equal(fs.realpathSync(receipt.repo), fs.realpathSync(liveRepo));
+  }
+  {
     const f = fixture({ pruneVersions: () => { throw new Error('prune denied'); } });
     const r = await updateService({ home: f.home }, f.seams);
     assert.equal(r.outcome, 'updated'); assert.equal(r.cleanup_warning, 'version pruning failed');

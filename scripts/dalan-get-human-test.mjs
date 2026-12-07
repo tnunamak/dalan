@@ -123,3 +123,17 @@ test('on a terminal, decide prints one line; piped or --json keeps the JSON', { 
     }
   } finally { await b.close(); }
 });
+test('native receipt preview shows bounded worker-attested output on a failed result', async () => {
+  const { formatGetSummary } = await import('../src/get-summary.mjs');
+  const row = { ...finished, report: { ...finished.report, outcome: 'failed', receipt_id: 'report_original' },
+    worker_runs: [{ command:'node --test fixture.mjs', exit_code: 3, output_tail: 'discard-me:' + 'a'.repeat(700) + '\nfixture failed' }],
+    worker_run_limit:'Only one test was in scope' };
+  const text = formatGetSummary(row, { id: ID, cli: 'dalan' });
+  assert.match(text, /^Outcome: failed$/m);
+  assert.match(text, /^Result receipt: report_original$/m);
+  assert.match(text, /worker_reported, not checked by the bridge/);
+  assert.match(text, /node --test fixture\.mjs exit 3/);
+  assert.match(text, /\\nfixture failed/);
+  assert.match(text, /tail preview truncated/);
+  assert.doesNotMatch(text, /discard-me|decide .* accepted/);
+});

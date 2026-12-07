@@ -3,7 +3,7 @@
 // This test runs the real stdio process against a hermetic bridge in a temp home. A built-in demo worker, reached
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,96 @@ import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 
-import { handleFrame, main, TOOLS } from '../src/mcp-stdio.mjs';
+import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+
+// This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
+if(process.argv.includes('--continuing-fixture-only')) {
+  const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
+  const postCalls=[], ownerJobs=new Map();
+  let legacy=false, offer=true, native=false;
+  const credential=()=> 'fixture qualification';
+  const call=async(route,{method,token,payload})=>{
+    assert.equal(token,'fixture qualification');
+    const url=new URL(route,'http://fixture.invalid');
+    if(method==='POST')postCalls.push([url.pathname,payload]);
+    if(url.pathname==='/subagent') {
+      if(legacy)throw Object.assign(new Error('not found'),{http_status:404});
+      if(!ownerJobs.size)throw Object.assign(new Error('subagent_unavailable'),{http_status:400});
+      return {subagent_id:ids.subagent,work:[...ownerJobs.values()]};
+    }
+    if(url.pathname==='/submit') {
+      const job={request_id:payload.assignment.request_id,status:'queued',subagent_id:payload.subagent_id};
+      assert.equal(payload.owner_token,token);
+      if(ownerJobs.has(job.request_id))return {...job,duplicate:true};
+      ownerJobs.set(job.request_id,job);
+      return job;
+    }
+    if(url.pathname==='/get') {
+      assert.equal(url.searchParams.get('peek'),'1');
+      const job=ownerJobs.get(url.searchParams.get('id'));
+      return {...job,...(offer?{offer:{state:'accepted'}}:{})};
+    }
+    if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
+    if(url.pathname==='/answer')return {request_id:payload.id,question_id:payload.question_id,answered:true};
+    if(url.pathname==='/cancel-if-queued')return {request_id:payload.id,status:'claimed',cancelled:false,disposition:'already_accepted'};
+    throw new Error('unexpected owner route');
+  };
+  const newSession=()=>{
+    const requesterWork=createRequesterWorkRoute({call,credential});
+    return (name,args)=>handleFrame({jsonrpc:'2.0',id:21,method:'tools/call',
+      params:{name,arguments:args,...(native?{_meta:{
+        'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities':{extensions:{'io.modelcontextprotocol/tasks':{}}},
+      }}:{})}},{requesterWork});
+  };
+  let rpc=newSession();
+  const assignment={request_id:ids.first,brief:'Read this sample',inputs:[],
+    expected_output:'A short report',execution_scope:'read-only',schema_version:1};
+  const initial={assignment,subagent_id:ids.subagent};
+  const first=await rpc('dalan_work_offer',initial);
+  assert.equal(first.result.structuredContent.request_id,ids.first);
+  assert.equal(first.result.structuredContent.subagent_id,ids.subagent);
+  assert.equal(first.result.structuredContent.status,'queued');
+  assert.ok(!JSON.stringify(first).includes('fixture qualification'));
+  assert.equal(postCalls.length,1);
+  assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32021);
+  native=true;
+  assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32602);
+  native=false;
+  legacy=true;
+  assert.equal((await rpc('dalan_work_offer',initial)).result.structuredContent.code,'owner_work_capability_unavailable');
+  assert.equal(postCalls.length,1,'no write even when legacy submit would accept extra fields');
+  legacy=false;
+  ownerJobs.set(ids.first,{...ownerJobs.get(ids.first),status:'finished',report:{receipt_id:'fixture-original',result:'original result'}});
+  rpc=newSession();
+  const key={subagent_id:ids.subagent,request_id:ids.first};
+  const recovered=(await rpc('dalan_work_recover',key)).result.structuredContent;
+  assert.equal(recovered.report.receipt_id,'fixture-original');
+  assert.equal(recovered.report.result,'original result');
+  const history=(await rpc('dalan_work_recover',{subagent_id:ids.subagent,after:0})).result.structuredContent;
+  assert.deepEqual(history.work.map(row=>row.request_id),[ids.first]);
+  assert.equal((await rpc('dalan_work_follow',{subagent_id:ids.subagent,prior_request_id:ids.first,
+    assignment:{...assignment,request_id:ids.next,brief:'Follow up'}})).result.structuredContent.request_id,ids.next);
+  assert.equal(postCalls[1][1].follows.prior_id,ids.first);
+  const next={...key,request_id:ids.next};
+  assert.equal((await rpc('dalan_work_questions',next)).result.structuredContent.questions[0].question_id,'fixture-question');
+  assert.equal((await rpc('dalan_work_answer',{...next,question_id:'fixture-question',
+    text:'test answer'})).result.structuredContent.answered,true);
+  offer=false;
+  assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.code,
+    'owner_work_capability_unavailable');
+  assert.equal(postCalls.length,3,'no unkeyed withdrawal fallback');
+  offer=true;
+  assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.disposition,'already_accepted');
+  assert.equal(postCalls[3][1].command_key,'fixture-withdraw');
+  const tools=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools;
+  assert.equal(tools.filter(t=>t.name.startsWith('dalan_work_')).length,6);
+  console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
+  process.exit(0);
+}
+
 const answerQuestion = TOOLS.find(tool => tool.name === 'dalan_answer').inputSchema.properties.question_id;
 assert.equal(new RegExp(answerQuestion.pattern).test('-q1'), false, 'question IDs must not start with a dash');
 assert.match(TOOLS.find(tool => tool.name === 'dalan_submit').inputSchema.properties.assignment.description, /cannot start with a dash/);
@@ -32,6 +121,23 @@ assert.equal(await handleFrame({jsonrpc:'2.0',method:'ping'}),null);
 console.log('PASS stdio validates request identifier types before dispatch');
 // END invalid identifier fixture
 
+// Admission is a caller view, including state and outcomes but not host budgets.
+for (const state of ['live', 'break', 'no_live_subscription']) {
+  const admission = projectAdmission({ start: 'queued', worker_state: state, until: 'later', until_source: 'owner_reported',
+    ahead: { count: 1, budget: 'budget-sentinel' },
+    latency: { claimed: { n: 1, spend: 'spend-sentinel' } },
+    track_record: { worker: 'acme', kind: 'review', n: 2, outcomes: { landed: 1, budget: 'budget-sentinel' },
+      unable_to_run_reasons: { expired: 1, guardian_denied: 2, budget: 'budget-sentinel' }, budget: 'budget-sentinel' },
+    spend: 'spend-sentinel', budget: 'budget-sentinel' });
+  assert.equal(admission.worker_state, state);
+  assert.equal(admission.until_source, 'owner_reported');
+  assert.equal(admission.track_record.outcomes.landed, 1);
+  assert.deepEqual(admission.track_record.unable_to_run_reasons, { expired: 1, guardian_denied: 2 });
+  assert.deepEqual(projectAdmission({ track_record: { unable_to_run_reasons: {} } }).track_record.unable_to_run_reasons, {});
+  assert.equal(Object.hasOwn(projectAdmission({ track_record: {} }).track_record, 'unable_to_run_reasons'), false);
+  assert.doesNotMatch(JSON.stringify(admission), /spend-sentinel|budget-sentinel/);
+}
+
 // Small in-memory frames exercise byte counting without a live peer.
 {
   const make = id => Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'ping', id }));
@@ -42,15 +148,13 @@ console.log('PASS stdio validates request identifier types before dispatch');
     Buffer.from(' '), make('é'), Buffer.from('\n'),
     Buffer.from('   '), make('é'), Buffer.from('\n'),
     boundary.subarray(0, limit - 2), boundary.subarray(limit - 2), Buffer.from('\r'),
-    Buffer.from('\n'), make(9),
+    Buffer.from('\n'), Buffer.from('{\n'), make(9),
   ]);
   await main({ input, maxFrameBytes: limit, output: { write: text => responses.push(JSON.parse(text)) } });
-  assert.equal(responses.length, 4);
-  for (const error of responses.slice(0, 2)) {
-    assert.equal(error.id, null);
-    assert.equal(error.error?.code, -32600);
-  }
-  assert.deepEqual(responses.slice(2).map(frame => frame.id).sort(), [9, 'é'].sort());
+  assert.equal(responses.length, 5);
+  assert.deepEqual(responses.filter(frame => frame.id === null).map(frame => frame.error?.code).sort(),
+    [-32600, -32600, -32700].sort());
+  assert.deepEqual(responses.filter(frame => frame.result).map(frame => frame.id).sort(), [9, 'é'].sort());
 }
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -58,8 +162,16 @@ const WORKER = 'acme';
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
 fs.mkdirSync(tempRoot, { recursive: true });
 const home = fs.mkdtempSync(path.join(tempRoot, 'dalan-mcp-'));
+const fixtureRepo = path.join(home, 'fixture');
+fs.mkdirSync(fixtureRepo);
+const git = (...args) => execFileSync('git', args, { cwd: fixtureRepo, encoding: 'utf8' }).trim();
+git('init', '-q');
+fs.writeFileSync(path.join(fixtureRepo, 'README.md'), 'Pinned fixture.\n');
+git('add', 'README.md');
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
+const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
-const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'questions-v1' };
+const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
@@ -87,6 +199,11 @@ try {
     fs.rmSync(path.join(home, '.config'), { recursive: true, force: true });
     fs.rmSync(path.join(home, '.local'), { recursive: true, force: true });
     await dalan(['init', '--worker', WORKER, '--public-url', `http://127.0.0.1:${port}`]);
+    const workersFile = path.join(home, '.config/dalan/workers.json');
+    const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+    workers.workers[WORKER].adapter = 'protocol-v0';
+    fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
+    updateWorkerRepoPolicy(workersFile, WORKER, 'allow', 'example/fixture');
     const fd = fs.openSync(log, 'w', 0o600);
     server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env, cwd: repo, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
@@ -125,14 +242,37 @@ try {
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(init.protocolVersion, '2025-06-18');
   assert.ok(init.capabilities.tools);
+  assert.equal(init.capabilities.tasks, undefined, 'legacy initialize does not advertise Tasks');
   assert.equal(init.serverInfo.name, 'dalan-mcp');
   const unknown = (await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(unknown.protocolVersion, '2025-11-25');
+  const unsupportedTasks = await rpc('tasks/get', { taskId: 'fixture-task' });
+  assert.equal(unsupportedTasks.error?.code, -32601, 'Tasks methods require the modern MCP wire format');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+  const TASKS = 'io.modelcontextprotocol/tasks';
+  const modern = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} }, elicitation: { form: {} } },
+  };
+  const modernRpc = (method, params = {}, meta = modern) => rpc(method, { ...params, _meta: meta });
+  const discovered = await modernRpc('server/discover');
+  assert.equal(discovered.result?.resultType, 'complete', JSON.stringify(discovered));
+  assert.ok(discovered.result.supportedVersions.includes('2026-07-28'));
+  assert.deepEqual(discovered.result.capabilities.extensions, { [TASKS]: {} });
+  assert.equal((await modernRpc('ping', {}, { ...modern, 'io.modelcontextprotocol/protocolVersion': '1999-01-01' })).error?.code, -32022);
+  const secretVersion = 'Bearer fixture-opaque-version-f620ef4e';
+  const unsafeVersion = await modernRpc('ping', {}, { ...modern, 'io.modelcontextprotocol/protocolVersion': secretVersion });
+  assert.equal(unsafeVersion.error?.code, -32022);
+  assert.doesNotMatch(JSON.stringify(unsafeVersion), /fixture-opaque-version-f620ef4e/);
+  assert.equal((await modernRpc('ping', {}, { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' })).error?.code, -32602);
+  const modernList = await modernRpc('tools/list');
+  assert.equal(modernList.result.resultType, 'complete');
+  assert.ok(modernList.result.tools.some(tool => tool.name === 'dalan_delegate'));
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait']);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
@@ -140,12 +280,14 @@ try {
     assert.ok(tool.description.length > 20, tool.name);
   }
   for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
+  assert.deepEqual(byName.dalan_submit.inputSchema.properties.priority_class.enum, ['normal', 'background']);
+  assert.equal(byName.dalan_submit.inputSchema.properties.requirements.type, 'array');
   assert.equal(byName.dalan_submit.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_forecast.annotations.readOnlyHint, true);
   assert.equal(byName.dalan_forecast.annotations.idempotentHint, true);
   assert.equal(byName.dalan_submit.annotations.destructiveHint, false);
   assert.deepEqual(byName.dalan_wait.inputSchema.required, ['request_id']);
-  assert.equal(byName.dalan_wait.inputSchema.properties.timeout_seconds.maximum, 300);
+  assert.equal(byName.dalan_wait.inputSchema.properties.timeout_seconds.maximum, 1800);
 
   assert.deepEqual(byName.dalan_questions.inputSchema.required, ['id']);
   assert.deepEqual(byName.dalan_answer.inputSchema.required, ['id', 'question_id', 'text']);
@@ -254,13 +396,62 @@ try {
     assert.match(run.stderr, /usage: dalan correct REQUEST_ID/);
   }
 
-  const submitted = await call('dalan_submit', { assignment, execution: 'none' });
+  const unavailable = await call('dalan_submit', { assignment: { ...assignment, request_id: `req_${randomUUID()}` }, execution: 'none', requirements: ['immutable_input_snapshot'] });
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /capability_not_available: immutable_input_snapshot/);
+  const pinnedId = `req_${randomUUID()}`;
+  const pinned = await call('dalan_submit', { assignment: { schema_version: 1, request_id: pinnedId, inputs: [], execution_scope: 'read-only', scope_paths: ['README.md'], expected_output: 'Text report.' },
+    task: 'Read README.md and report its title.', execution: 'none', priority_class: 'background', requirements: ['identified_questions'], repo: 'example/fixture', base: fixtureSha });
+  assert.notEqual(pinned.isError, true, JSON.stringify(pinned));
+  const pinnedDb = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  try {
+    const row = pinnedDb.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(pinnedId);
+    assert.equal(row.priority, 'background');
+    assert.deepEqual(JSON.parse(row.required_capabilities), ['identified_questions']);
+    const payload = JSON.parse(row.payload);
+    assert.match(payload.brief, /^Read README\.md and report its title\./);
+    assert.deepEqual(payload.inputs, [{ github_repo: 'example/fixture', base_sha: fixtureSha, head_sha: fixtureSha }]);
+    const reply = textOf(pinned);
+    assert.ok(JSON.stringify(reply).includes(pinnedId));
+    assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
+    assert.equal(reply.next, 'Check dalan_status or dalan_result later, or read the inbox.', 'MCP polling is stated honestly instead of claiming a wake');
+  } finally { pinnedDb.close(); }
+  for (const name of ['dalan_forecast', 'dalan_submit']) {
+    const previewId = `req_${randomUUID()}`;
+    const preview = await call(name, { assignment: { ...assignment, request_id: previewId }, execution: 'none', priority_class: 'background', ...(name === 'dalan_submit' ? { dry_run: true } : {}) });
+    assert.notEqual(preview.isError, true, JSON.stringify(preview));
+    assert.equal((await call('dalan_result', { request_id: previewId })).isError, true, 'background preview stores no assignment');
+  }
+  const submitted = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });
   assert.notEqual(submitted.isError, true, JSON.stringify(submitted));
   assert.ok(JSON.stringify(textOf(submitted)).includes(requestId), 'submit returns the request id');
   assert.equal(textOf(submitted).recovery.get, `dalan get ${requestId}`);
 
+  const db = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  const stored = db.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(requestId);
+  db.close();
+  assert.equal(stored.priority, 'background');
+  assert.equal(stored.required_capabilities, null);
+  assert.equal(JSON.parse(stored.payload).brief, assignment.brief);
+  assert.ok(textOf(submitted).admission.track_record);
+  assert.equal(textOf(submitted).admission.worker_state, 'no_live_subscription');
+  const taskId = `req_${randomUUID()}`;
+  const { brief: ignoredBrief, ...taskAssignment } = { ...assignment, request_id: taskId };
+  const taskSubmit = await call('dalan_submit', { assignment: taskAssignment, task: 'Report the named task.', execution: 'none' });
+  assert.notEqual(taskSubmit.isError, true, JSON.stringify(taskSubmit));
+  assert.equal(textOf(await call('dalan_result', { request_id: taskId })).assignment.brief, 'Report the named task.');
+  for (const field of ['brief', 'objective', 'stop_rule']) {
+    const conflictId = `req_${randomUUID()}`;
+    const conflict = await call('dalan_submit', { assignment: { ...taskAssignment, request_id: conflictId, [field]: 'Different instructions.' }, task: 'Original instructions.', execution: 'none' });
+    assert.equal(conflict.isError, true, `${field} must conflict with task`);
+    assert.equal((await call('dalan_result', { request_id: conflictId })).isError, true, 'conflicting task stores no assignment');
+  }
+  const partialRepo = await call('dalan_submit', { assignment: taskAssignment, repo: 'example/repo' });
+  assert.equal(partialRepo.isError, true);
+  assert.match(partialRepo.content[0].text, /repo and base/);
+
   // A resubmission of the same assignment is idempotent, as in the CLI.
-  const again = await call('dalan_submit', { assignment, execution: 'none' });
+  const again = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });
   assert.notEqual(again.isError, true, JSON.stringify(again));
 
   const early = await call('dalan_wait', { request_id: requestId, timeout_seconds: 1 });
@@ -303,6 +494,76 @@ try {
   assert.deepEqual(result.structuredContent, textOf(result));
   const accepted = await call('dalan_accept', { request_id: requestId, verdict: 'accept', note: 'fixture accepts' });
   assert.notEqual(accepted.isError, true, JSON.stringify(accepted));
+
+  // The modern Tasks route uses the real bridge as its durable task state.
+  const delegatedId = `req_${randomUUID()}`;
+  const delegated = { name: 'dalan_delegate', arguments: { assignment: { ...assignment, request_id: delegatedId }, execution: 'none' } };
+  const noTasks = { ...modern, 'io.modelcontextprotocol/clientCapabilities': {} };
+  const missingCapability = await modernRpc('tools/call', delegated, noTasks);
+  assert.equal(missingCapability.error?.code, -32021);
+  assert.equal((await call('dalan_result', { request_id: delegatedId })).isError, true);
+  const refusedTask = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, worker: '-bad' } });
+  assert.equal(refusedTask.result?.resultType, 'complete');
+  assert.equal(refusedTask.result?.isError, true);
+  const delegation = await modernRpc('tools/call', delegated);
+  assert.equal(delegation.result?.resultType, 'task', JSON.stringify(delegation));
+  const { taskId: handle, createdAt } = delegation.result;
+  assert.notEqual(handle, delegatedId);
+  assert.ok(Number.isFinite(Date.parse(createdAt)));
+  assert.equal((await modernRpc('tools/call', delegated)).result.taskId, handle);
+  assert.equal((await modernRpc('tasks/get', { taskId: delegatedId })).error?.code, -32602);
+  const forged = handle.slice(0, -1) + (handle.endsWith('a') ? 'b' : 'a');
+  assert.equal((await modernRpc('tasks/cancel', { taskId: forged })).error?.code, -32602);
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
+
+  const { claim_id: delegatedClaim } = await workerCall('claim', { request_id: delegatedId, claimant: 'acme-agent' });
+  await workerCall('ask_question', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question', text: 'Which phrase goes in the task report?' });
+  const input = (await modernRpc('tasks/get', { taskId: handle })).result;
+  assert.equal(input.status, 'input_required');
+  assert.equal(input.inputRequests['task.question'].method, 'elicitation/create');
+  const noForms = { ...modern, 'io.modelcontextprotocol/clientCapabilities': { extensions: { [TASKS]: {} } } };
+  const waitingElsewhere = (await modernRpc('tasks/get', { taskId: handle }, noForms)).result;
+  assert.equal(waitingElsewhere.status, 'working');
+  assert.equal(waitingElsewhere.inputRequests, undefined);
+  const assertAck = ({ result, error }) => {
+    assert.equal(error, undefined);
+    const { _meta, ...ack } = result;
+    assert.deepEqual(ack, { resultType: 'complete' });
+  };
+  const answer = { taskId: handle, inputResponses: {
+    'not-outstanding': { action: 'accept', content: { answer: 'ignore this' } },
+    'task.question': { action: 'accept', content: { answer: 'native task report' } },
+  } };
+  assertAck(await modernRpc('tasks/update', answer));
+  assertAck(await modernRpc('tasks/update', answer));
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
+  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
+  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
+
+  // Read the same task in another stdio process, simulating a host reconnect.
+  const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
+  const afterReconnect = await cli(['mcp'], terminalFrame);
+  assert.equal(afterReconnect.code, 0, afterReconnect.stderr);
+  const taskResult = JSON.parse(afterReconnect.stdout).result;
+  assert.equal(taskResult.resultType, 'complete');
+  assert.equal(taskResult.status, 'completed');
+  assert.equal(taskResult.createdAt, createdAt);
+  assert.equal(taskResult.result.structuredContent.report.result, 'native task report');
+  assertAck(await modernRpc('tasks/cancel', { taskId: handle }));
+  assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'completed');
+
+  const stoppingId = `req_${randomUUID()}`;
+  const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });
+  const stoppingHandle = { taskId: stopping.result.taskId };
+  // A human-only decision never becomes a form that grants permission through this route.
+  const { claim_id: stoppingClaim } = await workerCall('claim', { request_id: stoppingId, claimant: 'acme-agent' });
+  await workerCall('ask_question', { request_id: stoppingId, claim_id: stoppingClaim, question_id: 'human.question', text: 'Approve this decision?', purpose: 'human_decision' });
+  assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
+  assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
+  assert.equal(textOf(await call('dalan_questions', { id: stoppingId })).questions[0].answer, null);
+  assertAck(await modernRpc('tasks/cancel', stoppingHandle));
+  assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.status, 'cancelled');
+  assert.equal(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.
   const cancelId = `req_${randomUUID()}`;
@@ -393,17 +654,20 @@ try {
   }
   assert.equal(textOf(await call('dalan_result', { request_id: revisedId })).status, 'queued');
 
-  // Redaction and the size cap apply to a finished report.
+  // The original owner can recover exact bytes; a worker read remains redacted.
   const bigId = `req_${randomUUID()}`;
   await call('dalan_submit', { assignment: { ...assignment, request_id: bigId }, execution: 'none' });
   const bigClaim = await workerCall('claim', { request_id: bigId, claimant: 'acme-agent' });
   const secretLine = `token ${'ghp_'}${'a1B2c3D4e5F6g7H8i9J0k1L2'}`;
-  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: `${secretLine}\n${'x'.repeat(60_000)}` });
+  const exactReport=`${secretLine}\n${'x'.repeat(60_000)}`;
+  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: exactReport });
   const big = await call('dalan_result', { request_id: bigId });
   assert.notEqual(big.isError, true, JSON.stringify(big).slice(0, 500));
-  assert.ok(!big.content[0].text.includes('a1B2c3D4e5F6g7H8i9J0k1L2'), 'secrets are redacted');
-  assert.ok(big.content[0].text.length <= 34_000, `capped: ${big.content[0].text.length}`);
-  assert.match(big.content[0].text, /truncated/);
+  assert.equal(textOf(big).owner_report_exact,true);
+  assert.equal(textOf(big).report.result,exactReport,'original owner retains the exact report');
+  const workerView=await workerCall('get',{request_id:bigId});
+  assert.notEqual(workerView.owner_report_exact,true);
+  assert.ok(!JSON.stringify(workerView).includes('a1B2c3D4e5F6g7H8i9J0k1L2'),'non-owner view stays redacted');
   const rejected = await call('dalan_accept', { request_id: bigId, verdict: 'reject', note: 'fixture rejects' });
   assert.notEqual(rejected.isError, true, JSON.stringify(rejected));
 

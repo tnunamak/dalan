@@ -92,15 +92,27 @@ for (const status of ['finished', 'running']) {
     assert.deepEqual(job, before);
   });
 }
-for (const [status, next, note] of [
-  ['finished', 'Next: dalan decide job-original accepted', 'decide: dalan decide job-original accepted|rejected|applied'],
-  ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original', null],
-  ['cancelled', null, null],
+test('unrevised completed report offers a decision', () => {
+  const job = { status: 'finished', report: { outcome: 'completed' } };
+  assert.equal(formatGetSummary(job, options),
+    'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original accepted\nFull record: dalan get job-original --json');
+  assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
+});
+for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
+  test(`finished job with ${outcome ?? 'no report'} offers no acceptance guidance`, () => {
+    const job = { status: 'finished', ...(outcome === undefined ? {} : { report: { outcome } }) };
+    assert.doesNotMatch(formatGetSummary(job, options), /Next:|decide job-original/);
+    assert.equal(formatGetEndNote(job, options), null);
+  });
+}
+for (const [status, next] of [
+  ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original'],
+  ['cancelled', null],
 ]) {
   test(`unrevised ${status} guidance is unchanged`, () => {
     const summary = formatGetSummary({ status }, options);
     assert.equal(summary, `Job job-original: ${status}${next ? '\n\n' + next : ''}\nFull record: dalan get job-original --json`);
-    assert.equal(formatGetEndNote({ status }, options), note);
+    assert.equal(formatGetEndNote({ status }, options), null);
     assert.doesNotMatch(summary, /Correction:/);
   });
 }

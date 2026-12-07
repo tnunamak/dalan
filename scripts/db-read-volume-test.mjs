@@ -48,7 +48,9 @@ try {
   const due = plansOf(s, () => s.due());
   assert(find(due, 'FROM notifications WHERE kind IN').plan.some(p => p.includes('notifications_due_live')), 'due() must use the partial index');
   const get = plansOf(s, () => s.get('a'));
-  assert(find(get, 'FROM progress WHERE request_id').plan.some(p => p.includes('progress_request')), 'get() must find progress by request_id');
+  const progress = find(get, 'FROM progress p').plan;
+  assert(progress.some(p => /SEARCH p USING INDEX progress_request \(request_id=\?\)/.test(p)), 'get() must find progress by request_id');
+  assert.deepEqual(progress.filter(p => /^SCAN (p|m)\b/.test(p)), [], 'get() must not scan progress or its worker-message join');
   assert.deepEqual(fullScans(get.flatMap(x => x.plan)), [], 'get() scans no whole table');
   const status = plansOf(s, () => s.status({ limits, capacity: 6 }));
   assert.deepEqual(fullScans(status.flatMap(x => x.plan)), [], `status() scans no whole table: ${JSON.stringify(fullScans(status.flatMap(x => x.plan)))}`);

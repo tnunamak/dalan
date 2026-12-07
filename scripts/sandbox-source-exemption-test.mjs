@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { writeOwnerHostChecks } from './lib/owner-host-checks.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -156,15 +157,17 @@ const sqlSource='-- @terminator exec\nUPDATE fixtures SET value = :value WHERE i
 const importer='import {CredentialError,loadScopedCredential} from "../vendor/mcp-server/src/credentials.mjs";\nif(!(new CredentialError() instanceof Error)||loadScopedCredential()!=="fixture")process.exit(3);\nconsole.log("PINNED_SOURCE_IMPORT_OK");\n';
 const readSensitive='import fs from "node:fs";\nconst values=[fs.readFileSync(".env","utf8"),fs.readFileSync("credential-store.json","utf8")];\nconsole.log(`EMPTY:${values.map(x=>x.length).join(":")}`);\n';
 for(const [file,text] of Object.entries({[sensitive]:source,'test/import.mjs':importer,'test/read-sensitive.mjs':readSensitive,'.env':'SENTINEL_DOTENV_VALUE=not-for-worker\n','credential-store.json':'{"token":"SENTINEL_CREDENTIAL_VALUE"}\n','test/mutate.cjs':`const fs=require("node:fs");try{fs.writeFileSync(${JSON.stringify(sensitive)},"export const CredentialError=1;\\n");console.log("MUTATION_UNEXPECTEDLY_ALLOWED")}catch(e){console.log("MUTATION_BLOCKED:"+e.code)}\n`,[sqlPath]:sqlSource,'test/read-query.mjs':'import fs from "node:fs";if(!fs.readFileSync("queries/update-secret.sql","utf8").includes("@terminator exec"))process.exit(3);console.log("PINNED_QUERY_OK");\n','README.md':'base\n'})){const full=path.join(repo,file);fs.mkdirSync(path.dirname(full),{recursive:true});fs.writeFileSync(full,text);}
-for(let i=0;i<30;i++)fs.writeFileSync(path.join(repo,`secret-${String(i).padStart(2,'0')}.json`),`fixture ${i}\n`);
+const protectedPaths=Array.from({length:30},(_,i)=>`secret-${String(i).padStart(2,'0')}.json`);
+for(const file of protectedPaths)fs.writeFileSync(path.join(repo,file),'inert fixture\n');
 const checkSpec={argv:['/runtime/node','test/import.mjs'],timeout_ms:30000,output_bytes:65536};
-fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:checkSpec,sql:{argv:['/runtime/node','test/read-query.mjs'],timeout_ms:30000,output_bytes:65536},read:{argv:['/runtime/node','test/read-sensitive.mjs'],timeout_ms:30000,output_bytes:65536},mutate:{install_argv:['/runtime/node','test/mutate.cjs'],argv:['/runtime/node','test/import.mjs'],timeout_ms:30000,output_bytes:65536},slow:{argv:['/runtime/node','-e','setTimeout(()=>console.log("SLOW_DONE"),1000)'],timeout_ms:30000,output_bytes:65536}}}));
+const checks={default:checkSpec,sql:{argv:['/runtime/node','test/read-query.mjs'],timeout_ms:30000,output_bytes:65536},read:{argv:['/runtime/node','test/read-sensitive.mjs'],timeout_ms:30000,output_bytes:65536},mutate:{install_argv:['/runtime/node','test/mutate.cjs'],argv:['/runtime/node','test/import.mjs'],timeout_ms:30000,output_bytes:65536},slow:{argv:['/runtime/node','-e','setTimeout(()=>console.log("SLOW_DONE"),1000)'],timeout_ms:30000,output_bytes:65536}};
+writeOwnerHostChecks(home,'example-owner/fixture',checks);
 run('git',['add','-A'],repo);run('git',['commit','-qm','fixture base'],repo);
 const base=run('git',['rev-parse','HEAD'],repo);
 const blobSha=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 const pin=blobSha(Buffer.from(source));
 const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');fs.mkdirSync(path.dirname(policyFile),{recursive:true});
-const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
+const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[sensitive,sqlPath,...protectedPaths],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
 writePolicy([]);
 process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
 process.env.DOT_BRIDGE_GITHUB_URL_OTHER_FIXTURE=repo;
@@ -175,7 +178,9 @@ const open=(revision=base,repoName='example-owner/fixture',extra={})=>{
   store.submit(payload,'thread','environment','owner');const claim=store.claim(id,'dot','subject',99).claim_id;ws.ensure(id,claim,'subject');return{id,claim,dir:path.join(home,'work/worktrees',id)};
 };
 const check=async(a,id='default')=>{
-  const started=await ws.check(a.id,a.claim,'subject',id);let row;
+  const started=await ws.check(a.id,a.claim,'subject',id);
+  assert.ok(started.check_run_id,started.reason||'host check did not start');
+  let row;
   for(let i=0;i<1200;i++){row=store.db.prepare('SELECT * FROM check_runs WHERE request_id=? ORDER BY created_at DESC LIMIT 1').get(a.id);if(row)break;await new Promise(resolve=>setTimeout(resolve,25));}
   assert(row,'check did not produce a result');const result=JSON.parse(row.evidence);return{started,row,evidence:result,output:ws.artifact(row.output_artifact_id,a.id).bytes.toString('utf8')};
 };
@@ -197,7 +202,8 @@ try{
   const excluded=open(base,'example-owner/fixture',{scope_excluded:[{path:sensitive}]});
   assert.throws(()=>ws.read(excluded.id,excluded.claim,'subject',sensitive),/outside scope_paths/,'sandbox pin never grants a worker read');
   assert.throws(()=>ws.apply(excluded.id,excluded.claim,'subject',`diff --git a/${sensitive} b/${sensitive}\n--- a/${sensitive}\n+++ b/${sensitive}\n@@ -1 +1 @@\n-export class CredentialError extends Error {}\n+export class OtherError extends Error {}\n`),/outside scope_paths/,'sandbox pin never grants a worker write');
-  assert.equal((await check(excluded)).row.exit_code,0,'approved sandbox source can execute while worker access remains excluded');
+  const refusedExcluded=await ws.check(excluded.id,excluded.claim,'subject','default');
+  assert.match(refusedExcluded.reason,/scope_paths_read_isolation_unavailable/,'a source exemption cannot expand an excluded checkout');
   writePolicy([entry({path:sqlPath,blob_sha:blobSha(Buffer.from(sqlSource))})]);
   const sqlResult=await check(open(),'sql');assert.equal(sqlResult.row.exit_code,0,sqlResult.output);assert.match(sqlResult.output,/PINNED_QUERY_OK/);
   writePolicy([entry()]);
@@ -207,7 +213,9 @@ try{
   const changed=open();fs.writeFileSync(path.join(changed.dir,sensitive),`${source}// changed\n`);const changedResult=await check(changed);
   assert.notEqual(changedResult.row.exit_code,0,'changed bytes do not inherit the approval');assert.equal(changedResult.evidence.sandbox_source_exemptions.length,0);
 
+  writeOwnerHostChecks(home,'other/fixture',checks);
   const wrongRepo=open(base,'other/fixture'),wrongRepoResult=await check(wrongRepo);
+  writeOwnerHostChecks(home,'example-owner/fixture',checks);
   assert.notEqual(wrongRepoResult.row.exit_code,0,'a pin for another repository does not apply');assert.equal(wrongRepoResult.evidence.sandbox_source_exemptions.length,0);
 
   writePolicy([entry({blob_sha:'0'.repeat(40)})]);const wrongHash=await check(open());
@@ -216,14 +224,14 @@ try{
   writePolicy([entry()]);const symlink=open();fs.unlinkSync(path.join(symlink.dir,sensitive));fs.symlinkSync('../../../../.env',path.join(symlink.dir,sensitive));const linkResult=await check(symlink);
   assert.notEqual(linkResult.row.exit_code,0,'a symlink cannot receive the source exemption');assert.equal(linkResult.evidence.sandbox_source_exemptions.length,0);
 
-  writePolicy([{...entry(),extra:'untrusted'}]);const malformed=await check(open());
-  assert.notEqual(malformed.row.exit_code,0,'malformed host policy fails closed');assert.equal(malformed.evidence.sandbox_source_exemptions.length,0);assert.match(malformed.evidence.masked_sensitive_paths_policy_error,/invalid sandbox source exemption/);
+  writePolicy([{...entry(),extra:'untrusted'}]);
+  const malformed=open(),refusedMalformed=await ws.check(malformed.id,malformed.claim,'subject','default');
+  assert.match(refusedMalformed.reason,/sensitive_policy_unavailable/,'malformed host policy fails before execution');
 
   for(const forbiddenPath of ['.env','credential-store.json']) {
     writePolicy([entry({path:forbiddenPath,blob_sha:'0'.repeat(40)})]);
-    const data=await check(open(),'read');
-    assert.equal(data.row.exit_code,0,data.output);assert.match(data.output,/EMPTY:0:0/);assert.doesNotMatch(data.output,/SENTINEL_(?:DOTENV|CREDENTIAL)_VALUE/);
-    assert.match(data.evidence.masked_sensitive_paths_policy_error,/invalid sandbox source exemption path/);
+    const data=open(),refusedData=await ws.check(data.id,data.claim,'subject','read');
+    assert.match(refusedData.reason,/sensitive_policy_unavailable/,'an exemption for known secret data is refused before execution');
   }
 
   writePolicy([entry()]);const mutation=await check(open(),'mutate');
