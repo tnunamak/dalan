@@ -334,14 +334,16 @@ try {
   // worker_claim_hint {dot:1}: three jobs queued and several lanes free, yet the bridge suggests one claim and says so.
   const listed=parse(await rpc('list_pending'));
   assert.ok(listed.free_lanes>1,'free_lanes stays the bridge limit: '+listed.free_lanes);
-  assert.match(listed.guidance,/Hold at most 1 claims at once/);
-  assert.match(listed.guidance,/progress before your actual lease deadline/i);
+  assert.match(listed.guidance,/Hold at most 1 claims touched in the last 3 minutes/);
+  assert.match(listed.guidance,/older held jobs still occupy lanes/);
+  const cadence=/progress at least every (\d+) minutes/.exec(listed.guidance);
+  assert.ok(cadence&&Number(cadence[1])<3,listed.guidance);
   assert.doesNotMatch(listed.guidance,/up to free_lanes/);
   assert.equal(listed.next_queued.length,1);
   assert.equal(listed.next_queued[0].request_id,ids[0]);
   // the claim itself is never refused by the hint, and its guidance changes
   const first=parse(await rpc('claim',{request_id:ids[0],claimant:'fixture-worker'}));
-  assert.match(first.guidance,/at 1, finish one first/);
+  assert.match(first.guidance,/fewer than 1 claims touched in the last 3 minutes.*at 1, finish one first/);
   assert.doesNotMatch(first.guidance,/claim more now\.$/);
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
@@ -349,7 +351,7 @@ try {
   await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'});
   const done=parse(await rpc('finish',{request_id:second.request_id,claim_id:second.claim_id,outcome:'completed',result:'done'}));
   assert.equal(done.next_queued.length,1);
-  assert.match(done.guidance,/Hold at most 1 claims at once/);
+  assert.match(done.guidance,/Hold at most 1 claims touched in the last 3 minutes/);
   assert.doesNotMatch(done.guidance,/keep claiming until free_lanes/);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
