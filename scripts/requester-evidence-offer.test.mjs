@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
+
+const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
+const subagent_id='sg_'+'a'.repeat(24);
+function fixture(t){
+  const root=mkdtempSync(join(tmpdir(),'dalan-evidence-offer-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=join(root,'assignment.json'),selection='evidence.md';
+  writeFileSync(file,JSON.stringify(assignment));
+  writeFileSync(join(root,selection),'x'.repeat(200000));
+  return {root,args:['--file',file,'--context-file',selection,'--worker','dot','--execution','none','--json']};
+}
+
+test('a large selected file is passed by path to the shared requester route, not copied into the CLI brief',async t=>{
+  const {root,args}=fixture(t);
+  const seen=[];
+  const result=await requesterEvidenceOffer(args,{work:async (name,params)=>{
+    seen.push({name,params});
+    assert.equal(readFileSync(join(root,params.local_context_file)).length,200000);
+    return {structuredContent:{request_id:assignment.request_id,subagent_id,status:'queued',selected_worker:'dot',private_body:'not printed'}};
+  }});
+  assert.deepEqual(seen,[{name:'dalan_work_offer',params:{assignment,local_context_file:'evidence.md',require_local_context:true,worker:'dot',execution:'none'}}]);
+  assert.deepEqual(result,{exitCode:0,value:{request_id:assignment.request_id,subagent_id,status:'queued',selected_worker:'dot'}});
+});
+
+test('a typed pre-submission refusal preserves certainty and does not echo attachment data',async t=>{
+  const {args}=fixture(t);
+  let calls=0;
+  const result=await requesterEvidenceOffer(args,{work:async()=>{
+    calls++;
+    return {isError:true,structuredContent:{code:'context_too_large',request_certainty:'not_sent',error:'unneeded fixture detail'}};
+  }});
+  assert.equal(calls,1);
+  assert.equal(result.exitCode,1);
+  assert.equal(result.value.code,'context_too_large');
+  assert.equal(result.value.request_certainty,'not_sent');
+  assert.doesNotMatch(JSON.stringify(result),/unneeded fixture detail/);
+});
+
+test('a duplicate or wrong execution flag never calls the owner route',async t=>{
+  const {args}=fixture(t);
+  for(const invalid of [[...args,'--worker','muse'],args.map(x=>x==='none'?'worker':x)]){
+    const result=await requesterEvidenceOffer(invalid,{work:()=>assert.fail('invalid CLI must not call owner route')});
+    assert.equal(result.exitCode,2);
+    assert.equal(result.value.request_certainty,'not_sent');
+  }
+});
+
+test('CLI and standard MCP preserve a scoped implementation offer and recover its one receipt', async t=>{
+  const {createRequesterWorkRoute,handleFrame}=await import('../src/mcp-stdio.mjs');
+  const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
+  const {validateIntegrationPatch}=await import('../src/workspace.mjs');
+  const {mkdtempSync,mkdirSync,rmSync,writeFileSync}=await import('node:fs');
+  const home=mkdtempSync(join(tmpdir(),'dalan-implementation-evidence-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  mkdirSync(join(home,'src'));
+  writeFileSync(join(home,'src','allowed.js'),'export const fixture = 1;\n');
+  writeFileSync(join(home,'Evidence.md'),'Synthetic reproduction notes; no confidential data.');
+  writeFileSync(join(home,'credentials.md'),'This dummy file is withheld by fixture policy.');
+  writeFileSync(join(home,'too-big.md'),'x'.repeat(129));
+  const a={schema_version:1,request_id:'fixture_implementation_offer',brief:'Fix the selected fixture.',
+    execution_scope:'implementation',inputs:[{github_repo:'fixture/repository',base_sha:'a'.repeat(40)}],
+    scope_paths:['src/allowed.js'],expected_output:'scoped patch and tests'};
+  const file=join(home,'assignment.json');writeFileSync(file,JSON.stringify(a));
+  const durable=new Map();let submits=0;
+  const route=createRequesterWorkRoute({
+    credential:()=> 'fixture-owner',
+    capture:(selection,maxBytes)=>captureRequesterLocalContext({root:home,selection,maxBytes,localRequester:true,
+      policy:{excludedPaths:['credentials.md'],credentialPathTerms:[]}}),
+    call:async (path,{method,token,payload})=>{
+      if(path==='/requester-capabilities')return {selected_context_max_bytes:128};
+      assert.equal(token,'fixture-owner');
+      if(path.startsWith('/subagent?')) {
+        const id=new URL(path,'https://fixture.invalid').searchParams.get('id');
+        return {subagent_id:id,work:[]};
+      }
+      if(path.startsWith('/get?')) {
+        const id=new URL(path,'https://fixture.invalid').searchParams.get('id');
+        const saved=durable.get(id);return {request_id:id,subagent_id:saved.subagent_id,status:'queued'};
+      }
+      assert.equal(path,'/submit');assert.equal(method,'POST');submits++;
+      const {assignment,subagent_id,command_key}=payload;
+      assert.equal(command_key,assignment.request_id);
+      assert.equal(payload.worker,'dot');
+      assert.equal(payload.delivery,'none');
+      const prior=durable.get(assignment.request_id);
+      if(prior)assert.deepEqual(payload,prior);else durable.set(assignment.request_id,payload);
+      return {request_id:assignment.request_id,subagent_id,status:'queued',duplicate:!!prior,selected_worker:'dot'};
+    },
+  });
+  const rpc=async(name,args)=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{requesterWork:route})).result;
+  const args={assignment:a,worker:'dot',execution:'worker',local_context_file:'Evidence.md',require_local_context:true};
+  for(const [over,code] of [
+    [{local_context_file:undefined},'context_selection_required'],
+    [{local_context_file:'credentials.md'},'context_path_withheld'],
+    [{local_context_file:'too-big.md'},'context_too_large'],
+    [{worker:undefined},'implementation_worker_required'],
+    [{assignment:{...a,inputs:[]}},'implementation_source_required'],
+    [{assignment:{...a,scope_paths:[]}},'implementation_writable_scope_required'],
+  ]){
+    const invalid={...args,...over};
+    for(const key of Object.keys(invalid))if(invalid[key]===undefined)delete invalid[key];
+    const refused=await rpc('dalan_work_offer',invalid);
+    assert.equal(refused.isError,true);assert.equal(refused.structuredContent.code,code);
+    assert.equal(refused.structuredContent.request_certainty,'not_sent');
+  }
+  assert.equal(submits,0);
+  const cli=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
+  assert.equal(cli.exitCode,0);
+  const saved=durable.get(a.request_id);
+  assert.equal(saved.execution,'worker');
+  assert.equal(saved.assignment.execution_scope,'implementation');
+  assert.deepEqual(saved.assignment.inputs,a.inputs);
+  assert.deepEqual(saved.assignment.scope_paths,a.scope_paths);
+  assert.equal(decodeRequesterLocalContext(saved.assignment.brief).text,'Synthetic reproduction notes; no confidential data.');
+  assert(!JSON.stringify(cli.value).includes('Synthetic reproduction notes'));
+  const repeat=(await rpc('dalan_work_offer',args)).structuredContent;
+  assert.equal(repeat.request_id,cli.value.request_id);assert.equal(repeat.subagent_id,cli.value.subagent_id);
+  assert.equal(repeat.duplicate,true);assert.equal(durable.size,1);
+  const recovered=(await rpc('dalan_work_recover',{request_id:repeat.request_id,subagent_id:repeat.subagent_id})).structuredContent;
+  assert.equal(recovered.request_id,a.request_id);assert.equal(recovered.subagent_id,repeat.subagent_id);
+  const fixturePatch=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-export const fixture = 1;\n+export const fixture = 2;\n`;
+  assert.deepEqual(validateIntegrationPatch(home,fixturePatch('src/allowed.js'),saved.assignment),['src/allowed.js']);
+  assert.throws(()=>validateIntegrationPatch(home,fixturePatch('src/ungranted.js'),saved.assignment),/scope|allowed/i);
+  const reading={...a,request_id:'fixture_read_only_evidence',execution_scope:'read-only'};
+  const readonly=await rpc('dalan_work_offer',{...args,assignment:reading,execution:'none'});
+  assert.equal(readonly.structuredContent.request_id,reading.request_id);
+  assert.equal(durable.get(reading.request_id).assignment.execution_scope,'read-only');
+  writeFileSync(file,JSON.stringify(reading));
+  const escalation=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
+  assert.equal(escalation.value.code,'implementation_scope_required');
+  assert.equal(submits,3);
+});

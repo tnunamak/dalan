@@ -12,7 +12,7 @@ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheld
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
-import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
+import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
@@ -139,7 +139,7 @@ function scopeOf(assignment) {
   const paths=!scope.length||scope.includes('.')?null:scope;
   const outputs=outputsOf(assignment);
   const denyTerms=assignment.deny_path_terms;
-  const sensitive=assignment.execution_scope==='implementation'&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
+  const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
   if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
   return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
 }
@@ -154,10 +154,10 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope)=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths));
+const inScope=(p,scope,{directory=false}={})=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths,{directory}));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
-  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope)||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
+  (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope,{directory:true})||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
 function outputDirectoryHint(file,outputs) {
   const parent=[...outputs].find(p=>file.startsWith(`${p}/`));
   return parent?` output_paths entry ${parent} names one new file, not a directory. List each new file in output_paths (for example ${file}); ask the owner to resubmit with the exact file paths.`:'';
@@ -447,7 +447,7 @@ export function sensitiveMasks(dir,repo,copyDir) {
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 function withholdExcludedPaths(dir,assignment) {
-  if(assignment.execution_scope!=='implementation'||!assignment.scope_excluded?.length) return;
+  if((assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))||!assignment.scope_excluded?.length) return;
   const excluded=assignment.scope_excluded.map(entry=>relative(entry.path));
   for(const file of excluded) {
     const parent=path.posix.dirname(file);
@@ -551,7 +551,9 @@ export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_
     }
     const length=Number(meta[2]);
     total+=length;
-    if(entries.length>=256||total>maxBytes) throw new Error('pinned source snapshot exceeds limits');
+    if(entries.length>=256||total>maxBytes) throw Object.assign(new Error('pinned source snapshot exceeds limits'),{
+      pinned_input_limit:entries.length>=256?{unit:'files',maximum:256,observed:entries.length+1}:{unit:'bytes',maximum:maxBytes,observed:total},
+    });
     entries.push({file,oid:meta[1],length});
   }
   const files=[],blobs=new Map();
@@ -617,8 +619,18 @@ export function summarizeCheckAvailability(ownerIds,named,noHost,namedMissing,re
   return {namedDetails,runnable,reason};
 }
 
+// Preflight the exact authorized objects, never a mutable ref or the other pin.
+export function assertWorkspacePins(mirror,input,readGit=git) {
+  for(const [role,pin] of [['base',input.base_sha],['head',input.head_sha]]) {
+    if(role==='head'&&(!pin||pin===input.base_sha)) continue;
+    let actual;
+    try { actual=readGit(['-C',mirror,'rev-parse','--verify',`${pin}^{commit}`]).trim(); }
+    catch { /* The operator can check the mirror without exporting Git stderr or credentials. */ }
+    if(actual!==pin) throw coded('workspace_pin_unavailable',`${role} SHA missing from local mirror; prepare the exact assignment pin on its authorized bridge repository mirror`);
+  }
+}
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify}={}) { this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -663,11 +675,9 @@ export class Workspace {
     const input=assignmentInput(a.assignment);
     const saved=this.store.db.prepare('SELECT claim_id,path FROM workspaces WHERE request_id=?').get(requestId);
     let mirror=saved?.claim_id===claimId?savedWorkspaceMirror(saved.path,requestId):null;
-    if(!mirror) mirror=mirrorPath(input.github_repo,{worker});
-    if(!fs.existsSync(mirror)) mirror=prepareGithubRepo(input,{worker});
+    if(!mirror||!fs.existsSync(mirror)) mirror=this.mirrorFor(input,worker);
     touch(path.join(mirror,'dot-last-used'));
-    const actual=git(['-C',mirror,'rev-parse','--verify',`${input.base_sha}^{commit}`]).trim();
-    if(actual!==input.base_sha) throw new Error('base SHA missing from local mirror');
+    assertWorkspacePins(mirror,input);
     return {a,claim,input,mirror};
   }
   ensure(requestId,claimId,subject,allowActive=false,worker='dot') {
@@ -845,12 +855,24 @@ export class Workspace {
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
   // (oldest first, until space is back). The clock starts when the first sweep sees a mirror without a marker.
   async sweepMirrors(pressure,minFree) {
-    const db=this.store.db,inUse=new Set();
-    for(const row of db.prepare("SELECT request_id,payload,target_worker FROM assignments WHERE status IN ('queued','claimed')").all()) { try{inUse.add(mirrorPath(payloadRepo(row.payload),{worker:row.target_worker||'dot'}));}catch{} }
-    let unknownWorkspaceMirror=false;
-    for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) { const common=savedWorkspaceMirror(row.path,row.request_id);if(common) inUse.add(common);else unknownWorkspaceMirror=true; }
-    // A workspace whose .git pointer could not be read may still depend on any mirror.
-    if(unknownWorkspaceMirror) return 0;
+    const db=this.store.db;
+    const mirrorsInUse=()=>{
+      const paths=new Set();
+      const jobs=db.prepare(`SELECT payload,target_worker FROM assignments WHERE status IN ('queued','claimed')
+        UNION ALL SELECT w.payload,a.value FROM policy_work_orders w,json_each(w.routing,'$.allowed_workers') a WHERE w.state='queued'`).all();
+      for(const row of jobs) {
+        try { paths.add(mirrorPath(payloadRepo(row.payload),{worker:row.target_worker??'dot'})); } catch {}
+      }
+      for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) {
+        const common=savedWorkspaceMirror(row.path,row.request_id);
+        // An unreadable .git pointer could depend on any mirror.
+        if(!common)return null;
+        paths.add(common);
+      }
+      return paths;
+    };
+    const inUse=mirrorsInUse();
+    if(!inUse)return 0;
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
@@ -870,6 +892,10 @@ export class Workspace {
       if(inUse.has(dir)) continue;
       const stale=Date.now()-used>=MIRROR_IDLE_MS;
       if(!stale) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) break; }
+      // Admission can publish a new queue row during traversal or the free-space probe.
+      // The fresh check and rename have no await between them.
+      const current=mirrorsInUse();
+      if(!current||current.has(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
       try{await evictDir(dir);removed++;}catch(error){console.error(`mirror cleanup failed for ${dir}: ${error.message}`);}
     }
     return removed;
@@ -1019,7 +1045,12 @@ export class Workspace {
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
   }
   mirrorFor(input,worker='dot') {
-    return fs.existsSync(mirrorPath(input.github_repo,{worker}))?mirrorPath(input.github_repo,{worker}):prepareGithubRepo(input,{worker});
+    const mirror=mirrorPath(input.github_repo,{worker});
+    if(fs.existsSync(mirror)) return mirror;
+    // The serving bridge prepares repositories at admission. Standalone workspace clients
+    // may still explicitly prepare their local mirror when they have no dispatch path.
+    if(this.requirePreparedMirror) throw coded('pinned_source_unavailable','The exact revision is unavailable in this worker mirror.');
+    return prepareGithubRepo(input,{worker});
   }
   availableChecksFor(assignment,worker='dot') {
     const input=assignmentInput(assignment),mirror=this.mirrorFor(input,worker);
@@ -1072,6 +1103,13 @@ export class Workspace {
           ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
             owner_action:'Review the reported host readiness or check authorization before retrying; the job already requests host execution.'}:{})}};
     } catch(error) {
+      // A prepared checkout is required to use repository tools, not to recover a durable owner row.
+      if(checkSkipReason(error)==='pinned_source_unavailable')return {
+        available_checks:[],available_check_runnable:{},available_checks_error:'pinned_source_unavailable',
+        ...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'pinned_source_unavailable'}:{}),
+        host_check_availability:{execution,cause:'pinned_source_unavailable',
+          owner_action:'Prepare the exact pinned revision in the assigned worker mirror before running checks.'},
+      };
       if(!String(error?.message??'').includes('check metadata')) throw error;
       if(execution==='host'&&assignment.execution_scope!=='implementation') throw error;
       return {available_checks:[],available_check_runnable:{},available_checks_error:'invalid check metadata',...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'invalid check metadata'}:{})};
@@ -1158,7 +1196,9 @@ export class Workspace {
     return evidence;
   }
   async check(requestId,claimId,subject,checkId,worker='dot') {
-    const context=this.context(requestId,claimId,subject,true,worker);
+    const context=this.context(requestId,claimId,subject,false,worker);
+    const filtered=isFilteredHostRead(context.a.assignment);
+    if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
     // Execution capability (design section 3): only a host job runs repository code on this host, and never without the executor.
     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
     const refuse=reason=>{
@@ -1236,6 +1276,8 @@ export class Workspace {
       const firstSnap=await timed(()=>treeDigest(dir,scratch,a.assignment.scope_excluded?.map(entry=>entry.path)));
       const sourceCopyDir=path.join(scratch,'source-exemptions');fs.mkdirSync(sourceCopyDir,{mode:0o700});
       const masked=sensitiveMasks(dir,input.github_repo,sourceCopyDir);
+      if(filtered&&(masked.policyError||masked.paths.length||masked.sourceExemptions.length))
+        throw new Error('scope_paths_read_isolation_unavailable: a filtered check must not mount any sensitive source');
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();
