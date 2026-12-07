@@ -313,6 +313,7 @@
   "node scripts/qualification-gate-test.mjs",
   "node scripts/host-stop-production-path-test.mjs",
   "node scripts/check-evidence-test.mjs",
+  "node --test src/could-not-check.test.mjs",
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/check-scope-confinement-test.mjs",
   "node scripts/sandbox-source-exemption-test.mjs",
   "node scripts/check-cancel-await-test.mjs",
