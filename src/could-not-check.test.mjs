@@ -4,6 +4,19 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
 import {projectAdmission} from './mcp-stdio.mjs';
+import {workerCheckReadiness} from './worker-check-pin.mjs';
+
+test('worker pin readiness advises about checks without gating a scoped patch',()=>{
+  const base_sha='ab'.repeat(20), github_repo='example/project';
+  const assignment={execution_scope:'implementation',inputs:[{base_sha,github_repo}],scope_paths:['src/example.mjs']};
+  const readiness=workerCheckReadiness(assignment,'worker').worker_check_readiness;
+  assert.deepEqual({...readiness,worker_action:undefined},{state:'worker_runtime_pin_unverified',runnable:false,repository:github_repo,commit:base_sha,worker_action:undefined});
+  assert.match(readiness.worker_action,/scoped reads to prepare and return a patch against this exact revision, even without a verified checkout/i);
+  assert.match(readiness.worker_action,/Only a check receipt bound to the pin requires verification/i);
+  assert.match(readiness.worker_action,/which checks ran and which you could not run/i);
+  assert.doesNotMatch(readiness.worker_action,/before editing|prepare a fresh checkout/i);
+  assert.deepEqual(workerCheckReadiness(assignment,'host'),{});
+});
 
 test('build check history uses one result per work and retains evidence provenance',()=>{
   const store=new Store(':memory:',{now:()=>Date.parse('2030-01-02T00:00:00Z')});
