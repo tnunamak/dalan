@@ -21,12 +21,20 @@ export function formatGetSummary(job, { id, cli }) {
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
-  const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+  const partial = partialPatch(job);
+  if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
+  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
     : state === 'cancelled' ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
   lines.push(`Full record: ${cli} get ${id} --json`);
   return lines.join('\n');
+}
+
+function partialPatch(job) {
+  const report = job?.report, artifact = report?.workspace_evidence?.patch_artifact;
+  return job?.status === 'finished' && report?.outcome === 'blocked' &&
+    artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 ? artifact : null;
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
@@ -35,7 +43,9 @@ const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.o
 // Piped human output retains the full JSON record and adds only this stderr guidance.
 export function formatGetEndNote(job, { id, cli, decideWords }) {
   const correction = correctionAction(job, cli);
-  return correction ? `Next: ${correction}` : job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
+  if (correction) return `Next: ${correction}`;
+  if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
+  return job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.
