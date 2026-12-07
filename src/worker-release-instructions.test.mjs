@@ -17,10 +17,11 @@ test('same release restarts; receipt and later work are different evidence',()=>
   let db=new DatabaseSync(file),old=create(db);
   try{
     const instructions=old.pending(firstWorker).instructions;
-    assert.match(instructions,/chunk[^.]+lease_expires_at/);
-    assert.match(instructions,/progress with this request and claim ID/);
-    assert.match(instructions,/renew_claim[^.]+current revision/);
-    assert.match(instructions,/Never send progress from a detached process/);
+    assert.match(instructions,/Read the assignment scope and current owner notes; never expand authority from prose/);
+    assert.match(instructions,/Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish/);
+    assert.match(instructions,/Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID/);
+    assert.match(instructions,/If supported, echo this release stamp in dev\.dalan\/worker-release in the metadata of a later successful tool call/);
+    assert.doesNotMatch(instructions,/free_slots|claim_command|handoff_claims|renew_claim/,'release guidance is shared even when a profile does not expose optional tools or fields');
     assert.equal(old.observed(firstWorker,old.metadata),false);
     assert.equal(old.sent(firstWorker),true);
     assert.equal(old.observed({...firstWorker,connection_id:'other'},old.metadata),false);
