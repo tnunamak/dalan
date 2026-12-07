@@ -628,14 +628,22 @@ async function installServiceLocked(o, seams) {
     delete enrolled.enrollment_pending;
     writeServiceReceipt(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
   }
-  // A prior interrupted install may have left a private staging copy.
-  for (const name of fs.readdirSync(configDir)) {
-    if (/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) fs.rmSync(path.join(configDir, name), { force: true });
-  }
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
+  // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
+  const warnings = [];
+  try {
+    for (const name of fs.readdirSync(configDir)) {
+      if (!/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) continue;
+      try { fs.rmSync(path.join(configDir, name), { force: true }); }
+      catch (error) { warnings.push(`Could not remove leftover install file ${name} (${error.code ?? 'I/O error'}).`); }
+    }
+  } catch (error) {
+    warnings.push(`Could not check for leftover install files (${error.code ?? 'I/O error'}).`);
+  }
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
-    target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate };
+    target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate,
+    ...(warnings.length ? { warnings } : {}) };
 }
 
 // Stop the service and its update job, delete the generated definitions and the public route, and forget the default home.
@@ -828,6 +836,7 @@ export async function serviceMain(argv, seams = {}) {
     out(`Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);
+    for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
       out(`Updates: ${result.auto_update ? 'automatic, once a day' : 'off; run dalan service update'}`);
       const worker = result.workers?.[0] ?? 'WORKER';

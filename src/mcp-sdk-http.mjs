@@ -20,7 +20,7 @@ export function workerHttpResult(rpc,headers,result) {
 
 // The caller has already bounded the body, validated the route, and resolved the
 // authenticated principal. Do not pass its bearer/route secret into the transport.
-export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,onFrame=()=>{}}){
+export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,recoverDispatch,onFrame=()=>{}}){
   // The SDK's legacy streamable transport will reject the 2026 header by
   // design. The per-request transport is its modern binding.
   const header=headers?.['mcp-protocol-version'];
@@ -35,7 +35,10 @@ export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,
     void (async()=>{
       let response;
       try{response=await dispatch(message);}
-      catch{response={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};}
+      catch{
+        try { response=recoverDispatch?.(message); } catch { /* use the standard fallback if recovery itself fails */ }
+        response??={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};
+      }
       if(signal?.aborted)return;
       onFrame(response);
       await sdk.send(response,{relatedRequestId:message.id});
@@ -72,14 +75,26 @@ export async function writeSdkHttpExchange(res,exchange,{signal,stream=false,bef
       timer=setInterval(heartbeat,20_000);timer.unref?.();
     }
     reader=response.body?.getReader();
+    // SDK validation failures can be serialized without invoking onmessage.
+    // Keep only a bounded numeric observation. The response text may contain caller data.
+    const errorChunks=!response.ok&&headers['content-type']?.startsWith('application/json')?[]:null;
+    const maxErrorBytes=4096;
     if(reader){
       for(;;){
         const {done,value}=await reader.read();
         if(done||signal?.aborted||res.destroyed)break;
+        if(errorChunks&&bytes+value.byteLength<=maxErrorBytes) errorChunks.push(Buffer.from(value));
         await write(value);
       }
     }
-    beforeEnd(bytes);
+    let sdkErrorCode;
+    if(errorChunks?.length&&bytes<=maxErrorBytes) {
+      try {
+        const frame=JSON.parse(Buffer.concat(errorChunks).toString('utf8'));
+        if(frame?.jsonrpc==='2.0'&&Number.isSafeInteger(frame.error?.code)) sdkErrorCode=frame.error.code;
+      } catch { /* an incomplete or non-RPC body has no code */ }
+    }
+    beforeEnd(bytes,sdkErrorCode);
     if(!res.destroyed&&!signal?.aborted)res.end();
   } finally{
     clearInterval(timer);

@@ -8,11 +8,16 @@ import {parseWorkers} from './workers.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
 const workers=parseWorkers({workers:{['dot']:{}}},{builtin:true,builtinConnectionIds:()=>[connection]});
-function fixture(t){
+function fixture(t,optionsOverride={}){
   const home=mkdtempSync(join(tmpdir(),'ordinary-rewake-')),file=join(home,'fixture.db');
   let now=Date.parse('2026-12-05T17:00:00.000Z'),live=true;
-  const options={now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection};
-  let store=new Store(file,options);
+  const options={capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection,...optionsOverride};
+  const open=()=>{
+    const store=new Store(file,options);
+    store.limits={...store.limits,laneCapacity:8};
+    return store;
+  };
+  let store=open();
   t.after(()=>{store.db.close();rmSync(home,{recursive:true,force:true});});
   store.subscribe(sub,'https://inert-rewake.invalid/hook','synthetic-fixture-key',
     new Date(now+3600000).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
@@ -25,8 +30,8 @@ function fixture(t){
   submit(request);
   const list=(id=request)=>store.db.prepare("SELECT * FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid").all(id);
   const observe=(freeLanes,connectionId=connection)=>store.recordOrdinaryRewakeCapacity({worker:'dot',subject,connectionId,freeLanes,accepting:true});
-  return {get store(){return store},tick:()=>store.reannounceQueued().announced, list, submit, observe, advance:ms=>{now+=ms;},
-    closeReopen(){store.db.close();store=new Store(file,options);}, revoke(){live=false;}};
+  return {get store(){return store},tick:limits=>store.reannounceQueued(limits).announced, list, submit, observe, advance:ms=>{now+=ms;},
+    closeReopen(){store.db.close();store=open();}, revoke(){live=false;}};
 }
 test('lost callback acknowledgement does not generate another wake across restart',t=>{
   const f=fixture(t);
@@ -101,4 +106,113 @@ test('a delayed head cannot starve another eligible assignment on the same conne
   const retry=f.list(second).at(-1);
   assert.equal(JSON.parse(retry.body).data.request_id,second);
   assert.equal(retry.wake_kind,'rewake');
+});
+
+
+test('eight distinct callbacks fill eight lanes for a worker that claims one job per callback',t=>{
+  const f=fixture(t), ids=[request];
+  for(let i=1;i<10;i++){
+    const id=`fixture_work_${i}`;
+    ids.push(id);
+    f.advance(1);
+    f.submit(id);
+  }
+  // Transport previously accepted each submission without starting a run.
+  for(const id of ids){
+    const first=f.store.startAttempt(f.list(id)[0].id,null);
+    assert(first);
+    f.store.finishAttempt(first.id,first.attempt_id,'delivered');
+  }
+  f.advance(100_000);
+  f.observe(8);
+  const limits={...f.store.limits,laneCapacity:8};
+  assert.equal(f.tick(limits),8,'one independently deliverable opportunity for each free lane');
+  const activated=new Set();
+  for(const id of ids){
+    const candidates=f.list(id).filter(row=>row.wake_kind==='rewake');
+    assert(candidates.length<=1,'only one new wake per job');
+    if(!candidates.length) continue;
+    const sent=f.store.startAttempt(candidates[0].id,null);
+    assert(sent);
+    const event=JSON.parse(sent.body);
+    assert.equal(event.data.request_id,id);
+    assert(!activated.has(id));
+    activated.add(id);
+    const claim=f.store.claim(event.data.request_id,`run-${id}`,subject,8,null,'dot',`acquire-${id}`,60000,null,connection);
+    assert(claim.claim_id);
+    f.store.finishAttempt(sent.id,sent.attempt_id,'delivered');
+  }
+  assert.deepEqual([...activated],ids.slice(0,8));
+  assert.equal(f.store.laneState(subject,'dot',8,8).free_lanes,0);
+  assert.equal(f.tick(limits),0,'queued work cannot exceed the worker lane budget');
+});
+
+
+test('an unresolved old queue-head alias fences only its named job',t=>{
+  const f=fixture(t), second='fixture_second_job', third='fixture_third_job';
+  f.submit(second);
+  f.submit(third);
+  for(const id of [request,second,third]){
+    const wake=f.list(id)[0], sent=f.store.startAttempt(wake.id,null);
+    assert(sent);
+    f.store.finishAttempt(sent.id,sent.attempt_id,'delivered');
+  }
+  // The previous bridge could associate a new submission with another job's ID.
+  f.store.db.prepare("UPDATE notifications SET state='uncertain',body=json_set(body,'$.data.request_id',?) WHERE id=?")
+    .run(request,f.list(third)[0].id);
+  f.advance(100_000);
+  f.observe(2);
+  assert.equal(f.tick(),1);
+  assert.equal(f.list(request).length,1);
+  assert.equal(f.list(third).length,1);
+  assert.equal(f.list(second).at(-1).wake_kind,'rewake');
+});
+
+test('a recent wake for another job leaves room for an older ready job',t=>{
+  const f=fixture(t),later='fixture_recent_wake_job';
+  const deliver=id=>{
+    const initial=f.list(id)[0],sent=f.store.startAttempt(initial.id,null);
+    assert(sent);
+    f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  };
+  deliver(request);
+  f.advance(100_000);
+  f.submit(later);
+  deliver(later);
+  f.observe(2);
+  assert.equal(f.tick(),1);
+  const retry=f.list(request).at(-1);
+  assert.equal(retry.wake_kind,'rewake');
+  const started=f.store.startAttempt(retry.id,null);
+  assert(started);
+  f.store.finishAttempt(retry.id,started.attempt_id,'delivered');
+  assert.equal(f.tick(),0,'the two delivered jobs occupy both wake opportunities');
+});
+
+test('a current zero prevents an initial callback without discarding it',t=>{
+  const f=fixture(t), initial=f.list()[0];
+  f.observe(0);
+  assert.equal(f.store.due().some(row=>row.id===initial.id),false);
+  assert.equal(f.store.startAttempt(initial.id,null),null);
+  assert.equal(f.list()[0].state,'pending');
+  f.observe(1);
+  assert.equal(f.store.due().some(row=>row.id===initial.id),true);
+  assert(f.store.startAttempt(initial.id,null));
+});
+
+
+test('a named wake on the batch route leads with queue acquisition guidance',t=>{
+  const f=fixture(t,{batchWorkerWakes:true}), initial=f.list()[0];
+  const notification=JSON.parse(initial.body);
+  assert.equal(notification.data.request_id,request);
+  assert.match(notification.data.title,/list_pending.*claim_command/);
+  assert.match(notification.data.title,/one batch/);
+  assert.ok(notification.data.title.length<=160);
+  const started=f.store.startAttempt(initial.id,null);
+  assert(started);
+  f.store.finishAttempt(initial.id,started.attempt_id,'delivered');
+  f.advance(100_000);
+  f.observe(4);
+  assert.equal(f.tick(),1);
+  assert.deepEqual(JSON.parse(f.list().at(-1).body).data,notification.data);
 });

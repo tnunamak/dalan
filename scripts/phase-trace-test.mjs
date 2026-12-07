@@ -108,7 +108,7 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   now++;
   assert.deepEqual(trace.dueOfferStalls(()=>null),[],'temporary ineligibility defers the original offer');
   const [stall]=trace.dueOfferStalls(()=>true);
-  assert.deepEqual(stall,{worker:'dot',call_id:'first',stall_ms:OFFER_STALL_MS});
+  assert.deepEqual(stall,{worker:'dot',call_id:'first',stall_ms:OFFER_STALL_MS,claim_requests:0,granted:0,offered_unclaimed:2});
   assert.deepEqual(trace.dueOfferStalls(()=>true),[],'only one in-flight alert per episode');
   trace.offerAlertResult(stall,false);
   const [retry]=trace.dueOfferStalls(()=>true);
@@ -116,14 +116,25 @@ const { createPhaseTrace } = await import('../src/phase-trace.mjs');
   trace.offerAlertResult(retry,true);
   assert.deepEqual(trace.dueOfferStalls(()=>true),[],'a delivered alert closes the episode for alerting');
   now += 1000;
-  trace.claimAttempt('dot');
-  assert.deepEqual(events.at(-1),{kind:'claim_offer_ended',worker:'dot',call_id:'first',reason:'claim_attempt',stall_ms:OFFER_STALL_MS+1000});
+  trace.claimAttempt('dot','holder');
+  trace.claimed({requestId:'fixture',claimId:'grant-one',worker:'dot',subject:'holder',createdAt:new Date(0).toISOString()});
+  assert.deepEqual(trace.dueOfferStalls(()=>true),[],'one grant leaves the alerted offer open');
+  trace.claimed({requestId:'next',claimId:'grant-two',worker:'dot',subject:'holder',createdAt:new Date(0).toISOString()});
+  assert.deepEqual(events.findLast(e=>e.kind==='claim_offer_ended'),{kind:'claim_offer_ended',worker:'dot',call_id:'first',reason:'offer_granted',stall_ms:OFFER_STALL_MS+1000});
   offer('dot'); offer('muse'); offer('other'); offer('other',[]);
   now += OFFER_STALL_MS;
   assert.deepEqual(trace.dueOfferStalls(worker=>worker==='dot'),[],'no alert under cooldown or when work is no longer eligible');
-  trace.claimAttempt('dot'); offer('dot');
+  offer('dot',[]); offer('dot');
   now += 31*60_000;
   assert.equal(trace.dueOfferStalls(()=>true).length,1,'fresh episode alerts after cooldown');
+  const partial=createPhaseTrace({log:()=>{},now:()=>now});
+  partial.offered({worker:'dot',subject:'holder',callId:'partial',readyIds:['one','two']});
+  partial.claimAttempt('dot','holder');
+  partial.claimed({requestId:'one',claimId:'owned',worker:'dot',subject:'holder',createdAt:new Date(0).toISOString()});
+  now += OFFER_STALL_MS;
+  assert.deepEqual(partial.dueOfferStalls((_worker,_subject,ids)=>ids.length===1&&ids[0]==='two'),
+    [{worker:'dot',call_id:'partial',stall_ms:OFFER_STALL_MS,claim_requests:1,granted:1,offered_unclaimed:1}]);
+
 }
 
 // A claim replay cannot make an automatically handed, unstarted job look busy.

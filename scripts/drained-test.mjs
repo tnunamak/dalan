@@ -13,6 +13,7 @@ const free={held:null};
   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('async function waitDrained()');
   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
+  assert.ok(start >= 0 && boundary > start, 'waitDrained fixture boundary is present');
   const wait = runInNewContext(source.slice(start, boundary) + '\nfs.mkdirSync();\n}\nwaitDrained', {
     producerId: () => 'fixture-producer', option: () => null,
     process: { env: { DOT_DRAINED_INTERVAL_MS: 'not-a-number' } },
@@ -26,15 +27,17 @@ const free={held:null};
   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('async function waitDrained()');
   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
+  assert.ok(start >= 0 && boundary > start, 'waitDrained fixture boundary is present');
   const makeWait = (env, body) => runInNewContext(source.slice(start, boundary) +
     '\n' + body + '\n}\nwaitDrained', {
       producerId: () => 'fixture-producer', option: () => null, process: { env },
       fs: { mkdirSync: () => assert.fail('invalid unreachable limit reached side effects') },
     });
-  for (const value of ['invalid', '0', '-5', '', '2147483648']) {
+  for (const value of ['invalid', '0', '-5', '', '2147483648', 'Infinity', 'NaN', '600000.5']) {
     await assert.rejects(makeWait({ DOT_DRAINED_UNREACHABLE_MS: value }, 'fs.mkdirSync()')(), /DOT_DRAINED_UNREACHABLE_MS/);
   }
   assert.equal(await makeWait({}, 'return unreachableMs')(), 600000);
+  assert.equal(await makeWait({ DOT_DRAINED_UNREACHABLE_MS: '5000' }, 'return unreachableMs')(), 5000);
 }
 
 // Nothing in flight: refill now.

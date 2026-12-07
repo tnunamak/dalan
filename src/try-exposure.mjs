@@ -4,10 +4,7 @@ import { safeDiagnostic } from './diagnostic.mjs';
 export { processCommand } from './process-inspection.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const abortReason = signal => signal.reason ?? Object.assign(new Error('stopped'), { name: 'AbortError', code: 'ABORT_ERR' });
-const raceAbort = (promise, signal) => !signal ? promise : Promise.race([promise, new Promise((_, reject) => {
-  if (signal.aborted) reject(abortReason(signal)); else signal.addEventListener('abort', () => reject(abortReason(signal)), { once: true });
-})]);
+
 // Complete lines from chunks that may split anywhere; `end()` hands over a last line that had no newline.
 export function lineBuffer(onLine, max = 65_536) {
   let buf = '';
@@ -48,6 +45,7 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
     if (outcome.kind !== 'ready') return outcome.detail ?? 'no answer yet';
     for (const owner of ['/admin', '/connect/pending', '/connect/list']) {
       const requestSignal = within(10_000);
+      requestSignal.throwIfAborted();
       const res = await raceSignal(fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: requestSignal }), requestSignal);
       const status = res.status;
       void res.body?.cancel().catch(() => {});
@@ -113,7 +111,7 @@ function raceSignal(promise, signal, onAbort = () => {}) {
   if (signal.aborted) {
     const failed = Promise.reject(signal.reason ?? new Error('identity check timed out'));
     onAbort();
-    return failed;
+    return Promise.race([failed, promise]);
   }
   let listener;
   const aborted = new Promise((_, reject) => {
@@ -128,8 +126,10 @@ export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, s
   const deadline = AbortSignal.timeout(timeoutMs);
   const checkSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const requestSignal = () => requestTimeoutMs === undefined ? checkSignal : AbortSignal.any([checkSignal, AbortSignal.timeout(requestTimeoutMs)]);
-  const request = (url, init = {}, requestDeadline = requestSignal()) =>
-    raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
+  const request = (url, init = {}, requestDeadline = requestSignal()) => {
+    requestDeadline.throwIfAborted();
+    return raceSignal(fetchImpl(url, { ...init, redirect: 'manual', signal: requestDeadline }), requestDeadline);
+  };
   const metadata = async (url, label) => {
     const requestDeadline = requestSignal();
     return readIdentityJson(await request(url, {}, requestDeadline), requestDeadline, label);
