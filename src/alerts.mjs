@@ -86,13 +86,13 @@ async function breakAlerts(store,log,settings,limits) {
   }
 }
 const activeChecks=new WeakMap();
-export function checkAlerts(store,log) {
+export function checkAlerts(store,log,{t3Health=null}={}) {
   if(activeChecks.has(store)) return activeChecks.get(store);
-  const run=checkAlertsNow(store,log).finally(()=>activeChecks.delete(store));
+  const run=checkAlertsNow(store,log,t3Health).finally(()=>activeChecks.delete(store));
   activeChecks.set(store,run);
   return run;
 }
-async function checkAlertsNow(store,log) {
+async function checkAlertsNow(store,log,t3Health) {
   const settings=config(),limits=loadRedeliveryLimits();
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
@@ -124,7 +124,11 @@ async function checkAlertsNow(store,log) {
     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
     stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
-    transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
+    transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`},
+    ...(t3Health ? {t3_client_probe_failing:{
+      active:t3Health.probe!=='verified',
+      message:()=>`t3_client_probe_failing: the T3 command-line client did not pass its identity check (${t3Health.probe}). Verify the local executable or set DALAN_T3CODE_BIN to its absolute path; inspect dalan status --json.`
+    }} : {})
   };
   for(const [name,{active,message}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);

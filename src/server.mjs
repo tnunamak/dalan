@@ -144,12 +144,15 @@ const envDeferQueued=readEnv('DALAN_DEFER_QUEUED')===undefined?null:Number(readE
 if(envDeferQueued!==null&&(!Number.isSafeInteger(envDeferQueued)||envDeferQueued<1)) throw new Error('DALAN_DEFER_QUEUED must be a positive integer');
 loadMainThreadIds();
 t3ReadToolsOff();
-if(t3ToolsEnabled&&!legacyProfile) {
-  const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
-  if(t3Workers.length) {
-    const {ensureT3Client}=await import('./t3.mjs');
-    if(t3Workers.length)try { await ensureT3Client(); }
-    catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
+const startupT3Workers=t3ToolsEnabled&&!legacyProfile?[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3')):[];
+if(startupT3Workers.length) {
+  const {ensureT3Client}=await import('./t3.mjs');
+  try { await ensureT3Client(); }
+  catch(error) {
+    const detail=error?.code==='t3_client_not_found'
+      ? `worker ${startupT3Workers[0][0]} has capability t3 but t3code was not found on PATH; install T3 Code or remove the capability`
+      : error.message;
+    console.error(`dalan: startup: ${detail}`); process.exit(1);
   }
 }
 function currentRepoPolicy() {
@@ -3009,7 +3012,14 @@ retain(); setInterval(retain,3600000).unref();
 const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
 const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
 sweepStale(); setInterval(sweepStale,3600000).unref();
-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
+setInterval(()=>{
+  if(sealing())return;
+  void trackRestartEffect(async()=>{
+    const t3Health=startupT3Workers.length&&!updateWindowOpen()
+      ? await (await import('./t3.mjs')).refreshT3ClientHealth() : null;
+    if(!sealing())await checkAlerts(store,log,{t3Health:updateWindowOpen()?null:t3Health});
+  }).catch(e=>log({kind:'alert_error',reason:e.message}));
+},60000).unref();
 setInterval(()=>{
   if(sealing())return;
   try {

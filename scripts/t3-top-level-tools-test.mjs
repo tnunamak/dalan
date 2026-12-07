@@ -28,6 +28,11 @@ const start = async enabled => {
   fs.mkdirSync(path.join(home, '.config/dot-bridge'), { recursive: true });
   const record = path.join(home, 't3code.jsonl');
   fs.writeFileSync(path.join(home, 'bin', 't3code'), `#!${process.execPath}
+const args=process.argv.slice(2);
+if(args.length===1&&args[0]==='--version'){console.log('1.2.3');process.exit(0);}
+if(args.length===3&&args[0]==='--json'&&args[1]==='config'&&args[2]==='path'){
+  console.log(JSON.stringify({ok:true,data:{path:process.env.HOME+'/fake-t3-config.json'}}));process.exit(0);
+}
 let stdin = '';
 process.stdin.on('data', chunk => stdin += chunk);
 process.stdin.on('end', () => {
@@ -36,7 +41,7 @@ process.stdin.on('end', () => {
 });
 `, { mode: 0o755 });
   let port = null;
-  const env = { ...process.env, HOME: home, PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
+  const env = { ...process.env, HOME: home, DALAN_T3CODE_BIN: path.join(home, 'bin', 't3code'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
     DALAN_ENABLE_T3_TOOLS: enabled ? '1' : '0', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' };
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let ready = false, output='';

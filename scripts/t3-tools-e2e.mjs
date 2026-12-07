@@ -19,7 +19,7 @@ const home=mkdtempSync(join(tempRoot,'dalan-bridge-t3-'));
 process.once('exit',()=>rmSync(home,{recursive:true,force:true}));
 let port=null;
 const calls=[];
-const env={...process.env,DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+const env={...process.env,DALAN_T3CODE_BIN:join(home,'bin','t3code'),DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
 
 function assert(value,message){if(!value)throw new Error(message);}
 function run(argv,input){return new Promise(resolve=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolve({code,stdout,stderr}));child.stdin.end(input??'');});}
@@ -36,6 +36,10 @@ await mkdir(join(home,'.config','dot-bridge'),{recursive:true});
 await writeFile(join(home,'.config','dot-bridge','alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`,{mode:0o600});
 await writeFile(join(home,'bin','t3code'),`#!/usr/bin/env node
 const args=process.argv.slice(2);
+if(args.length===1&&args[0]==='--version'){console.log('1.2.3');process.exit(0);}
+if(args.length===3&&args[0]==='--json'&&args[1]==='config'&&args[2]==='path'){
+  console.log(JSON.stringify({ok:true,data:{path:process.env.HOME+'/fake-t3-config.json'}}));process.exit(0);
+}
 const command=args[args.indexOf('threads')+1];
 if(command==='send' && args[args.indexOf('--thread')+1]==='thread_epipe') {
   require('fs').writeFileSync(process.env.HOME+'/early-stdin-close','0');
