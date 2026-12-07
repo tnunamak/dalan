@@ -36,11 +36,12 @@ if(process.argv[2]==='--decide-child') {
   const file=path.join(root,'bridge.db');
   let s=new Store(file);
   const restart=()=>{ s.db.close(); s=new Store(file); };
-  // Every durable row that belongs to one request, in insertion order: what "byte-identical" compares.
-  const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name})=>{
-    const columns=s.db.prepare(`SELECT name FROM pragma_table_info('${name}')`).all().map(c=>c.name);
-    if(!columns.includes('request_id')||name==='job_revisions') return [];
-    return [[name,s.db.prepare(`SELECT * FROM ${name} WHERE request_id=? ORDER BY rowid`).all(id)]];
+  // Compare durable rows in a stable order, including tables keyed without rowid.
+  const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name,sql})=>{
+    const columns=s.db.prepare('SELECT name,pk FROM pragma_table_info(?)').all(name);
+    if(!columns.some(c=>c.name==='request_id')||name==='job_revisions') return [];
+    const order=/WITHOUT ROWID/i.test(sql)?columns.filter(c=>c.pk).sort((a,b)=>a.pk-b.pk).map(c=>'"'+c.name.replaceAll('"','""')+'"').join(','):'rowid';
+    return [[name,s.db.prepare(`SELECT * FROM ${name} WHERE request_id=? ORDER BY ${order}`).all(id)]];
   }));
   const claim=id=>s.claim(id,'W1','local-principal',100);
   const decisions=id=>s.db.prepare('SELECT decision,actor,via,note FROM decisions WHERE request_id=? ORDER BY id').all(id).map(r=>({...r}));
@@ -94,6 +95,7 @@ if(process.argv[2]==='--decide-child') {
     restart();                                                                  // (d) a restart between the correction and the finish
     assert.equal(s.get('job_a_old_0001').revised_by.request_id,'job_a_new_0001','the link survives a restart');
     assert.equal(s.get('job_a_old_0001').owner_notes.length,1);
+    assert.equal(s.markNotesSeenByHolder('job_a_old_0001','local-principal'),true);
     const finished=s.finish('job_a_old_0001',oldGrant.claim_id,'completed','old summary','old result');
     assert.equal(finished.duplicate,false); assert.equal(finished.result_authority,true);
     assert.equal(s.get('job_a_old_0001').status,'finished');
@@ -163,6 +165,7 @@ if(process.argv[2]==='--decide-child') {
     assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
     s.answerQuestion('job_c_old_0001','Q1','src/a.mjs');
     s.consumeAnswer('job_c_old_0001',cGrant.claim_id,'Q1');
+    assert.equal(s.markNotesSeenByHolder('job_c_old_0001','local-principal'),true);
     s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r');
     stale(()=>s.decide('job_c_old_0001','accepted'));
     pass('(c)/(d) an open question survives a correction and a restart, is answered and consumed, and the finished result is then stale');
@@ -172,6 +175,7 @@ if(process.argv[2]==='--decide-child') {
     const xGrant=claim('job_x_old_0001');
     submit(s,'job_x_new_0001','nx',{m:meta('r2','ctx:x'),revises:revises('job_x_old_0001','ox')});
     s.cancel('job_x_new_0001','withdrawn');
+    assert.equal(s.markNotesSeenByHolder('job_x_old_0001','local-principal'),true);
     s.finish('job_x_old_0001',xGrant.claim_id,'completed','s','r');
     assert.equal(s.decide('job_x_old_0001','accepted').decision,'accepted','a withdrawn correction supersedes nothing');
     pass('a cancelled correction does not make the old result stale');

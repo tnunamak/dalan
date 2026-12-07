@@ -26,6 +26,10 @@ function gate(record,observations) {
     assert.equal(measured.declared,capability.declared,'declaration differs from observation');
     assert(capability.evidence_refs?.includes(measured.script),'capability evidence must bind the probe');
     assert(record.qualification.run_refs.includes(measured.script),'qualification must bind the probe');
+    if (record.adapter_id==='registry-questions-v1') {
+      assert.match(measured.catalogFingerprint??'',/^[a-f0-9]{64}$/,'registry probe must report its catalog fingerprint');
+      assert.equal(measured.catalogFingerprint,record.pins.catalog_fingerprint,'registry catalog differs from observed fingerprint');
+    }
     assert.equal(record.qualification.state,'passed_for_declared_scope');
   }
   // No native session or activation is qualified by a protocol fixture.
@@ -58,7 +62,22 @@ for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:
 }
 const unsupported=structuredClone(protocol);unsupported.capabilities.find(c=>c.name==='identified_questions').declared='no';
 assert.throws(()=>gate(unsupported,[]),/no passing observation/,'negative declarations also require observations');
-const result=spawnSync(process.execPath,[observation.script],{cwd:root,encoding:'utf8',timeout:120000,maxBuffer:4*1024*1024});
-assert.equal(result.status,0,`${observation.script} failed:\n${result.stdout}\n${result.stderr}`);
-for(const record of records)gate(record,[{...observation,status:result.status}]);
-console.log('qualification-gate-test: PASS (schema, exact vocabulary, fresh real-Store question observation, missing/failed/mismatched evidence rejected)');
+function runProbe(script) {
+  const result=spawnSync(process.execPath,[script],{cwd:root,encoding:'utf8',timeout:120000,maxBuffer:4*1024*1024});
+  assert.equal(result.status,0,`${script} failed:\n${result.stdout}\n${result.stderr}`);
+  return result;
+}
+const result=runProbe(observation.script);
+const registryScript='scripts/adapter-qualification-test.mjs';
+const registryRun=runProbe(registryScript);
+const fingerprints=[...registryRun.stdout.matchAll(/^registry-questions-v1 catalog SHA256: ([a-f0-9]{64})$/gm)];
+assert.equal(fingerprints.length,1,'registry probe must emit one catalog fingerprint');
+const registryObservation={
+  adapter:'registry-questions-v1',name:'identified_questions',declared:'yes',
+  status:registryRun.status,script:registryScript,catalogFingerprint:fingerprints[0][1],
+};
+const registry=records.find(r=>r.adapter_id==='registry-questions-v1');
+assert.throws(()=>gate(registry,[observation]),/no passing observation/);
+assert.throws(()=>gate(registry,[{...registryObservation,catalogFingerprint:'0'.repeat(64)}]),/registry catalog differs/);
+for(const record of records)gate(record,[{...observation,status:result.status},registryObservation]);
+console.log('qualification-gate-test: PASS (schema, exact vocabulary, both real question probes, missing/failed/mismatched evidence rejected)');

@@ -61,7 +61,7 @@ export function deliveryFixture(root, { hold, observation = 'normal', errorAfter
   const service = { home: bridge, auto: true, origin: null, port: null, target: null,
     workers: ['fixture'], autoUpdate: false };
   const seams = { env, gozar, platform: 'linux', consent: async () => true,
-    waitForSocket: async () => false, spawn: () => ({ status: 0, stdout: '' }) };
+    waitForSocket: async () => false, spawn: (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '' }) };
   return { root, home, bridge, pointer, read, service, seams };
 }
 

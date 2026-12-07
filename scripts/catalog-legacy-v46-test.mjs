@@ -29,6 +29,9 @@ assert.deepEqual(legacyTools.map(tool => tool.name), names);
 const expected = structuredClone(golden);
 expected.tools.tools = legacyTools;
 for(const info of [expected.discover._meta['io.modelcontextprotocol/serverInfo'],expected.initialize.serverInfo]) {info.name='dot-bridge';info.version='0.2.0';}
+const {version}=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+golden.discover._meta['io.modelcontextprotocol/serverInfo'].version=version;
+golden.initialize.serverInfo.version=version;
 const serialize = value => JSON.stringify(value, null, 1) + '\n';
 // The legacy fixture omits newer response metadata.
 const hash = value => {
@@ -146,11 +149,11 @@ async function start(label, profile, oauth = false) {
 try {
   const defaults = await start('default', undefined);
   const defaultCatalog = await defaults.catalog();
-  assert.equal(serialize(defaultCatalog), goldenBytes, 'unchanged default golden bytes');
+  assert.equal(serialize(defaultCatalog), serialize(golden), 'unchanged default golden bytes except package version');
   await stop(defaults.child);
   const stable = await start('stable', 'stable');
   const stableCatalog = await stable.catalog();
-  assert.equal(serialize(stableCatalog), goldenBytes, 'explicit stable golden bytes');
+  assert.equal(serialize(stableCatalog), serialize(golden), 'explicit stable golden bytes except package version');
   assert.equal(serialize(stableCatalog), serialize(defaultCatalog), 'stable/default equivalence');
   await stop(stable.child);
   for (const capture of captures) {
