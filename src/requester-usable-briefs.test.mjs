@@ -24,6 +24,7 @@ test('64 KiB exact selection and inert filename references preserve authorized o
     const snap=make('example.md');
     assert.equal(snap.text,text);
     assert.throws(()=>make('secrets.txt'),x=>x.code==='context_path_withheld');
+    assert.throws(()=>make('vendor.secrets/token-store.md'),x=>x.code==='context_path_withheld');
     assert.throws(()=>make('too-large.md'),x=>x.code==='context_too_large');
     const wire=withRequesterLocalContext(base,snap);
     assert.throws(()=>validateSubmission(wire),/brief|sensitive/);
