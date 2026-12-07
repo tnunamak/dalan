@@ -9,12 +9,18 @@ const item={id:effectId,kind:'t3',request_id:jobId};
 const row={request_id:jobId,delivery_mode:`t3:${threadId}`,thread_id:threadId,environment_id:environmentId,
   target_worker:'dot',status:'finished',report:{outcome:'completed',summary:'fixture result'},t3_muted:false};
 const receipts=new Map(), messages=new Map(), runs=new Map(), sessions=[];
-let dropFirstResponse=true;
+let dropFirstResponse=true, transportAvailable=true;
+const assertSameReceiptIdentity=(expected,observed)=>
+  assert.deepEqual(observed,expected,'stable identity survives session replacement');
+assert.throws(()=>assertSameReceiptIdentity(
+  resultDeliveryIds(jobId,effectId),resultDeliveryIds(jobId,'other-offline-effect'),
+),/stable identity survives session replacement/);
 const targetReads=[];
 const destination=createT3Destination({
   store:{get:id=>{assert.equal(id,jobId);return row;},paused:()=>false,deliveryAttemptIsCurrent:()=>true},
   inspectThread:async(thread,environment)=>{
     targetReads.push([thread,environment]);
+    if(!transportAvailable) return {state:'uncertain_lifecycle'};
     return thread===threadId&&environment===environmentId?{state:'active'}:{state:'unavailable'};
   },
   quiet:()=>null,mainThreadIds:()=>[],env:{},
@@ -36,10 +42,16 @@ const destination=createT3Destination({
 
 const first=await destination.send(item,{started:{attempts:0,attempt_id:'attempt-first'}});
 assert.equal(first.state,'uncertain','unknown response stays uncertain');
-const retry=await destination.send(item,{started:{attempts:1,attempt_id:'attempt-retry'}});
+transportAvailable=false;
+const offlineRetry=await destination.send(item,{started:{attempts:1,attempt_id:'attempt-offline'}});
+assert.equal(offlineRetry.state,'uncertain','unavailable transport cannot confirm the result');
+assert.equal(sessions.length,1,'unavailable transport cannot start a second send');
+assert.equal(receipts.size,1,'unavailable transport cannot issue a replacement receipt');
+transportAvailable=true;
+const retry=await destination.send(item,{started:{attempts:2,attempt_id:'attempt-retry'}});
 assert.equal(retry.state,'delivered','receiver receipt makes retry safe');
 assert.equal(sessions.length,2,'retry used a separate transport session');
-assert.deepEqual(sessions[0].ids,sessions[1].ids,'stable identity survives session replacement');
+assertSameReceiptIdentity(sessions[0].ids,sessions[1].ids);
 assert.equal(receipts.size,1);
 assert.equal(messages.size,1);
 assert.equal(runs.size,1);

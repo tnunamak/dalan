@@ -7,7 +7,9 @@ import {tmpdir, homedir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {generateKeyPairSync,sign} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {promisify} from 'node:util';
+import {ownerReceiptFile} from '../src/paths.mjs';
 import http from 'node:http';
 import path from 'node:path';
 import {Store} from '../src/store.mjs';
@@ -51,7 +53,7 @@ try {
   assert(JSON.parse(ownerReportArtifactBytes(prepared).toString()),'a returned byte copy cannot mutate prepared storage bytes');
   const rawRef=workspace.saveArtifact(rawId,rawClaim.claim_id,'owner-report',prepared);
   const rawSaved=JSON.parse(workspace.artifact(rawRef.artifact_id,rawId).bytes.toString());
-  assert.equal(rawSaved.result,'[redacted secret]','structured writer must still redact raw string values');
+  assert.equal(rawSaved.result,secret,'trusted owner-only artifact preserves exact report text');
   assert.throws(()=>prepareOwnerReportArtifact({...rawDoc,extra:secret}),/invalid owner report artifact document/);
   const ordinaryRef=workspace.saveArtifact(rawId,rawClaim.claim_id,'check-output',Buffer.from(secret));
   assert.equal(workspace.artifact(ordinaryRef.artifact_id,rawId).bytes.toString(),'[redacted secret]','other text artifacts retain existing redaction');
@@ -69,16 +71,10 @@ try {
       onRollback=>({owner_report_artifact:captureOwnerReportArtifact(store,workspace,{requestId,claimId:grant.claim_id,outcome:'completed',summary,result,onRollback})}));
     const ref=store.get(requestId).report.workspace_evidence.owner_report_artifact;
     const doc=JSON.parse(workspace.artifact(ref.artifact_id,requestId).bytes.toString());
-    // The report is split-checked as one record: fragments that join into armor or URL userinfo across fields are
-    // masked; a field that is complete on its own is masked on its own.
-    if(label==='nested') {
-      assert.equal(doc.summary,summary);assert.equal(doc.result,result);
-      assert.deepEqual(doc.progress.map(row=>row.text),notes.map(note=>redactSecrets(note).text));
-    } else {
-      const fields=[doc.summary,doc.result,...doc.progress.map(row=>row.text)];
-      for(const piece of [summary,result,...notes]) if(piece.startsWith(dash)||piece.startsWith('PRIVATE')||piece.includes('abcdef')) assert(!fields.includes(piece),`${label}: split fragment kept: ${piece}`);
-      assert(doc.progress.every(row=>row.at!=='[redacted secret]'),'bridge timestamps stay readable');
-    }
+    assert.equal(doc.summary,summary);
+    assert.equal(doc.result,result);
+    assert.deepEqual(doc.progress.map(row=>row.text),notes);
+    assert(doc.progress.every(row=>typeof row.at==='string'),'bridge timestamps stay readable');
   }
   const receipt=store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot',null,
     onRollback=>({owner_report_artifact:captureOwnerReportArtifact(store,workspace,{requestId:id,claimId:claim.claim_id,outcome:'completed',summary:'short summary',result:'short result',onRollback})}));
@@ -92,7 +88,7 @@ try {
   const document=JSON.parse(archive.bytes.toString());
   assert.equal(document.format,'dalan-owner-report');
   assert.equal(document.summary,'short summary');assert.equal(document.result,'short result');
-  assert.deepEqual(document.progress.map(note=>note.text),[first.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]'),second]);
+  assert.deepEqual(document.progress.map(note=>note.text),[first,second]);
   assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='owner-report'").get(id).n,1);
   assert(OWNER_REPORT_ARTIFACT_LIMIT===8*1024*1024);
   const replay=store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot');
@@ -188,14 +184,49 @@ try {
   const admin=(route,ownerToken)=>new Promise((resolve,reject)=>http.get({socketPath:join(data,'admin.sock'),path:route,headers:{'x-owner-capability':ownerToken}},response=>{const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.on('end',()=>resolve({status:response.statusCode,bytes:Buffer.concat(chunks)}));}).on('error',reject));
   const call=async(name,args)=>{const response=await fetch(mcp(),{method:'POST',headers:{authorization:`Bearer ${jwt()}`,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})}),body=await response.json(),result=body.result;if(!result||result.isError)throw new Error(result?.content?.[0]?.text??'MCP call failed');return JSON.parse(result.content[0].text);};
   try {
-    await start();const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
+    await start();
+    // Each real owner CLI read uses the same local receipt a requester with this home holds.
+    const localReceipts=join(data,'receipts');
+    fs.mkdirSync(localReceipts,{recursive:true,mode:0o700});
+    const ownerCli=async requestId=>{
+      fs.writeFileSync(ownerReceiptFile(localReceipts,requestId),JSON.stringify({request_id:requestId,token:httpOwner}),{mode:0o600});
+      const {stdout}=await promisify(execFile)(process.execPath,['bin/dalan.mjs','get',requestId,'--json'],
+        {cwd:repoRoot,env:{...env,DALAN_HOME:httpRoot},timeout:2500});
+      return JSON.parse(stdout);
+    };
+    const pairedBody='First ordinary sentence.\r\n'+dash.repeat(5)+begin+' '+privateKeyLabel+dash.repeat(5)+'\n'+
+      'inert text, deliberately not key data'+'\n'+dash.repeat(5)+end+' '+privateKeyLabel+dash.repeat(5)+'\r\nLast ordinary sentence.\n';
+    for(const executionScope of ['read-only','implementation']) {
+      const requestId='owner-report-paired-'+executionScope;
+      const seeded=new Store(join(data,'bridge.db'));
+      try { seeded.submit({...httpAssignment,request_id:requestId,execution_scope:executionScope},{mode:'none'},null,httpOwner,false); }
+      finally { seeded.db.close(); }
+      const lease=await call('claim',{request_id:requestId,claimant:'research-worker'});
+      const finished=await call('finish',{request_id:requestId,claim_id:lease.claim_id,outcome:'completed',summary:'Paired owner result',result:pairedBody});
+      const owned=await ownerCli(requestId);
+      assert.equal(owned.report.result,pairedBody);
+      assert.equal(owned.report.receipt_id,finished.receipt_id);
+      const ref=owned.artifacts.find(item=>item.kind==='owner-report');
+      if(ref) {
+        const archive=await admin('/artifact?id='+ref.id,httpOwner);
+        assert.equal(archive.status,200);
+        assert.deepEqual(Buffer.from(JSON.parse(archive.bytes.toString()).result),Buffer.from(pairedBody));
+        assert.notEqual((await admin('/artifact?id='+ref.id,'unrelated-owner')).status,200);
+      }
+    }
+    const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
     const part1='DELIVERABLE part 1/2\n'+('Source findings and evidence. '.repeat(120));
     const part2='DELIVERABLE part 2/2\n'+('Ranked causes, limits, and next steps. '.repeat(100))+' '+canaryToken;
     await call('progress',{request_id:httpId,claim_id:claimed.claim_id,note:part1});
     await call('progress',{request_id:httpId,claim_id:claimed.claim_id,note:part2});
     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
-    assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker archive exclusion after finish');
+    const workerAfter=await call('get',{request_id:httpId});
+    assert.deepEqual(workerAfter.artifacts,[],'worker archive exclusion after finish');
+    assert(!JSON.stringify(workerAfter).includes(canaryToken),'worker display must mask the synthetic report marker');
+    const otherOwner=await admin(`/get?id=${httpId}`,'wrong-owner');
+    assert.notEqual(otherOwner.status,200);
+    assert(!otherOwner.bytes.toString().includes(canaryToken),'wrong owner GET disclosed the report marker');
     const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
@@ -204,8 +235,9 @@ try {
     const fetched=await download();assert.equal(fetched.status,200);const bytes=fetched.bytes,document=JSON.parse(bytes.toString());
     assert.equal(bytes.length,archiveRef.size);assert.equal(createHash('sha256').update(bytes).digest('hex'),archiveRef.sha256);
     assert.equal(document.summary,'Short investigation summary');assert.equal(document.result,'Short final result');
-    assert.deepEqual(document.progress.map(note=>note.text),[part1,part2.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]')]);
-    assert(!bytes.toString().includes(canaryToken),'secret canary leaked');
+    assert.deepEqual(document.progress.map(note=>note.text),[part1,part2]);
+    assert(bytes.toString().includes(canaryToken),'exact owner download lost the synthetic part of the report');
+    assert(!denied.bytes.toString().includes(canaryToken),'alternate owner saw the synthetic report marker');
     await stop();await start();
     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
     assert.equal(replay.receipt_id,done.receipt_id);const afterRestart=await ownerGet();
@@ -235,13 +267,10 @@ try {
     const splitRef=JSON.parse(splitGet.bytes.toString()).artifacts.find(row=>row.kind==='owner-report');
     const splitDownload=await admin(`/artifact?id=${splitRef.id}`,httpOwner);assert.equal(splitDownload.status,200);
     const splitDoc=JSON.parse(splitDownload.bytes.toString());
-    // The archive is split-checked as one record: URL userinfo split between summary and result, and armor split
-    // between progress notes, are masked.
-    assert.equal(splitDoc.summary,'[redacted secret]');assert.equal(splitDoc.result,'[redacted secret]');
-    const archived=splitDoc.progress.map(row=>row.text);
-    assert(!archived.includes(longOpen)&&!archived.includes(longClose),`split armor fragments kept: ${JSON.stringify(archived)}`);
-    assert.equal(archived.length,5);
-    assert(splitDoc.progress.every(row=>!row.text.includes(nestedArmorBody)),'archived nested armor body must be absent');
+    assert.equal(splitDoc.summary,splitSummary);
+    assert.equal(splitDoc.result,splitResult);
+    assert.deepEqual(splitDoc.progress.map(row=>row.text),[longOpen,longClose,oldNestedNote,nestedArmorNote,nestedNote]);
+    assert.notEqual((await admin(`/artifact?id=${splitRef.id}`,'wrong-owner-token')).status,200);
     console.log('PASS HTTP read-only finish, owner-only archive/download, worker exclusion and restart replay');
   } finally {await stop();await new Promise(resolve=>jwks.close(resolve));}
   console.log('PASS owner report archive bytes, ordering, digest, metadata and single-row storage');

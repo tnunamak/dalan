@@ -117,13 +117,17 @@ export function withEvidence(row) {
 // Committed adapter qualification is independent of per-worker authority grants.
 export const ADAPTER_QUALIFICATIONS = Object.freeze({
   mcp: Object.freeze({capabilities: Object.freeze({})}),
+  'registry-questions-v1': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
   'protocol-v0': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
 });
 
-export function admitAdapterCapabilities(adapter, required, catalogProfile) {
+export function admitAdapterCapabilities(adapter, required, catalogProfile, {registryQuestions=false}={}) {
   const qualification = Object.hasOwn(ADAPTER_QUALIFICATIONS, adapter) ? ADAPTER_QUALIFICATIONS[adapter] : null;
+  const profileMatches = adapter === 'protocol-v0' ? catalogProfile === 'protocol-v0'
+    : adapter === 'registry-questions-v1' ? catalogProfile === 'batch-claim-v1' && registryQuestions
+    : true;
   for (const name of required ?? []) {
-    const state = adapter === 'protocol-v0' && catalogProfile !== 'protocol-v0' ? 'unknown' : qualification?.capabilities[name] ?? 'unknown';
+    const state = profileMatches ? qualification?.capabilities[name] ?? 'unknown' : 'unknown';
     if (state !== 'verified') throw new Error(
       'capability_not_available: ' + name + ' (adapter ' + (adapter ?? 'undeclared') + ' declares ' + state + ')');
   }

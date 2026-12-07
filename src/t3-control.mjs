@@ -54,7 +54,7 @@ export function compactThreadList(data,{limit=THREAD_LIST_LIMIT,budget=THREAD_LI
   const shown=[];
   for(let i=0,used=0;i<threads.length&&shown.length<limit;i++) {
     const entry=compactThread(threads[i]), bytes=Buffer.byteLength(JSON.stringify(entry))+1;
-    if(shown.length&&used+bytes>budget) break;
+    if(used+bytes>budget) break;
     shown.push(entry); used+=bytes;
   }
   const titles=new Map((Array.isArray(data?.projects)?data.projects:[]).map(p=>[p.id,p.title]));
@@ -72,6 +72,10 @@ async function cwdForProject(a) {
   if (!project) throw new Error('project not found');
   if (a.cwd && a.cwd !== project.workspaceRoot) throw new Error('projectId and cwd disagree');
   return project.workspaceRoot;
+}
+
+export function destinationDeniedEvent(tool, worker, callId) {
+  return {kind:'t3_destination_denied',tool,worker,call_id:callId,reason:'no_live_destination_grant'};
 }
 
 export async function runT3Tool(name, a) {

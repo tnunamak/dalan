@@ -4,6 +4,7 @@ import { terminalSafe, jsonTerminalSafe, terminalSafeLine } from '../src/termina
 
 // Exercise every newly escaped range, including both ends of the surrogate range.
 const hiddenUnits = [
+  0x061c,
   0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
   0x2066, 0x2067, 0x2068, 0x2069,
   0x200e, 0x200f, 0x200b, 0xfeff,
@@ -28,6 +29,13 @@ for (const code of hiddenUnits) {
     assert.deepEqual(JSON.parse(output), { t: input });
   });
 }
+
+test('raw lone surrogate in JSON text is escaped before parsing', () => {
+  const raw = String.fromCharCode(0xd800);
+  const safe = jsonTerminalSafe('{"t":"x' + raw + 'y"}');
+  assert.equal(safe.includes(raw), false);
+  assert.deepEqual(JSON.parse(safe), { t: 'x' + raw + 'y' });
+});
 
 const unchanged = [
   ['ZWNJ', 'a\u200cb'],

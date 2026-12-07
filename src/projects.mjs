@@ -282,6 +282,7 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
 export function normalizeCheck(check, id = 'default', derived = {}) {
   if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
   if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
+  if (check.dependencies !== undefined && check.dependencies !== 'prepared-npm') throw new Error(`invalid dependencies ${id}`);
   const timeout_ms = check.timeout_ms ?? 120000;
   const output_bytes = check.output_bytes ?? 262144;
   if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 900000) throw new Error(`invalid timeout ${id}`);
@@ -295,6 +296,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
     id, argv: check.argv, install_argv: check.install_argv || null, timeout_ms, output_bytes,
+    dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
@@ -350,9 +352,17 @@ export function ownerChecks() {
 // describe checks, but it cannot supply this authority or an owner budget.
 export function ownerCheck(repo, checkId) {
   const data = ownerChecks();
-  const check = data?.[repo]?.checks?.[checkId];
-  if (!check) return null;
-  try { return normalizeCheck(check, checkId); } catch { return null; }
+  const checks = data?.[repo]?.checks;
+  if (!checks || !Object.hasOwn(checks, checkId)) return null;
+  return normalizeOwnerCheck(checks[checkId], checkId);
+}
+
+function normalizeOwnerCheck(check, id) {
+  try { return normalizeCheck(check, id); }
+  catch {
+    // Do not copy an owner command or secrets it may contain into a worker-visible error.
+    throw Object.assign(new Error(`owner_check_invalid: check "${id}" is invalid; review its command and limits in owner configuration`), {code:'owner_check_invalid'});
+  }
 }
 
 const repoCheckFile=dir=>hasCheckMetadata(dir,'.dalan.json')?'.dalan.json':'.dot-bridge.json';
@@ -372,8 +382,10 @@ function overrideCheck(repo, dir, checkId) {
     }
     const data = parseCheckMetadata(text);
     const source = ownerConfig ? data[repo] : data;
+    if (ownerConfig && source?.checks && Object.hasOwn(source.checks, checkId))
+      return { spec: normalizeOwnerCheck(source.checks[checkId], checkId), from: 'owner_config' };
     if (source?.checks?.[checkId]) {
-      try { return { spec: normalizeCheck(source.checks[checkId], checkId), from: ownerConfig ? 'owner_config' : 'workspace_file' }; }
+      try { return { spec: normalizeCheck(source.checks[checkId], checkId), from: 'workspace_file' }; }
       catch { throw new Error('invalid check metadata'); }
     }
   }
@@ -470,6 +482,8 @@ export function withCheckMetadata(mirror, sha, fn) {
   const caches = path.join(workspaceRoot(), 'caches');
   fs.mkdirSync(caches, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(caches, 'check-metadata-'));
+  let deferredCleanup = false;
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     const entries = spawnSync('git', ['-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', ...checkMetadataFiles], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
     if (entries.error || entries.status !== 0) throw new Error('cannot inspect pinned check metadata');
@@ -490,8 +504,14 @@ export function withCheckMetadata(mirror, sha, fn) {
       if (found.status === 0) fs.writeFileSync(path.join(dir, file), found.stdout);
       else throw new Error(`cannot read check metadata: ${file}`);
     }
-    return fn(dir);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    const result = fn(dir);
+    if (result && typeof result.then === 'function') {
+      const settled = Promise.resolve(result).finally(cleanup);
+      deferredCleanup = true;
+      return settled;
+    }
+    return result;
+  } finally { if (!deferredCleanup) cleanup(); }
 }
 
 // One line saying what run_check will execute for a check, so a worker can judge it before calling.
