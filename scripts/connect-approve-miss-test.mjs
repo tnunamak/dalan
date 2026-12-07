@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { connectCommand } from '../src/connect-cli.mjs';
+import * as connect from '../src/connect-cli.mjs';
+const { connectCommand } = connect;
 
 test('committed connection gets a fresh callback budget without re-approval', async () => {
   const source = readFileSync(new URL('../src/connect-cli.mjs', import.meta.url), 'utf8');
@@ -51,4 +52,22 @@ test('a code that matches no pending pairing names expiry, a mistyped code and t
     assert.match(error.message, /dalan connect pending/);
     return true;
   });
+});
+
+test('notification failure reports the committed connection without retrying or exposing transport detail', async () => {
+  const approval = { connection_id: 'conn_fixture' };
+  let calls = 0;
+  await assert.rejects(async () => connect.notifyCommittedApproval(approval, async () => {
+    calls++;
+    throw new Error('private fixture transport detail');
+  }), error => {
+    assert.equal(error.name, 'PostApprovalCallbackError');
+    assert.equal(error.code, 'post_approval_callback_failed');
+    assert.equal(error.connection_id, approval.connection_id);
+    assert.match(error.message, /Approval is already committed.*conn_fixture/);
+    assert.match(error.message, /dalan connect list.*do not approve again/);
+    assert.doesNotMatch(error.message, /private fixture transport detail/);
+    return true;
+  });
+  assert.equal(calls, 1);
 });
