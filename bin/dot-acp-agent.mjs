@@ -783,8 +783,17 @@ async function waitLoop(s, ctl, say, client) {
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
   const progress = row.progress ?? [];
-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) { if (ctl.cancelled) return; await say('agent_message_chunk', `${event.note}\n\n`); }
-  ctl.pending.progress_count = progress.length;
+  const pending = ctl.pending;
+  const start = pending.progress_count ?? 0;
+  let sent = 0;
+  for (const event of progress.slice(start)) {
+    if (ctl.cancelled) break;
+    await say('agent_message_chunk', `${event.note}\n\n`);
+    sent++;
+  }
+  // Withdrawal may have cleared the pending work while a notification was in flight.
+  if (ctl.pending !== pending || (ctl.cancelled && sent === 0)) return;
+  pending.progress_count = ctl.cancelled ? start + sent : progress.length;
   publishPending(s, ctl);
 }
 async function handleQuestions(s, ctl, say, client, notice) {

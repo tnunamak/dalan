@@ -7,6 +7,7 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dirname, '..');
 const NOT_IN_SUITE = {
   'scripts/acp-malformed-clarification-accept-test.mjs': 'runs through case 108 of acp-review-test.mjs',
+  'scripts/acp-progress-cursor-regression-test.mjs': 'runs through case 113 of acp-review-test.mjs',
   'scripts/update-probe-unsettled-scratch-test.mjs': 'runs through service-update-runtime-test.mjs',
   'scripts/test-performance.test.mjs': 'runs in the Performance policy PR job',
   'scripts/request-log-material-test.mjs': 'machine-speed scan thresholds run only on demand: npm run test:perf (the suite runs request-log-ratio-test.mjs)',

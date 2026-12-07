@@ -1787,6 +1787,8 @@ registerCase(112, async () => fixture(async f => {
   assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
 }));
 
+cases.set(113, () => import('./acp-progress-cursor-regression-test.mjs'));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
