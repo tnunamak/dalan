@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -24,6 +25,57 @@ const runCli = args => new Promise((resolve, reject) => {
 });
 let admin;
 let legacyStatus = false;
+
+function checkRewakeHops() {
+  const db = new DatabaseSync(':memory:');
+  const stamp = offset => new Date(now + offset).toISOString();
+  try {
+    db.exec(`
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT, caller_waiting INTEGER);
+      CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT, subscription_id TEXT, state TEXT, wake_kind TEXT, created_at TEXT);
+      CREATE TABLE assignment_reannouncements(request_id TEXT, subscription_id TEXT, count INTEGER, last_announced_at TEXT, PRIMARY KEY(request_id, subscription_id));
+      CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, source TEXT, at TEXT);
+      CREATE INDEX lifecycle_events_request ON lifecycle_events(request_id,id);
+      CREATE INDEX lifecycle_events_type_at ON lifecycle_events(type,at);
+      CREATE INDEX notifications_due ON notifications(state);
+    `);
+    const wake = db.prepare("INSERT INTO notifications VALUES(?,?,'fixture','delivered','rewake',?)");
+    const announce = db.prepare("INSERT OR IGNORE INTO assignment_reannouncements VALUES(?,'fixture',1,?)");
+    const lifecycle = db.prepare("INSERT INTO lifecycle_events(request_id,type,source,at) VALUES(?,'claimed',?,?)");
+    for (const [id, request, offset] of [['first','a',-5000],['second','b',-5000],['missing','none',-5000],['old','old',-90000000]]) {
+      wake.run(id, request, stamp(offset));
+      announce.run(request, stamp(offset));
+    }
+    for (const [request, source, offset] of [['a','live',-6000],['a','fixture',-4900],['a','live',-4000],['a','live',-2000],['b','live',-2500],['old','live',-1000]]) {
+      lifecycle.run(request, source, stamp(offset));
+    }
+    let hopsSql;
+    const fixture = { nowMs: () => now, db: { prepare(sql) {
+      if (sql.includes('claim_at')) hopsSql = sql;
+      return db.prepare(sql);
+    } } };
+    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { observed: 2, p50_ms: 1000 });
+    db.prepare(`INSERT INTO lifecycle_events(request_id,type,source,at)
+      WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<300000)
+      SELECT 'unrelated','claimed','live',? FROM seq`).run(stamp(-2500));
+    db.prepare(`INSERT INTO notifications
+      WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+      SELECT 'bulk-'||n, 'b', 'fixture', 'delivered', 'rewake', ? FROM seq`).run(stamp(-5000));
+    assert.ok(hopsSql, 'observed the query used by status');
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + hopsSql).all(stamp(-86400000)).map(row => row.detail).join('\n');
+    assert.doesNotMatch(plan, /lifecycle_events_type_at/);
+    assert.match(plan, /lifecycle_events_request/);
+    const start = performance.now();
+    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { observed: 1002, p50_ms: 2500 });
+    const ms = performance.now() - start;
+    assert.ok(ms < 300, `rewake status took ${ms.toFixed(1)} ms`);
+    console.log(`PASS rewake status: exact earliest claims; 300,000 unrelated claims and 1,000 wakes in ${ms.toFixed(1)} ms`);
+  } finally {
+    db.close();
+  }
+}
+
+checkRewakeHops();
 
 try {
   await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
