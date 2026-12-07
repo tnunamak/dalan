@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+
+test('readiness refuses a late success from a probe that ignored its timeout', async () => {
+  // Exercise the production helper on both revisions without starting a service.
+  const source = readFileSync(new URL('./service-update.mjs', import.meta.url), 'utf8');
+  const helper = source.match(/async function probeReady\([\s\S]*?\n}/)?.[0];
+  assert.ok(helper);
+  const probeReady = new Function(helper + '\nreturn probeReady;')();
+  await assert.rejects(probeReady(async () => { await delay(80); return {}; }, '/fixture', {}, 20),
+    /service health check timed out/);
+});
 
 test('failed connection retirement cannot be reported as successful single-row cleanup', () => {
   const primary = new Error('retirement transaction failed');
