@@ -145,6 +145,54 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally { store.db.close(); }
 }
 
+// An expired normal claim can be reattached by the handoff. Real Store and clock;
+// do not sweep the expired grant into an ordinary queued assignment.
+{
+  let now = Date.parse('2026-11-27T01:00:00.000Z');
+  const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  try {
+    const id='req_fixture_handoff_resume';
+    store.submit(assignment(id), {mode:'none'}, null, 'owner');
+    store.claim(id,'fixture-worker','local-principal',2,null,'dot','fixture-resume-original',1000);
+    now+=2000;
+    assert.equal(store.listPending().find(row=>row.request_id===id)?.resume,true);
+    const next=store.nextQueued(1,null,'dot',{applyHint:false,handoffExclusions:new Set()});
+    assert.equal(next.next_queued?.[0]?.request_id,id);
+    const excluded=store.nextQueued(1,null,'dot',{applyHint:false,handoffExclusions:new Set([id])});
+    assert.equal(excluded.next_queued?.[0]?.request_id,undefined);
+  } finally { store.db.close(); }
+}
+
+// A requester deadline outlives the first lease decision: no new epoch after the deadline.
+{
+  let now = Date.parse('2026-11-27T01:00:00.000Z');
+  const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  try {
+    const id='req_fixture_expired_handoff_resume', queued='req_fixture_expired_handoff_fresh';
+    store.submit({...assignment(id),valid_until:new Date(now+2000).toISOString()}, {mode:'none'}, null, 'owner');
+    store.claim(id,'fixture-worker','local-principal',2,null,'dot','fixture-expired-original',1000);
+    store.submit(assignment(queued), {mode:'none'}, null, 'owner');
+    now+=2000;
+    assert.equal(store.listPending().some(row=>row.request_id===id),false);
+    assert.equal(store.nextQueued(1,null,'dot',{applyHint:false,handoffExclusions:new Set()}).next_queued?.[0]?.request_id,queued);
+    assert.throws(()=>store.claim(id,'fixture-next','local-principal',2,null,'dot','fixture-expired-next',1000),/expired/);
+  } finally {store.db.close();}
+}
+
+// An untouched handed grant is for the worker's own list, even before the expiry sweep.
+{
+  let now = Date.parse('2026-11-27T01:00:00.000Z');
+  const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  try {
+    const id='req_fixture_unswept_handoff';
+    store.submit(assignment(id), {mode:'none'}, null, 'owner');
+    store.claim(id,'fixture-worker','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'unswept',1000);
+    now+=2000;
+    assert.equal(store.listPending().find(row=>row.request_id===id)?.resume,true);
+    assert.equal(store.nextQueued(1,null,'dot',{applyHint:false,handoffExclusions:new Set()}).next_queued?.[0]?.request_id,undefined);
+  } finally {store.db.close();}
+}
+
 // Config: finish_handoff is off unless set, and rejects anything that is not true, false or {wait_ms: 0..45000}.
 {
   const parse = finish_handoff => parseWorkers({ workers: { dot: { connections: [{ issuer: 'i', subject: 's', client_id: 'c' }], ...(finish_handoff === undefined ? {} : { finish_handoff }) } } }).workers.get('dot').finishHandoff;
