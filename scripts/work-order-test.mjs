@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
@@ -281,16 +282,32 @@ try {
   // Only work the same worker could pick up belongs in the admission count.
   {
     let at=Date.parse('2026-01-03T00:00:00Z');
-    const store=new Store(':memory:',{now:()=>at,capacity:2});
-    const add=(id,worker='dot')=>{
-      const row=assignment({request_id:id});
+    const repository='test/fixture', checkout=path.join(home,'ahead-pin');
+    fs.mkdirSync(checkout);
+    const git=(...args)=>execFileSync('git',['-C',checkout,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
+      {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+    git('init','-q');
+    fs.writeFileSync(path.join(checkout,'safe.txt'),'exact readiness fixture');
+    git('add','safe.txt'); git('-c','commit.gpgsign=false','commit','-qm','fixture source');
+    const base_sha=git('rev-parse','HEAD');
+    const ready=(row,worker)=>{
+      const input=row.inputs[0];
+      if (!['dot','muse'].includes(worker)||input.github_repo!==repository||input.base_sha!==base_sha) return false;
+      return git('cat-file','-t',input.base_sha)==='commit'&&git('show',input.base_sha+':safe.txt')==='exact readiness fixture';
+    };
+    const store=new Store(':memory:',{now:()=>at,capacity:2,repositoryOfferReady:ready,repositoryReady:ready});
+    const add=(id,worker='dot',pin=base_sha)=>{
+      const row=assignment({request_id:id,inputs:[{github_repo:repository,base_sha:pin}]});
       store.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:'review'},row,null,worker);
       at+=1000;
     };
     try {
       add('ahead_policy_blocked'); add('ahead_withdrawal_fixture'); add('ahead_other_worker','muse'); add('ahead_eligible_fixture');
+      // One row requires reapproval. Do not simulate a global profile outage:
+      // the real listing deliberately fails closed for all rows after one.
+      store.db.prepare('INSERT INTO destination_approvals VALUES(?,?,?,?,?)')
+        .run('ahead_policy_blocked','retired-fixture-revision','{}','{}',iso(at));
       store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('ahead_policy_blocked','{}');
-      store.destinationProfile=()=>{throw new Error('fixture policy unavailable');};
       store.armFacadeWithdrawal('ahead_withdrawal_fixture','fixture-withdrawal');
       const pending=store.listPending('dot',{batch:true});
       assert.ok(pending.some(row=>row.request_id==='ahead_policy_blocked'&&row.blocked));
@@ -299,6 +316,7 @@ try {
       const admission=store.admissionAnswer('dot','review','normal');
       assert.equal(admission.start,'queued');
       assert.deepEqual(admission.ahead,{count:1,oldest_age_ms:1000});
+      assert.throws(()=>add('ahead_missing_pin','dot','0'.repeat(40)), /pinned_source_unavailable/);
     } finally { store.db.close(); }
   }
 

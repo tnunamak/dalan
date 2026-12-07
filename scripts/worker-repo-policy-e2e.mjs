@@ -170,12 +170,12 @@ try {
   }
 
   const changed=JSON.parse(fs.readFileSync(workersFile,'utf8'));changed.workers.alpha.repos=[];fs.writeFileSync(workersFile,`${JSON.stringify(changed,null,2)}\n`,{mode:0o600});fs.chmodSync(workersFile,0o600);
-  fs.rmSync(scopedMirror('alpha'),{recursive:true,force:true});
+  const heldMirror=path.join(root,'held-alpha-mirror.git');
+  fs.renameSync(scopedMirror('alpha'),heldMirror);
   const beforeMetadataRead=fetchCount();
   const revokedGet=await rpc('alpha','get',{request_id:metadataId});
-  assert.equal(revokedGet.ok,true,JSON.stringify(revokedGet));
-  assert.deepEqual(revokedGet.value.available_checks,[]);
-  assert.equal(revokedGet.value.available_checks_error,'repository_policy_denied');
+  assert.equal(revokedGet.ok,false,JSON.stringify(revokedGet));
+  assert.match(revokedGet.error,/pinned_source_unavailable/,'queued worker reads require the exact materialized input');
   const revokedOwner=await ownerGet();assert.equal(revokedOwner.status,200);
   assert.equal(revokedOwner.body.available_checks_error,'repository_policy_denied');
   assert.equal(revokedOwner.body.queue_blocker.code,'repository_policy_denied');
@@ -187,6 +187,21 @@ try {
   assert.equal(fs.existsSync(scopedMirror('alpha')),false);
   assert.equal(assignmentCount(metadataId),1,'revocation hid or removed the durable assignment');
   assert.equal(db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(metadataId).n,0);
+  // Worker get is request-only on the native MCP surface. The authenticated
+  // connection still projects metadata for its held grant; reads and finish use the exact claim.
+  const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId});
+  assert.equal(missingHeld.ok,true,JSON.stringify(missingHeld));
+  assert.equal(missingHeld.value.status,'claimed');
+  assert.equal(missingHeld.value.claim_lease.mode,'request_only');
+  assert.deepEqual(missingHeld.value.available_checks,[]);
+  assert.equal(missingHeld.value.available_checks_error,'pinned_source_unavailable');
+  assert.equal(missingHeld.value.host_check_availability.cause,'pinned_source_unavailable');
+  assert.equal(fetchCount(),beforeMetadataRead,'a held grant with missing source did not fetch after revocation');
+  fs.renameSync(heldMirror,scopedMirror('alpha'));
+  const revokedWithSource=await rpc('alpha','get',{request_id:metadataId});
+  assert.equal(revokedWithSource.ok,true,JSON.stringify(revokedWithSource));
+  assert.deepEqual(revokedWithSource.value.available_checks,[]);
+  assert.equal(revokedWithSource.value.available_checks_error,'repository_policy_denied');
   const retainedGet=await rpc('alpha','get',{request_id:liveMetadataId});
   assert.equal(retainedGet.ok,true,JSON.stringify(retainedGet));assert.ok(retainedGet.value.available_checks.includes('review_marker'),'revocation blocked metadata for the existing live grant');
   assert.equal(fs.existsSync(scopedMirror('dot')),false,'retained grant prepared a foreign worker cache');

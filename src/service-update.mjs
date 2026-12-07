@@ -5,7 +5,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl } from './service-update-runtime.mjs';
+import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 const PACKAGE = '@tnunamak/dalan';
 const HEALTH_TIMEOUT_MS = 30_000;
@@ -348,12 +348,13 @@ function failedUpdate(error, phase) {
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
   // The stamp this operation started at orders its status write against a newer operation's.
-  const startedAtMs = Date.now();
+  const startedAtMs = (seams.now ?? Date.now)();
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
+  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
@@ -442,7 +443,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared' };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+    let stopRequested=false;
     try {
+      // Older bridges still use the complete process stop as their snapshot barrier.
+      if(liveAgain.restart_drain===true) {
+        phase='drain';
+        await sealRestart(home);
+        phase='switch';
+      }
+      stopRequested=true;
       await control(receipt, 'stop');
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
       snapshot(home, txDir);
@@ -484,6 +493,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
+      if(!stopRequested) {
+        discardJournal(home,tx);
+        throw error;
+      }
       if (error.preserveCandidate) {
         const uncertain = new Error(`update commit state is uncertain; candidate and recovery data were preserved: ${error.message}`);
         uncertain.updateOutcome = 'commit_uncertain';

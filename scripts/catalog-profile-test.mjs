@@ -51,7 +51,7 @@ try {
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
-  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'}},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
   function withoutFinishEvidence(catalog) {
     const tools=structuredClone(catalog.tools);
     const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
@@ -124,7 +124,13 @@ try {
   assert.match((await ask('W1',{claim_id:'ungranted'})).error,/invalid claim|assignment not found/);
   const held=(await batch.mcp('W1','claim',{request_id:registryId,claimant:'W1'})).value;
   assert.ok(held?.claim_id,JSON.stringify(held));
-  assert.match(held.guidance,/list_tools.*call_tool_write.*ask_question/);
+  // A compact pickup reply points to the claimed job. The question tools remain
+  // discoverable through the registry and must still obey the exact grant.
+  assert.match(held.guidance,/Read the assignment, its scope and notes with get using the request ID and claim ID/);
+  assert.deepEqual(held.assignment,{request_id:registryId});
+  const opened=(await batch.mcp('W1','get',{request_id:registryId,claim_id:held.claim_id})).value;
+  assert.equal(opened?.assignment?.brief,'Registry question fixture');
+  assert.equal(opened?.assignment?.execution_scope,'read-only');
   const claim={claim_id:held.claim_id};
   assert.match((await ask('W1',claim,'ask','0'.repeat(64))).error,/stale_registry/);
   assert.match((await ask('W2',claim)).error,/invalid claim|assignment not found/);

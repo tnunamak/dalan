@@ -340,7 +340,7 @@ await check('denials and capacity holds come only from the target worker: a non-
   store.progress(m2, held2.claim_id, `Claim ${m3} was denied: capacity exceeded.`, 'owner', false, 'lark');
   assert.equal(store.claimDenial(m3).capacity, true);
   assert.equal(store.capacityHoldUntil('dot'), null, 'lark\'s capacity denial holds the dot');
-  assert.notEqual(store.capacityHoldUntil('lark'), null);
+  assert.equal(store.capacityHoldUntil('lark'), null,'a report does not set an authenticated worker capacity hold');
   store.db.prepare("UPDATE notifications SET state='delivered'").run();
   advance(hours(1));
   store.reannounceQueued({ ...store.limits, rewakeMs: 60000 });
@@ -504,7 +504,7 @@ await check('subscriber capacity, send-time checks and liveness survive both pro
     assert.deepEqual(store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims').all(),recorded);
     for(let i=existing?1:0;i<2;i++) store.claim(ids[i],'dot','owner',2);
     if(!existing) assert.throws(()=>store.claim(ids[2],'dot','owner',2),/capacity_full/);
-    store.db.exec("UPDATE notifications SET state='delivered'");now+=hours(3);
+    store.db.exec("UPDATE notifications SET state='delivered'");now+=hours(0.75);
     store.db.prepare('UPDATE claims SET last_claim_activity_at=?').run(store.stamp());
     const sub=store.activeSubscriptions()[0];
     assert.equal(store.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);
@@ -513,6 +513,10 @@ await check('subscriber capacity, send-time checks and liveness survive both pro
     assert.equal(store.rewakeStale({subscription_id:sub.id,request_id:ids[2]}),'no free lane');
     assert.equal(store.liveness().items.find(row=>row.request_id===ids[2]).class,'at_capacity_healthy');
     assert.equal(store.status().dispatch.free_lanes,0);
+    now+=hours(0.25)+1;
+    store.db.prepare('UPDATE claims SET last_claim_activity_at=?').run(store.stamp());
+    assert.equal(store.liveness().items.find(row=>row.request_id===ids[2]).class,'pause_suspected',
+      'activity alone does not keep an expired grant live in either profile');
     store.db.close();
   }
 });
@@ -683,8 +687,8 @@ await check('queued_without_active_subscription counts only live worker work',as
   assert.equal(store.status().queued_without_active_subscription,false);store.db.close();
 });
 
-await check('max_queued and background capacity count only their target worker and still enforce its own cap', async () => {
-  const {store}=await fixture('queue-caps');store.backgroundMaxInFlight=2;
+await check('a caller queue cap counts only its target and background demand leaves slots free', async () => {
+  const {store}=await fixture('queue-caps');
   const put=(worker,priority='normal',cap=null)=>{
     const payload=assignment(rid('cap'));
     return store.submit(payload,{mode:'none'},null,'owner',false,null,priority,null,payload,cap,worker);
@@ -692,11 +696,11 @@ await check('max_queued and background capacity count only their target worker a
   for(let i=0;i<3;i++) put('lark');
   assert.ok(put('dot','normal',1).request_id);
   assert.throws(()=>put('dot','normal',1),/queue is full/);
-  for(let i=0;i<2;i++) put('lark','background');
-  assert.throws(()=>put('lark','background'),/background_capacity_full/);
-  const claimed=put('dot','background');store.claim(claimed.request_id,'dot','owner',6,null,'dot');
-  assert.ok(put('dot','background').request_id);
-  assert.throws(()=>put('dot','background'),/background_capacity_full/);
+  for(let i=0;i<12;i++) put('lark','background');
+  const queued=put('dot','background');
+  assert.equal(store.freeLanes('owner','dot'),6);
+  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  assert.equal(store.freeLanes('owner','dot'),5);
   store.db.close();
 });
 
@@ -876,7 +880,7 @@ try {
     assert.equal(request(first,'dot',['--dry-run','--caller-waiting']).admission.start,'queued');
     assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
     const admitted=request(first,'dot',['--caller-waiting']).admission;
-    assert.equal(admitted.start,'now');
+    assert.equal(admitted.start,'queued','a reserved lane is still queued until the worker accepts');
     assert.ok(Date.parse(admitted.reserved_until)>Date.now());
     const replay=request(first,'dot',['--caller-waiting']);
     assert.equal(replay.duplicate,true);
@@ -886,7 +890,8 @@ try {
     assert.equal(listed.ok,true,listed.error);
     assert.equal(listed.value.free_lanes,0);
     assert.equal(listed.value.reserved_request_id,first);
-    assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
+    if(process.env.DALAN_CATALOG_PROFILE!=='batch-claim-v1')
+      assert.deepEqual(listed.value.next_queued.map(job=>job.request_id),[first]);
     const wrongWorker=await claim(first,T.lark);
     assert.equal(wrongWorker.ok,false);
     assert.match(wrongWorker.error,/assignment not found/);
@@ -927,12 +932,23 @@ try {
       req.end(JSON.stringify({on}));
     });
     const beforeRestart=rid('before-restart'),duringRestart=rid('during-restart');
-    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'now');
+    const restartReservation=request(beforeRestart,'dot',['--caller-waiting']).admission;
+    assert.equal(restartReservation.start,'queued');
+    assert.ok(Date.parse(restartReservation.reserved_until)>Date.now());
     assert.equal((await quiesce(true)).code,200);
-    assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
-    assert.equal(request(beforeRestart,'dot',['--caller-waiting']).admission.start,'queued');
-    assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
-    assert.equal((await quiesce(false)).code,200);
+    try {
+      assert.deepEqual(dbRead(server,'SELECT request_id FROM admission_reservations'),[]);
+      const retry=request(beforeRestart,'dot',['--caller-waiting']);
+      assert.equal(retry.duplicate,true);
+      assert.equal(retry.admission.start,'queued');
+      assert.equal(retry.admission.reserved_until,undefined,'replay must not restore the reservation');
+      const fresh=server.submit(duringRestart,'dot',['--caller-waiting']);
+      assert.notEqual(fresh.code,0);
+      assert.match(fresh.stderr,/bridge_quiescing/);
+      assert.deepEqual(dbRead(server,'SELECT request_id FROM assignments WHERE request_id=?',duringRestart),[]);
+    } finally {
+      assert.equal((await quiesce(false)).code,200);
+    }
     assert.equal(request(duringRestart,'dot',['--caller-waiting']).admission.start,'queued');
     for(const id of [beforeRestart,duringRestart]) assert.equal(server.cli(['cancel',id]).code,0);
   });

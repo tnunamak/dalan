@@ -43,9 +43,12 @@ test('implementation directory withholds sensitive files in its workspace', asyn
     assert.throws(() => validateSubmission(input, { ...options, scanInput: () => ({ files: ['src/signature.txt', unicodeFile], diffFiles: [unicodeFile], diff: quotedDiff, symlinks: [] }) }), /sensitive scope path.*owner sensitive_paths|patch.*excluded|patch.*withheld/);
     assert.throws(() => validateSubmission({...input,scope_paths:['src/.env']}, {excludeSensitive:true}), /hard sensitive path exclusion/);
     const store = new Store(path.join(home, 'db.sqlite'));
-    const ws = new Workspace(store);
+    const ws = new Workspace(store,true,{requirePreparedMirror:true});
     store.submit(assignment, 'thread', 'environment', 'owner');
     const claim = store.claim(id, 'dot', 'subject', 10).claim_id;
+    assert.throws(() => ws.ensure(id, claim, 'subject'), /pinned_source_unavailable/);
+    const { prepareGithubRepo } = await import('../src/projects.mjs');
+    prepareGithubRepo(assignment.inputs[0], { worker: 'dot' });
     const { dir } = ws.ensure(id, claim, 'subject');
     assert.equal(fs.existsSync(path.join(dir, 'src/.env')), false);
     assert.equal(ws.read(id, claim, 'subject', 'src/safe.txt').text, 'synthetic safe\n');
