@@ -15,10 +15,15 @@ const GO = '/usr/bin/go';
 const store = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-go-modules'));
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))} --go`;
 let hostGo;
+export function verifiedHostGoVersion(run) {
+  const version = typeof run.stdout === 'string' ? run.stdout.trim() : '';
+  return !run.error && run.status === 0 && /^(?:go\d+\.\d+(?:\.\d+|(?:beta|rc)\d+)?|devel go\d+\.\d+(?:\.\d+)?-[^\s]+(?: [^\r\n]+)?)$/.test(version)
+    ? version : null;
+}
 const hostGoVersion = () => {
   if (hostGo !== undefined) return hostGo;
   const run = spawnSync(GO, ['env', 'GOVERSION'], { env: { PATH: '/usr/bin:/bin', HOME: os.tmpdir(), GOTOOLCHAIN: 'local', GOFLAGS: '' }, encoding: 'utf8', timeout: 20000 });
-  hostGo = run.status === 0 ? run.stdout.trim() : null;
+  hostGo = verifiedHostGoVersion(run);
   return hostGo;
 };
 
@@ -37,7 +42,7 @@ function inputs(source) {
   if (unsupported) throw failure('dependencies_unsupported', unsupported);
   const sum = readRegular(path.join(root, 'go.sum'), true) ?? Buffer.alloc(0);
   const version = hostGoVersion();
-  if (!version) throw failure('dependencies_unsupported', `${GO} is unavailable on this host`);
+  if (!version) throw failure('dependencies_unsupported', `${GO} did not report a Go SDK version; install the Go toolchain (not another command named go) at this host path`);
   const runtime = { go: version, platform: process.platform, arch: process.arch };
   const identity = { go_mod_sha256: hash(mod), go_sum_sha256: hash(sum), runtime };
   return { root, mod, sum, identity, name: hash(`${identity.go_mod_sha256}:${identity.go_sum_sha256}`), key: hash(JSON.stringify(runtime)) };

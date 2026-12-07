@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Run the package's ordered test segments to completion and report every exit.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -46,6 +46,10 @@ async function initializeSuite() {
   suiteRoot = await mkdtemp(path.resolve(os.tmpdir()) + path.sep);
   const homeScratch = path.join(os.homedir(), '.tmp');
   await mkdir(homeScratch, {recursive:true,mode:0o700});
+  const scratch = await lstat(homeScratch);
+  if (!scratch.isDirectory() || (process.getuid && ((scratch.mode & 0o022) || ![0, process.getuid()].includes(scratch.uid)))) {
+    throw new Error(`unsafe suite home scratch directory: ${homeScratch}`);
+  }
   suiteHome = await mkdtemp(homeScratch + path.sep);
   const suiteDirs = {
     HOME: suiteHome, TMPDIR: suiteRoot, TEMP: suiteRoot, TMP: suiteRoot,
@@ -55,7 +59,10 @@ async function initializeSuite() {
     COREPACK_HOME: path.join(suiteRoot, 'corepack'),
     XDG_CACHE_HOME: path.join(suiteRoot, 'xdg-cache'),
   };
-  await Promise.all([...new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])].map(dir => mkdir(dir, {recursive:true,mode:0o700})));
+  const dirs = [...new Set([...Object.values(suiteDirs), path.join(suiteHome, '.tmp')])];
+  const prepared = await Promise.allSettled(dirs.map(dir => mkdir(dir, {recursive:true,mode:0o700})));
+  const failed = prepared.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
   Object.assign(process.env, suiteDirs, {NODE_ENV:'test'});
   // Config/data/state follow each fixture HOME; mutable caches are suite-owned above. Retain the real user bus.
   for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME']) delete process.env[key];
@@ -211,6 +218,7 @@ async function runCommand(command, { cwd = root, env = process.env, quiet = fals
     // Shell close only settles the leader. A signal during this probe can start
     // cleanup, which must then provide the final observation before ownership is released.
     try {
+      if (child.pid && !run.cleanup && process.platform !== 'win32') signalRun(run, 'SIGKILL');
       if (child.pid && !run.cleanup) await awaitGroupStop(run);
     } catch (error) {
       if (!run.cleanup) throw error;
@@ -275,7 +283,7 @@ async function runSegment(command, verifyReads) {
       else {
         const status = exitStatus(result);
         return { ...result, code: status === 0 || status === 77 ? 1 : status,
-          error: new Error('unreadable skip report'), skippedChecks: [] };
+          error: new Error(`unreadable skip report: ${error.code}`), skippedChecks: [] };
       }
     }
     const skippedChecks = [], malformedLines = [];

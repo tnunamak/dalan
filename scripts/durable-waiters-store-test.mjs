@@ -182,7 +182,7 @@ try {
     continuingAttribution(id){attributed.push(id);return {};},
   };
   const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
-    store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,
+    store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,sealing:()=>false,
     breakWaitReply:()=>({status:'break',report_summary:'worker usage break'}),
     destinations:{for(){enteredDestination=true;return destination;}},
     json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),

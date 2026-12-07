@@ -32,7 +32,7 @@ async function check(name, fn) {
 }
 
 class Bridge {
-  constructor(name, authMode, workers = ['lark']) { this.name = name; this.authMode = authMode; this.workers = workers; this.home = fs.mkdtempSync(path.join(tempRoot, `sig-${name}-`)); this.config = path.join(this.home, '.config/dot-bridge'); }
+  constructor(name, authMode, workers = ['muse']) { this.name = name; this.authMode = authMode; this.workers = workers; this.home = fs.mkdtempSync(path.join(tempRoot, `sig-${name}-`)); this.config = path.join(this.home, '.config/dot-bridge'); }
   get env() { return { ...process.env, HOME: this.home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: this.authMode, DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', NODE_ENV: 'test' }; }
   initSignalClock() {
     this.clockFile = path.join(this.home, 'signal-clock');
@@ -101,7 +101,7 @@ class Bridge {
     const body = await res.json();
     return body.result.isError ? { ok: false, error: body.result.content[0].text } : { ok: true, value: JSON.parse(body.result.content[0].text) };
   }
-  submit(id, worker = 'lark') { return this.cli(['submit', '--stdin', '--json', '--worker', worker], JSON.stringify({ schema_version: 1, request_id: id, brief: `signal-test ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
+  submit(id, worker = 'muse') { return this.cli(['submit', '--stdin', '--json', '--worker', worker], JSON.stringify({ schema_version: 1, request_id: id, brief: `signal-test ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
 }
 
 const main = await new Bridge('main', 'builtin').init();
@@ -130,8 +130,8 @@ async function signalBody(url) {
 
 try {
   await main.start();
-  const signalFile = path.join(main.config, 'signal-token.lark');
-  const urlFile = path.join(main.config, 'signal-url.lark');
+  const signalFile = path.join(main.config, 'signal-token.muse');
+  const urlFile = path.join(main.config, 'signal-url.muse');
   let url, token, oldToken;
   const tokenOf = u => u.split('/signal/')[1];
 
@@ -183,17 +183,53 @@ try {
   // A commit is visible on the first permitted signal read.
   const reqId = `req_sig_${randomUUID().slice(0, 8)}`;
   await check('submitting a job for the worker is visible on the next read', async () => {
-    assert.equal(main.submit(reqId).code, 0);
+    const submitted = main.submit(reqId);
+    assert.equal(submitted.code, 0, submitted.stderr);
+    assert.equal(JSON.parse(submitted.stdout).admission.worker_state, 'no_live_subscription',
+      'a signal token alone does not establish an authorized work connection');
     assert.equal(await signalBody(url), '{"work":true,"ready_queued":1}', 'first poll sees the commit');
   });
-  await check('claiming it is visible on the next read', async () => {
+  await check('a poll-only Muse receives normal work without a push subscription', async () => {
     const vendor = new Vendor(main);
     assert.equal(main.cli(['connect', 'allow-callback', CALLBACK]).code, 0);
-    main.start_window('lark');
+    main.start_window('muse');
     assert.equal((await vendor.register()).status, 201);
-    const lark = await vendor.connect('lark', { windowOpen: true });
-    const claim = await main.tool(lark.access, 'claim', { request_id: reqId, claimant: 'lark' });
+    const muse = await vendor.connect('muse', { windowOpen: true });
+    const nextId = `req_sig_${randomUUID().slice(0, 8)}`;
+    const submission = main.submit(nextId);
+    assert.equal(submission.code, 0, submission.stderr);
+    const accepted = JSON.parse(submission.stdout);
+    assert.equal(accepted.status, 'queued');
+    assert.equal(accepted.admission.start, 'queued');
+    assert.equal(accepted.admission.ahead.count, 1);
+    assert.equal(accepted.admission.worker_state, 'signal_poll', 'the bound poll route is available without push');
+    assert.equal(accepted.admission.reserved_until, undefined);
+    const ownedStatus = main.cli(['status', '--json']);
+    assert.equal(ownedStatus.code, 0, ownedStatus.stderr);
+    const worker = JSON.parse(ownedStatus.stdout).by_worker.muse;
+    assert.equal(worker.subscriptions_active, 0);
+    assert.equal(worker.queued_normal, 2);
+    assert.equal(worker.event_subscription.state, 'signal_poll');
+    assert.equal(worker.event_subscription.alert, null);
+    assert.equal(worker.queued_without_active_subscription, false);
+    assert.equal(worker.capacity.source, 'signal_policy');
+
+    main.advanceClock(60_000);
+    assert.equal(await signalBody(url), '{"work":true,"ready_queued":2}');
+    const pending = await main.tool(muse.access, 'list_pending');
+    assert.deepEqual(pending.value.assignments.map(row => row.request_id), [reqId, nextId]);
+    const claim = await main.tool(muse.access, 'claim', { request_id: reqId, claimant: 'muse' });
     assert.equal(claim.ok, true, JSON.stringify(claim));
+    const result = 'Exact result from the poll-only job.';
+    const finished = await main.tool(muse.access, 'finish', { request_id:reqId, claim_id:claim.value.claim_id,
+      outcome:'completed', summary:result, result });
+    assert.equal(finished.ok, true, JSON.stringify(finished));
+    const recovered = main.cli(['get', reqId, '--json']);
+    assert.equal(recovered.code, 0, recovered.stderr);
+    assert.equal(JSON.parse(recovered.stdout).report.result, result);
+    assert.equal(await signalBody(url), '{"work":true,"ready_queued":1}');
+    const following = await main.tool(muse.access, 'claim', { request_id: nextId, claimant: 'muse' });
+    assert.equal(following.ok, true, JSON.stringify(following));
     assert.equal(await signalBody(url), '{"work":false,"ready_queued":0}', 'first poll sees the claim');
   });
   await check('wrong, missing and look-alike tokens answer 404 with an empty body', async () => {
@@ -310,7 +346,7 @@ try {
 
   // Migration: the live single-worker host has one legacy signal-token file and a hook already polling its URL.
   await check('a legacy single signal-token file keeps answering for the one configured worker; no new file on a repeat call', async () => {
-    const solo = await new Bridge('solo', 'builtin', ['lark']).init();
+    const solo = await new Bridge('solo', 'builtin', ['muse']).init();
     roots.push(solo.home);
     solo.initSignalClock();
     clockedBridges.push(solo);
@@ -318,11 +354,11 @@ try {
     fs.writeFileSync(path.join(solo.config, 'signal-token'), `${legacyToken}\n`, { mode: 0o600 });
     try {
       await solo.start();
-      const privateUrl = path.join(solo.config, 'signal-url.lark');
+      const privateUrl = path.join(solo.config, 'signal-url.muse');
       assert.equal(solo.cli(['connect', 'signal-token']).stdout.trim(), privateUrl);
-      assert.equal(solo.cli(['connect', 'signal-token', '--worker', 'lark']).stdout.trim(), privateUrl);
+      assert.equal(solo.cli(['connect', 'signal-token', '--worker', 'muse']).stdout.trim(), privateUrl);
       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
-      assert.equal(fs.existsSync(tokenFile(solo, 'lark')), false);
+      assert.equal(fs.existsSync(tokenFile(solo, 'muse')), false);
       assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();

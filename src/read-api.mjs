@@ -1,3 +1,4 @@
+import { readAdmissionAccuracy } from './admission-accuracy.mjs';
 // Local operator reads. Keep SQL and storage names behind this versioned CLI interface.
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
@@ -6,7 +7,7 @@ import { parseWhen } from './inbox.mjs';
 import { lifecycleTypes } from './lifecycle.mjs';
 
 export const READ_API_SCHEMA_VERSION = 1;
-export const READ_API_COMMANDS = ['jobs', 'events'];
+export const READ_API_COMMANDS = ['jobs', 'events', 'admission-accuracy'];
 const jobStatuses = ['queued', 'claimed', 'finished', 'cancelled'];
 const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
 const defaultKinds = ['build', 'fix-loop', 'review'];
@@ -19,7 +20,8 @@ function requireAllowed(flag, value, allowed) {
 }
 
 function optionsFor(command, args) {
-  const allowed = new Set(['worker', 'since', 'cursor', 'limit', ...(command === 'jobs' ? ['status', 'kind', 'source'] : ['type'])]);
+  const allowed = new Set(command === 'admission-accuracy' ? ['worker', 'since'] :
+    ['worker', 'since', 'cursor', 'limit', ...(command === 'jobs' ? ['status', 'kind', 'source'] : ['type'])]);
   const options = {};
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--json') continue;
@@ -34,7 +36,7 @@ function optionsFor(command, args) {
   requireAllowed('type', options.type, eventTypes);
   const limit = options.limit === undefined ? 100 : Number(options.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('--limit must be an integer from 1 to 1000');
-  const since = options.since === undefined ? null : parseWhen(options.since);
+  const since = options.since === undefined ? (command === 'admission-accuracy' ? parseWhen('7d') : null) : parseWhen(options.since);
   return { ...options, limit, since: since === null ? null : new Date(since).toISOString() };
 }
 
@@ -54,6 +56,13 @@ function positionFor(cursor, command) {
 }
 
 export function readPage(file, command, options) {
+  if(command === 'admission-accuracy') {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=5000; BEGIN');
+      return { schema_version: READ_API_SCHEMA_VERSION, admission_accuracy:readAdmissionAccuracy(db,options) };
+    } finally { db.close(); }
+  }
   const position = positionFor(options.cursor, command);
   const where = [], params = [];
   const filter = (sql, value) => { if (value !== undefined && value !== null) { where.push(sql); params.push(value); } };

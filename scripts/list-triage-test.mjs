@@ -66,7 +66,8 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
   store.submit(body('t-blk', { execution_scope: 'implementation', scope_paths: ['src/a.mjs'], output_paths: ['src/new.mjs'] }), 't', 'e', 'owner');
   store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('t-blk', JSON.stringify({ error: 'destination_changed' }));
   const snap = store.destinationSnapshot.bind(store), appr = store.destinationApproval.bind(store);
-  store.destinationSnapshot = () => ({ revision: 'r', policy: { allowed: false } });
+  store.destinationSnapshot = (worker, execution, assignment, options) =>
+    assignment.request_id === 't-blk' ? { revision: 'r', policy: { allowed: false } } : snap(worker, execution, assignment, options);
   store.destinationApproval = () => null;
   const b = item('t-blk');
   const queuedIds = store.nextQueued(50, null, 'dot').next_queued.map(x => x.request_id);
@@ -74,6 +75,7 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
   assert(b && b.blocked === true, 'row did not become blocked: ' + JSON.stringify(b));
   for (const k of ['execution_scope', 'repos', 'scope_paths', 'scope_paths_total', 'output_paths', 'output_paths_total', 'priority', 'review']) assert(!(k in b), `blocked row exposes ${k}: ` + JSON.stringify(b));
   assert(JSON.stringify(Object.keys(b)) === '["kind","request_id","title","created_at","blocked"]', 'blocked row shape changed: ' + JSON.stringify(Object.keys(b)));
+  assert(queuedIds.includes('t-impl'), 'unrelated eligible work was suppressed');
   assert(!queuedIds.includes('t-blk'), 'blocked row offered in next_queued');
   log('a destination-blocked row announces no triage fields and is not in next_queued');
   store.db.prepare('DELETE FROM destination_blocks WHERE request_id=?').run('t-blk');
