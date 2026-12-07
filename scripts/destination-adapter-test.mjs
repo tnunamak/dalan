@@ -397,14 +397,14 @@ await row('holdDelivery is one transaction: a failure between its two writes lea
   real.db.close();
 });
 await row('classifyThread: an unknown latest run status holds the wake and names the status; known runnable statuses and no run at all do not',()=>{
-  for(const status of ['queued','paused','some_future_status','']) {
+  for(const status of ['paused','some_future_status','']) {
     const result=classifyThread({status:'active',latestRun:{status}});
     assert.equal(result.state,'held',`status ${JSON.stringify(status)} fails closed`);
     assert.match(result.reason,/not recognized/); assert.ok(result.reason.includes(JSON.stringify(status)||'""'));
   }
   const noStatus=classifyThread({status:'active',latestRun:{runId:'run_x'}});
   assert.equal(noStatus.state,'held'); assert.match(noStatus.reason,/null is not recognized/);
-  for(const latestRun of [{status:'completed'},{status:'running'},{status:'failed'},null,undefined]) assert.equal(classifyThread({status:'active',latestRun}).state,'active',JSON.stringify(latestRun));
+  for(const latestRun of [{status:'completed'},{status:'running'},{status:'queued'},{status:'starting'},{status:'failed'},null,undefined]) assert.equal(classifyThread({status:'active',latestRun}).state,'active',JSON.stringify(latestRun));
   for(const status of ['interrupted','cancelled','canceled']) assert.equal(classifyThread({status:'active',latestRun:{status}}).state,'held');
 });
 await row('a failed latest run is delivered, not held: the run errored on its own and a send resumes it',async()=>{
