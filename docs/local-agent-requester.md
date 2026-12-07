@@ -15,13 +15,21 @@ Submitting queues the job; it does not start the hosted agent. You will need to 
 
 ## Work with a continuing subagent
 
-Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file up to 4 KiB. Dalan checks the selection against the configured policy and scans the contents before submitting.
+Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file within the byte limit advertised by the connected bridge. Dalan checks the selection against the configured policy and scans the contents before submitting.
 
 1. Call `dalan_work_offer` with a fresh `assignment.request_id`, a named worker and your assignment. For a local brief, pass its relative name as `local_context_file` and set `require_local_context` to true. The reply includes a `subagent_id` and `request_id`. Keep both.
 2. Continue your own work. A queued offer can wait for the worker to poll. The bridge records acceptance and an observed work start separately.
 3. Recover the job with `dalan_work_recover` using both IDs. To list jobs on the handle, pass only the `subagent_id`. Use `dalan_work_questions` and `dalan_work_answer` with the same IDs for clarification.
 4. Call `dalan_work_follow` with the original `subagent_id`, the finished job as `prior_request_id`, and a fresh assignment ID. Wait for that job's own result.
 5. If you need to start locally before the worker accepts, call `dalan_work_withdraw` with both IDs and a stable `command_key`. Proceed locally if the decision is `withdrawn_while_queued`. If the worker already accepted, decide whether to wait, request a stop, or allow work to overlap. Retry a lost withdrawal reply with the same key.
+
+For work you have explicitly authorized to change repository files, put `execution_scope: "implementation"`, one input `{ "github_repo": "OWNER/REPO", "base_sha": "FULL_PUSHED_COMMIT_SHA" }`, and explicit `scope_paths` in the assignment JSON. Name an eligible worker. The selected evidence is context, not permission to write more paths.
+
+```sh
+dalan offer --file assignment.json --context-file Evidence.md --worker NAME --execution worker --json
+```
+
+The same MCP argument shape is `dalan_work_offer({ assignment, worker: "NAME", execution: "worker", local_context_file: "Evidence.md", require_local_context: true })`. Keep the returned request and subagent IDs. Use the same assignment and evidence with the original request ID for an exact replay, or recover it with `dalan_work_recover`. Leave read-only assignments read-only and use `--execution none` for their CLI offers.
 
 This route supports recovery by ID after a requester exits. Its calls work with ordinary MCP and return while a worker is still picking up the job. If your caller requires native MCP Tasks, set `require_native_tasks` so the offer is refused before any job is created.
 

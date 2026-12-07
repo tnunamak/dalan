@@ -26,7 +26,7 @@ import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { sensitivePolicyPaths } from './submission-policy.mjs';
+import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -479,6 +479,21 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
       }
 
+      if(name==='dalan_work_offer'&&a?.execution_scope==='implementation'&&
+         (args.local_context_file!==undefined||args.require_local_context===true)) {
+        const [source]=a.inputs, sha=/^[a-f0-9]{40}$/i;
+        const repo=/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+        if(typeof args.worker!=='string'||!args.worker)
+          throw unavailable('implementation_worker_required','Name the worker authorized to implement this assignment.');
+        if(a.inputs.length!==1||!source||typeof source.github_repo!=='string'||!repo.test(source.github_repo)||
+           typeof source.base_sha!=='string'||!sha.test(source.base_sha)||
+           (source.head_sha!==undefined&&(typeof source.head_sha!=='string'||source.head_sha.toLowerCase()!==source.base_sha.toLowerCase())))
+          throw unavailable('implementation_source_required','Pin the implementation to one repository and a full pushed base commit.');
+        if(!Array.isArray(a.scope_paths)||!a.scope_paths.length||!a.scope_paths.every(p=>p==='.'||isLiteralScopePath(p)))
+          throw unavailable('implementation_writable_scope_required','Select the repository paths this implementation may write.');
+        // Only validate the offer shape here. The owner route checks worker eligibility,
+        // pushed source, path policy and execution grants; the attachment grants none.
+      }
       if(args.require_local_context===true&&args.local_context_file===undefined)
         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
       if(args.local_context_file!==undefined) {
