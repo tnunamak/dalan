@@ -8,6 +8,7 @@ import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
+import {canonicalGithubRepo} from "./submission-policy.mjs";
 import {Store} from "./store.mjs";
 import {sdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
@@ -210,4 +211,11 @@ test('continuing exact replay, follow and owner history preserve the stored work
       [[first,'alpha'],[next,'alpha']]);
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
   }finally{store.db.close();}
+});
+
+test('exact spellings of one repository map to owner/repo and nothing else does',()=>{
+  for(const spelling of ['github.com/o/r','https://github.com/o/r','http://www.github.com/o/r.git','https://github.com/o/r/','o/r.git','o/r/'])
+    assert.equal(canonicalGithubRepo(spelling),'o/r',spelling);
+  for(const other of ['o/r','gitlab.com/o/r','https://github.com/o','https://github.com/o/r/pulls','github.com//r','o','github.com/o/r extra'])
+    assert.equal(canonicalGithubRepo(other),other,other);
 });
