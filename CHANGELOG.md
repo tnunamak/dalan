@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.54
+
+- `dalan status` answers in milliseconds instead of most of a second, so the capacity line shows a number for Dot and Muse even when they are full, instead of "unavailable".
+
 ## 0.9.53
 
 Requesters can now send authorized implementation work with a selected evidence file through the CLI or MCP and recover the original work after reconnecting.
