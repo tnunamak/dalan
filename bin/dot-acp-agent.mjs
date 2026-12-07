@@ -386,7 +386,7 @@ async function acquire(s, parsed, ctl) {
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       ...(continuing?{continuing}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
-      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
@@ -472,6 +472,8 @@ function admissionText(admission, attached) {
   if (worker_state === 'break') {
     const end = until_source === 'owner_reported' && typeof until === 'string' && Number.isFinite(Date.parse(until)) ? `estimated end ${until} (owner-reported)` : 'end unknown';
     line.push(`worker break ${end}${count(duration_ms) ? ` (${duration(duration_ms)} elapsed)` : ''}`);
+  } else if (worker_state === 'signal_poll') {
+    line.push('worker configured to poll the work signal');
   } else if (['live', 'paused', 'no_live_subscription'].includes(worker_state)) {
     line.push(`worker ${worker_state.replaceAll('_', ' ')}`);
   }

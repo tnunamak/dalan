@@ -33,11 +33,11 @@ Put this loop in the worker's standing instructions, for example in its schedule
 
 ### Claim several ready assignments in one call
 
-The opt-in `batch-claim-v1` catalog accepts `list_pending({ free_slots })` and `claim({ next, claimant, acquisition_id, lease_ms? })`. Reserve free slots in your executor before polling. Pass zero if none are free. Claim only slots you reserved for this cycle and reuse the same acquisition ID on a transport retry. On denial, release that local reservation. The bridge reports whether its offer came from declared slots or hosted advice. Hosted advice starts with one and uses observed completions and capacity pressure. Each returned claim is a separate grant with its own ID and epoch.
+The opt-in `batch-claim-v1` catalog accepts `list_pending({ free_slots })` and `claim({ next, claimant, acquisition_id, lease_ms? })`. Reserve free slots in your executor before polling. Pass zero if none are free. Claim only slots you reserved for this cycle and reuse the same acquisition ID on a transport retry. On denial, release that local reservation. The bridge reports whether the offer came from declared slots or service capacity advice. If this run can start several jobs, use the returned claim command before opening an individual assignment. If it can start one, declare one free slot. Each returned grant has its own ID and epoch.
 
 A worker that can send timed heartbeats may pass `heartbeat_ms` and `run_timeout_ms` together on claim. Read the effective heartbeat interval and deadlines from the returned claim. Use authorized activity or `get` with the current claim ID within that interval. A renewal cannot extend the wall-clock run deadline. For confirmed capacity pressure at finish, send `capacity_feedback: capacity_rate_limited` with the retry delay if known, or `capacity_unavailable` for exhausted executor capacity.
 
-The bridge takes ordinary, unskipped queued assignments in list order, limited by current free lanes. It stops at the first refusal and returns the admitted prefix. Cancelled, skipped, and resumable grants are not batch candidates. Native protocol jobs and policy work still use the explicit request ID or their existing acquisition path. A retry with the same batch arguments uses the original selection. If the bridge saved a nonempty selection and no grant committed, it can still try those same jobs. Once a grant commits, a retry can only recover grants from that batch that are still live. If the returned batch is partial, call `list_pending` to see what's ready and use a fresh acquisition ID for a new batch.
+The bridge offers eligible queued assignments in order up to the current grant capacity. A prior skip is diagnostic on the current batch route. Native protocol jobs and policy work use their existing acquisition paths. Repeating the same batch arguments returns the original sealed slot outcomes, including an empty batch or grants that have since ended. Current grants are separate from that receipt. For more work, call `list_pending` again and use a fresh acquisition ID.
 
 Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.
 
@@ -66,7 +66,7 @@ dalan connect signal-token --worker NAME --rotate  # replace it; the old URL ans
 
 Each worker has its own URL. A hook with one worker's URL cannot see other workers' queues.
 
-The answer is exactly `{"work":true}` or `{"work":false}`. It has no job ids, titles or counts. A wrong token gets `404`, the same as any unknown path. The bridge recomputes the answer at most once every 10 seconds.
+The answer contains a `work` boolean and a `ready_queued` count for that worker. It contains no job IDs or titles. A wrong token gets `404`, the same as any unknown path. Each accepted poll reads the current queue. A worker with a configured polling route can receive work without registering a push subscription.
 
 On the bridge computer, run `dalan connect signal-token --worker NAME` once. Transfer the private file it names to the worker host over a trusted channel and keep it mode 0600. The hook needs only that file, not Dalan's owner socket or connector credentials.
 

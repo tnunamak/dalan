@@ -48,13 +48,16 @@ try {
   const stale=await rpc('claim',{request_id:won.request_id,claimant:rival.claimant,acquisition_id:'collision-named-cycle'});
   assert.equal(stale.isError,true);
   assert.equal(JSON.parse(stale.content[0].text).error,'claim_busy');
-  assert.deepEqual(parse(await rpc('claim',rival)).claims,[]);
+  const empty=parse(await rpc('claim',rival));
+  assert.deepEqual(empty.claims,[]);
+  assert.ok(empty.acquisition_receipt);
   assert.equal(parse(await rpc('list_pending')).ready_queued,0);
 
   assert.equal((await submit('req_after_collision')).status,200);
-  const retry=await rpc('claim',rival);
-  assert.equal(retry.isError,true);
-  assert.match(retry.content[0].text,/acquisition_id was already used/);
+  const retry=parse(await rpc('claim',rival));
+  assert.equal(retry.retry,true);
+  assert.deepEqual(retry.claims,[]);
+  assert.deepEqual(retry.acquisition_receipt,empty.acquisition_receipt);
   const refreshed=parse(await rpc('list_pending'));
   assert.equal(refreshed.assignments[0].request_id,'req_after_collision');
   const [following]=parse(await rpc('claim',{...rival,acquisition_id:'collision-new-cycle'})).claims;

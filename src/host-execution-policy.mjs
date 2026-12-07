@@ -31,10 +31,19 @@ export function hostCheckAuthorization(repo, checkId, expectedSpec = null, assig
   return { spec };
 }
 
+export function isFilteredHostRead(assignment) {
+  const input=assignment?.inputs?.length===1?assignment.inputs[0]:null;
+  return assignment?.filtered_host_read===true&&assignment.execution_scope==='read-only'&&
+    assignment.scope_paths?.length===1&&assignment.scope_paths[0]==='.'&&
+    Array.isArray(assignment.scope_excluded)&&assignment.scope_excluded.length>0&&
+    !assignment.paged_read_scope&&!assignment.output_paths?.length&&assignment.checks===undefined&&
+    typeof input?.github_repo==='string'&&/^[a-f0-9]{40}$/.test(input.base_sha??'')&&
+    (!input.head_sha||input.head_sha===input.base_sha)&&input.input_patch===undefined;
+}
 export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expectedSpec=null,excludedPathsAbsent=false) {
   const scope=assignment.scope_paths;
   const narrow=Array.isArray(scope)&&scope.length&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
-  if(assignment.paged_read_scope===true||narrow||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
+  if(assignment.paged_read_scope===true||narrow||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
   }
   if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
