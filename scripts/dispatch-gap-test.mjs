@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store, expiredError } from '../src/store.mjs';
-import { parseWorkers } from '../src/workers.mjs';
+import { destinationDisclosure, parseWorkers } from '../src/workers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 import { validateSubmission } from '../src/submission-policy.mjs';
 
@@ -62,12 +62,27 @@ try {
   }
   // a head that list_pending marks blocked (waiting on a destination approval) is not named: the worker cannot claim it now
   {
-    const s=fresh('submit-head-blocked');
+    const connection={issuer:'https://fixture.invalid',subject:'local-principal',client_id:'fixture-client'};
+    const profile=provider=>parseWorkers({workers:{dot:{connections:[connection],destination:{
+      operator:'Fixture operator',provider,data_categories:['assignment'],retention:null,training:null,terms:null
+    }}}});
+    let current=profile('Provider A');
+    const s=new Store(join(home,'submit-head-blocked.db'),{now:()=>now,capacity:3,limits,
+      workers:current,destinationProfile:()=>current});
+    s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+480*HOUR).toISOString(),
+      connection.subject,'dot',connection);
     const wakes=()=>s.db.prepare("SELECT body FROM notifications WHERE kind='event' ORDER BY rowid").all().map(r=>JSON.parse(r.body).data.request_id);
-    submit(s,'b1');submit(s,'b2');deliverAll(s);
-    s.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('b1','{}');
-    submit(s,'b3');
+    const submitApproved=id=>{
+      const work=payload(id),revision=destinationDisclosure(current,'dot','host',work).revision;
+      s.submit(work,'t','e','owner',false,null,'normal',null,work,null,'dot','host','host',null,null,null,null,revision);
+      now+=1000;
+    };
+    submitApproved('b1');deliverAll(s);
+    current=profile('Provider B');
+    submitApproved('b2');deliverAll(s);
+    submitApproved('b3');
     assert(wakes().at(-1)==='b2','the wake skips the blocked head b1 and names b2: '+JSON.stringify(wakes()));
+    s.db.close();
     log('the submit wake skips a head that is blocked on a destination approval');
   }
   // a claim refused for expiry tells the lane to list again before it claims another assignment
@@ -202,9 +217,9 @@ try {
     submit(s,'full-1','full-2','full-3');
     for (const id of ['full-1','full-2','full-3']) s.claim(id,'test',`principal-${legacyWorker}`,3);
     const submitSecond=id=>{const row=payload(id);s.submit(row,'t','e','owner',false,null,'normal',null,row,null,'second');now+=1000;};
+    const oldestAt=now;
     submitSecond('skip-second');
     now+=5*MIN;
-    const readyAt=now;
     submitSecond('ready-second');
     s.db.prepare("UPDATE assignments SET skipped_at=? WHERE request_id='skip-second'").run(s.stamp());
     now+=2*MIN;
@@ -213,9 +228,10 @@ try {
       'unchanged legacy dispatch '+JSON.stringify(legacy));
     assert(workersDispatch?.dot.state==='full'&&workersDispatch.dot.free_lanes===0,'dot must report full');
     const second=workersDispatch?.second;
-    assert(second?.state==='dispatch_gap'&&second.free_lanes===3&&second.queued_live===1&&second.oldest_unclaimed_age_ms===now-readyAt,
+    assert(second?.state==='dispatch_gap'&&second.free_lanes===3&&second.queued_live===2&&second.oldest_unclaimed_age_ms===now-oldestAt&&
+      second.oldest_unclaimed_request_id==='skip-second',
       'second worker independent dispatch '+JSON.stringify(second));
-    log('per-worker dispatch separates full, free and skipped work without changing legacy fields');
+    log('per-worker dispatch includes modern queued work with historical skip marks and preserves legacy fields');
   }
   // submit lint: an unknown scope path comes with a suggestion that drops it
   {
