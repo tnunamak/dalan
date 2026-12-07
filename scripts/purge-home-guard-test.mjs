@@ -1,5 +1,5 @@
 // `--remove --purge-home` deletes a bridge home. It must not do that under a service that still uses the home:
-// a unit or launch agent (of any name) that names the home, or a process that holds the bridge database open.
+// a unit or launch agent (of any name) that names the home, or a process that holds a home database open.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -106,6 +106,62 @@ test('lsof that ran and found nothing, or found a holder, is a definite answer',
   assert.deepEqual(withHolder, { holders: [{ pid: '4242', command: 'node' }], unknown: null });
   // A holder that was found stays a holder even when lsof also exited with an error.
   assert.equal(darwinProbe(home, lsofResult({ status: 1, stderr: 'warn', stdout: `p4242\ncnode\nn${home}/bridge.db\n` })).holders.length, 1);
+});
+
+test('purge refuses while a process holds the notification database open', async () => {
+  const f = fixture(process.platform === 'darwin' ? 'darwin' : 'linux');
+  let holder;
+  try {
+    const dbDir = path.join(f.home, '.local/share/dalan');
+    fs.mkdirSync(dbDir, { recursive: true });
+    const db = path.join(dbDir, 'notify-sent.db');
+    fs.writeFileSync(db, '');
+    holder = spawn(process.execPath, ['-e', `require('fs').openSync(${JSON.stringify(db)},'r'); console.log('open'); setInterval(()=>{},1000)`], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await new Promise(resolve => holder.stdout.once('data', resolve));
+    assert.throws(() => run(['--remove', '--worker', 'fern', '--home', f.home, '--purge-home'], f.seams), error => {
+      assert.match(error.message, new RegExp(`\\b${holder.pid}\\b`), `names the process: ${error.message}`);
+      assert.match(error.message, /kept/);
+      return true;
+    });
+    assert(fs.existsSync(f.home), 'the home is kept');
+  } finally { if (holder && holder.exitCode === null) holder.kill('SIGKILL'); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('lsof holders include notify-sent.db and its sidecars, narrowly', () => {
+  const home = '/nonexistent/bridge-home';
+  for (const name of ['bridge.db', 'bridge.db-wal', 'bridge.db-shm', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm']) {
+    const r = darwinProbe(home, lsofResult({ status: 0, stdout: `p4242\ncnode\nn${home}/.local/share/dalan/${name}\n` }));
+    assert.deepEqual(r.holders, [{ pid: '4242', command: 'node' }], name);
+  }
+  for (const file of [`${home}-two/notify-sent.db`, `${home}/notify-sent.db.bak`, `${home}/xnotify-sent.db`, `${home}/notify-sent.db-wal2`, `${home}/delivery-acks.db`]) {
+    const r = darwinProbe(home, lsofResult({ status: 0, stdout: `p4242\ncnode\nn${file}\n` }));
+    assert.deepEqual(r.holders, [], file);
+  }
+  const self = darwinProbe(home, lsofResult({ status: 0, stdout: `p${process.pid}\ncnode\nn${home}/notify-sent.db\n` }));
+  assert.deepEqual(self.holders, [], 'this process is excluded');
+});
+
+test('linux: fake /proc holders include notify-sent.db and its sidecars, narrowly', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-probe-'));
+  try {
+    const home = path.join(root, 'h');
+    const proc = path.join(root, 'proc');
+    fs.mkdirSync(path.join(proc, '4242/fd'), { recursive: true });
+    fs.writeFileSync(path.join(proc, '4242/cmdline'), 'node\0server\0');
+    for (const name of ['bridge.db', 'bridge.db-wal', 'notify-sent.db', 'notify-sent.db-wal', 'notify-sent.db-shm']) {
+      const link = path.join(proc, '4242/fd/3');
+      fs.rmSync(link, { force: true });
+      fs.symlinkSync(path.join(home, '.local/share/dalan', name), link);
+      assert.deepEqual(bridgeDatabaseHolders(home, { platform: 'linux', procRoot: proc }).holders,
+        [{ pid: '4242', command: 'node server' }], name);
+    }
+    for (const target of [path.join(`${home}-two`, 'notify-sent.db'), path.join(home, 'notify-sent.db.bak'), path.join(home, 'xnotify-sent.db')]) {
+      const link = path.join(proc, '4242/fd/3');
+      fs.rmSync(link, { force: true });
+      fs.symlinkSync(target, link);
+      assert.deepEqual(bridgeDatabaseHolders(home, { platform: 'linux', procRoot: proc }).holders, [], target);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('linux: an unreadable /proc, or an fd list that fails to read, is "unknown"', () => {

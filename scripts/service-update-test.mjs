@@ -34,6 +34,30 @@ function fixture(overrides = {}) {
   };
   return { home, events, seams, repo };
 }
+test('the updater seals a modern bridge before stopping it and copying state', async () => {
+  const f=fixture();
+  const probe=f.seams.probeService;
+  f.seams.probeService=async home=>({...await probe(home),restart_drain:true});
+  const journal=path.join(f.home,'update-transaction.json');
+  f.seams.sealServiceRestart=async home=>{
+    assert.equal(home,f.home);
+    assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).phase,'prepared');
+    assert.equal(fs.existsSync(path.join(home,'update-backup','snapshot')),false);
+    f.events.push('sealed');
+  };
+  assert.equal((await updateService({home:f.home},f.seams)).outcome,'updated');
+  assert.deepEqual(f.events.slice(0,3),['install','sealed','stop']);
+});
+test('a failed restart drain keeps the running service and its selection', async () => {
+  const f=fixture();
+  const probe=f.seams.probeService;
+  f.seams.probeService=async home=>({...await probe(home),restart_drain:true});
+  f.seams.sealServiceRestart=async()=>{throw new Error('fixture seal failure');};
+  await assert.rejects(updateService({home:f.home},f.seams),/fixture seal failure/);
+  assert.deepEqual(f.events,['install']);
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
+  assert.equal(fs.existsSync(path.join(f.home,'update-transaction.json')),false);
+});
 function interruptedSwitch(f, { config = 'present', receiptCommitted = false } = {}) {
   const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
   fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));

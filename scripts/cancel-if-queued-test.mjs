@@ -115,6 +115,31 @@ try {
     assert.ok(!Object.hasOwn(started,'claim_id'));
     console.log('PASS keyed withdrawal replay and reservation, accepted lease, and fenced start evidence are distinct');
   } finally { reservations.db.close(); }
+  // A reservation loses its lane credit immediately when the exact input is no longer available.
+  let pinMaterialized=true;
+  const pin='a'.repeat(40), caller='req_reserved_pin', filler='req_filler_ready';
+  const credit=new Store(':memory:',{now:()=>now,workers,capacity:1,
+    repositoryReady:snapshot=>snapshot.inputs.length===0||pinMaterialized});
+  try {
+    credit.subscribe('fixture-reservation','http://127.0.0.1:1/hook','local fixture material',
+      new Date(now+60_000).toISOString(),identity.subject,'dot',identity);
+    const waiting={...payload(caller),inputs:[{repo:'fixture/project',ref:pin,base_sha:pin}]};
+    credit.submit(waiting,none,'','owner',false,null,'normal',null,waiting,null,'dot',null,'none',...Array(10).fill(null),true);
+    credit.submit(payload(filler),none,'','owner',false,null,'background');
+    assert.equal(credit.admissionReservation('dot')?.request_id,caller);
+    assert.equal(credit.freeLanes(identity.subject,'dot'),0);
+    pinMaterialized=false;
+    assert.equal(credit.listPending('dot').some(row=>row.request_id===caller),false);
+    assert.equal(credit.admissionReservation('dot'),null);
+    assert.equal(credit.freeLanes(identity.subject,'dot'),1);
+    const fillerClaim=credit.claim(filler,'fixture',identity.subject,1,null,'dot');
+    assert.equal(credit.get(caller).status,'queued');
+    credit.finish(filler,fillerClaim.claim_id,'completed','done','done',identity.subject,null,'dot');
+    pinMaterialized=true;
+    assert.equal(credit.listPending('dot')[0].request_id,caller);
+    assert.ok(credit.claim(caller,'fixture',identity.subject,1,null,'dot').claim_id);
+    console.log('PASS stale admission reservation relinquishes its lane while the exact input is unavailable');
+  } finally { credit.db.close(); }
   // Real CLI subprocess + production SQLite Store. Replace only the Unix HTTP transport
   // with an in-process fixture, so this also runs where Unix socket listeners are blocked.
   const cliDb=join(dir,'cli.db'), fixture=join(dir,'transport.mjs'), ownerFile=join(dir,'owner-fixture');

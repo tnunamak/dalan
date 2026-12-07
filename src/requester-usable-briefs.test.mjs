@@ -12,24 +12,25 @@ import {accountBytes} from './work-order.mjs';
 
 const base={schema_version:1,request_id:'fixture-long-context',brief:'The note mentions /home/example/paper.md and .env as prose.',inputs:[],
   execution_scope:'read-only',expected_output:'one finding'};
-test('64 KiB exact selection and inert filename references preserve authorized owner work',()=>{
+test('256 KiB exact selection and inert filename references preserve authorized owner work',async()=>{
   const root=mkdtempSync(join(tmpdir(),'dalan-inert-brief-'));
-  const make=selection=>captureRequesterLocalContext({root,selection,localRequester:true,
+  const make=(selection,maxBytes)=>captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
     policy:{excludedPaths:[],credentialPathTerms:[]}});
   try{
     const seed='This is a note about /home/example/example.md and .env, not files to open.\r\n';
-    const text=seed+'z'.repeat(65536-Buffer.byteLength(seed));
+    const text=seed+'é'.repeat(1024)+'z'.repeat(262144-Buffer.byteLength(seed)-2048);
     writeFileSync(join(root,'example.md'),text);writeFileSync(join(root,'secrets.txt'),'benign fixture');
     writeFileSync(join(root,'too-large.md'),text+'z');
     const snap=make('example.md');
     assert.equal(snap.text,text);
     assert.throws(()=>make('secrets.txt'),x=>x.code==='context_path_withheld');
+    assert.throws(()=>make('vendor.secrets/token-store.md'),x=>x.code==='context_path_withheld');
     assert.throws(()=>make('too-large.md'),x=>x.code==='context_too_large');
     const wire=withRequesterLocalContext(base,snap);
     assert.throws(()=>validateSubmission(wire),/brief|sensitive/);
     const validated=validateSubmission(wire,{privateOwnerProse:true});
     assert.deepEqual(decodeRequesterLocalContext(validated.brief),snap);
-    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,65536);
+    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,262144);
     assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).over_by.brief,0);
     assert(accountBytes(wire,validated).over_by.brief>0);
     assert.throws(()=>validateSubmission({...wire,brief:wire.brief+'bad'},{privateOwnerProse:true}),x=>x.code==='context_too_large');
@@ -46,10 +47,14 @@ test('64 KiB exact selection and inert filename references preserve authorized o
       assert.deepEqual(decodeRequesterLocalContext(reply.assignment.brief),snap);
       assert.deepEqual(decodeRequesterLocalContext(restarted.get(validated.request_id).assignment.brief),snap);
     }finally{restarted.db.close();}
-    let calls=0;
-    const requester=createRequesterWorkRoute({call:()=>{calls++;throw Error('wire should not open');},credential:()=>{throw Error('owner should not resolve');},capture:make});
-    return requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true})
-      .then(r=>{assert.equal(r.structuredContent.code,'context_too_large');assert.match(r.structuredContent.error,/65,536/);assert.equal(calls,0);});
+    const requester=createRequesterWorkRoute({
+      call:route=>{assert.equal(route,'/requester-capabilities');return {selected_context_max_bytes:262144};},
+      credential:()=>{throw Error('owner should not resolve');},
+      capture:make,
+    });
+    const refusal=await requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true});
+    assert.equal(refusal.structuredContent.code,'context_too_large');
+    assert.match(refusal.structuredContent.error,/262,144/);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 

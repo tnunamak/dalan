@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
 const home=fs.mkdtempSync(path.join(root,'quiesce-admission-'));
-const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0',DALAN_CATALOG_PROFILE:'batch-claim-v1'};
 const barrier=path.join(home,'hold-dispatch');
 const entered=path.join(home,'dispatch-entered');
 const preload=path.join(home,'quiesce-preload.mjs');
@@ -78,7 +79,7 @@ try {
   assert.ok(claim.claim_id);
   const idle=await admin('/quiesce',undefined,op,'GET');
   assert.equal(idle.status,200,JSON.stringify(idle.body));
-  assert.deepEqual(Object.keys(idle.body).sort(),['admitted_in_flight','delivery_in_flight','host_checks_unverified','live_leases','on']);
+  assert.deepEqual(Object.keys(idle.body).sort(),['admitted_in_flight','delivery_in_flight','host_checks_unverified','live_leases','on','phase']);
   assert.equal(idle.body.on,false);assert.equal(idle.body.admitted_in_flight,0);assert.equal(idle.body.live_leases,1);
   const before=await admin('/claims',undefined,op,'GET');
   // on: an effectful call is refused with a retryable message; the lease row is unchanged
@@ -105,22 +106,66 @@ try {
   // the fixture worker's one lane is still held by ids[0], so a claim now fails on capacity: proof the quiesce gate is off
   const afterOff=await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'});
   assert.equal(afterOff.isError,true);assert.doesNotMatch(afterOff.content[0].text,/paused for a restart/);
+  const drain=await admin('/quiesce',{on:true,phase:'draining'},op);
+  assert.equal(drain.body.phase,'draining');
+  assert.equal(parse(await rpc('list_pending')).claims_accepted,false);
+  const blockedSubmit=await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment('req_quiesce_3')});
+  assert.equal(blockedSubmit.status,503);
+  assert.equal(blockedSubmit.body.code,'bridge_quiescing');
+  const committedOffer={delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(ids[1])};
+  const replay=await admin('/submit',committedOffer);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.duplicate,true);
+  assert.equal(replay.body.request_id,ids[1]);
+  const wrongOwner=await admin('/submit',{...committedOffer,owner_token:'other-owner'});
+  assert.equal(wrongOwner.status,503);
+  assert.equal(wrongOwner.body.code,'bridge_quiescing');
+  const duringClaim=await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'});
+  assert.equal(duringClaim.isError,true);
+  assert.match(duringClaim.content[0].text,/paused for a restart/);
+
   const held=rpc('progress',{request_id:ids[0],claim_id:claim.claim_id,note:'owned barrier'});
   void held.catch(()=>{});
   await until(()=>fs.existsSync(entered),'call did not reach admitted barrier');
-  const toggled=await admin('/quiesce',{on:true},op);
+  const toggled=await admin('/quiesce',{on:true,phase:'sealed'},op);
   assert.equal(toggled.status,200);
   assert.equal(toggled.body.admitted_in_flight,1);
-  assert.ok(parse(await rpc('get',{request_id:ids[0]})));
+  assert.equal(toggled.body.phase,'sealing');
+  const lateGet=await rpc('get',{request_id:ids[0],claim_id:claim.claim_id});
+  assert.equal(lateGet.isError,true);
+  assert.equal(lateGet.structuredContent.code,'bridge_quiescing');
   fs.writeFileSync(barrier,'release');
   parse(await held);
-  assert.equal((await admin('/quiesce',undefined,op,'GET')).body.admitted_in_flight,0);
+  const sealed=await admin('/quiesce',undefined,op,'GET');
+  assert.equal(sealed.body.admitted_in_flight,0);
+  assert.equal(sealed.body.phase,'sealed');
+  const sealedReplay=await admin('/submit',committedOffer);
+  assert.equal(sealedReplay.status,503);
+  assert.equal(sealedReplay.body.code,'bridge_quiescing');
+  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{readOnly:true});
+  try {
+    const snapshot=()=>['claims','progress','reports','worker_calls'].map(table=>db.prepare(`SELECT * FROM ${table}`).all());
+    const stable=snapshot();
+    assert.equal((await rpc('get',{request_id:ids[0],claim_id:claim.claim_id})).structuredContent.code,'bridge_quiescing');
+    assert.equal((await rpc('finish',{request_id:ids[0],claim_id:claim.claim_id,outcome:'completed',result:'late'})).structuredContent.code,'bridge_quiescing');
+    assert.deepEqual(snapshot(),stable,'sealed requests cannot touch leases, progress, reports or activity');
+  } finally { db.close(); }
   await stop();
   start();
   await until(()=>port,'isolated restarted server did not become ready');
   const restarted=await admin('/quiesce',undefined,op,'GET');
   assert.equal(restarted.status,200);
   assert.equal(restarted.body.on,false);
+  assert.equal((await admin('/quiesce',{on:true,phase:'draining'},op)).body.phase,'draining');
+  const accepted=parse(await rpc('finish',{request_id:ids[0],claim_id:claim.claim_id,outcome:'completed',result:'Finished during drain'}));
+  assert.ok(accepted.receipt_id);
+  assert.equal(accepted.next_job,undefined,'a held finish does not acquire more work during drain');
+  assert.equal((await admin('/quiesce',{on:true,phase:'sealed'},op)).body.phase,'sealed');
+  await stop();
+  start();
+  await until(()=>port,'isolated restarted server did not become ready');
+  const recovered=parse(await rpc('finish',{request_id:ids[0],claim_id:claim.claim_id,outcome:'completed',result:'Finished during drain'}));
+  assert.equal(recovered.receipt_id,accepted.receipt_id);
   console.log('PASS quiesce refuses effectful calls, preserves leases and reads, drains admitted work, reopens and resets on restart');
 } finally {
   fs.writeFileSync(barrier,'release');
