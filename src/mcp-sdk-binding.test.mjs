@@ -166,6 +166,16 @@ test('continuing worker selection considers only eligible candidates and is dete
   ])assert.throws(()=>resolveContinuingWorker(input),error=>error.continuing_selection_code===code);
 });
 
+test('a refused pin names the check that refused it',()=>{
+  const refusals=new Map([['alpha','repository github.com/o/r is not allowed for worker "alpha"']]);
+  assert.throws(()=>resolveContinuingWorker({pin:'alpha',candidates:[],refusals}),
+    error=>error.continuing_selection_code==='no_eligible_worker'&&error.continuing_selection_detail===refusals.get('alpha'));
+  assert.throws(()=>resolveContinuingWorker({candidates:[],refusals}),
+    error=>error.continuing_selection_detail.startsWith('alpha: repository github.com/o/r'));
+  assert.throws(()=>resolveContinuingWorker({pin:'alpha',candidates:[]}),
+    error=>error.continuing_selection_code==='no_eligible_worker'&&error.continuing_selection_detail===undefined);
+});
+
 test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',()=>{
   const workers=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'none'},{builtin:true});
   const store=new Store(':memory:',{workers});

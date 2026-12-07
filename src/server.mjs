@@ -1996,6 +1996,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
+      const refusals=new Map();
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
@@ -2018,7 +2019,11 @@ const adminServer=http.createServer(async(req,res)=>{
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
             admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
-        }catch{return null;}
+        }catch(error){
+          // Keep the first check that refused each worker, so the requester can correct that field.
+          if(typeof error?.message==='string'&&!refusals.has(name))refusals.set(name,publicErrorText(error,'worker eligibility').slice(0,300));
+          return null;
+        }
       };
       // Ordinary legacy submissions retain their original selection and wire.
       // Exact continuing replays and successors retain authenticated binding.
@@ -2028,7 +2033,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
       const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
       const target=continuingSelection&&!legacyContinuing
-        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,
+        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
@@ -2525,7 +2530,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
-    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null}:{}),
+    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   }
 });
