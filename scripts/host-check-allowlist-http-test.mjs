@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { stopChild } from '../src/test-support/process.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirror.mjs';
 
 // Keep the socket short and the cache under private owner-controlled parents.
 const scratch = path.join(os.homedir(), '.tmp');
@@ -30,6 +31,7 @@ fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify(manifest));
 fs.writeFileSync(path.join(repo,'package-lock.json'),JSON.stringify({...manifest,lockfileVersion:3,packages:{'':manifest}}));
 git('add', '.'); git('commit', '-qm', 'fixture');
 const base = git('rev-parse', 'HEAD');
+const mirror = seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'host-policy-test', use: 'sig' };
 const jwks = http.createServer((req, res) => res.end(JSON.stringify({ keys: [jwk] })));
@@ -111,10 +113,8 @@ try {
     const workspaceManifest={...manifest,workspaces:['packages/*']};
     fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify(workspaceManifest));
     git('add','.');git('commit','-qm','workspaces');
-    // The bridge's mirror was cloned at the first claim: bring the new commit into it, as the real admission fetch does.
-    const mirrors=[];const walk=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory()){if(entry.name==='fixture.git')mirrors.push(full);else if(entry.name!=='node_modules'&&entry.name!=='.git')walk(full);}}};walk(home);
-    assert.equal(mirrors.length,1,`one mirror, saw ${mirrors}`);
-    assert.equal(spawnSync('git',['-C',mirrors[0],'fetch','-q',repo,'+refs/heads/*:refs/heads/*'],{encoding:'utf8'}).status,0,'mirror fetch');
+    // Bring the newly pinned fixture commit into the already-prepared mirror.
+    assert.equal(spawnSync('git',['-C',mirror,'fetch','-q',repo,'+refs/heads/*:refs/heads/*'],{encoding:'utf8'}).status,0,'mirror fetch');
     const wsId=`req_${randomUUID()}`;
     const wsAssignment={...assignment,request_id:wsId,inputs:[{github_repo:'example-owner/fixture',base_sha:git('rev-parse','HEAD')}]};
     const wsStore=new Store(dbPath);

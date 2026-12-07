@@ -13,14 +13,6 @@ export function loadMainThreadIds(file=defaultPath(os.homedir(),'.config/dot-bri
   return ids;
 }
 
-export function loadBackgroundMaxInFlight(file=defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
-  if(!fs.existsSync(file)) return 4;
-  if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
-  const limit=JSON.parse(fs.readFileSync(file,'utf8')).background_max_in_flight??4;
-  if(!Number.isInteger(limit)||limit<1||limit>10) throw new Error('invalid background_max_in_flight');
-  return limit;
-}
-
 // Backstop for agents that sweep T3 history: off makes the read tools answer with a short stub.
 export function t3ReadToolsOff(file=defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
   if(!fs.existsSync(file)) return false;

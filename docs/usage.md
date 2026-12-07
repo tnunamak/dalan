@@ -127,6 +127,8 @@ Each window also reports `pickup_wait` (p50/p90 of queued-to-claimed time for as
 
 Lifecycle history starts at the first recorded event (including any verified backfill): time before that is unknown, so it leaves the denominator and the shares, and `window.covered_fraction` reports how much of the window the history covers. The `status --explain` line reads `util24h=PCT%(of N lanes) util7d=...(of N lanes,covered PCT%) idle_while_queued24h=... iwq_waiting24h=... idle_while_queued7d=... iwq_waiting7d=...` (`iwq_waiting` is `idle_while_waiting_queued`); `working/claimed` is the share of claimed time spent working, not of lane capacity.
 
+**Result delivery** uses retained terminal delivery records in the selected report window. In `dalan metrics --json`, `uncertain_deliveries` groups counts by destination route type and returns up to 100 detail rows, oldest unresolved first. A persisted, bound host acknowledgment counts as `receipt_observed`; transport acceptance, retry, or an ordinary result read alone does not. An existing delivery without an acknowledgment is `uncertain`, not necessarily lost. A legacy result missing its terminal delivery record is `evidence_missing`. Repeated legacy notifications for the same result and route count once; separate durable waiter deliveries count independently. Report text and destination addresses are omitted. These are retained delivery records, not reconstructed history for pruned jobs.
+
 ### Older requests and local access
 
 A request made before owner receipts existed has no owner receipt; an operator may explicitly adopt one with `dalan reconcile ID --adopt --json` before owner controls work. The mode 0600 socket and receipts prevent accidents, but processes under the same Unix UID can access them.
