@@ -41,7 +41,7 @@ try {
   const first=await admin(request);assert.equal(first.status,200,JSON.stringify(first.body));assert.equal(first.body.duplicate,false);
   const other=await admin({...request,command_key:'another-key'});assert.equal(other.status,400);assert.match(other.body.error,/^EXISTS:/);
   const changed=await admin({...request,assignment:{...request.assignment,brief:'changed intent'}});assert.equal(changed.status,400);assert.match(changed.body.error,/^KEY_CONFLICT:/);
-  const foreign=await admin({...request,owner_token:'foreign-owner',command_key:'another-key'});assert.equal(foreign.status,400);assert.match(foreign.body.error,/invalid owner capability/);assert.doesNotMatch(foreign.body.error,/EXISTS|KEY_CONFLICT/);
+  const foreign=await admin({...request,owner_token:'foreign-owner',command_key:'another-key'});assert.equal(foreign.status,400);assert.equal(foreign.body.code,'owner_access_unavailable');assert.doesNotMatch(foreign.body.error,/EXISTS|KEY_CONFLICT/);
   assert.deepEqual(snapshot(id),{assignments:1,commands:1,events:1});
   const c=side.claim(id,'holder');side.finish(id,c.claim_id,'completed','finished after original submission','result');
   await stop('SIGKILL');await start();

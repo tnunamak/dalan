@@ -5,7 +5,6 @@
   },
   "src/acp-bridge.mjs": {
     "imports": [
-      "../integrations/t3/acp-kit/src/capability.mjs",
       "../integrations/t3/acp-kit/src/t3-envelope.mjs"
     ],
     "tokens": 0
@@ -385,6 +384,14 @@
   "src/request-log.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/requester-advice.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/requester-advice.test.mjs": {
+    "imports": [],
+    "tokens": 2
   },
   "src/restore-check.mjs": {
     "imports": [],

@@ -22,7 +22,12 @@ try {
   assert.equal(adapter.q('SELECT count(*) n FROM job_questions WHERE request_id=?',id)[0].n,1);
   result=await adapter.mcp('W1','get',{request_id:id});assert.equal(result.value.questions[0].question_id,'Q');assert(!('claim_id' in result.value.questions[0]));assert(!('subject' in result.value.questions[0]));
   const before=noMutation(id);
-  result=await adapter.admin('POST','/answer',{id,question_id:'Q',text:'wrong capability'},'incorrect');assert.match(result.error,/invalid owner capability/);assert.equal(noMutation(id),before);
+  const answerRoute='/answer', wrongAnswer={id,question_id:'Q',text:'wrong capability'};
+  const wrongOwner=await adapter.admin('POST',answerRoute,wrongAnswer,'incorrect');
+  assert.equal(wrongOwner.errorCode,'owner_access_unavailable');
+  const missingWork=await adapter.admin('POST',answerRoute,{...wrongAnswer,id:adapter.requestId('unknown_question_http')},'incorrect');
+  assert.deepEqual(wrongOwner,missingWork,'wrong-owner and unknown work share the same public refusal');
+  assert.equal(noMutation(id),before);
   result=await adapter.admin('POST','/answer',{id,question_id:'absent',text:'missing'},cap);assert.match(result.error,/NO_QUESTION/);assert.equal(noMutation(id),before);
   result=await adapter.admin('POST','/note',{id,text:'ordinary note'},cap);assert(result.value);
   result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/NO_ANSWER/);
@@ -32,7 +37,8 @@ try {
   result=await tool('W2','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded/);assert.equal(noMutation(id),answered);
   await adapter.control({op:'restart'});
   result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.equal(result.value.answer,'Option A');
-  result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'done',result:'Option A'});assert(result.value);
+  result=await adapter.mcp('W1','get',{request_id:id});assert(result.value);
+  result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'done',result:'Option A'});assert.equal(typeof result.value?.receipt_id,'string');
   const finishedBefore=noMutation(id);result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(id),finishedBefore);
   console.log('PASS actual HTTP question/answer/consume, owner capability, note separation, finish guard, foreign subject and restart');
 

@@ -80,7 +80,7 @@ test('service install approves and proves an existing HTTPS origin, then removes
       }
       return false;
     };
-    const seams = { env, gozar, platform: 'linux', spawn: () => ({ status: 0, stdout: '' }),
+    const seams = { env, gozar, platform: 'linux', spawn: (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '' }),
       waitForSocket: startBridge, out: () => {} };
     const catalogRoutes = gozar.catalogRoutes;
     gozar.catalogRoutes = async query => {

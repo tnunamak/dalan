@@ -1,13 +1,48 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareAssignment, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
+import { prepareAssignment, prepareAssignmentWithContext, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix } from '../src/acp-context.mjs';
+// The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
+assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
+
+// Exercise only artifact completion with inert emitters and a deterministic clock.
+{
+  const source = fs.readFileSync(new URL('../src/acp-bridge.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('export function adminArtifact(');
+  const end = source.indexOf('\n// ---------------------------------------------------------------- brief and ids', start);
+  const req = new EventEmitter(), res = new EventEmitter();
+  let deadline, timeoutCleared = false, destroyed = 0, hashes = 0;
+  req.setTimeout = () => {};
+  req.end = () => {};
+  req.destroy = () => { destroyed += 1; req.emit('error', new Error('fixture close')); };
+  const read = runInNewContext(source.slice(start, end).replace(/^export /, '') + '\nadminArtifact', {
+    http: { request(_options, respond) { respond(res); return req; } },
+    setTimeout(callback, ms) { deadline = { callback, ms }; return 1; },
+    clearTimeout(id) { timeoutCleared = id === 1; },
+    Buffer, sha256() { hashes += 1; return 'fixture'; },
+  });
+  res.statusCode = 200; res.headers = { 'x-artifact-sha256': 'fixture' };
+  const pending = read('/fixture', 'art_fixture', 'fixture', 5000, 25);
+  res.emit('data', Buffer.from('a'));
+  res.emit('data', Buffer.from('b'));
+  assert.equal(deadline?.ms, 25, 'artifact read has a fixed wall deadline');
+  deadline.callback();
+  assert.equal(await pending, null);
+  assert.equal(destroyed, 1);
+  assert.equal(timeoutCleared, true);
+  res.emit('data', Buffer.from('late'));
+  res.emit('end');
+  assert.equal(hashes, 0, 'late completion does not hash or return bytes');
+}
+
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
 
@@ -47,13 +82,47 @@ function pass(label) { console.log(`PASS packer: ${label}`); }
 try {
   assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
   assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
-  write('a.txt', 'base\n');write('remove.txt', 'delete me\n');
+  write('a.txt', 'base\n');write('remove.txt', 'delete me\n');write('src/neighbor.mjs','export {};\n');
+  for(const name of ['first','second','third','fourth']) write(`src/${name}.mjs`,'export {};\n');
   git('add', '.');git('commit', '-qm', 'base');git('remote', 'add', 'origin', bare);git('push', '-qu', 'origin', 'main');
   const base = git('rev-parse', 'HEAD');
   const clean = await pack();
   assert.deepEqual(clean.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+
+  // Scoped review must use the pinned source, never the dirty checkout fallback.
+  {
+    const pin = `acme/packer@${base}`;
+    const scopedFiles=['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
+    const line=`[dalan-read] ${pin} ${scopedFiles.join(' ')}`;
+    const allow = { ...options, allowedRepos: namedAllowed };
+    write('a.txt', 'uncommitted local content under a separate positive pin\n');
+    try {
+      const scoped = await prepareAssignment({ ...request, brief: `${line}\n\nReview the supplied files.` }, allow);
+      assert.deepEqual(scoped.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
+      assert.deepEqual(scoped.scope_paths,scopedFiles);
+      assert.deepEqual(scoped.read_paths, scoped.scope_paths);
+      assert.deepEqual(admitted(scoped).scope_paths,scopedFiles);
+      assert.doesNotMatch(scoped.brief, /uncommitted local content/);
+      assert.throws(() => admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }), /undeclared instruction path/i);
+      for(const brief of ['[dalan-read] a.txt',`[dalan-read] acme/packer@${base.slice(0,7)} a.txt`,`Review this.\n${line}`,`${line}\n${line}`,`[dot-build] a.txt\n${line}`,`${line}\n[dot-build] a.txt`]) {
+        await assert.rejects(prepareAssignment({...request,brief},allow),/first-line.*dalan-read/i);
+      }
+      for(const file of ['.','../a.txt','a.txt ./a.txt','src/*']) {
+        await assert.rejects(prepareAssignment({...request,brief:`[dalan-read] ${pin} ${file}\nReview it.`},allow),/distinct repository-relative paths/);
+      }
+      await assert.rejects(prepareAssignment({ ...request, brief: `[dalan-read] acme/private@${base} a.txt\nReview it.` }, allow), /allowlist/);
+      await assert.rejects(prepareAssignment({ ...request, brief: line },allow,{...process.env,DOT_ACP_TEXT_ONLY:'1'}),/no repository access/);
+      const hard = await prepareAssignment({ ...request, brief: `[dalan-read] ${pin} .env\nReview it.` }, allow);
+      assert.throws(() => admitted(hard), /sensitive path/i);
+      const unsupported = await prepareAssignment({ ...request, cwd: undefined, brief: 'Explain the supplied text.' }, allow);
+      assert.deepEqual(unsupported.inputs, []);
+      assert.equal(unsupported.read_paths, undefined);
+      assert.equal(unsupported.scope_paths, undefined);
+      pass('explicit pinned native review keeps its read scope and refuses fallback');
+    } finally { git('checkout', '--', 'a.txt'); }
+  }
 
   const namedOptions = { ...options, allowedRepos: namedAllowed };
   write('a.txt', 'dirty named-context fixture\n');
@@ -65,10 +134,46 @@ try {
     await assert.rejects(prepareAssignment({ ...request, brief }, namedOptions),
       error => error.code === code && error.message.includes('File it as a backlog row instead, or name owner/repo@FULL_SHA'));
   }
+  // Production passes no allowedRepos: a named repository is allowed when its owner is configured and no exclusion covers it.
+  const cfg = join(root, 'producer.json');
+  fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: ['acme/secrets'] }, deny_path_terms: ['secret'] }));
+  const env = { DALAN_ACP_BUILD_OWNERS: 'acme,Example-Org', DALAN_ACP_REPO_CONFIG: cfg };
+  const viaOwners = await prepareAssignment({ ...request, brief: `Review Example-Org/data-connectors@${namedSha}` }, options, env);
+  assert.deepEqual(viaOwners.inputs, [{ github_repo: 'Example-Org/data-connectors', base_sha: namedSha, head_sha: namedSha }]);
+  for (const brief of [`Review other-owner/repo@${namedSha}`, `Review acme/secrets@${namedSha}`]) {
+    await assert.rejects(prepareAssignment({ ...request, brief }, options, env), error => error.code === 'repo_not_allowed');
+  }
+  await assert.rejects(prepareAssignment({ ...request, brief: `Review acme/packer@${namedSha}` }, options, { DALAN_ACP_REPO_CONFIG: cfg }),
+    error => error.code === 'repo_not_allowed', 'no configured owners allows nothing');
+  pass('a named repository is allowed by the configured owners and exclusions when no list is given');
   const none = await prepareAssignment({ ...request, cwd: undefined }, namedOptions);
   assert.deepEqual(none.inputs, []);
   assert.ok(none.brief.startsWith(TEXT_ONLY_NOTE));
   git('restore', 'a.txt');
+
+  // Build scopes can express a feature without enumerating its directory.
+  {
+    const buildEnv = { ...process.env, DALAN_ACP_BUILD_OWNERS: 'acme', DALAN_ACP_REPO_CONFIG: cfg };
+    const scope = async paths => prepareAssignment({ ...request, brief: `[dot-build] ${paths}\nImplement the fixture feature and run its tests.` }, options, buildEnv);
+    const files = ['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
+    assert.deepEqual((await scope(files.join(' '))).scope_paths, ['.']);
+    assert.deepEqual((await scope('src/')).scope_paths, ['.']);
+    assert.deepEqual((await prepareAssignment({ ...request, brief: '[dot-build]\nImplement the feature.' }, options, buildEnv)).scope_paths, ['.']);
+    const withExcludedHints=await scope('.env fixtures/secret-store.txt src/');
+    assert.equal(withExcludedHints.brief.split('\n',1)[0],'[dot-build] src/');
+    assert.deepEqual(withExcludedHints.scope_paths,['.']);
+    const wholeRepo = await scope('.');
+    assert.deepEqual(wholeRepo.scope_paths, ['.']);
+    assert.equal(wholeRepo.execution_scope, 'implementation');
+    const checked = validateSubmission(wholeRepo, { scanInput: input => {
+      const tree = scan(input.base_sha);
+      return {...tree, files:[...tree.files,'.env','fixtures/secret-store.txt']};
+    } });
+    assert.deepEqual(checked.scope_paths, ['.']);
+    assert.ok(checked.scope_excluded.some(file=>file.path==='.env'));
+    assert.ok(checked.scope_excluded.some(file=>file.path==='fixtures/secret-store.txt'));
+    pass('feature scopes admit six paths, directories and repository roots while excluding credential paths');
+  }
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
@@ -104,15 +209,20 @@ try {
 
   write('.env.production', 'DO_NOT_INLINE_ENV\n');write('release.key', 'DO_NOT_INLINE_KEY\n');
   write('auth-helper.mjs', 'export const helper = 1; // AUTH_HELPER_CODE\n');write('safe.txt', `ghp_${'X'.repeat(30)}\n`);
-  write('signing/release.sh', 'DO_NOT_INLINE_SIGNING\n');
+  write('signing/release.sh', 'printf RELEASE_SOURCE_CODE\n');
   write('image.bin', Buffer.from([0, 255, 1, 2]));write('untracked.bin', Buffer.from([0, 255, 3]));
   git('add', '.env.production', 'release.key', 'auth-helper.mjs', 'image.bin');
   fs.symlinkSync('/outside/requester', join(work, 'link.txt'));
-  const safe = await pack();
-  for (const file of ['.env.production', 'release.key', 'safe.txt', 'signing/release.sh']) assert.ok(safe.brief.includes(`omitted: ${file} (sensitive)`), file);
+  const {assignment: safe, repositoryContext: visibility} = await prepareAssignmentWithContext(request, options);
+  for (const file of ['.env.production', 'release.key', 'safe.txt']) assert.ok(safe.brief.includes(`omitted: ${file} (sensitive)`), file);
   // a code file named for what it handles is not sensitive by name: it is packed
   assert.ok(!safe.brief.includes('omitted: auth-helper.mjs') && safe.brief.includes('AUTH_HELPER_CODE'), 'auth-helper.mjs omitted');
+  assert.ok(!safe.brief.includes('omitted: signing/release.sh') && safe.brief.includes('RELEASE_SOURCE_CODE'), 'signing script omitted');
   assert.match(safe.brief, /omitted: image.bin \(binary\)/);assert.match(safe.brief, /omitted: untracked.bin \(binary\)/);assert.match(safe.brief, /omitted: link.txt \(symlink\)/);
+  assert.match(visibility, /3 uncommitted files: "\.env\.production", "image\.bin", "release\.key"/);
+  assert.match(visibility, /3 untracked files: "link\.txt", "safe\.txt", "untracked\.bin"/);
+  assert.match(visibility, /1 unpushed commit touching 1 path: "a\.txt"/);
+  assert.doesNotMatch(visibility, /new\.txt|auth-helper\.mjs|final worktree|ghp_X/);
   assert.doesNotMatch(safe.brief, /DO_NOT_INLINE|ghp_X|outside\/requester/);assert.match(safe.brief, /\+final worktree/);admitted(safe);
   await assert.rejects(pack({ brief: 'Read .env.production for this review.' }), /hard sensitive path/);
   assert.throws(() => admitted({ ...safe, brief: safe.brief + '\nRead .env.production.' }), /hard sensitive path/);

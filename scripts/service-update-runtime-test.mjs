@@ -7,8 +7,38 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
+import './update-probe-unsettled-scratch-test.mjs';
+
+const unresponsiveChild = new EventEmitter();
+Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
+unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
+let stopRaceTimer;
+const stopStarted = Date.now();
+const stopOutcome = await Promise.race([
+  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
+  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
+]);
+clearTimeout(stopRaceTimer);
+assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+assert.ok(Date.now() - stopStarted < 100);
+
+const termResponsiveChild = new EventEmitter();
+Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
+termResponsiveChild.kill = signal => {
+  termResponsiveChild.signals.push(signal);
+  termResponsiveChild.signalCode = 'SIGTERM';
+  termResponsiveChild.emit('close', null, 'SIGTERM');
+  return true;
+};
+assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
+assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
+assert.equal(termResponsiveChild.listenerCount('close'), 0);
 
 // BEGIN isolated registry redirect check
 {
@@ -117,7 +147,56 @@ try {
       return child;
     };
   };
-  const receipt = { enable_workspace: false, enable_t3: false };
+  const receipt = { unit: 'dalan-fixture.service', enable_workspace: false, enable_t3: false };
+  {
+    let unitQuery = 0;
+    const launchEnvironments = [];
+    let launches = 0;
+    const probe = await probeCandidate(home, receipt, candidate, {
+      execFileSync: (command, args) => {
+        unitQuery++;
+        assert.equal(command, 'systemctl');
+        assert.deepEqual(args, ['--user', 'show', '--property=Environment', '--value', 'dalan-fixture.service']);
+        return 'DALAN_CATALOG_PROFILE=batch-claim-v1 DALAN_GOZAR_SERVICE=1 DALAN_PRIVATE_FIXTURE="fixture value" DALAN_HOME=/real/bridge-home OTHER_VALUE=excluded';
+      },
+      spawn: (_command, _args, options) => {
+        launchEnvironments.push(options.env);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+        Object.assign(child, { pid: 123, exitCode: null, signalCode: null, spawned: true });
+        child.kill = signal => {
+          child.signalCode = signal;
+          child.emit('close');
+          return true;
+        };
+        if (++launches === 1) queueMicrotask(() => {
+          child.stderr.emit('data', Buffer.from('service catalog guard mismatch'));
+          child.exitCode = 1;
+          child.emit('close');
+        });
+        return child;
+      },
+      startupTimeoutMs: 100,
+      probeService: async () => ({ version: '0.6.0', catalogs: {} }),
+    });
+    assert.equal(probe.version, '0.6.0');
+    assert.equal(launchEnvironments.length, 2);
+    for (const env of launchEnvironments) {
+      assert.equal(env.DALAN_CATALOG_PROFILE, 'batch-claim-v1');
+      assert.equal(env.DALAN_GOZAR_SERVICE, '1');
+      assert.equal(env.DALAN_PRIVATE_FIXTURE, undefined, 'unit settings outside the catalog allowlist stay behind');
+      assert.equal(env.DALAN_HOME, env.HOME, 'candidate configuration stays in its disposable home');
+      assert.equal(env.OTHER_VALUE, undefined, 'the candidate receives only the service-specific DALAN environment');
+      assert.equal(env.DALAN_BIND_HOST, '127.0.0.1');
+      assert.equal(env.DALAN_PORT, '0');
+      assert.notEqual(env.HOME, home, 'candidate checks use their disposable home');
+    }
+    assert.equal(unitQuery, 1, 'the unit environment is read once and shared by the catalog guard and candidate');
+  }
+  await assert.rejects(probeCandidate(home, receipt, candidate, {
+    serviceEnvironment: () => ({ DALAN_CATALOG_PROFILE: 'made-up-profile' }),
+    spawn: () => { throw new Error('candidate must not start with an unsupported catalog setting'); },
+  }), /unsupported DALAN_CATALOG_PROFILE/);
   for (const [message, expected] of [
     ['service self-check version does not match selected package', 'candidate service did not pass its self-check: service self-check version does not match selected package'],
     ['connect ECONNREFUSED fixture-private-socket-path', 'candidate service did not pass its self-check before timeout'],
@@ -168,28 +247,29 @@ try {
     const walk = dir => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) { const file = path.join(dir, entry.name); entry.isDirectory() ? walk(file) : scratchReadable.push(fs.readFileSync(file)); } };
     walk(home);
   };
-  let unauthorizedStatus = null, unauthorizedError = null, unauthorizedCheck = Promise.resolve(), candidateStarts = 0;
+  let unauthorizedStatus = null, unauthorizedError = null, candidateStarts = 0;
   const candidateSpawn = (command, args, options) => {
     candidateStarts++;
     recordScratch(options.env.HOME);
-    const child = spawn(command, args, options);
-    if (candidateStarts === 1) return child;
-    unauthorizedCheck = (async () => {
-      const socket = path.join(options.env.HOME, '.local', 'share', 'dalan', 'admin.sock');
-      for (let i = 0; i < 160 && !fs.existsSync(socket); i++) await new Promise(resolve => setTimeout(resolve, 50));
-      if (!fs.existsSync(socket)) { unauthorizedError = new Error('candidate admin socket did not appear'); return; }
-      await new Promise(resolve => {
-        const req = http.request({ socketPath: socket, path: '/service-check', method: 'GET', headers: { 'x-operator-key': 'wrong-key' }, timeout: 1500 }, res => {
-          unauthorizedStatus = res.statusCode; res.resume(); res.on('end', resolve);
-        });
-        req.on('timeout', () => req.destroy(new Error('unauthorized check timed out')));
-        req.on('error', error => { unauthorizedError = error; resolve(); }); req.end();
-      });
-    })().catch(error => { unauthorizedError = error; });
-    return child;
+    return spawn(command, args, options);
   };
-  const probe = await probeCandidate(isolated, { node: process.execPath, enable_workspace: true, enable_t3: true }, fileURLToPath(new URL('..', import.meta.url)), { spawn: candidateSpawn });
-  await unauthorizedCheck;
+  const checkedProbe = async (scratchHome, receipt) => {
+    const result = await probeService(scratchHome, receipt);
+    const socket = adminSocketPath(defaultPath(scratchHome, '.local/share/dot-bridge'));
+    // The accepted probe proves readiness. Complete the negative probe on the
+    // same service before returning and allowing the candidate to shut down.
+    await new Promise(resolve => {
+      const req = http.request({ socketPath: socket, path: '/service-check', method: 'GET', headers: { 'x-operator-key': 'wrong-key' }, timeout: 1500 }, res => {
+        unauthorizedStatus = res.statusCode; res.resume(); res.on('end', resolve);
+      });
+      req.on('timeout', () => req.destroy(new Error('unauthorized check timed out')));
+      req.on('error', error => { unauthorizedError = error; resolve(); }); req.end();
+    });
+    return result;
+  };
+  const probe = await probeCandidate(isolated, { node: process.execPath, enable_workspace: true, enable_t3: true }, fileURLToPath(new URL('..', import.meta.url)), {
+    spawn: candidateSpawn, probeService: checkedProbe, scratchBase: path.join(tmp, 'long-' + 'x'.repeat(100)),
+  });
   assert.equal(probe.self_check, true);
   assert.ok(candidateStarts >= 2 && scratchReadable.length > 0, 'the candidate scratch HOME was inspected at every spawn');
   // Compare distinguishing material (key ids, private values, whole raw keys), not the JSON framing that every key file shares.

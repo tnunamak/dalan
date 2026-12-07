@@ -5,11 +5,14 @@ import path from 'node:path';
 // opencode's own prompt suggests an `execute` tool that the opencode worker recipe denies (it runs code that can
 // reach the network); a model that follows the suggestion writes the call as text and stops. This text prevents that.
 // `dalan try` and the service setup both write it next to resource-url, so one recipe path works for both.
+export const WORKER_QUESTION_GUIDANCE = 'When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question, then use consume_answer when the answer is ready. Wait for the answer before proceeding.';
+
 export const WORKER_INSTRUCTIONS = `# Dalan worker
 
 You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \`get\`, \`claim\`, \`progress\` and \`finish\`. Your client may show them with the server's name in front, such as \`local_claim\`.
 
 - Call tools only as structured tool calls. Never write a tool call as text.
+- ${WORKER_QUESTION_GUIDANCE}
 - There is no \`execute\` tool for this worker. Call every tool directly.
 - If no Dalan tool is in your tool list yet, call \`opencode_list_mcp_resources\` once; the Dalan tools are then available.
 `;

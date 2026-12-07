@@ -28,7 +28,7 @@ const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
   ...gitEnv({}),
 });
-const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
+const adapterEnv = { HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_RESTART_RETRY_MS: '0', DOT_ACP_BUILD_OWNERS: 'acme', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 let service; const adapters = [], servers = [];
@@ -134,7 +134,8 @@ try {
   // cancel while queued: the turn ends cancelled, and the bridge records an owner cancel (not an expiry)
   {
     await submitted('dec_conf_cancel', 'cancel me');
-    const r = row('dec_conf_cancel'); assert.equal(r.status, 'cancelled'); assert.equal(r.cancelled_reason, null);
+    await waitFor(() => row('dec_conf_cancel')?.status === 'cancelled', 'bridge withdrawal after the cancellation grace');
+    const r = row('dec_conf_cancel'); assert.equal(r.status, 'cancelled'); assert.equal(r.cancelled_reason, 'facade_cancelled');
     record('cancel while queued', { outcome: 'cancelled', provenance: 'bridge owner cancel transition' });
   }
   // Explicit ACP validity stays fixed even when the observed queue window is longer.
@@ -163,14 +164,14 @@ try {
       const n = ++fake.submitSeen;
       if(fake.submitError) return json(res,400,fake.submitError);
       if (n === 1 && fake.submitDelayMs) await sleep(fake.submitDelayMs);
-      const id = parsed.assignment.request_id; fake.rows.set(id, { payload: parsed.assignment }); fake.lastSubmitId = id;
+      const id = parsed.assignment.request_id; fake.rows.set(id, { payload: parsed.assignment, worker: parsed.worker ?? 'dot' }); fake.lastSubmitId = id;
       if (res.destroyed) return;
       return json(res, 200, { request_id: id, status: 'queued', duplicate: n > 1 });
     }
     if (url.pathname === '/get') {
       const r = fake.rows.get(rid); if (!r) return json(res, 404, { error: 'assignment not found' });
       const cancelled = fake.cancelledRows.has(rid);
-      return json(res, 200, { request_id: rid, status: cancelled ? 'cancelled' : 'queued', assignment: r.payload, cancelled_reason: cancelled && fake.expired ? 'expired' : null, failure_type: cancelled ? (fake.expired ? 'expired' : 'owner_cancelled') : null, report: { outcome: 'completed', result: 'FAKE RESULT' } });
+      return json(res, 200, { request_id: rid, target_worker:r.worker, status: cancelled ? 'cancelled' : 'queued', assignment: r.payload, cancelled_reason: cancelled && fake.expired ? 'expired' : null, failure_type: cancelled ? (fake.expired ? 'expired' : 'owner_cancelled') : null, report: { outcome: 'completed', result: 'FAKE RESULT' } });
     }
     if (url.pathname === '/wait') { const r = fake.onWait(rid, res); if (r === 'destroy') return res.socket.destroy(); if (r) return json(res, 200, r); return; }
     if (url.pathname === '/cancel-if-queued') return json(res, 200, { request_id: parsed.id, status: 'cancelled', cancelled: true });
@@ -194,7 +195,7 @@ try {
     reset(); fake.submitDelayMs = 700;
     const b = scripted({ DOT_ACP_SUBMIT_DEADLINE_MS: '300' }); await b.init();
     const s = (await b.newSession(plain)).sessionId, r = await b.prompt(s, '[dot-decision:dec_conf_slow]\nslow submit');
-    assert.equal(r.result.stopReason, 'end_turn'); assert.equal(b.text('agent_message_chunk'), 'FAKE RESULT');
+    assert.equal(r.result?.stopReason, 'end_turn', JSON.stringify(r)); assert.equal(b.text('agent_message_chunk'), 'FAKE RESULT');
     assert.ok(fake.submitSeen >= 2, 'the submit was retried'); assert.equal(fake.calls.filter(c => c === 'POST /submit-preview').length >= 1, true, 'previewed before submitting');
     record('slow submit', { outcome: 'result', submit_attempts: fake.submitSeen, request_id: 'same' });
   }

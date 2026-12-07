@@ -37,14 +37,32 @@ function stripTrailingT3Blocks(text) {
 
 // runtimeInstructions.ts supplies this as a separate final text block, not part of the user's text. Check its generated
 // shape and recognizable copy before dropping it; never cut at an embedded tag.
+const RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\n]+ harness[^<>\n]*\. No need to mention this otherwise\. You can embed (images and videos|images, video, and audio) in your response using Markdown with absolute file paths\.<\/runtime_info>$/;
+const PR_LINKING = /^<pull_request_linking>\nWhen the t3-code MCP server exposes link_pull_request, you must use it to register every pull request [\s\S]+call unwatch_pull_request first so the thread returns to their inbox\.\n<\/pull_request_linking>$/;
+const CURRENT_RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\r\n]+ harness(?:(?:, as | with )[^<>\r\n]+)?\. No need to mention this otherwise\. You can embed images, video, and audio(?: in your response)? using Markdown image syntax with absolute file paths\. (?:Link any other file you produce using its absolute path|Link every other file you cite or produce by its absolute path, as in \[http\.ts:42\]\(\/abs\/path\/http\.ts:42\),) so the user can open it in T3 Code's files viewer\.<\/runtime_info>$/;
+// The newer footer uses literal placeholders in its example and adds a second line.
+const CURRENT_PR_LINKING = /^<pull_request_linking>\n?Link each PR you create, take over, or push to:(?:[^<>\r\n]|<full URL>|<SHA>|<state>)* Before handback, call unwatch_pull_request on any PR you watch\.(?: When pull_request_\* tools are listed,[^<>\r\n]* pull_request_create links for you\.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read\.)?\n?<\/pull_request_linking>$/;
 export function isT3RuntimeBlock(text) {
-  return /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\n]+ harness[^<>\n]*\. No need to mention this otherwise\. You can embed images and videos in your response using Markdown with absolute file paths\.<\/runtime_info>\n\n<pull_request_linking>\nWhen the t3-code MCP server exposes link_pull_request, you must use it to register every pull request [\s\S]+call unwatch_pull_request first so the thread returns to their inbox\.\n<\/pull_request_linking>$/.test(text);
+  const split = text.indexOf('\n\n');
+  const finalInfo = split < 0 ? text : text.slice(0, split);
+  const info = RUNTIME_INFO.exec(finalInfo);
+  if (CURRENT_RUNTIME_INFO.test(finalInfo)) {
+    return split < 0 || CURRENT_PR_LINKING.test(text.slice(split + 2));
+  }
+  if (!info) return false;
+  if (split >= 0) return PR_LINKING.test(text.slice(split + 2));
+  // Newer T3 delegation can send runtime_info as its own full final block.
+  return info[1] === 'images, video, and audio';
 }
 
 // The user's text from a prompt's content blocks. One user block is never discarded, even if it looks like the runtime block.
 export function promptText(blocks) {
   const texts = blocks.filter(b => b.type === 'text').map(b => b.text);
-  if (texts.length > 1 && isT3RuntimeBlock(texts.at(-1))) texts.pop();
+  if (texts.length > 2 && CURRENT_RUNTIME_INFO.test(texts.at(-2)) && CURRENT_PR_LINKING.test(texts.at(-1))) {
+    texts.splice(-2);
+  } else if (texts.length > 1 && isT3RuntimeBlock(texts.at(-1))) {
+    texts.pop();
+  }
   return unwrapUserRequest(texts.join('\n'));
 }
 

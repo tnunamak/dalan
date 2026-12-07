@@ -12,7 +12,7 @@ for (const point of ['after-submit', 'claimed-hold', 'result-before-delivery', '
     let gateReached = false;
     f.hook(async ({ url, body }) => {
       if (point === 'after-submit' && url.pathname === '/submit') {
-        f.rows.set(rid, { request_id: rid, assignment: body.assignment, status: 'queued' });
+        f.rows.set(rid, { request_id: rid, assignment: body.assignment, status: 'queued', target_worker: body.worker });
         gateReached = true; return true; // Commit submit, withhold acknowledgement and work-id message.
       }
       return false;

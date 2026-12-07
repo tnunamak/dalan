@@ -13,6 +13,8 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
+import { explicitReadIntent, parseNativeFollow } from '../src/acp-bridge.mjs';
+import { safeRequesterAdvice } from '../src/requester-advice.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -22,9 +24,10 @@ import { startAdapter } from './acp-client.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('async function acquire(', '\nasync function resultText(') + source.slice(turnStart, next);
+  const exact = slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
+  const repositoryContext = 'Fixture requester repository context.';
   let saved, submits = 0, settleSubmit, committed = false;
   const dispatched = new Promise(resolve => { settleSubmit = resolve; });
   let returnSubmit;
@@ -32,9 +35,10 @@ import { startAdapter } from './acp-client.mjs';
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
-    sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
+    explicitReadIntent, parseNativeFollow, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
-    bridgeRefusal: () => null, withExpectedWait: ack => ack, prepareAssignment: async () => ({ execution_scope: 'read-only', inputs: [] }),
+    bridgeRefusal: () => null, withExpectedWait: ack => ack,
+    prepareAssignmentWithContext: async () => ({ assignment: { execution_scope: 'read-only', inputs: [] }, repositoryContext }),
     tokenFor: () => 'fixture', saveSession: session => { saved = JSON.parse(JSON.stringify(session.pending)); },
     call: async (route) => {
       if (route === '/status') return {};
@@ -52,6 +56,7 @@ import { startAdapter } from './acp-client.mjs';
   committed = true; returnSubmit({ status: 'queued' });
   await oldTurn;
   assert.equal(saved?.rid, 'fixture_req', 'pending identity survives without the late response writer');
+  assert.equal(saved.repositoryContext, repositoryContext, 'requester context survives the interrupted submit');
   const nextCtl = { generation: 2, abort: new AbortController(), pending: saved, observations: [], promptRequestId: 'new', cancelled: false };
   const nextSession = { generation: 2, ctl: nextCtl, pending: saved };
   const result = await runTurn(nextSession, nextCtl, 'continue', async () => {});
@@ -71,7 +76,7 @@ import { startAdapter } from './acp-client.mjs';
     const waitLoop = runInNewContext(source.slice(from, to) + '\nwaitLoop', {
       Date: { now: () => now }, HEARTBEAT_MS: 5000, OUTAGE_MS: 1500,
       acp: { RequestError: class extends Error {} }, Refusal: class extends Error {},
-      transient: () => false,
+      transient: () => false, safeRequesterAdvice,
       call: async () => {
         attempts++;
         if (mode === 'recovered' && attempts === 2) return { status: 'finished' };
@@ -94,6 +99,61 @@ import { startAdapter } from './acp-client.mjs';
     }
     assert.equal(thoughts.filter(msg => msg.includes('previous waiter still attached; retrying')).length, 1);
   }
+}
+
+
+// Oversized admin response: deterministic over-cap response is one attempt with a nonretryable
+// diagnostic through the restart wrapper; an interrupted GET remains retryable.
+{
+  const { createServer } = await import('node:http');
+  const { adminRequestThroughRestart, transient } = await import('../src/acp-bridge.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'dalan-acp-cap-'));
+  const sock = join(dir, 'admin.sock');
+  let attempts = 0, mode = 'oversized';
+  const server = createServer((req, res) => {
+    attempts += 1;
+    if (mode === 'oversized') {
+      res.writeHead(req.method === 'POST' ? 503 : 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ blob: 'x'.repeat(4096) }));
+    } else if (attempts === 1) {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
+      res.write('{"partial":');
+      res.socket.destroy();
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  await new Promise(r => server.listen(sock, r));
+  const prevStep = process.env.DOT_ACP_RESTART_RETRY_STEP_MS;
+  process.env.DOT_ACP_RESTART_RETRY_STEP_MS = '10';
+  try {
+    await assert.rejects(
+      adminRequestThroughRestart(sock, '/status', { maxResponseBytes: 1024 }),
+      err => err.code === 'admin_response_too_large' && err.retryable === false && /too large/.test(err.message));
+    assert.equal(attempts, 1, 'oversized GET is attempted exactly once');
+    attempts = 0;
+    await assert.rejects(
+      adminRequestThroughRestart(sock, '/status', { method: 'POST', payload: { synthetic: true }, maxResponseBytes: 1024 }),
+      err => {
+        assert.equal(err.code, 'admin_response_too_large');
+        assert.equal(err.http_status, 503);
+        assert.equal(err.retryable, false);
+        assert.match(err.message, /POST \/status/);
+        assert.equal(transient(err), false, 'the requester must not retry an oversized 503');
+        return true;
+      });
+    assert.equal(attempts, 1, 'oversized POST is attempted exactly once');
+    mode = 'interrupted'; attempts = 0;
+    assert.deepEqual(await adminRequestThroughRestart(sock, '/status', { maxResponseBytes: 1024 }), { ok: true });
+    assert.equal(attempts, 2, 'interrupted GET is retried and then succeeds');
+  } finally {
+    if (prevStep === undefined) delete process.env.DOT_ACP_RESTART_RETRY_STEP_MS;
+    else process.env.DOT_ACP_RESTART_RETRY_STEP_MS = prevStep;
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+  console.log('PASS oversized admin GET and POST: one attempt, nonretryable diagnostic; interrupted GET retries');
 }
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
@@ -182,7 +242,7 @@ const thoughts = (a, id) => frames(a, id, 'agent_thought_chunk').map(n => n.upda
 async function adapter(cap) {
   const a = startAdapter({ ...env, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: secretFile,
     DOT_ACP_STATE_DIR: stateDir, DOT_ACP_INFLIGHT_CAP: cap === undefined ? '' : String(cap),
-    DOT_ACP_HEARTBEAT_MS: '250' }, noGit);
+    DOT_ACP_HEARTBEAT_MS: '250', DOT_ACP_RESTART_RETRY_MS: '0' }, noGit);
   adapters.push(a);
   // Keep session IDs for cross-talk assertions; the shared raw client's updates array drops them.
   a.notifications = [];
@@ -214,7 +274,7 @@ async function closeAdapters(list) {
 }
 
 async function concurrency(processCount, cap) {
-  const prefix = `load_${processCount}_${cap ?? 'default'}_`;
+  const prefix = `dec_load_${processCount}_${cap ?? 'default'}_`;
   // Start all processes before any prompt; no sleeps between the 20 prompt writes.
   const pool = await Promise.all(Array.from({ length: processCount }, () => adapter(cap)));
   const children = await Promise.all(Array.from({ length: 20 }, async (_, i) => {
@@ -241,13 +301,26 @@ async function concurrency(processCount, cap) {
     assert.equal(rows(prefix).length, admitted.length);
     assert.ok(!existsSync(stateFile(extra)));
   }
+  const uncertain = [];
   for (const c of refused) {
-    assert.equal(c.turn.reply.error?.code, -32000);
-    assert.match(c.turn.reply.error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
+    const error=c.turn.reply.error;
+    assert.equal(error?.code, -32000);
     assert.deepEqual(messages(c.a, c.id), []);
-    assert.ok(!existsSync(stateFile(c.id)));
+    if(error.data?.request_certainty==='unconfirmed') {
+      assert.equal(error.data.code,'owner_result_unconfirmed');
+      assert.equal(error.data.action,'submit');
+      const intent=JSON.parse(readFileSync(stateFile(c.id),'utf8')).pending;
+      assert.equal(intent?.rid,c.rid,'uncertain submit retains the original request');
+      assert.equal(intent.submission_pending,true);
+      uncertain.push(c);
+    } else {
+      assert.match(error.message, /worker refused: worker (?:\S+ )?queue is full.*in-flight cap 10/);
+      assert.ok(!existsSync(stateFile(c.id)));
+    }
   }
-  assert.equal((await stateFiles()).length, admitted.length, 'exactly one state file per admitted session');
+  const activeForBatch=async()=> (await stateFiles()).filter(file=>children.some(c=>file===c.id+'.json')).sort();
+  assert.deepEqual(await activeForBatch(),[...admitted,...uncertain].map(c=>c.id+'.json').sort(),
+    'only queued work and unconfirmed original submits retain pending state');
   for (const c of admitted) {
     const row = queued.find(r => r.request_id === c.rid);
     assert.equal(row.status, 'queued');
@@ -266,7 +339,7 @@ async function concurrency(processCount, cap) {
   }
   assert.equal(rows(prefix).length, admitted.length, 'no duplicate assignments');
   assert.ok(rows(prefix).every(r => r.status === 'finished'));
-  assert.deepEqual(await stateFiles(), [], 'no active work remains after delivery');
+  assert.deepEqual(await activeForBatch(), uncertain.map(c=>c.id+'.json').sort(), 'no admitted work remains pending after delivery');
   await closeAdapters(pool);
   console.log(`PASS concurrency: 20 sessions / ${processCount} processes, cap ${cap ?? 'default 10'}: ${admitted.length} admitted, ${refused.length} refused; isolated results and terminal retention`);
 }
@@ -280,7 +353,7 @@ try {
   await startBridge();
   for (const cap of [undefined, 25]) for (const processes of [1, 20]) await concurrency(processes, cap);
 
-  const a = await adapter(), id = await newSession(a), rid = 'outage_queued_01';
+  const a = await adapter(), id = await newSession(a), rid = 'dec_outage_queued_01';
   const turn = prompt(a, id, rid, 'Survive a bridge restart');
   await waitFor(() => thoughts(a, id).includes('worker queued'), 'queued heartbeat before outage');
   const before = rows(), savedState = readFileSync(stateFile(id), 'utf8');
@@ -300,7 +373,7 @@ try {
   assert.equal(JSON.parse(readFileSync(stateFile(id),'utf8')).pending,null,'completed work keeps its terminal receipt');
   console.log('PASS outage: queued prompt waits through 5 seconds down, then delivers once from the same assignment');
 
-  const offlineId = await newSession(a), offlineRid = 'outage_submit_01';
+  const offlineId = await newSession(a), offlineRid = 'dec_outage_submit_01';
   const beforeOffline = rows();
   await stopBridge();
   const offlineAt = Date.now();
@@ -314,18 +387,21 @@ try {
   assert.deepEqual(rows(), beforeOffline, 'failed submit leaves no queued assignment');
   console.log('PASS outage at submit: clear error within 5 seconds, no assignment or session state left behind');
 
-  const steerId = await newSession(a), steerRid = 'steer_claimed_01';
+  const steerId = await newSession(a), steerRid = 'dec_steer_claimed_01';
   const first = prompt(a, steerId, steerRid, 'Original immutable brief');
   await waitFor(() => rows(steerRid)[0]?.status === 'queued' && existsSync(stateFile(steerId)), 'steer assignment queued');
   await claim(steerRid);
   const beforeSteer = rows().length;
   a.cancel(steerId);
   assert.equal((await within(first.done, 'cancel claimed turn', 9000)).result?.stopReason, 'cancelled');
-  assert.equal(rows(steerRid)[0].status, 'cancelled');
+  await waitFor(() => rows(steerRid)[0].status === 'cancelled', 'bridge applies the scheduled withdrawal');
   assert.deepEqual(messages(a, steerId), [], 'cancelled turn delivers no result');
-  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: stop_requested/);
+  assert.match(frames(a,steerId,'agent_message_chunk').map(n=>n.update.content.text).join(''),/requester_interrupted: true; worker_state: withdrawal_scheduled/);
   assert.equal(rows().length,beforeSteer,'cancel creates no second assignment');
-  assert.deepEqual(await stateFiles(),[]);
+  await waitFor(() => {
+    const state=JSON.parse(readFileSync(stateFile(steerId),'utf8'));
+    return state.pending===null&&state.cancelledRid===steerRid;
+  },'the adapter retains a terminal withdrawal receipt');
   await closeAdapters([a]);
   console.log('PASS claimed cancel revokes authority and reports requester and compute separately');
   console.log(`ACP robustness completed in ${((Date.now() - started) / 1000).toFixed(1)} s`);

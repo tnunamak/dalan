@@ -58,7 +58,7 @@ test('real CLI follows only an owned finished request and preserves the new brie
       fs.writeFileSync(receipt,JSON.stringify({...JSON.parse(original),token:'synthetic-wrong-owner'}));
       const forbidden=submit('req_follows_wrong_owner',prior);
       assert.notEqual(forbidden.status,0);
-      assert.match(forbidden.stdout+forbidden.stderr,/invalid owner capability/);
+      assert.equal(JSON.parse(forbidden.stderr).requester_advice[0].code,'owner_access_unavailable');
     } finally { fs.writeFileSync(receipt,original); }
   } finally {
     if(server.exitCode===null)server.kill('SIGTERM');
@@ -80,7 +80,7 @@ test('a database already at schema 74 gains the follow-link table on open',async
     store.db.close();store=null;
     // Opening it again must create the follow-link table and advance the schema, then submit and read must work.
     store=new Store(file);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,75);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
     assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get());
     store.submit({schema_version:1,request_id:'req_upgrade_second',brief:'second job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
     assert.equal(store.get('req_upgrade_second').request_id,'req_upgrade_second');

@@ -105,6 +105,8 @@ test('the package names the commands it installs', () => {
     'README.md', 'LICENSE', 'package.json', 'src/try.mjs', 'src/demo-worker.mjs', 'src/server.mjs', 'CONTRIBUTING.md',
     'qualification/mcp.json', 'qualification/protocol-v0.json', 'qualification/README.md',
     'contracts/adapter-qualification.schema.json',
+    'integrations/harnesses/copilot/.github/agents/dalan.agent.md',
+    'scripts/worker-probe-canary.mjs', 'scripts/verify-worker-instruction-canary.mjs',
   ]) assert.ok(files.has(required), `${required} ships`);
 });
 
@@ -117,7 +119,8 @@ test('the scripts that the installed-package setup, upgrade and removal document
 });
 
 test('no tests, fixtures, local state or build leftovers ship', () => {
-  const leaks = [...files].filter(file => /(^|\/)(test|tests|test-fixtures|test-support|fixtures|__pycache__|node_modules|\.git[^/]*|\.env[^/]*|\.config|\.local)(\/|$)|(?:-test|\.test)\.mjs$|-e2e\.mjs$|\.pyc$|\.log$|\.sock$|\.tgz$/.test(file));
+  const copilotAgent = 'integrations/harnesses/copilot/.github/agents/dalan.agent.md';
+  const leaks = [...files].filter(file => file !== copilotAgent && /(^|\/)(test|tests|test-fixtures|test-support|fixtures|__pycache__|node_modules|\.git[^/]*|\.env[^/]*|\.config|\.local)(\/|$)|(?:-test|\.test)\.mjs$|-e2e\.mjs$|\.pyc$|\.log$|\.sock$|\.tgz$/.test(file));
   assert.deepEqual(leaks, []);
 });
 
