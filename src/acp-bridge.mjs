@@ -37,8 +37,12 @@ export function paths(env = process.env) {
   };
 }
 
-// Raw artifact bytes (the admin route answers octet-stream, not JSON). Resolves null on any failure: evidence is best effort.
-export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallClockMs = 30_000) {
+const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
+// Raw artifact bytes (the admin route answers octet-stream, not JSON) are best-effort
+// evidence. A failed or oversized read resolves null.
+export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallClockMs = 30_000, { maxBytes = MAX_ARTIFACT_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return Promise.resolve(null);
+  const limit = Math.min(maxBytes, MAX_ARTIFACT_BYTES);
   return new Promise(resolve => {
     let timer, settled = false;
     const finish = value => {
@@ -48,21 +52,31 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
       resolve(value);
       return true;
     };
+    const abort = () => { if (finish(null)) req.destroy(); };
     const req = http.request({ socketPath: socket, path: `/artifact?id=${encodeURIComponent(artifactId)}`, headers: { 'x-owner-capability': token } }, res => {
-      const chunks = [];
-      res.on('data', b => { if (!settled) chunks.push(b); });
+      if (res.statusCode !== 200 || Number(res.headers['content-length']) > limit) {
+        abort();
+        return;
+      }
+      const chunks = [], digest = createHash('sha256');
+      let received = 0;
+      res.on('data', chunk => {
+        if (settled) return;
+        received += chunk.length;
+        if (received > limit) { abort(); return; }
+        digest.update(chunk);
+        chunks.push(chunk);
+      });
       res.on('error', () => finish(null));
       res.on('aborted', () => finish(null));
       res.on('end', () => {
         if (settled) return;
-        const data = Buffer.concat(chunks);
-        finish(res.statusCode === 200 && sha256(data) === res.headers['x-artifact-sha256'] ? data : null);
+        finish(digest.digest('hex') === res.headers['x-artifact-sha256'] ? Buffer.concat(chunks, received) : null);
       });
     });
     req.on('error', () => finish(null));
-    const expire = () => { if (finish(null)) req.destroy(); };
-    req.setTimeout(timeoutMs, expire);
-    timer = setTimeout(expire, wallClockMs);
+    req.setTimeout(timeoutMs, abort);
+    timer = setTimeout(abort, wallClockMs);
     req.end();
   });
 }
