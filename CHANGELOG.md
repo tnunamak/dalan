@@ -4,7 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.54
 
-- `dalan status` answers in milliseconds instead of most of a second, so the capacity line shows a number for Dot and Muse even when they are full, instead of "unavailable".
+- `dalan status` answers in milliseconds instead of most of a second, so the capacity line shows a number for each worker even when the workers are full, instead of "unavailable".
 
 ## 0.9.53
 
