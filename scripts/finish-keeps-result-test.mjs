@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A worker that finishes with a good result must not lose it to a fixable summary or note problem.
 // Workers often do not retry after a validation error, so these cases are accepted and marked instead of refused.
-import http from 'node:http';
+import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { spawn } from 'node:child_process';
@@ -15,7 +15,6 @@ let port;
 const children = new Set();
 const env = { ...fixtureEnv(home), HOME: home, DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
   DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0' };
-const assert = (condition, message) => { if (!condition) throw new Error(message); };
 
 function run(argv, input) {
   return new Promise(done => {
@@ -50,7 +49,7 @@ async function call(name, args) {
     body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
   const body = await response.json();
   const text = body.result.content[0].text;
-  return { isError: !!body.result.isError, text, data: body.result.isError ? null : JSON.parse(text) };
+  return { isError: !!body.result.isError, text, structured: body.result.structuredContent, data: body.result.isError ? null : JSON.parse(text) };
 }
 async function newClaim(label) {
   const requestId = `req_${randomUUID()}`;
@@ -133,19 +132,43 @@ async function main() {
     ['oversize result', { outcome: 'completed', summary: 's', result: 'r'.repeat(262145) }, /262144.*call finish again/is],
     ['bad outcome', { outcome: 'done', summary: 's', result: 'r' }, /outcome.*completed.*blocked.*failed.*call finish again/is],
     ['missing result', { outcome: 'completed', summary: 's' }, /result.*call finish again/is],
+    ['null result', { outcome: 'completed', summary: 's', result: null }, /invalid_finish_result.*call finish again/is],
+    ['placeholder report', { outcome: 'completed', summary: 'undefined', result: 'undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.' }, /finish_result_required.*call finish again/is],
+    ['blank result despite summary', { outcome: 'completed', summary: 's', result: '  ' }, /finish_result_required.*call finish again/is],
+
   ];
   job = await newClaim('refusals');
   for (const [label, args, pattern] of refusals) {
     const refused = await call('finish', { request_id: job.requestId, claim_id: job.claimId, ...args });
-    assert(refused.isError && pattern.test(refused.text), `${label}: refusal must name the fix, got ${refused.text}`);
+    if (label === 'oversize result' || label === 'bad outcome') {
+      assert(refused.isError && pattern.test(refused.text));
+    } else {
+      const code=label === 'null result'?'invalid_finish_result':'finish_result_required';
+      assert.equal(refused.isError,false,label);
+      assert.equal(refused.data?.error_code,code,label);
+      assert.equal(refused.data?.ok,false,label);
+      assert.equal(refused.data?.status,'refused',label);
+      assert.equal(refused.data?.terminal,false,label);
+      assert.equal(refused.data?.retry_same_claim,true,label);
+      assert.match(refused.data?.action,/call finish again with the same claim_id/);
+      assert.equal(Object.hasOwn(refused.data,'receipt_id'),false,label);
+      assert.deepEqual(refused.structured,refused.data,label);
+    }
+    const current=await stored(job.requestId);
+    assert.equal(current.report,null,label);
+    assert.equal(current.status,'claimed',label);
+    assert.equal(current.claim?.claim_id,job.claimId,label);
   }
-  const noReport = await reportOf(job.requestId);
-  assert(!noReport, 'refused finishes must not store a report');
   const emptyNote = await call('progress', { request_id: job.requestId, claim_id: job.claimId, note: '' });
   assert(emptyNote.isError && /note.*call progress again/is.test(emptyNote.text), `empty note: ${emptyNote.text}`);
   // The claim is still good: the same worker can finish after the refusals above.
   finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: 'second try' });
   assert(!finish.isError, `finish after refusals: ${finish.text}`);
+  assert.equal((await reportOf(job.requestId)).result, 'second try');
+  assert.equal(typeof finish.data.receipt_id,'string');
+  const exactRetry=await call('finish',{request_id:job.requestId,claim_id:job.claimId,outcome:'completed',result:'second try'});
+  assert.equal(exactRetry.data.receipt_id,finish.data.receipt_id);
+  assert.equal(exactRetry.data.duplicate,true);
   console.log('PASS kept refusals name the next call');
 
   // 8. Authority is unchanged: a wrong claim is refused and nothing is stored.

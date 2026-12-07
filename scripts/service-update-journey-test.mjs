@@ -125,7 +125,11 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     const candidate = packageFixture(candidateVersion, true);
     const next = packageFixture(nextVersion, true);
     const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
+    // The persistence fence rejects equal start stamps. Give sequential fixture operations
+    // distinct ticks, while leaving the deliberately parked check older than its racing update.
+    let startedAtMs = Date.now();
     const seams = {
+      now: () => ++startedAtMs,
       latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
       probeCandidate: async (...args) => {
         let diagnostic = '';

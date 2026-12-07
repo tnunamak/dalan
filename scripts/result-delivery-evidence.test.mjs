@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
+import {lifecycleMetrics,explainMetrics} from '../src/lifecycle.mjs';
 
 test('result delivery identity survives reopen and never invents an attempt or explicit acknowledgment',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'dalan-result-delivery-fixture-'));
@@ -31,4 +32,74 @@ test('result delivery identity survives reopen and never invents an attempt or e
   } finally {
     store.db.close();await rm(dir,{recursive:true,force:true});
   }
+});
+
+const at='2026-12-06T18:00:00.000Z';
+const since='2026-12-06T17:00:00Z';
+const report=(store,id,route='t3:thread-fixture',timestamp=at)=>{
+  store.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,delivery,delivery_adapter)
+    VALUES (?, '{}', 'fixture', 'thread-fixture', 'environment-fixture', 'finished', ?, ?, ?)`)
+    .run(id,timestamp,route,route.startsWith('t3:')?'t3':'none');
+  store.db.prepare(`INSERT INTO reports(request_id,claim_id,result,summary,outcome,created_at,late,receipt_id)
+    VALUES (?, 'fixture', 'private report content', 'private summary', 'completed', ?, 0, ?)`).run(id,timestamp,'report-'+id);
+};
+const notice=(store,work,id,state='delivered',attempts=1,body=null)=>store.db.prepare(
+  'INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,body) VALUES (?,?,?,?,?,?,?)')
+  .run(id,'t3',work,at,state,attempts,body);
+const legacyAck=(store,work,id,receipt='report-'+work)=>store.db.prepare(
+  'INSERT INTO legacy_result_acks VALUES (?,?,?,?,?,?)').run(work,id,receipt,'thread-fixture','environment-fixture',at);
+const native=(store,job)=>{
+  store.db.prepare('INSERT INTO protocol_jobs VALUES (?, ?)').run(job,JSON.stringify({destination:'t3:thread-fixture'}));
+  store.db.prepare("INSERT INTO protocol_events VALUES (?,1,'finished',?,1,1,'finished','{}')").run(job,at);
+  store.db.prepare("INSERT INTO protocol_events VALUES (?,2,'questioned',?,1,1,'finished','{}')").run(job,at);
+  for(const [waiter,event,seq] of [['one','1',1],['two','1',1],['two','2',2]]) {
+    store.db.prepare("INSERT OR IGNORE INTO durable_waiters(job,owner,waiter,command_key,predicate,after_seq,expires_at) VALUES (?,'owner',?,?,'any',0,2000000000000)").run(job,waiter,waiter);
+    const add=store.db.prepare("INSERT OR IGNORE INTO durable_waiter_deliveries(delivery_id,job,owner,waiter,event_id,event_seq,fact) VALUES (?,?,'owner',?,?,?,'{}')");
+    assert.equal(add.run('delivery-'+waiter+event,job,waiter,job+':'+event,seq).changes,1);
+    // Duplicate event for this waiter cannot create a second logical delivery.
+    assert.equal(add.run('replay-'+waiter+event,job,waiter,job+':'+event,seq).changes,0);
+  }
+};
+
+test('operator metrics bind terminal receipt evidence and never equate transport acceptance with a host receipt',()=>{
+  const store=new Store(':memory:',{now:()=>Date.parse(at)+60000});
+  try {
+    report(store,'accepted'); notice(store,'accepted','evt-accepted');
+    report(store,'retried'); notice(store,'retried','evt-retry','delivered',2);
+    notice(store,'retried','evt-redundant','delivered',1);
+    report(store,'observed'); notice(store,'observed','evt-observed','uncertain',1); legacyAck(store,'observed','evt-observed');
+    report(store,'wrong'); notice(store,'wrong','evt-wrong'); legacyAck(store,'wrong','evt-wrong','different-report');
+    report(store,'missing'); notice(store,'missing','evt-question','delivered',1,'{"question":"not a result"}');
+    report(store,'old','t3:thread-fixture','2026-12-05T18:00:00.000Z'); notice(store,'old','evt-old');
+    const metrics=lifecycleMetrics(store,{since});
+    const delivery=metrics.uncertain_deliveries;
+    assert.equal(delivery.n,5);
+    assert.deepEqual(delivery.by_route.t3,{receipt_observed:1,uncertain:3,evidence_missing:1});
+    const byId=Object.fromEntries(delivery.rows.map(x=>[x.work_id,x]));
+    assert.deepEqual(byId.retried.delivery_ids,['evt-redundant','evt-retry']);
+    assert.equal(byId.retried.state,'uncertain');
+    assert.equal(byId.accepted.state,'uncertain');
+    assert.equal(byId.observed.evidence,'bound_legacy_host_ack');
+    assert.equal(byId.wrong.state,'uncertain');
+    assert.equal(byId.missing.state,'evidence_missing');
+    assert.equal(byId.old,undefined);
+    assert.doesNotMatch(JSON.stringify(delivery),/private report content|private summary|thread-fixture|not a result/);
+    assert.match(explainMetrics(metrics),/result_delivery=receipt:1,uncertain:3,missing:1/);
+  } finally { store.db.close(); }
+});
+
+test('durable waiters use persisted work/event/delivery binding and retain independently acknowledged waiters',()=>{
+  const store=new Store(':memory:',{now:()=>Date.parse(at)+60000});
+  try {
+    report(store,'native'); native(store,'native');
+    notice(store,'native','native-shadow');
+    store.db.prepare("INSERT INTO protocol_delivery_attempts VALUES ('delivery-one1','{}','pending','second-attempt')").run();
+    store.db.prepare("UPDATE durable_waiter_deliveries SET acknowledged_at=? WHERE delivery_id='delivery-two1'").run(Date.parse(at)+500);
+    const d=lifecycleMetrics(store,{since}).uncertain_deliveries;
+    assert.equal(d.n,2);
+    assert.deepEqual(d.by_route.t3,{receipt_observed:1,uncertain:1,evidence_missing:0});
+    assert.deepEqual(d.rows.map(x=>[x.delivery_ids[0],x.event_id,x.state]),[
+      ['delivery-one1','native:1','uncertain'],['delivery-two1','native:1','receipt_observed'],
+    ]);
+  } finally { store.db.close(); }
 });

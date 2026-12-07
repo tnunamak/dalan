@@ -109,5 +109,5 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
     return true;
   }
 
-  return { handle, tokenUrl };
+  return { handle, tokenUrl, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null };
 }

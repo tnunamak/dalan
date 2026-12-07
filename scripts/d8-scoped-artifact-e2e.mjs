@@ -41,6 +41,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(repo, 'src/café-auth.dev/settings.json'), '{}\n');
   fs.writeFileSync(join(repo, 'src/neighbor-auth/signature.txt'), 'outside the exact approval\n');
   fs.writeFileSync(join(repo, 'outside.txt'), 'outside\n');
+  fs.writeFileSync(join(repo, 'large-approved.txt'), 'public fixture line\n'.repeat(23_000));
   fs.symlinkSync('../outside.txt', join(repo, 'src/file-link'));
   fs.symlinkSync('..', join(repo, 'src/dir-link'));
   const pagedFiles=Array.from({length:201},(_,i)=>`large/entry-${String(i).padStart(3,'0')}/allowed.txt`);
@@ -73,7 +74,8 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   await once(jwks, 'listening');
   const issuer = `http://127.0.0.1:${jwks.address().port}/realm`;
   const audience = 'https://dot-bridge.test';
-  fs.writeFileSync(join(config, 'workers.json'), JSON.stringify({ workers: { dot: {
+  const workersFile=join(config,'workers.json');
+  fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
   } } }), { mode: 0o600 });
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
@@ -209,6 +211,39 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(ok(await call('get',next)).pinned_input_bundle,undefined,'closed work terminates bundle access');
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
 
+    const largeId='req_scoped_input_limit';
+    const large=await submit(largeId,{execution_scope:'read-only',scope_paths:['large-approved.txt']});
+    assert.equal(large.status,200,JSON.stringify(large.body));
+    const largeClaim=ok(await call('claim',{request_id:largeId,claimant:'scoped-worker'}));
+    const largeBinding={request_id:largeId,claim_id:largeClaim.claim_id};
+    assert.equal(ok(await call('get',largeBinding)).pinned_input_error,undefined,'a claimant without a scope grant learns no input details');
+    assert.equal((await restrict(largeBinding,Date.now()+20_000)).status,200);
+    const refusedLarge=ok(await call('get',largeBinding));
+    assert.equal(refusedLarge.pinned_input_bundle,undefined);
+    assert.equal(refusedLarge.pinned_input_error,'too_large');
+    assert.equal(refusedLarge.pinned_input_limit.maximum,512*1024);
+    assert.equal(refusedLarge.pinned_input_limit.unit,'bytes');
+    assert.ok(refusedLarge.pinned_input_limit.observed>refusedLarge.pinned_input_limit.maximum);
+    assert.equal(refusedLarge.pinned_input_fix,'Ask the owner for a smaller set of files.');
+    const configuredWorkers=fs.readFileSync(workersFile,'utf8');
+    const deniedWorkers=JSON.parse(configuredWorkers);
+    deniedWorkers.workers.dot.repos=['example-owner/other'];
+    fs.writeFileSync(workersFile,JSON.stringify(deniedWorkers),{mode:0o600});
+    const repoDenied=ok(await call('get',largeBinding));
+    assert.equal(repoDenied.pinned_input_error,'repository_policy_denied');
+    assert.equal(repoDenied.pinned_input_bundle,undefined);
+    const other=await call('get',largeBinding,'wrong-subject');
+    assert.equal(other.record?.pinned_input_error,undefined);
+    fs.writeFileSync(workersFile,configuredWorkers,{mode:0o600});
+    writePolicy(exceptions,[...ownerPaths,'large-approved.txt']);
+    const scopeUnavailable=ok(await call('get',largeBinding));
+    assert.equal(scopeUnavailable.pinned_input_error,'scope_not_exact');
+    assert.equal(scopeUnavailable.pinned_input_bundle,undefined);
+    writePolicy(exceptions,ownerPaths);
+    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'Fixture cannot read a large bundle.',result:'No source bytes returned.'}));
+    assert.equal((await ownerGet(largeId)).status,'finished');
+    assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+
     const scopedId = 'req_assignment_scope_granted';
     const sameScopeId = 'req_assignment_scope_peer';
     const exactScope = {execution_scope:'read-only',scope_paths:[unicodeFile,'src/safe.txt']};
@@ -218,10 +253,14 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     }
     const scopedClaim = ok(await call('claim',{request_id:scopedId,claimant:'scoped-worker'}));
     const peerClaim = ok(await call('claim',{request_id:sameScopeId,claimant:'scoped-worker'}));
-    assert.deepEqual(scopedClaim.assignment.inputs,peerClaim.assignment.inputs);
-    assert.deepEqual(scopedClaim.assignment.scope_paths,peerClaim.assignment.scope_paths);
     const scopedBinding = {request_id:scopedId,claim_id:scopedClaim.claim_id};
     const peerBinding = {request_id:sameScopeId,claim_id:peerClaim.claim_id};
+    const scopedView = ok(await call('get',scopedBinding));
+    const peerView = ok(await call('get',peerBinding));
+    assert.deepEqual(scopedView.assignment.inputs,[{github_repo:repoName,base_sha:base}]);
+    assert.deepEqual(scopedView.assignment.scope_paths,exactScope.scope_paths);
+    assert.deepEqual(peerView.assignment.inputs,scopedView.assignment.inputs);
+    assert.deepEqual(peerView.assignment.scope_paths,scopedView.assignment.scope_paths);
     for (const [binding,expiresAt] of [
       [scopedBinding,Date.now()-1],
       [scopedBinding,Date.now()+24*3600_000],
@@ -440,9 +479,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const withPatch=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:'req_paged_patch',inputs:[{github_repo:repoName,base_sha:base,input_patch:patchText}]}});
     assert.match(JSON.stringify(withPatch.body),/over the 200 limit/);
     const pagedClaim=ok(await call('claim',{request_id:pagedId,claimant:'fixture-worker'}));
-    assert.deepEqual(pagedClaim.assignment.scope_paths,pagedFiles);
     assert(!JSON.stringify(pagedClaim).includes('.env'));
     const pagedBinding={request_id:pagedId,claim_id:pagedClaim.claim_id};
+    const pagedView=ok(await call('get',pagedBinding));
+    assert.deepEqual(pagedView.assignment.scope_paths,pagedFiles);
+    assert(!JSON.stringify(pagedView).includes('.env'));
     const left=ok(await call('list_files',{...pagedBinding,path:'large',limit:200}));
     assert.equal(left.truncated,true);
     const right=ok(await call('list_files',{...pagedBinding,path:'large',cursor:left.next_cursor,limit:200}));

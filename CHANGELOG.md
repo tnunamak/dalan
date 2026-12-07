@@ -2,11 +2,93 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.53
+
+Requesters can now send authorized implementation work with a selected evidence file through the CLI or MCP and recover the original work after reconnecting.
+
 ## Unreleased
+
+## 0.9.52
+
+- Keep the most-used commands in short help and count a check toward work start only when the check can run.
+
+## 0.9.51
+
+- Tell the worker how to retry when the bridge refuses an empty finish. The job stays open and no result is recorded until the worker sends a usable answer.
+
+## 0.9.50
+
+- Ask a worker to send a usable result when it tries to finish without one. The worker can retry the same claim and the empty finish creates no completed report.
+
+## 0.9.49
+
+- Correct an active delegated job from MCP or the CLI. Dalan withdraws the earlier job authority when it accepts the linked replacement.
+
+## 0.9.48
+
+- Recover the status and result of a job when its source checkout is unavailable. Dalan reports which checks are unavailable with the missing checkout reason.
+
+## 0.9.47
+
+- Read the exact bytes of an authorized sealed artifact through the requester MCP connection, including while the job is still open.
+
+## 0.9.46
+
+- Follow up on a completed request and keep its original subagent handle from the CLI.
+- Run an approved repository check on the bridge with known excluded files absent from its prepared checkout.
+
+## 0.9.45
+
+- Get an admission forecast for a fresh job from the CLI and requester tools before submitting it.
+
+## 0.9.44
+
+- Offer a selected Markdown or text evidence file with `dalan offer`. The requester reads the bridge's current byte limit on every offer and follow-up with a selected file.
+
+## 0.9.30
+
+- Return a short queue listing and claim receipt. Workers can read the full assignment, scope, notes, and checks with get.
+- Send the shorter worker instructions that were used when batch pickup worked.
+
+## 0.9.29
+
+- Tell a worker woken for queued jobs how to take a batch before it opens one job.
+- Put grants already handed to a worker ahead of advice about additional jobs.
+
+## 0.9.28
+
+- Keep pinned work offers fast by checking readiness in the background. Verify the exact input again before granting a claim.
+- Give a worker configured for one successor its next queued job after finishing on the batch route.
+
+## 0.9.27
+
+- Give a worker with free lanes another chance to pick up ready jobs, even if a different job was just announced.
+- Keep other jobs in a batch available when one job can no longer be claimed.
+
+## 0.9.26
+
+- Stop offering a queued job when its worker loses destination permission. The original job can become available again when its approved destination returns.
+- Recover an already accepted offer while the bridge drains for a restart.
+
+## 0.9.25
+
+- Review ordinary source in dynamic route directories and other paths that mention credentials. Environment files and known credential stores stay out of the approved file list.
+- Show when a worker polls for jobs. A worker with a polling route can accept work without subscribing to push notifications.
+
+## 0.9.24
+
+- Wake distinct eligible jobs when a worker that claims one job per run has several available lanes.
+- See both eligible waiting jobs and the jobs the worker can claim on its next poll.
+- Reuse a waiting lane when a job loses access to its input or destination. An authorized worker gets an explanation when its source bundle cannot be delivered.
+- Let workers continue and finish held jobs during restart drain. Seal the bridge before taking its backup.
 
 ## 0.9.23
 
 - Explain when agents can hand a whole task to a configured remote worker.
+- Queue background work within the caller's queue policy. Workers take it when lanes are available, with waiting callers first.
+- Give workers one batch call for the jobs they can start. Recover the original outcome of each slot after a lost reply.
+- Prepare the exact Git revision in the worker's bridge mirror before offering repository work. Verify that the worker's own checkout is complete before crediting a worker check.
+- Keep pending work available until its explicit deadline. Show which jobs on an offer remain unclaimed and why an authorized source bundle is unavailable.
 
 ## 0.9.22
 
