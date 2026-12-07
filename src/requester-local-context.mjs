@@ -3,8 +3,15 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isLiteralScopePath, withheldRepoPath } from './submission-policy.mjs';
 
-export const requesterLocalContextMaxBytes = 64 * 1024;
-const maxBytes = requesterLocalContextMaxBytes;
+export const requesterLocalContextMaxBytes = 256 * 1024;
+// Independent client-side safety ceiling. A newer owner may advertise a larger
+// selected-context policy without permitting an unbounded local allocation.
+const maxAdvertisedContextBytes = 1024 * 1024;
+export function requesterAdvertisedContextLimit(value) {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > maxAdvertisedContextBytes)
+    fail('context_limit_unavailable');
+  return value;
+}
 export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -24,8 +31,9 @@ function checkedPolicy(policy) {
 
 // The local requester must provide this explicit selection. No remote worker setting,
 // environment variable, working directory or embedded reference is accepted as a substitute.
-export function captureRequesterLocalContext({root, selection, policy, localRequester=false}) {
+export function captureRequesterLocalContext({root, selection, policy, localRequester=false, maxBytes=requesterLocalContextMaxBytes}) {
   if (localRequester!==true) fail('context_local_requester_required');
+  requesterAdvertisedContextLimit(maxBytes);
   checkedPolicy(policy);
   if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root||
       !isLiteralScopePath(selection)||typeof selection!=='string'||selection.includes('\\')||
@@ -72,7 +80,8 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     fail('context_selection_unavailable');
   } finally { if(fd!==undefined) fs.closeSync(fd); }
 }
-function validate({manifest,text}={}) {
+function validate({manifest,text}={},maxBytes=requesterLocalContextMaxBytes) {
+  requesterAdvertisedContextLimit(maxBytes);
   if (!manifest || Object.keys(manifest).sort().join(',')!=='byte_length,display_name,encoding,kind,sha256,version' ||
       manifest.version!==1 || manifest.kind!=='requester_text'||manifest.encoding!=='utf-8'||
       !nameOK(manifest.display_name)||typeof text!=='string') fail('context_invalid_manifest');
@@ -88,10 +97,10 @@ function validate({manifest,text}={}) {
 }
 // Render losslessly into the ordinary assignment brief, not caller-chosen authority fields.
 // The explicitly authenticated owner route accounts selected text separately.
-export function withRequesterLocalContext(assignment, snapshot) {
+export function withRequesterLocalContext(assignment, snapshot, maxBytes=requesterLocalContextMaxBytes) {
   if (typeof assignment?.brief!=='string'||assignment.brief.includes(requesterLocalContextMarker)||assignment.objective!==undefined)
     fail('context_requires_literal_brief');
-  const {manifest,text}=validate(snapshot);
+  const {manifest,text}=validate(snapshot,maxBytes);
   return {...assignment,brief:assignment.brief+requesterLocalContextMarker+JSON.stringify(manifest)+'\n'+text};
 }
 export function decodeRequesterLocalContext(brief) {

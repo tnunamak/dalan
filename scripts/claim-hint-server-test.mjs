@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { workerProbePlan } from './worker-probe-canary.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 
@@ -37,12 +38,13 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
   assert.match(capacity(3,0),/declared zero free slots/);
   assert.equal(capacity(0,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(4,4),'claim with next=4 now');
+  assert.equal(capacity(4,undefined),'claim with next=4 now','absent demand stays advisory without inferred pacing');
   assert.equal(capacity(4,4,1),'claim with next=1 now');
   assert.equal(capacity(0,1,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,0),/No ready queued work/);
@@ -70,7 +72,7 @@ test_H0338();
   const logged=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
@@ -81,6 +83,11 @@ test_H0338();
   assert.equal(reply.recommended_claims,2);
   assert.equal(reply.dispatch_reason,'ready');
   assert.equal(reply.next_action,'claim with next=2 now');
+  assert.equal(reply.claim_command.tool,'claim');
+  assert.equal(reply.claim_command.arguments.next,2);
+  assert.equal(reply.claim_command.arguments.claimant,'dot');
+  assert.equal(reply.claim_command.arguments.acquisition_id,'offer_fixture-list');
+  assert.match(reply.claim_command.guidance,/fresh acquisition_id/);
   assert.equal(logged.length,1);
   const assertOffer=({callId,evidence})=>{
     assert.equal(callId,'fixture-list');
@@ -89,6 +96,14 @@ test_H0338();
     assert.deepEqual([...evidence.ready_head_ids],waiting.slice(0,2),'offer must authorize exactly the ordered listed prefix');
     assert(!evidence.ready_head_ids.includes(waiting[2]),'deferred background is never offered in this batch, not claim-denied');
   };
+  const replyWithPaths=runInNewContext(source.slice(start,end)
+    +'\ncompactPickupEntry(job)',{
+    job:{kind:'assignment',request_id:'fixture',title:'x'.repeat(160),scope_paths:['src/fixture.mjs'],
+      output_paths:['out/fixture.txt'],repos:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],priority:'normal'},
+  });
+  assert.equal(replyWithPaths.scope_paths,undefined);
+  assert.equal(replyWithPaths.repos,undefined);
+  assert.ok(replyWithPaths.title.length<=96);
   assert.throws(()=>assertOffer({...logged[0],evidence:{...logged[0].evidence,ready_head_ids:[waiting[2],waiting[0]]}}),/ordered listed prefix/);
   assertOffer(logged[0]);
   console.log('PASS batch hint distinguishes temporary hint capacity from physical lanes');
@@ -136,6 +151,7 @@ try {
     const pendingIds=['a','b','c','d','e'].map(x=>'req_batch_'+x);
     const occupied=['req_batch_held1','req_batch_held2'];
     const skipped='req_batch_skipped',cancelled='req_batch_cancelled';
+    const readyIds=[skipped,...pendingIds];
     for(const id of [...occupied,skipped,cancelled,...pendingIds]) {
       assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)})).status,200);
     }
@@ -147,6 +163,12 @@ try {
     assert.match(catalog.tools.find(x=>x.name==='claim').description,/next.*free_lanes/);
     function assertBatchInstruction(reply, held, { expectsWork=true }={}) {
       assert.equal(typeof reply.next_action, 'string');
+      assert.ok(reply.guidance.includes(`Free slots: ${reply.free_lanes}. Eligible ready jobs: ${reply.ready_queued}.`));
+      if(reply.recommended_claims>0) {
+        assert.match(reply.guidance,new RegExp(`batch-claim ${reply.recommended_claims} now`,'i'));
+      } else {
+        assert.doesNotMatch(reply.guidance,/batch-claim/i);
+      }
       const queuedAction=/^claim with next=(\d+) now$/.exec(reply.next_action);
       if(expectsWork) {
         assert.ok(queuedAction, reply.next_action);
@@ -165,13 +187,31 @@ try {
     const one=parse(await rpc('claim',{request_id:occupied[0],claimant:'batch-worker'}));
     const two=parse(await rpc('claim',{request_id:occupied[1],claimant:'batch-worker'}));
     assert.equal(one.assignment.request_id,occupied[0]);
+    assert.equal(one.assignment.brief,undefined,'a claim returns a grant, with the assignment body behind get');
+    const admittedJob=parse(await rpc('get',{request_id:one.request_id,claim_id:one.claim_id}));
+    assert.equal(admittedJob.assignment.brief,'Synthetic fixture');
+    assert.equal(admittedJob.claim_lease.mode,'current');
+    assert.equal(admittedJob.claim_lease.epoch,one.epoch);
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
-    assertBatchInstruction(one,1,{expectsWork:false});
-    assertBatchInstruction(two,2,{expectsWork:false});
+    assertBatchInstruction(one,1);
+    assertBatchInstruction(two,2);
+    const inboxText='Historical pickup instructions. '.repeat(8).trim();
+    const inboxIds=[];
+    for(let i=0;i<49;i++) {
+      const told=await admin('/tell',{text:inboxText,worker:'dot'});
+      assert.equal(told.status,200);
+      inboxIds.push(told.body.message_id);
+    }
     const listed=parse(await rpc('list_pending',{free_slots:1}));
     assertBatchInstruction(listed,2);
     assert.match(listed.guidance,/next_action/);
+    assert.deepEqual(listed.assignments.slice(0,2).map(row=>row.request_id),readyIds.slice(0,2));
+    const inboxEntry=listed.assignments.find(row=>row.request_id===inboxIds[0]);
+    assert.equal(inboxEntry.kind,'message');
+    assert.equal(inboxEntry.title,undefined);
+    const message=parse(await rpc('get',{request_id:inboxEntry.request_id}));
+    assert.equal(message.message.text,inboxText);
     const requestLog=path.join(home,'.local/state/dalan/requests.jsonl');
     const records=()=>fs.readFileSync(requestLog,'utf8').trimEnd().split('\n').map(JSON.parse);
     let previousCall;
@@ -196,7 +236,7 @@ try {
     assert.equal(acceptedList.claims_accepted,true);
     assert.equal(acceptedList.recommended_claims,1);
     assert.equal(acceptedList.dispatch_reason,'ready');
-    assert.deepEqual(acceptedList.ready_head_ids,[pendingIds[0]]);
+    assert.deepEqual(acceptedList.ready_head_ids,[readyIds[0]]);
     assert(!JSON.stringify(acceptedList).includes('Synthetic fixture'),'the receipt leaked task text');
     const zero=parse(await rpc('list_pending',{free_slots:0}));
     assert.equal(zero.recommended_claims,0);
@@ -226,9 +266,14 @@ try {
     const inconsistent=await rpc('claim',{request_id:pendingIds[0],next:3,claimant:'batch-worker',acquisition_id:'bad-batch'});
     assert.equal(inconsistent.isError,true);
     assert.match(inconsistent.content[0].text,/exactly one/);
+    assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
+    assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
+    assert.match(inconsistent.content[1].text,/The job is still queued/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),pendingIds.slice(0,3));
+    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
+    assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
+    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1800,'three grants fit under 600 bytes each');
     assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
     assert.equal(batch.free_lanes,0);
     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
@@ -245,20 +290,25 @@ try {
     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
     assert.equal(changedTiming.isError,true);
     assert.match(changedTiming.content[0].text,/parameters changed/);
+    assert.equal(changedTiming.structuredContent.claim_state,'unknown');
+    assert.match(changedTiming.content[1].text,/Reconcile the original call/);
     assertBatchInstruction(batch,4,{expectsWork:false});
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');
     assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
-    // No lane is free now: a new id gets an empty first batch, and reusing that id is an error, never a silent empty batch.
+    // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
     const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
     assert.deepEqual(empty.claims,[]);
-    const reused=await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'});
-    assert.equal(reused.isError,true);
-    assert.match(reused.content[0].text,/fresh acquisition_id/);
-    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>pendingIds.includes(x.request_id));
-    assert.deepEqual(remaining.map(x=>x.request_id),pendingIds.slice(3));
-    assert.equal(parse(await rpc('get',{request_id:skipped})).status,'queued');
+    const reused=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
+    assert.equal(reused.retry,true);
+    assert.deepEqual(reused.claims,[]);
+    assert.deepEqual(reused.acquisition_receipt,empty.acquisition_receipt);
+    assert.equal(empty.acquisition_receipt.slots.length,2);
+    assert.ok(empty.acquisition_receipt.slots.every(slot=>slot.status==='not_granted'));
+    const remaining=parse(await rpc('list_pending')).assignments.filter(x=>readyIds.includes(x.request_id));
+    assert.deepEqual(remaining.map(x=>x.request_id),readyIds.slice(3));
+    assert.equal(parse(await rpc('get',{request_id:skipped})).status,'claimed');
     assert.equal(parse(await rpc('get',{request_id:cancelled})).status,'cancelled');
     console.log('PASS batch claim: actual MCP catalogue, guidance, capacity, order, exclusions, retries and single replies');
   } else if(plainFixture) {
@@ -330,22 +380,25 @@ if(!batchFixture&&!plainFixture) {
     const calls=[];
     const grant=async (id,perJob,kind)=>{
       calls.push({id,kind});
-      return store.claim(id,claimant,subject,1,null,worker,perJob);
+      return store.claim(id,claimant,subject,1,null,worker,perJob,undefined,undefined,null,kind);
     };
     const options={next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'capacity-retry',leaseMs:undefined};
-    assert.deepEqual(await store.claimBatch(options,grant),{claims:[],retry:false});
+    const empty=await store.claimBatch(options,grant);
+    assert.deepEqual(empty.claims,[]);
+    assert.equal(empty.retry,false);
+    assert.deepEqual(empty.acquisition_receipt.slots.map(slot=>slot.status),['not_granted','not_granted']);
     assert.deepEqual(calls,[{id:ready,kind:'queued'}]);
     assert.equal(store.get(ready).status,'queued');
     store.finish(held,occupy.claim_id,'completed','done','done',subject,null,worker);
-    const resumed=await store.claimBatch(options,grant);
-    assert.equal(resumed.retry,true);
+    assert.deepEqual(await store.claimBatch(options,grant),{...empty,retry:true});
+    assert.deepEqual(calls,[{id:ready,kind:'queued'}],'a retry cannot fill a denied slot');
+    const resumed=await store.claimBatch({...options,acquisitionId:'fresh-after-capacity'},grant);
     assert.deepEqual(resumed.claims.map(row=>row.request_id),[ready]);
-    assert.deepEqual(calls,[{id:ready,kind:'queued'},{id:ready,kind:'queued'}]);
-    const recovered=await store.claimBatch(options,grant);
-    assert.deepEqual(recovered.claims.map(row=>row.claim_id),resumed.claims.map(row=>row.claim_id));
     store.finish(ready,resumed.claims[0].claim_id,'completed','done','done',subject,null,worker);
-    await assert.rejects(store.claimBatch(options,grant),/fresh acquisition_id/);
-    console.log('PASS a persisted nonempty batch with zero grants can retry the same plan');
+    assert.deepEqual(await store.claimBatch({...options,acquisitionId:'fresh-after-capacity'},grant),{
+      claims:[],retry:true,acquisition_receipt:resumed.acquisition_receipt,
+    });
+    console.log('PASS a persisted nonempty batch with zero grants replays its original closed slots');
   } finally {store.db.close();}
 }
 
@@ -360,6 +413,38 @@ if(!batchFixture&&!plainFixture) {
     now+=2000;
     assert.equal(store.laneState('local-principal','dot').queued,1,'waiting count excludes an idle claim after its requester deadline');
     assert.equal(store.listPending('dot').some(row=>row.request_id===id),false);
+  } finally {store.db.close();}
+}
+
+if(!batchFixture&&!plainFixture) {
+  const store=new Store(':memory:');
+  try {
+    const activated_at='2026-12-06T12:00:00Z', principals={dot:{subject:'diagnostic-owner-fixture'}};
+    const probes=['1','2'].map(n=>workerProbePlan({release_id:n.repeat(64),activated_at,principals},'dot'));
+    // Older installers wrote a slightly different prompt and output label.
+    probes[1].brief=probes[1].brief.replace('finish blocked; do not infer values. Do not start other work or change settings.',
+      'finish blocked. Do not infer values or change settings.');
+    probes[1].expected_output='The observed release stamp JSON';
+    for(const probe of probes)store.submit(probe,{mode:'none'},null,'owner',false,null,'normal',null,probe,null,'dot','none');
+    assert.deepEqual(store.listPending('dot'),[]);
+    assert.equal(store.laneState('local-principal','dot').queued,0);
+    assert.equal(store.signalPendingCount('dot'),0);
+    assert.equal(store.hasWakeFor('dot'),false);
+    assert.equal(store.nextQueued(2).next_queued,undefined);
+    // A caller's real job with a matching ID prefix is still ordinary work.
+    const ready='release_probe_'+'a'.repeat(44);
+    const real=assignment(ready);
+    store.submit(real,{mode:'none'},null,'owner',false,null,'normal',null,real,null,'dot','none');
+    assert.equal(store.signalPendingCount('dot'),1);
+    assert.equal(store.hasWakeFor('dot'),true);
+    assert.deepEqual(store.listPending('dot',{batch:true}).map(r=>r.request_id),[ready]);
+    assert.deepEqual(store.nextQueued(2).next_queued.map(r=>r.request_id),[ready]);
+    const subject='local-principal',worker='dot',claimant='probe-fixture';
+    const batch=await store.claimBatch({next:2,available:2,worker,subject,connectionId:null,claimant,acquisitionId:'probe-filter-batch'},
+      async (id,acquisitionId,mode)=>store.claim(id,claimant,subject,6,null,worker,acquisitionId,undefined,undefined,null,mode));
+    assert.deepEqual(batch.claims.map(r=>r.request_id),[ready]);
+    const explicit=store.claim(probes[0].request_id,claimant,subject,6,null,worker,'explicit-probe');
+    assert.equal(store.get(probes[0].request_id).claim.claim_id,explicit.claim_id);
   } finally {store.db.close();}
 }
 
