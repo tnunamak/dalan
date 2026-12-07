@@ -55,17 +55,18 @@ test('failed leftover cleanup does not start another trial', async () => {
   const home=path.join(parent,'trial');
   const input=new PassThrough(),out=new PassThrough();
   input.end();out.resume();
-  const remove=fs.rmSync;
-  let starts=0;
+  const remove=fs.rmSync, exitCode=process.exitCode;
+  let starts=0, demoRemovals=0;
   fs.rmSync=(target,options)=>{
-    if(target===path.join(home,'demo')) throw new Error('synthetic leftover cleanup failure');
+    if(target===path.join(home,'demo')) { demoRemovals++; throw new Error('synthetic leftover cleanup failure'); }
     return remove(target,options);
   };
   try {
     await assert.rejects(runTry({argv:['--home',home],input,out,pickPort:async()=>9876,
       spawnServer(){starts++;throw new Error('unexpected fixture start');}}),/Previous trial cleanup failed/);
     assert.equal(starts,0);
-  } finally { fs.rmSync=remove;remove(parent,{recursive:true,force:true}); }
+    assert.equal(demoRemovals,1,'closing cleanup does not retry the failed startup cleanup');
+  } finally { fs.rmSync=remove;process.exitCode=exitCode;remove(parent,{recursive:true,force:true}); }
 });
 test('interactive public mode rejects local callbacks before hosted setup', async () => {
   let chooseCalls = 0, hostedCalls = 0;

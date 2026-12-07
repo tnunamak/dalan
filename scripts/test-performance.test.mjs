@@ -114,6 +114,8 @@ test('source feedback follows imports, spawned scripts and grouped commands', t 
   assert.equal(pick([edited('src/missing.mjs')]).reason, 'unknown-source-dependency');
   assert.equal(pick([edited('src/value.mjs')], source, '0'.repeat(64)).reason, 'manifest-mismatch');
   assert.equal(pick([edited('src/value.mjs')], JSON.stringify(['node --test'])).reason, 'unverifiable-segment-command');
+  write(b, "import { execFileSync } from 'node:child_process'; execFileSync('git', ['ls-files']);");
+  assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3], 'a whole-tree scan is selected and never read-traced');
   write(b, "await import(process.env.TEST_MODULE);");
   assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3]);
 });
