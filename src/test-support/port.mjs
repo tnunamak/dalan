@@ -3,6 +3,7 @@
 // port to any outgoing connection or listen(0) on the host, so a later bind by the child fails with
 // EADDRINUSE and requests to it fail with "fetch failed". Ports below the ephemeral range are never
 // assigned automatically; pick one at random and confirm that it is free now.
+import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 
@@ -40,4 +41,15 @@ export async function reservedPort({ low = 20000, attempts = 200, start } = {}) 
     catch (error) { if (error.code !== 'EADDRINUSE') throw error; }
   }
   throw new Error(`no free port in ${low}-${high}`);
+}
+
+// Bind the fixture itself outside the host's ephemeral range. Keeping the
+// listener bound after the retry avoids any further port handoff.
+export async function listenFixtureLoopback(server) {
+  const { port } = await reservedPort({ start: async candidate => {
+    const listening = once(server, 'listening');
+    server.listen(candidate, '127.0.0.1');
+    await listening;
+  } });
+  return port;
 }

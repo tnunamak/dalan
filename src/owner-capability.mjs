@@ -1,0 +1,39 @@
+// Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
+// derived, not stored, so it is the same after a requester restart.
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Read the secret, create it on first use. A file that is not exactly 0600 or is too short is an error, never replaced.
+export function readOrCreateSecret(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const read = () => {
+    const mode = fs.statSync(file).mode & 0o777;
+    if (mode !== 0o600) throw Object.assign(new Error(`${file} must be mode 0600 (found ${mode.toString(8)})`), { code: 'state_permissions' });
+    const secret = fs.readFileSync(file, 'utf8').trim();
+    if (secret.length < 32) throw new Error(`${file} is too short`);
+    return secret;
+  };
+  try { return read(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  // link() fails with EEXIST when another creator won: the file appears complete or not at all, and the first one is kept.
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+  try { fs.linkSync(tmp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; } finally { fs.rmSync(tmp, { force: true }); }
+  return read();
+}
+
+export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
+
+// A private ACP adapter can ask about the *absence* of a fresh intent only
+// after proving the same derived capability used when it submits that ID.
+// The native adapter also accepts router-owned dec_ identities. This
+// recognizes that bounded namespace only, not arbitrary ordinary job IDs.
+export function asFreshAcpIntent({file,requestId,token}) {
+  if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token)||
+    !/^(?:acp-[a-f0-9]{24}(?:_r[2-6])?|dec_[A-Za-z0-9_-]{4,124})$/.test(requestId))return false;
+  try {
+    if((fs.statSync(file).mode&0o777)!==0o600)return false;
+    const secret=fs.readFileSync(file,'utf8').trim();
+    return secret.length>=32&&timingSafeEqual(Buffer.from(token,'hex'),Buffer.from(ownerToken(secret,requestId),'hex'));
+  } catch {return false;}
+}

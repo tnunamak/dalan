@@ -138,23 +138,25 @@ async function withRouteInstallLock(env, home, action) {
   try { return await action(); } finally { unlock(); }
 }
 
-function readReceipt(home, { strict = false } = {}) {
-  const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
-  if (!strict) {
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-  }
-  let st;
-  try { st = fs.lstatSync(file); }
+function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'service-install.json')) {
+  assertRealDirectoryPath(path.dirname(file));
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
   catch (error) {
     if (error.code === 'ENOENT') return null;
+    if (error.code === 'ELOOP') fail(`${file} must be a private regular file`);
     fail(`service receipt is missing or invalid: ${file}`);
   }
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
-  let value;
-  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch { fail(`service receipt is missing or invalid: ${file}`); }
-  if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
-  return value;
+  try {
+    const stat = fs.fstatSync(fd);
+    const owned = typeof process.getuid !== 'function' || stat.uid === process.getuid();
+    if (!stat.isFile() || !owned || (stat.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
+    let value;
+    try { value = JSON.parse(fs.readFileSync(fd, 'utf8')); }
+    catch { fail(`service receipt is missing or invalid: ${file}`); }
+    if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+    return value;
+  } finally { fs.closeSync(fd); }
 }
 
 function firstFreePort(start) {
@@ -299,17 +301,15 @@ function checkHomeScope(home, configDir, o, workers) {
   const hasReceipt = entries.includes('service-install.json');
   if (!hasReceipt && rootEntries.some(name => !['.config', '.local', '.tmp', 'resource-url', 'logs'].includes(name))) fail(`${home} contains update data without a service receipt`);
   if (hasReceipt) {
-    const info = fs.lstatSync(receiptFile);
-    if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600) fail(`${receiptFile} must be a private regular file`);
-    let existing;
-    try { existing = JSON.parse(fs.readFileSync(receiptFile, 'utf8')); } catch { fail(`${receiptFile} is not valid JSON`); }
+    const existing = readReceipt(home, receiptFile);
+    if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of ['schema_version', 'home', 'origin', 'port', 'target', 'enable_workspace', 'enable_t3', 'unit', 'workers']) {
       if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it`);
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
     if (rootEntries.includes('.local')) assertRealDirectoryPath(defaultPath(home, '.local/share/dot-bridge'));
-    return { receiptFile, hasReceipt };
+    return { receiptFile, hasReceipt, receipt: existing };
   }
   if (rootEntries.includes('.local') || rootEntries.includes('.tmp') || rootEntries.includes('resource-url')) fail(`${home} already contains bridge data; use a fresh home or one created by dalan service migrate-workers`);
   // A crash between staging and publishing a receipt leaves service-install.json.<hex>.tmp; it is ours and never adopted.
@@ -459,7 +459,7 @@ async function installServiceLocked(o, seams) {
   const gozarHome = saved?.gozarHome ?? gozarHomeFor(env);
   const external = !o.auto;
   const pendingPath = pendingInstallPath(env, o.home);
-  const persisted = readReceipt(o.home);
+  const persisted = o.auto ? readReceipt(o.home) : null;
   let pending = readPendingInstall(pendingPath);
   let gozar, allocated, allocate = false;
   if (o.auto) {
@@ -489,7 +489,7 @@ async function installServiceLocked(o, seams) {
   const proxy = o.target.host === '127.0.0.1' && o.target.port === o.port ? null : (seams.proxy ?? findProxy());
   const repo = seams.repo ?? REPO, node = seams.node ?? nodePath(process.execPath);
   const receiptFile = homeScope.receiptFile;
-  const previous = homeScope.hasReceipt ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
+  const previous = homeScope.receipt ?? null;
   const autoUpdate = o.autoUpdate ?? previous?.auto_update ?? !homeScope.hasReceipt;
   const current = path.join(o.home, 'current');
   const hasCurrent = fs.existsSync(current) || (() => { try { fs.lstatSync(current); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } })();
@@ -530,8 +530,8 @@ async function installServiceLocked(o, seams) {
     if (mac) for (const [filename, text] of Object.entries(files)) writeAgentFile(path.join(unitDir, filename), text); else writeUnits(unitDir, files);
     return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null };
   }
-  gozar = seams.gozar ?? await resolveGozar({ env, home: persisted?.gozar_home ?? pending?.home ?? gozarHome, custody: persisted?.route_custody });
-  assertGozarStatePath({ ...env, GOZAR_HOME: persisted?.gozar_home ?? pending?.home ?? gozarHome });
+  gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
+  assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
   const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true);
   const spawn = seams.spawn ?? spawnSync;
   if (!mac) {
@@ -656,11 +656,12 @@ export async function uninstallService({ home, confirmRouteStop }, seams = {}) {
 
 async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
   const env = seams.env ?? process.env, platform = seams.platform ?? process.platform, mac = platform === 'darwin';
-  const receipt = readReceipt(home, { strict: true });
+  const receipt = readReceipt(home);
   const pendingPath = pendingInstallPath(env, home);
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
   const removed = [];
+  let releasePending;
   if (pending && !receipt?.route_handle) {
     const gozar = routeNotDispatched(pending) ? null : seams.gozar ?? await resolveGozar({ env, home: pending.home });
     const observed = await observeRetainedRoute(gozar, pending);
@@ -668,23 +669,49 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     const view = observed.view;
     const subject = view?.handle ?? { operationId: pending.operationId };
     if (!confirmRouteStop || !await confirmRouteStop(subject)) fail('The saved route or pending operation requires explicit approval.');
-    if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
-      const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
-      if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
+    releasePending = async () => {
+      if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
+        const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
+        if (!result.removed) fail(`Public route removal is unconfirmed. Retained the install operation. ${result.detail}`);
+      }
+      fs.rmSync(pendingPath, { force: true });
+      removed.push(view ? 'public route released' : 'pending route operation cancelled before dispatch');
+    };
+    if (!receipt) {
+      await releasePending();
+      return { home, removed, kept: 'No service home was created.', moved_to: null };
     }
-    fs.rmSync(pendingPath, { force: true });
-    removed.push(view ? 'public route released' : 'pending route operation cancelled before dispatch');
-    if (!receipt) return { home, removed, kept: 'No service home was created.', moved_to: null };
   }
   if (!receipt) fail(`no Dalan service is installed for ${home}`);
   const unitDir = receipt.unit_dir;
   if (!unitDir || !path.isAbsolute(unitDir)) fail('the service receipt names no unit directory');
   // Verify both jobs before removing either plist or disabling automatic updates.
   if (mac) for (const label of Object.values(launchdLabels(receipt.unit))) isLoaded(label, seams.launchd);
+  if (receipt.route_handle && (!confirmRouteStop || !await confirmRouteStop(receipt.route_handle))) {
+    fail('Public route stop requires explicit approval for the saved handle.');
+  }
+  const unitNames = mac ? [] : [`${receipt.unit}.service`, `${receipt.unit}-target.socket`, `${receipt.unit}-target.service`, `${receipt.unit}-update.service`, `${receipt.unit}-update.timer`];
+  const units = unitNames.filter(unit => fs.existsSync(path.join(unitDir, unit)));
+  const spawn = seams.spawn ?? spawnSync;
+  if (!mac) {
+    // An unavailable user bus does not prove the service is absent. Do not change files or route custody.
+    const systemdEnv = { ...env, LC_ALL: 'C' };
+    runCommand('systemctl', ['--user', 'show-environment'], { env: systemdEnv, spawn });
+    if (units.length) runCommand('systemctl', ['--user', 'disable', '--now', ...units], { env: systemdEnv, spawn });
+    // Query even units whose files are missing: systemd can still have them loaded.
+    for (const unit of unitNames) {
+      const status = runCommand('systemctl', ['--user', 'show', '--property=LoadState', '--property=ActiveState', unit], { env: systemdEnv, spawn });
+      const loadState = /^LoadState=(\S+)$/m.exec(status)?.[1];
+      const activeState = /^ActiveState=(\S+)$/m.exec(status)?.[1];
+      const stopped = activeState === 'inactive' || activeState === 'failed';
+      const absent = loadState === 'not-found' && activeState === undefined;
+      if (!stopped && !absent) fail(`Could not confirm ${unit} stopped; service files and home were retained.`);
+    }
+  }
+  await releasePending?.();
   if (receipt.route_handle) {
     const home = receipt.gozar_home ?? gozarHomeFor(env);
     const gozar = seams.gozar ?? await resolveGozar({ env, home, custody: receipt.route_custody });
-    if (!confirmRouteStop || !await confirmRouteStop(receipt.route_handle)) fail('Public route stop requires explicit approval for the saved handle.');
     const result = await closeExactRoute(gozar, { home, handle: receipt.route_handle });
     if (!result.removed) fail(`Public route removal is unconfirmed. Retained the service receipt. ${result.detail}`);
     const file = path.join(defaultPath(receipt.home, '.config/dot-bridge'), 'service-install.json');
@@ -694,14 +721,19 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     if (pending?.handle && JSON.stringify(pending.handle) === JSON.stringify(receipt.route_handle)) fs.rmSync(pendingPath, { force: true });
     removed.push('public route released');
   }
-  if (receipt.auto_update) { try { await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform }); removed.push('automatic updates off'); } catch (error) { if (mac) throw error; removed.push(`update job not removed: ${error.message}`); } }
-  if (mac) removed.push(...removeAgents({ unit: receipt.unit, unit_dir: unitDir }, seams.launchd));
-  else {
-    const spawn = seams.spawn ?? spawnSync, name = receipt.unit;
-    const units = [`${name}.service`, `${name}-target.socket`, `${name}-target.service`, `${name}-update.service`, `${name}-update.timer`].filter(unit => fs.existsSync(path.join(unitDir, unit)));
-    if (units.length) { spawn('systemctl', ['--user', 'disable', '--now', ...units], { encoding: 'utf8', env }); }
-    for (const unit of units) { fs.rmSync(path.join(unitDir, unit)); removed.push(`removed ${path.join(unitDir, unit)}`); }
-    spawn('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8', env });
+  if (mac) {
+    if (receipt.auto_update) {
+      await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform });
+      removed.push('automatic updates off');
+    }
+    removed.push(...removeAgents({ unit: receipt.unit, unit_dir: unitDir }, seams.launchd));
+  } else {
+    for (const unit of units) {
+      fs.rmSync(path.join(unitDir, unit));
+      removed.push(`removed ${path.join(unitDir, unit)}`);
+    }
+    try { runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn }); }
+    catch (error) { removed.push(`systemd daemon-reload failed after removal: ${error.message}`); }
   }
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.

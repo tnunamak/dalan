@@ -536,7 +536,9 @@ test('bridge process crash closes its control pipe and releases the service', { 
   const code=`const {runHostBudget}=await import(${JSON.stringify(module)});await runHostBudget({dir:${JSON.stringify(home)},budgets:${JSON.stringify(budgets)},enabled:true,onOutputStarted:({unit})=>console.log(unit),phases:[{name:'check',argv:['/runtime/node','-e','console.log("started");setInterval(()=>{},1000)']}]});`;
   const bridge=spawn(process.execPath,['--input-type=module','-e',code],{stdio:['ignore','pipe','inherit']});
   const unit=(await new Promise((resolve,reject)=>{bridge.stdout.once('data',resolve);bridge.once('exit',()=>reject(new Error('bridge exited before guest readiness')));})).toString().trim();
-  assert.equal(unit, `dot-bridge-host-check${process.env.DALAN_HOST_CHECK_UNIT_SUFFIX ? '-' + process.env.DALAN_HOST_CHECK_UNIT_SUFFIX : ''}.service`);
+  if(process.env.NODE_ENV==='production') assert.equal(unit,'dot-bridge-host-check.service');
+  else if(process.env.DALAN_HOST_CHECK_UNIT_SUFFIX) assert.equal(unit,`dot-bridge-host-check-${process.env.DALAN_HOST_CHECK_UNIT_SUFFIX}.service`);
+  else assert.match(unit,new RegExp(`^dot-bridge-host-check-proc-${bridge.pid}-[0-9a-f-]{36}\\.service$`));
   process.kill(bridge.pid,'SIGKILL');await new Promise(resolve=>bridge.once('close',resolve));
   let active=true;
   for(let i=0;i<100&&active;i++){

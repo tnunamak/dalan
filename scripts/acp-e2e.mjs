@@ -3,6 +3,7 @@
 // temp HOME. A fake worker claims and finishes assignments through the MCP tools, as scripts/wait-e2e.mjs does.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { statSync, readFileSync, existsSync } from 'node:fs';
@@ -12,8 +13,9 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
-import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, buildScope, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
+import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { Store } from '../src/store.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
 let port = null;
@@ -25,7 +27,7 @@ const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
   ...gitEnv({}),
 });
-const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
+const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_WORKER: 'dot', DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));
@@ -93,22 +95,17 @@ try {
   assert.deepEqual(buildAssignment({ requestId: 'dec_abc12345', brief: 'b', inputs: [], validUntil: 'x' }).inputs, []);
 
   assert.ok(isBuild('[dot-build] a.py b.py\nx')); assert.ok(isBuild('[dot-build]\nx')); assert.ok(!isBuild('fix [dot-build] a.py')); assert.ok(!isBuild('[dot-build]x a.py'));
-  assert.deepEqual(buildScope('[dot-build]  a.py\tb/c.py \nx'), ['a.py', 'b/c.py']); assert.deepEqual(buildScope('[dot-build]\nx'), []);
   assert.equal(buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }).execution_scope, 'implementation');
-  { // A listed path that does not exist at HEAD is a new file: it goes to output_paths, never to scope_paths.
-    const a = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'] });
-    assert.deepEqual(a.scope_paths, ['a.py']); assert.deepEqual(a.output_paths, ['a_test.py']);
-    assert.equal('output_paths' in buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py\nx', inputs, validUntil: 'x', build: true }), false);
+  {
+    const a = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build]\nx', inputs, validUntil: 'x', build: true, denyPathTerms: ['secret'] });
+    assert.deepEqual(a.scope_paths, ['.']); assert.deepEqual(a.deny_path_terms, ['secret']);
+    assert.equal('output_paths' in a, false);
   }
   // A build asks for the operator's chosen execution; host is where the bridge runs its checks.
   assert.equal(buildExecution({}), null);
   assert.equal(buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.equal(buildExecution({ DOT_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.throws(() => buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'cloud' }), /must be none, worker or host/);
-  { // A host build gets the whole repository as scope (host checks refuse a narrow one); new files still go to output_paths.
-    const h = buildAssignment({ requestId: 'dec_abc12345', brief: '[dot-build] a.py a_test.py\nx', inputs, validUntil: 'x', build: true, newFiles: ['a_test.py'], repoScope: true });
-    assert.deepEqual(h.scope_paths, ['.']); assert.deepEqual(h.output_paths, ['a_test.py']); assert.equal(h.execution_scope, 'implementation');
-  }
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
   const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
@@ -138,7 +135,7 @@ try {
     assert.match(buildIneligible('example-connectors/private-repo', ['a'], connectorsEnv), /excluded/);
     assert.match(buildIneligible('example-connectors/example-repo', ['src/auth/client.py'], connectorsEnv), /credential path term/);
     assert.match(buildIneligible('example-connectors/sample-data', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-owner,example-partner' }), /outside the configured owner allowlist/);
-    assert.match(buildIneligible('example-owner/x', ['a', 'b', 'c', 'd', 'e', 'f'], env1), /at most 5/);
+    assert.equal(buildIneligible('example-owner/x', ['a', 'b', 'c', 'd', 'e', 'f'], env1), null);
     assert.match(buildIneligible('example-owner/x', ['src/auth/a.py'], env1), /credential path term/);
     assert.match(buildIneligible('example-org/secrets', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-org' }), /excluded/);
     assert.match(buildIneligible('example-owner/x', ['a'], { ...env1, DOT_ACP_REPO_CONFIG: join(workDirs, 'missing.json') }), /unreadable/);
@@ -175,6 +172,7 @@ try {
   // host default now refuses implementation jobs while the executor is disabled.
   await writeFile(join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
     dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
+    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], repos:['acme/packer'] },
   } }), { mode: 0o600 });
   await writeFile(join(home, 'bin', 't3code'), `#!/usr/bin/env node
 const args=process.argv.slice(2);
@@ -182,13 +180,18 @@ if(args.includes('inspect')) console.log(JSON.stringify({ok:true,data:{runtime:{
 else if(args.includes('send')) { process.stdin.on('data',()=>{}); process.stdin.on('end',()=>console.log(JSON.stringify({ok:true,data:{}}))); }
 else console.log(JSON.stringify({ok:true,data:{}}));
 `, { mode: 0o755 });
-  let ready = false, output='';
-  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  process.once('exit', () => service.kill('SIGTERM'));
-  service.stdout.on('data', b => { output+=String(b);port=portFromListeningBanner(output);if(port)ready=true; }); service.stderr.on('data', b => process.stderr.write(b));
-  await waitFor(() => ready, 'bridge');
+  async function startFixtureBridge() {
+    let output='';
+    port=null;
+    service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+    service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);});
+    service.stderr.on('data',b=>process.stderr.write(b));
+    await waitFor(()=>port!==null && port!==undefined,'bridge');
+  }
+  process.once('exit', () => service?.kill('SIGTERM'));
+  await startFixtureBridge();
   const bridgeSecret = (await readFile(join(home, '.config', 'dot-bridge', 'env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
-  const rpc = async (name, args) => { const r = await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) }); const b = await r.json(); return JSON.parse(b.result.content[0].text); };
+  const rpc = async (name, args) => { const r = await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) }); const b = await r.json(); if(b.error) throw new Error(b.error.message); return JSON.parse(b.result.content[0].text); };
   const db = () => new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
   const rows = like => { const d = db(); try { return d.prepare('SELECT request_id,status,payload FROM assignments WHERE request_id LIKE ? ORDER BY request_id').all(like); } finally { d.close(); } };
   const lifecycle = rid => { const d = db(); try { return d.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type='consumed'").all(rid); } finally { d.close(); } };
@@ -197,6 +200,47 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const finish = async (rid, claim_id, result) => rpc('finish', { request_id: rid, claim_id, outcome: 'completed', summary: 'done', result });
   const operator = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
   const noGit = join(workDirs, 'plain'); await mkdir(noGit);
+  const runEvidence={runs:[
+    {command:'node --test fixture.mjs',exit_code:0,output_tail:'one passed'},
+    {command:'node --test failing-fixture.mjs',exit_code:3,output_tail:'one failed'},
+  ],run_limit:'No network needed'};
+
+  // Advance directly to the cutoff, with no maintenance tick in between.
+  {
+    let now=Date.now();
+    const store=new Store(':memory:',{now:()=>now});
+    try {
+      const id='dec_finish_at_cutoff';
+      const payload={schema_version:1,request_id:id,brief:'Fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+      store.submit(payload,{mode:'none'},null,'owner');
+      const {claim_id}=store.claim(id,'fixture');
+      const {not_before}=store.armFacadeWithdrawal(id,'fixture-withdrawal');
+      now=not_before;
+      assert.throws(()=>store.finish(id,claim_id,'completed','Late','Late fixture output'),/assignment_cancelled/);
+      assert.equal(store.get(id).report,null);
+
+      const slow='dec_finish_crosses_cutoff';
+      store.submit({...payload,request_id:slow},{mode:'none'},null,'owner');
+      const holder=store.claim(slow,'fixture');
+      const cutoff=store.armFacadeWithdrawal(slow,'slow-fixture-withdrawal').not_before;
+      now=cutoff-1;
+      let cleaned=false;
+      const capture=onRollback=>{
+        store.recordWorkerRuns(slow,holder.claim_id,runEvidence);
+        onRollback(()=>{cleaned=true;});
+        now=cutoff;
+        return null;
+      };
+      assert.throws(()=>store.finish(slow,holder.claim_id,'completed','Late','Late captured output',
+        'local-principal',null,'dot',null,capture),/assignment_cancelled/);
+      assert.equal(cleaned,true,'the report capture is discarded');
+      const cancelled=store.get(slow);
+      assert.equal(cancelled.report,null);
+      assert.equal(cancelled.late_evidence?.full_sha256,sha256('LateLate captured output'));
+      assert.deepEqual(cancelled.worker_runs,[]);
+      assert.equal(cancelled.worker_run_limit,null);
+    } finally { store.db.close(); }
+  }
 
   // ---- 1. initialize, free session/new, result round trip, heartbeat, stdout hygiene
   let a = adapter();
@@ -218,14 +262,26 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await waitFor(() => a.text('agent_thought_chunk').includes('worker queued'), 'queued heartbeat');
   const c1 = await claim(root1);
   await waitFor(() => a.text('agent_thought_chunk').includes('worker claimed'), 'claimed heartbeat');
-  await finish(root1, c1, 'THE RESULT OF 1');
+  const firstReceipt = await rpc('finish',{request_id:root1,claim_id:c1,outcome:'completed',summary:'done',result:'THE RESULT OF 1',...runEvidence});
   const r1 = await p1;
-  assert.equal(r1.result.stopReason, 'end_turn'); assert.equal(a.text('agent_message_chunk'), 'THE RESULT OF 1');
-  assert.match(a.rawText('agent_message_chunk'), /THE RESULT OF 1\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
+  assert.equal(r1.result.stopReason, 'end_turn');
+  assert.equal(a.text('agent_message_chunk'), [
+    'THE RESULT OF 1',
+    '',
+    `Result receipt: ${firstReceipt.receipt_id}`,
+    'worker runs (worker_reported, not checked by the bridge): node --test fixture.mjs exit 0; node --test failing-fixture.mjs exit 3',
+    '  output 1 (quoted worker data): "one passed"',
+    '  output 2 (quoted worker data): "one failed"',
+    'worker run limit (worker_reported): No network needed',
+  ].join('\n'));
+  assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
   assert.equal(JSON.parse(readFileSync(stateFile,'utf8')).completed[0].work_id,root1,'terminal identity is retained');
   assert.deepEqual(lifecycle(root1), [], 'the adapter did not consume its delivered assignment');
   const acpOwner = ownerToken(readOrCreateSecret(secretFile), root1);
   const peek = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}&peek=1`, { token: acpOwner });
+  assert.deepEqual(peek.worker_runs.map(({command,exit_code,output_tail})=>({command,exit_code,output_tail})),runEvidence.runs);
+  assert.equal(peek.worker_run_limit,runEvidence.run_limit);
+  assert.equal(peek.report.receipt_id,firstReceipt.receipt_id);
   assert.deepEqual(lifecycle(root1), [], 'peek reads do not record consumption');
   const normal = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}`, { token: acpOwner });
   assert.deepEqual(normal, peek, 'normal and peek reads return the same assignment data');
@@ -254,21 +310,21 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(literalAttach.result.stopReason, 'end_turn');assert.equal(rows('dec_literal%').length, 1);
   console.log('PASS requester text resembling context framing stays unchanged and re-attaches by its original brief hash');
 
-  // ---- 2. cancel while queued: answered within 10 s, assignment cancelled
+  // ---- 2. explicitly withdraw queued work: answered within 10 s, assignment cancelled
   const root2 = 'dec_cancelq_1', s2 = (await a.newSession(noGit)).sessionId;
   const p2 = a.prompt(s2, `[dot-decision:${root2}]\ncancel me while queued`);
   await waitFor(() => status(root2) === 'queued', 'queued 2');
-  const t2 = Date.now(); a.cancel(s2);
+  const t2 = Date.now(); a.cancel(s2, {dalanControl:{intent:'withdraw_work',scope:`job:${root2}`}});
   assert.equal((await p2).result.stopReason, 'cancelled'); assert.ok(Date.now() - t2 < 10000);
   assert.equal(status(root2), 'cancelled');
-  console.log('PASS cancel while queued cancels the assignment and ends the turn cancelled');
+  console.log('PASS explicit withdrawal while queued cancels the assignment and ends the turn cancelled');
 
   // ---- 3. cancel while claimed revokes authority and reports compute separately
   const root3 = 'dec_cancelc_1', s3 = (await a.newSession(noGit)).sessionId;
   const p3 = a.prompt(s3, `[dot-decision:${root3}]\nlong job`);
   await waitFor(() => status(root3) === 'queued', 'queued 3');
   await claim(root3);
-  a.cancel(s3);
+  a.cancel(s3, {dalanControl:{intent:'withdraw_work',scope:`job:${root3}`}});
   assert.equal((await p3).result.stopReason, 'cancelled');
   assert.equal(status(root3), 'cancelled', 'claimed authority is revoked');
   assert.match(a.rawText('agent_message_chunk'), /worker_state: stop_requested; work_id: dec_cancelc_1/);
@@ -285,8 +341,11 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const sB = (await b.newSession(noGit)).sessionId; // a relaunched T3 child is a new session
   const p4 = b.prompt(sB, brief4);
   await waitFor(() => b.rawText('agent_message_chunk').includes(`re-attached`) || b.rawText('agent_message_chunk').includes(`Work ${root4}`), 'attach 4');
-  await finish(root4, c4, 'RESULT OF 4');
-  assert.equal((await p4).result.stopReason, 'end_turn'); assert.equal(b.text('agent_message_chunk'), 'RESULT OF 4');
+  const original4 = await rpc('finish',{request_id:root4,claim_id:c4,outcome:'failed',summary:'fixture failed',result:'RESULT OF 4',...runEvidence});
+  assert.equal((await p4).result.stopReason, 'end_turn');
+  assert.match(b.text('agent_message_chunk'), /^\[worker outcome: failed\]/m);
+  assert.ok(b.text('agent_message_chunk').includes(`Result receipt: ${original4.receipt_id}`));
+  assert.ok(b.text('agent_message_chunk').includes('output 2 (quoted worker data): "one failed"'));
   assert.equal(rows(`${root4}%`).length, 1, 'exactly one assignment');
   // same session after a restart: session/load restores the pending assignment and T3's continuation prompt re-attaches without a note
   const root4b = 'dec_restart_2', s4b = (await b.newSession(noGit)).sessionId;
@@ -368,7 +427,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.match(full.error.message, /queue is full/);
   // The real admin route must enforce admission even if its caller omitted the adapter's status precheck.
   await assert.rejects(adminRequest(socket, '/submit', { method: 'POST', payload: {
-    delivery: 'none', owner_token: ownerToken(readOrCreateSecret(secretFile), 'dec_atomic_cap'), max_queued: 1,
+    worker:'dot', delivery: 'none', owner_token: ownerToken(readOrCreateSecret(secretFile), 'dec_atomic_cap'), max_queued: 1,
     assignment: buildAssignment({ requestId: 'dec_atomic_cap', brief: 'atomic HTTP admission', inputs: [], validUntil: new Date(Date.now() + 60000).toISOString() }),
   } }), /queue is full/);
   assert.equal(rows('dec_atomic_cap').length, 0, 'rejected admission inserts no row');
@@ -402,18 +461,23 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // while it is queued, the same brief from another session re-attaches although the stored brief carries the note
   const sg2 = (await ig.newSession(work)).sessionId;
   const reDirty = ig.prompt(sg2, '[dot-decision:dec_dirty_1]\nreview my local edit');
-  await sleep(1500); assert.equal(rows('dec_dirty%').length, 1, 're-attach, not a second submit');
-  ig.cancel(sg2); ig.cancel(sg); await reDirty; assert.equal((await pd).result.stopReason, 'cancelled');
+  const dirtyState = join(home, '.local/state/dot-bridge/acp', `${sg2}.json`);
+  await waitFor(() => existsSync(dirtyState), 'second session recorded its attached work');
+  assert.equal(JSON.parse(await readFile(dirtyState, 'utf8')).pending.rid, 'dec_dirty_1');
+  assert.equal(rows('dec_dirty%').length, 1, 're-attach, not a second submit');
+  ig.cancel(sg2, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_dirty_1'}});
+  await reDirty; assert.equal((await pd).result.stopReason, 'cancelled');
   git(work, 'commit', '-qam', 'two'); // committed but not pushed
   const pu = ig.prompt(sg, '[dot-decision:dec_unpushed_1]\nreview my local commit');
   await waitFor(() => status('dec_unpushed_1') === 'queued', 'unpushed submit');
   assert.ok(JSON.parse(rows('dec_unpushed_1')[0].payload).brief.startsWith(NO_REPO_NOTE), 'unpushed HEAD goes text-only with the note');
-  ig.cancel(sg); await pu;
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_unpushed_1'}}); await pu;
   git(work, 'push', '-q'); // clean and pushed; a non-GitHub origin has no repo input, so the brief goes text-only
   const pc = ig.prompt(sg, '[dot-decision:dec_clean_1]\nreview the pushed commit');
   await waitFor(() => status('dec_clean_1') === 'queued', 'clean repo submit');
   assert.deepEqual(JSON.parse(rows('dec_clean_1')[0].payload).inputs, []);
-  ig.cancel(sg); assert.equal((await pc).result.stopReason, 'cancelled');
+  ig.cancel(sg, {dalanControl:{intent:'withdraw_work',scope:'job:dec_clean_1'}}); assert.equal((await pc).result.stopReason, 'cancelled');
   console.log('PASS dirty and unpushed worktrees go text-only with a no-repository note and still re-attach; a clean pushed one submits');
 
   // GitHub identification in the adapter, with only the bridge clone transport redirected to the local bare fixture.
@@ -461,8 +525,6 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   // returns the build evidence and verdict commands, and the CLI can record the verdict with the ACP-derived owner token
   await writeFile(join(home, '.config', 'dot-bridge', 'producer.json'), JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: ['auth'] }));
   const bs = (await ig.newSession(work)).sessionId;
-  const noScope = await ig.prompt(bs, '[dot-decision:dec_build_noscope]\n[dot-build]\nfix a.txt');
-  assert.match(noScope.error?.message ?? '', /must name the files/, JSON.stringify(noScope));
   const dirtyBuild = await ig.prompt(bs, '[dot-decision:dec_build_dirty]\n[dot-build] a.txt\nfix a.txt');
   assert.match(dirtyBuild.error?.message ?? '', /needs a clean checkout; commit your changes first/, JSON.stringify(dirtyBuild));
   assert.equal(rows('dec_build_dirty%').length, 0, 'a refused build submits nothing');
@@ -470,13 +532,16 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await mkdir(join(work, 'sub'), { recursive: true }); await writeFile(join(work, 'sub', 'x.txt'), 'x\n');
   git(work, 'add', 'sub'); git(work, 'commit', '-qm', 'sub dir'); git(work, 'remote', 'set-url', 'origin', bare); git(work, 'push', '-q'); git(work, 'remote', 'set-url', 'origin', 'https://github.com/acme/packer.git');
   const buildBase = git(work, 'rev-parse', 'HEAD').trim();
-  const dirBuild = await ig.prompt(bs, '[dot-decision:dec_build_dir]\n[dot-build] sub\nfix sub');
-  assert.match(dirBuild.error?.message ?? '', /lists a directory \(sub\)/, JSON.stringify(dirBuild));
+  const dirBuild = ig.prompt(bs, '[dot-decision:dec_build_dir]\n[dot-build] sub/\nUpdate the feature in sub.');
+  await Promise.race([waitFor(() => status('dec_build_dir') === 'queued', 'directory build submit'), dirBuild.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
+  assert.deepEqual(JSON.parse(rows('dec_build_dir')[0].payload).scope_paths, ['.']);
+  await finish('dec_build_dir', await claim('dec_build_dir'), 'DIRECTORY BUILD RESULT');
+  assert.equal((await dirBuild).result.stopReason, 'end_turn');
   const buildBrief = '[dot-build] a.txt a_note.txt\nIn a.txt, change one to uno, and write a_note.txt. Check: default.';
   const bt = ig.prompt(bs, `[dot-decision:dec_build_1]\n${buildBrief}`);
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
-  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['a.txt']); assert.deepEqual(buildRow.output_paths, ['a_note.txt']);
+  assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['.']); assert.equal(buildRow.output_paths, undefined);
   assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');
@@ -492,20 +557,37 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }
   console.log('PASS [dot-build] refuses a dirty checkout, submits implementation scope with task_kind build, returns verdict commands; dalan accept works on an ACP row');
 
-  // ---- 8b. a cancel that lands while acquire is still submitting (slow git) is answered in time and still cancels the job
+  // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-  await writeFile(join(shim, 'git'), `#!/bin/sh\nsleep 1\nexec ${realGit} "$@"\n`, { mode: 0o755 });
-  const slow = adapter({ PATH: `${shim}:${process.env.PATH}` }); await slow.init();
+  const gitEntered = join(shim, 'entered'), gitReleased = join(shim, 'released');
+  await writeFile(join(shim, 'git'), `#!/bin/sh
+if [ ! -e "$FIXTURE_GIT_ENTERED" ]; then
+  : > "$FIXTURE_GIT_ENTERED"
+  until [ -e "$FIXTURE_GIT_RELEASED" ]; do sleep 0.02; done
+fi
+exec "$FIXTURE_REAL_GIT" "$@"
+`, { mode: 0o755 });
+  const cancelBudgetMs = 8000;
+  const slow = adapter({ PATH: `${shim}:${process.env.PATH}`, DOT_ACP_CANCEL_BUDGET_MS: String(cancelBudgetMs),
+    FIXTURE_REAL_GIT: realGit, FIXTURE_GIT_ENTERED: gitEntered, FIXTURE_GIT_RELEASED: gitReleased });
+  await slow.init();
   const sr = (await slow.newSession(work)).sessionId;
-  const t0 = Date.now();
   const racing = slow.prompt(sr, '[dot-decision:dec_race_1]\ncancel me while I am being submitted');
-  await sleep(300); slow.cancel(sr);
+  let cancelSentAt;
+  try {
+    await waitFor(() => existsSync(gitEntered), 'repository preparation entered the Git barrier');
+    cancelSentAt = performance.now();
+    slow.cancel(sr);
+    // Wait for the same ACP transport to process a request sent after the cancellation.
+    assert.ok((await slow.newSession(noGit)).sessionId);
+  } finally {
+    await writeFile(gitReleased, '');
+  }
   const raced = await racing;
-  assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced)); assert.ok(Date.now() - t0 < 9000, `cancel answered in ${Date.now() - t0} ms`);
-  // The cancel landed while acquire was still preparing (slow git), so acquire stops before /submit:
-  // no job may appear for this turn. (A cancel during an in-flight /submit still ends that job cancelled.)
-  await sleep(4000);
+  assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced));
+  const cancelElapsed = performance.now() - cancelSentAt;
+  assert.ok(cancelElapsed < cancelBudgetMs, `preparation must settle before the cancellation fallback; answered in ${cancelElapsed} ms`);
   assert.equal(status('dec_race_1'), undefined, 'a turn cancelled before its submit leaves no job');
   console.log('PASS a cancel during a slow submit answers in time and no job is submitted after it');
 
@@ -526,6 +608,334 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  for(const crashBeforeAdmission of [false,true]) {
+    const id=crashBeforeAdmission?'dec_revise_before_admission':'dec_revise_held_work';
+    const receivedCorrection=Promise.withResolvers();
+    let droppedCorrectionReply=false;
+    const proxy=createServer(async(req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      const correction=req.url==='/submit'&&payload?.revises?.prior_id===id;
+      const subagentOwner=req.headers['x-subagent-owner-capability'];
+      if(crashBeforeAdmission&&correction) {
+        receivedCorrection.resolve({payload,subagentOwner});
+        return;
+      }
+      try {
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability'],subagentOwner});
+        if(correction&&!droppedCorrectionReply) {
+          droppedCorrectionReply=true;
+          res.destroy();
+          return;
+        }
+        res.end(JSON.stringify(reply));
+      } catch(error) {
+        res.statusCode=error.http_status??500;
+        res.end(JSON.stringify({error:error.message}));
+      }
+    });
+    const proxySocket=join(workDirs,'correct.sock');
+    await new Promise(resolve=>proxy.listen(proxySocket,resolve));
+    try {
+      let child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
+      const session=(await child.newSession(noGit)).sessionId;
+      const active=child.prompt(session,`[dot-decision:${id}]\nSummarize ORIGINAL-ORANGE.`);
+      await waitFor(()=>status(id)==='queued','original correction target queued');
+      const oldClaim=await claim(id);
+      assert.ok(oldClaim);
+      child.cancel(session);
+      assert.equal((await active).result?.stopReason,'cancelled');
+      if(crashBeforeAdmission) {
+        child.kill('SIGKILL'); await child.exited;
+        // Give only the replacement admission a short deadline. The prior work must stay live.
+        child=adapter({DOT_ACP_SOCKET:proxySocket,DOT_ACP_VALID_MINUTES:'0.07'});
+        await child.init();
+        assert.ok(!(await child.loadSession(session,noGit)).error);
+      }
+      const correctionPrompt=`Correct ${id}\nUse CORRECTED-BLUE in the summary.`;
+      let corrected=child.prompt(session,correctionPrompt);
+      const successor=()=>{
+        const read=db();
+        try { return read.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').all(id).map(row=>row.request_id); }
+        finally { read.close(); }
+      };
+      if(crashBeforeAdmission) {
+        const {payload:notAdmitted,subagentOwner}=await receivedCorrection.promise;
+        child.kill('SIGKILL'); await child.exited; await corrected;
+        assert.equal(status(id),'claimed');
+        assert.deepEqual(successor(),[]);
+        await waitFor(()=>Date.now()>=notAdmitted.facade_submit_until,'first correction deadline');
+        await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:notAdmitted,subagentOwner}),/valid_until has expired|facade submission deadline expired/);
+        child=adapter(); await child.init();
+        assert.ok(!(await child.loadSession(session,noGit)).error);
+        corrected=child.prompt(session,correctionPrompt);
+      }
+      await waitFor(()=>successor().length===1,'one successor linked to the held work');
+      const [next]=successor();
+      assert.equal(status(id),'cancelled');
+      assert.match(rows(next)[0].payload,/ORIGINAL-ORANGE.*CORRECTED-BLUE/);
+      const nextClaim=await claim(next);
+      assert.ok(nextClaim);
+      await finish(next,nextClaim,'CORRECTED-BLUE');
+      assert.equal((await corrected).result?.stopReason,'end_turn');
+      assert.equal(droppedCorrectionReply,!crashBeforeAdmission,'only the committed-loss case dropped a reply');
+      assert.match(child.rawText('agent_message_chunk'),new RegExp(`corrects ${id}`));
+      assert.match(child.rawText('agent_message_chunk'),/CORRECTED-BLUE/);
+      assert.deepEqual(successor(),[next]);
+      console.log(crashBeforeAdmission
+        ?'PASS a pre-admission correction crash restores the linked original and admits one explicit retry'
+        :'PASS explicit held correction reaches one linked successor after a lost reply and completes the same child');
+    } finally {
+      proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
+    }
+  }
+  {
+    const id='dec_revise_scoped_read';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const active=child.prompt(session,`[dot-decision:${id}]\nReview a.txt at acme/packer@${buildBase}.`);
+    await Promise.race([
+      waitFor(()=>status(id)==='queued','scoped correction target queued'),
+      active.then(reply=>{ throw new Error(reply.error?.message??'scoped review ended before correction'); }),
+    ]);
+    const original=JSON.parse(rows(id)[0].payload);
+    assert.deepEqual(original.scope_excluded.map(entry=>entry.path),['.env.base']);
+    const priorToken=ownerToken(readOrCreateSecret(secretFile),id);
+    const {scope_excluded:excluded,...assignment}=original;
+    const proposal='dec_revise_scope_preview', ownerTokenValue=ownerToken(readOrCreateSecret(secretFile),proposal);
+    for(const [prior_id,prior_token,worker,reason] of [
+      [id,ownerTokenValue,'dot','invalid owner capability'],
+      ['dec_revise_missing',priorToken,'dot','revises_prior_not_found'],
+      [id,priorToken,'lark','revises_prior_not_active'],
+    ]) {
+      const probe=adminRequest(socket,'/submit-preview',{method:'POST',payload:{
+        worker,owner_token:ownerTokenValue,command_key:`acp-correct:${proposal}`,
+        assignment:{...assignment,request_id:proposal,brief:'Summarize only a.txt.'},
+        revises:{prior_id,prior_token,withdraw_prior:true,require_active_prior:true},
+      }});
+      if(reason==='invalid owner capability') {
+        await assert.rejects(probe,err=>err.owner_access_unavailable===true
+          && !JSON.stringify(err).includes(excluded[0].path));
+      } else {
+        const preview=await probe;
+        assert.notEqual(preview.verdict,'admissible');
+        assert.ok(preview.reasons.some(item=>item.message.includes(reason)),JSON.stringify(preview.reasons));
+        assert.ok(!JSON.stringify(preview).includes(excluded[0].path),'denied preview never includes prior exclusions');
+      }
+      assert.equal(status(proposal),undefined);
+      assert.equal(status(id),'queued');
+    }
+    const holder=await claim(id); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await active).result?.stopReason,'cancelled');
+    const corrected=child.prompt(session,`Correct ${id}\nSummarize only a.txt.`);
+    const successor=()=>{
+      const read=db();
+      try { return read.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').get(id)?.request_id; }
+      finally { read.close(); }
+    };
+    await Promise.race([
+      waitFor(successor,'scoped correction successor'),
+      corrected.then(reply=>{ throw new Error(reply.error?.message??'correction ended before successor admission'); }),
+    ]);
+    const next=successor(), admitted=JSON.parse(rows(next)[0].payload);
+    assert.deepEqual(admitted.inputs,original.inputs);
+    assert.deepEqual(admitted.scope_paths,original.scope_paths);
+    assert.deepEqual(admitted.scope_excluded,original.scope_excluded);
+    await finish(next,await claim(next),'SCOPED CORRECTION COMPLETED');
+    assert.equal((await corrected).result?.stopReason,'end_turn');
+    assert.match(child.rawText('agent_message_chunk'),/SCOPED CORRECTION COMPLETED/);
+    console.log('PASS a held repository correction keeps its pinned input and prior path exclusions');
+  }
+  // Hold admission before its write, commit the stop intent, then retire its requester.
+  {
+    const id='dec_cancel_during_admission';
+    const received=Promise.withResolvers(), release=Promise.withResolvers(), admitted=Promise.withResolvers();
+    const proxy=createServer(async(req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      const submit=req.url==='/submit';
+      if(submit) { received.resolve(); await release.promise; }
+      try {
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability']});
+        if(submit) admitted.resolve(reply);
+        res.end(JSON.stringify(reply));
+      } catch(error) {
+        if(submit) admitted.resolve({error:error.message});
+        res.statusCode=error.http_status??500; res.end(JSON.stringify({error:error.message}));
+      }
+    });
+    const proxySocket=join(workDirs,'hold.sock');
+    await new Promise(resolve=>proxy.listen(proxySocket,resolve));
+    try {
+      const child=adapter({DOT_ACP_SOCKET:proxySocket}); await child.init();
+      const session=(await child.newSession(noGit)).sessionId;
+      const pending=child.prompt(session,`[dot-decision:${id}]\nDelayed admission fixture.`);
+      await received.promise;
+      assert.equal(status(id),undefined);
+      child.cancel(session);
+      assert.equal((await pending).result?.stopReason,'cancelled');
+      assert.match(child.rawText('agent_message_chunk'),/worker_state: withdrawal_scheduled/);
+      child.kill('SIGKILL'); await child.exited;
+      const file=join(home,'.local/state/dot-bridge/acp',session+'.json.cancel');
+      const {not_before}=JSON.parse(await readFile(file,'utf8'));
+      service.kill('SIGKILL'); await new Promise(resolve=>service.once('exit',resolve));
+      await startFixtureBridge();
+      await waitFor(()=>Date.now()>=not_before,'withdrawal cutoff before delayed admission');
+      release.resolve();
+      assert.equal((await admitted.promise).status,'cancelled');
+      assert.equal(status(id),'cancelled');
+      await assert.rejects(claim(id),/assignment cancelled/);
+    } finally {
+      release.resolve(); proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
+    }
+    const admit=(id,owner_token)=>adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',owner_token,
+      assignment:{schema_version:1,request_id:id,brief:'Delayed fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'}}});
+    const unrelated='dec_cancel_wrong_capability';
+    await adminRequest(socket,'/cancel-grace',{method:'POST',token:'b'.repeat(64),
+      payload:{id:unrelated,intent:'wrong-capability-intent',action:'arm',before_admission:true}});
+    assert.equal((await admit(unrelated,'a'.repeat(64))).status,'queued');
+    const holder=await claim(unrelated); assert.ok(holder);
+    await finish(unrelated,holder,'UNRELATED FIXTURE COMPLETED');
+    const expired='dec_expired_facade_submission';
+    await assert.rejects(adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',owner_token:'a'.repeat(64),
+      facade_submit_until:Date.now()-1,assignment:{schema_version:1,request_id:expired,brief:'Past deadline fixture',
+        inputs:[],expected_output:'fixture',execution_scope:'read-only'}}}),/facade submission deadline expired/);
+    assert.equal(status(expired),undefined);
+  }
+
+  // T3 can retire the adapter as soon as its cancelled prompt settles.
+  for (const exitMode of ['eof', 'kill']) {
+    const workId = `dec_cancel_terminates_${exitMode}`;
+    const child = adapter(); await child.init();
+    const session = (await child.newSession(noGit)).sessionId;
+    const pending = child.prompt(session, `[dot-decision:${workId}]\nWithdraw my queued task after the adapter exits.`);
+    await waitFor(() => child.rawText('agent_message_chunk').includes(workId), 'work admitted before cancelling');
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason, 'cancelled');
+    assert.match(child.rawText('agent_message_chunk'), /worker_state: withdrawal_scheduled/);
+    await assert.rejects(adminRequest(socket,'/cancel-grace',{method:'POST',
+      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),err=>err.owner_access_unavailable===true);
+    const denied=await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`,{
+      method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',
+        params:{name:'claim',arguments:{request_id:workId,claimant:'queued-withdrawal-control'}}}),
+    }).then(reply=>reply.json());
+    assert.equal(denied.result?.isError,true);
+    assert.match(denied.result.content[0].text,/assignment withdrawal pending/);
+    const listed = await rpc('list_pending', {});
+    assert.ok(!JSON.stringify(listed).includes(workId), 'armed withdrawal prevents a new dispatch');
+    if (exitMode === 'eof') child.child.stdin.end();
+    else child.kill('SIGKILL');
+    await child.exited;
+    if (exitMode==='kill') {
+      const exited=new Promise(resolve=>service.once('exit',resolve));
+      service.kill('SIGTERM'); await exited;
+      await startFixtureBridge();
+    }
+    await waitFor(() => status(workId) === 'cancelled', `bridge withdraws after adapter ${exitMode}`, 6500);
+  }
+  console.log('PASS the serving bridge withdraws cancelled work after both EOF and abrupt facade exit');
+  {
+    const workId = 'dec_claimed_facade_exit';
+    const child = adapter(); await child.init();
+    const session = (await child.newSession(noGit)).sessionId;
+    const pending = child.prompt(session,`[dot-decision:${workId}]\nWithdraw my claimed task after the adapter exits.`);
+    await waitFor(() => child.rawText('agent_message_chunk').includes(workId), 'work admitted');
+    const holder = await claim(workId); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    assert.doesNotMatch(child.rawText('agent_message_chunk'), /compute_stopped: true/);
+    child.kill('SIGKILL'); await child.exited;
+    await waitFor(()=>status(workId)==='cancelled','claimed work withdrawn');
+    const token=ownerToken(readOrCreateSecret(secretFile),workId);
+    const withdrawn=await adminRequest(socket,'/get?id='+workId,{token});
+    assert.equal(withdrawn.cancellation_requested,true);
+    assert.equal(withdrawn.report,null);
+    const late = await finish(workId,holder,'LATE CLAIM OUTPUT');
+    assert.equal(late.error,'assignment_cancelled');
+    assert.equal((await adminRequest(socket,'/get?id='+workId,{token})).report,null);
+  }
+  {
+    const workId='dec_finish_within_grace';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep the receipt if the worker finishes during withdrawal.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    const holder=await claim(workId); assert.ok(holder);
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    await finish(workId,holder,'FINISHED AFTER CANCEL');
+    const continuation=await child.prompt(session,'Continue where you left off.');
+    assert.equal(continuation.result?.stopReason,'cancelled');
+    assert.doesNotMatch(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/);
+    assert.equal(status(workId),'finished','worker finished without the adapter returning a result');
+  }
+  {
+    const workId='dec_keep_reply_lost';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep this job if the reply to the follow-up is lost.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    child.cancel(session);
+    assert.equal((await pending).result?.stopReason,'cancelled');
+    const stateFile=join(home,'.local/state/dot-bridge/acp',session+'.json.cancel');
+    const intent=JSON.parse(await readFile(stateFile,'utf8'));
+    const token=ownerToken(readOrCreateSecret(secretFile),workId);
+    const keep=()=>adminRequest(socket,'/cancel-grace',{method:'POST',token,
+      payload:{id:workId,intent:intent.bridge,action:'keep'}});
+    assert.equal((await keep()).kept,true);
+    // The server acknowledged keep. The adapter never received that reply or unlinked its intent.
+    child.kill('SIGKILL'); await child.exited;
+    await waitFor(()=>Date.now()>=intent.not_before,'retry after the original deadline');
+    assert.equal((await keep()).kept,true,'replay returns the previously committed decision');
+    const resumedChild=adapter(); await resumedChild.init(); await resumedChild.loadSession(session,noGit);
+    const resumed=resumedChild.prompt(session,'Continue where you left off.');
+    await waitFor(()=>resumedChild.rawText('agent_message_chunk').includes('re-attached'),'recover the kept job');
+    const holder=await claim(workId); assert.ok(holder);
+    await finish(workId,holder,'KEPT JOB COMPLETED');
+    assert.equal((await resumed).result?.stopReason,'end_turn');
+    assert.match(resumedChild.rawText('agent_message_chunk'), /KEPT JOB COMPLETED/);
+  }
+  {
+    const workId='dec_keep_on_time_steer';
+    const child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const pending=child.prompt(session,`[dot-decision:${workId}]\nKeep this work when I send an immediate follow-up.`);
+    await waitFor(()=>child.rawText('agent_message_chunk').includes(workId),'work admitted');
+    child.cancel(session); assert.equal((await pending).result?.stopReason,'cancelled');
+    const resumed=child.prompt(session,'An immediate follow-up.');
+    await waitFor(()=>child.rawText('agent_message_chunk').includes('re-attached'),'follow-up keeps original ID');
+    const holder=await claim(workId); assert.ok(holder);
+    await finish(workId,holder,'ORIGINAL JOB COMPLETED');
+    assert.equal((await resumed).result?.stopReason,'end_turn');
+    assert.match(child.rawText('agent_message_chunk'), /ORIGINAL JOB COMPLETED/);
+  }
+
+  // The facade's owner capability may live outside this CLI home. The installed
+  // operator can still read the durable handle without borrowing that secret.
+  const facadeId='acp-'+sha256('facade-owner-get').slice(0,24),facadeOwner='v'.repeat(64);
+  await adminRequest(socket,'/submit',{method:'POST',payload:{worker:'dot',delivery:'none',owner_token:facadeOwner,
+    assignment:{schema_version:1,request_id:facadeId,brief:'Read the retained facade handle.',inputs:[],expected_output:'fixture',execution_scope:'read-only'}}});
+  const facadeLookup=operator('get',facadeId,'--json');
+  assert.equal(facadeLookup.status,0,facadeLookup.stderr);
+  assert.equal(JSON.parse(facadeLookup.stdout).request_id,facadeId);
+  const operatorFile=join(home,'.config/dot-bridge/operator.key'),operatorBytes=await readFile(operatorFile);
+  try {
+    await writeFile(operatorFile,'wrong-operator-key',{mode:0o600});
+    assert.notEqual(operator('get',facadeId,'--json').status,0,'invalid operator key cannot read the work');
+  } finally {await writeFile(operatorFile,operatorBytes,{mode:0o600});}
+  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),err=>err.owner_access_unavailable===true);
+  const localReceipt=join(home,'.local/share/dot-bridge/receipts',sha256(facadeId)+'.json');
+  await mkdir(join(localReceipt,'..'),{recursive:true});
+  await writeFile(localReceipt,JSON.stringify({request_id:facadeId,token:'wrong-owner-capability',body:'{}'}),{mode:0o600});
+  assert.notEqual(operator('get',facadeId,'--json').status,0,'a wrong existing receipt does not fall back to operator authority');
+  await rm(localReceipt);
+  await adminRequest(socket,'/cancel',{method:'POST',token:facadeOwner,payload:{id:facadeId}});
+  console.log('PASS facade handle get uses the local operator read capability; invalid keys and existing wrong receipts stay denied');
+
 } finally {
   for (const x of adapters) x.child.kill('SIGKILL');
   service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));

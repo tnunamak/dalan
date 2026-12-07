@@ -37,4 +37,13 @@ export function canonicalValue(value, errorCode = 'invalid_json') {
   return visit(value);
 }
 
-export const canonicalJson = (value, errorCode) => JSON.stringify(canonicalValue(value, errorCode));
+function serializeCanonical(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(serializeCanonical).join(',') + ']';
+  // JavaScript enumerates array-index keys numerically even on a sorted object.
+  // Write the properties in UTF-16 order rather than asking JSON.stringify to enumerate them.
+  return '{' + Object.keys(value).sort().map(key =>
+    JSON.stringify(key) + ':' + serializeCanonical(value[key])).join(',') + '}';
+}
+
+export const canonicalJson = (value, errorCode) => serializeCanonical(canonicalValue(value, errorCode));

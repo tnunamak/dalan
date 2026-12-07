@@ -42,8 +42,7 @@ test('invalid execution_scope names the assignment field and both allowed values
   assert.equal(result.reasons[0].field,'execution_scope');
   assert.match(result.reasons[0].message,/read-only, implementation/);
 });
-for(const mention of ['$HOME/.codex/config.toml',
-  '$'+'{HOME}/.codex/config.toml','$CONFIG_DIR/client.toml','$'+'{CONFIG_DIR}/client.toml',
+for(const mention of ['$CONFIG_DIR/client.toml','$'+'{CONFIG_DIR}/client.toml',
   'C:\\Users\\reader\\client.toml','\\\\host\\share\\client.toml']) {
   test('external prose warns without expanding scope: '+mention,()=>{
     const {value,warnings}=check('Describe the client setting at '+mention+'.');
@@ -51,9 +50,11 @@ for(const mention of ['$HOME/.codex/config.toml',
     assert.ok(warnings.some(w=>w.includes('external path')));
   });
 }
-test('home-directory prose stays refused (pinned by submission-lint-test: ~/.tmp/x.txt)',()=>{
-  assert.throws(()=>check('Describe the client setting at ~/.codex/config.toml.'),/undeclared instruction path/);
-});
+for(const mention of ['~/.codex/config.toml','$HOME/.codex/config.toml','$'+'{HOME}/.codex/config.toml']) {
+  test('home-directory prose is refused: '+mention,()=>{
+    assert.throws(()=>check('Describe the client setting at '+mention+'.'),/undeclared instruction path/);
+  });
+}
 test('plain absolute POSIX paths stay refused (pinned by submission-policy-e2e: /etc/hosts)',()=>{
   assert.throws(()=>check('Describe the client setting at /etc/client/config.toml.'),/undeclared instruction path/);
 });

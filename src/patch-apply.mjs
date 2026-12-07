@@ -5,8 +5,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { workGrantProblem } from './publication-authority.mjs';
+import { writableScope } from './workspace.mjs';
 
-const git = (dir, args, input, env, encoding = "utf8") => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env });
+const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
+  ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
 
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
@@ -42,56 +45,151 @@ export function readMaterializeGrant(file) {
   } finally { fs.closeSync(fd); }
 }
 
-export function materializeDecision(grant, repo, requestId) {
+export function materializeDecision(grant, repo, requestId, authority) {
   if (typeof repo !== 'string' || !materializeRepo.test(repo) || !/^[-\w]{8,128}$/.test(requestId)) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
   }
   const [org] = repo.toLowerCase().split('/');
-  const eligible = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  const ownerPolicyCoversRepo = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  // Both the owner's publication policy and the work's publication grant must cover the repository.
+  const workProblem = workGrantProblem(authority, repo);
+  const eligible = ownerPolicyCoversRepo && !workProblem;
   const push = eligible && grant.mode === 'standing';
   const needs_approval = eligible && grant.mode === 'per_pr';
-  return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId,
-    reason: push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : 'no_standing_grant' };
+  const refusal = ownerPolicyCoversRepo ? workProblem : 'no_standing_grant';
+  const reason = push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : refusal;
+  return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId, reason };
 }
 
 
+function publicationError(publicationCode, message, cause) {
+  return Object.assign(new Error(message,{cause}),{publicationCode});
+}
+
+export function publicationFailureText(error) {
+  if(error?.publicationCode==='deadline') return 'publication deadline reached';
+  if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
+  if(error?.publicationCode==='authority') return 'publication authority changed';
+  return 'could not verify publication';
+}
+
+function publicationBudget(timeoutMs) {
+  // Bound the publication stages and Git cleanup. Local filesystem cleanup
+  // still runs after those deadlines.
+  if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1) throw new Error('invalid publication deadline');
+  const end=performance.now()+timeoutMs;
+  const workEnd=end-Math.min(2000,Math.floor(timeoutMs/5));
+  const deadline=()=>publicationError('deadline','materialize timed out');
+  function remaining(cleanup=false) {
+    const time=Math.floor((cleanup?end:workEnd)-performance.now());
+    if(time<1) throw deadline();
+    return time;
+  }
+  return {
+    remaining,
+    git(dir,args,input,env,encoding) {
+      const result=git(dir,args,input,env,encoding,Math.min(10000,remaining()));
+      if(result.error?.code==='ETIMEDOUT') throw deadline();
+      return result;
+    },
+    async read(fn) {
+      const timeout=remaining();
+      const abort=new AbortController();
+      let timer;
+      const expired=new Promise((_,reject)=>{
+        timer=setTimeout(()=>{ reject(deadline()); abort.abort(); },timeout);
+      });
+      try {
+        const result=await Promise.race([Promise.resolve().then(()=>fn(abort.signal)),expired]);
+        remaining();
+        return result;
+      }
+      finally { clearTimeout(timer); }
+    },
+  };
+}
+
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
+  if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
+  // Automatic materialization is only for successful, authoritative results.
+  // Explicit owner materialization keeps its existing review/approval policy.
+  if(standingOnly && !completed(got)) {
+    const decision={push:false,draft_pr:false,needs_approval:false,branch:null,reason:'report_not_completed'};
+    return {request_id:id,repo:got.assignment?.inputs?.[0]?.github_repo??null,
+      base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
+  }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
   if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
-  const decision=materializeDecision(grant,repo,id);
+  const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
-  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-'));
+  const budget=publicationBudget(timeoutMs);
+  const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
+  let failure, cleanupPending=false;
   try {
-    const body=Buffer.from(await download(art));
+    const body=Buffer.from(await budget.read(signal=>download(art,{signal})));
     if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
-    result.files=listPatchFiles(temp,body);
+    result.files=listPatchFiles(temp,body,undefined,budget.git);
+    // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
+    const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
+    const outside=inScope?result.files.filter(file=>!inScope(file)):[];
+    if(outside.length) {
+      result.decision={...decision,push:false,draft_pr:false,needs_approval:false,reason:'patch_outside_scope',outside_scope:outside};
+      result.reason='patch_outside_scope';
+      return result;
+    }
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
-      const summary=String(got.report?.summary ?? 'Patch for Dalan assignment '+id+'.').slice(0,30000);
+      const introduction='The requester can review the changes a worker made and decide whether to merge them.';
+      const summary=String(got.report?.summary ?? '').trim().slice(0,30000);
+      const evidence=[
+        '## Worker result and evidence',
+        ...summary.split(/\r?\n/u).filter(Boolean).map(line => '> '+line),
+        'Job: `'+id+'`',
+        'Published base: `'+base_sha+'`',
+        'Sealed patch SHA-256: `'+art.sha256+'`',
+      ];
+      if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
+        evidence.push('Result receipt: `'+got.report.receipt_id+'`');
+      }
+      const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
+      if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
+      const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
-        repo,branch:decision.branch,title,summary,fetchBase,recheck:async()=>{
-          const current=await recheck();
-          if(current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256) {
-            throw new Error('materialize result changed before publication; nothing pushed');
+        repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
+        rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
+          const current=await budget.read(signal=>recheck({signal}));
+          const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
+            throw new Error('materialize result changed before publication; '+after);
           }
-          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id);
+          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
-            throw new Error('materialize grant changed before publication; nothing pushed');
+            throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+'); '+after);
           }
         }}));
     }
     result.published=!!result.pr_url;
     return result;
-  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+  } catch(error) {
+    failure=error;
+    throw error;
+  } finally {
+    if(!cleanupPending) {
+      try { fs.rmSync(temp,{recursive:true,force:true}); }
+      catch { cleanupPending=true; }
+    }
+    if(cleanupPending) (failure??result).cleanup_pending=true;
+  }
 }
 
 // Only a matching GitHub push URL is eligible. Match the exact path, not a substring
@@ -102,18 +200,19 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-export async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, summary, recheck, fetchBase=false}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
-  const run = (program, cwd, args, label) => {
-    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024});
+  const run = (program, cwd, args, label, cleanup) => {
+    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
+    if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
     if(r.error || r.status!==0) throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')'));
     return r.stdout.trim();
   };
-  const gitCmd = (cwd, args, label) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label);
+  const gitCmd = (cwd, args, label, cleanup) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup);
   const ghRepo = 'github.com/' + repo;
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label);
   // Require a real checkout, including when it is a linked worktree.
@@ -125,7 +224,7 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
   }
   if (urls.size !== 1) throw new Error('materialize requires one matching GitHub push URL');
   const [[, remote]] = urls;
-  if(fetchBase && git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
+  if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
     gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit');
   }
@@ -133,31 +232,40 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify repository default branch');
   const worktree = path.join(temp,'checkout');
-  gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
-  let failure;
+  // The receipt survives a failed removal. It names only this checkout and its linked worktree.
+  fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
+  let branchState, draftAttempted = false;
   try {
-    applyPatch({dir:worktree, patch:body, sha256, baseSha});
+    gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
+    applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
     gitCmd(worktree,['add','-A','--','.'],'stage patch');
-    gitCmd(worktree,['commit','--no-gpg-sign','-m','Materialize '+branch],'commit patch with local identity');
+    gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
     const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch');
     if(tip) {
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
+      branchState = 'observed';
       gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch');
       const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
       const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
       if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
     }
-    await recheck();
+    await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
-    if(!tip) gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+    if (!tip) {
+      branchState = 'push_unconfirmed';
+      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+      branchState = 'push_succeeded';
+    }
+    const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
-      await recheck();
+      await recheck('pr');
+      draftAttempted = true;
       try {
         pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-          '--title',title,'--body',summary],'open draft pull request');
+          '--title',title,'--body',description],'open draft pull request');
       } catch(error) {
         // A create call can fail after the draft was opened, and a replay can find the draft
         // the first publication opened. Look for it before reporting failure.
@@ -171,22 +279,44 @@ export async function materializePatch({dir, temp, body, sha256, baseSha, repo, 
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
         throw new Error('materialize did not receive the draft pull request URL');
       }
+      const prHead=ghCmd(['api',`repos/${repo}/pulls/${pr_url.slice(prefix.length)}`,
+        '--jq','.head.repo.full_name + " " + .head.sha + " " + .head.ref + " " + .base.repo.full_name + " " + .base.ref + " " + .state + " " + (.draft|tostring)'],'verify draft repository and head');
+      const [headRepo,headSha,headRef,baseRepo,baseRef,prState,isDraft,...extra]=prHead.split(/\s+/);
+      if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || headRef!==branch || baseRepo?.toLowerCase()!==repo.toLowerCase() || baseRef!==targetBase || prState!=='open' || isDraft!=='true' || extra.length) {
+        throw publicationError('identity','draft identity or state changed; publication not verified');
+      }
+
     } catch(error) {
-      throw new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message);
+      throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
+        {cause:error}),{publicationCode:error.publicationCode});
     }
-    return {branch,pr_url};
-  } catch(error) {
-    failure=error;
+    // The existing scoped branch may have an equivalent tree under a different
+    // commit. Report its actual commit, and refuse success if the ref moved.
+    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
+    const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
+    if(head!==expectedHead || remoteRef!==ref || extra.length) {
+      throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
+    }
+    budget.remaining();
+    return {branch,pr_url,verified_head_sha:head};
+  } catch (error) {
+    if (branchState) error.remote_effect = {branch, branch_state:branchState, draft_attempted:draftAttempted};
     throw error;
   } finally {
-    try {gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree');}
-    catch(error) { if(!failure) throw error; }
+    try { gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
+    catch {
+      // A failed add or remove may leave a registration without a worktree directory.
+      try {
+        const records=gitCmd(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
+        if(records.split('\0').includes('worktree '+worktree)) rememberCleanup();
+      } catch { rememberCleanup(); }
+    }
   }
 }
 
 // git apply from a subdirectory can silently skip root-relative paths.
-export function worktreeRoot(dir, env) {
-  const root = git(dir, ['rev-parse', '--show-toplevel'], undefined, env, 'buffer');
+export function worktreeRoot(dir, env, runGit=git) {
+  const root = runGit(dir, ['rev-parse', '--show-toplevel'], undefined, env, 'buffer');
   return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
 }
 
@@ -235,13 +365,13 @@ function restore(snap) {
 
 // The patch must apply onto the job's base or a descendant of it, so HEAD has to contain base. Returns null when it does,
 // else the reason in one sentence.
-export function baseProblem(dir, baseSha, env) {
+export function baseProblem(dir, baseSha, env, runGit=git) {
   if (!/^[0-9a-f]{40,64}$/.test(baseSha ?? '')) return 'the job records no base commit';
-  const head = git(dir, ['rev-parse', '--verify', 'HEAD'], undefined, env);
+  const head = runGit(dir, ['rev-parse', '--verify', 'HEAD'], undefined, env);
   if (head.status !== 0) return `${dir} is not a git checkout with a HEAD`;
-  const known = git(dir, ['cat-file', '-e', `${baseSha}^{commit}`], undefined, env);
+  const known = runGit(dir, ['cat-file', '-e', `${baseSha}^{commit}`], undefined, env);
   if (known.status !== 0) return `base ${baseSha.slice(0, 12)} is not in this checkout; use a checkout that already contains it`;
-  const anc = git(dir, ['merge-base', '--is-ancestor', baseSha, 'HEAD'], undefined, env);
+  const anc = runGit(dir, ['merge-base', '--is-ancestor', baseSha, 'HEAD'], undefined, env);
   if (anc.status === 1) return `base ${baseSha.slice(0, 12)} is not an ancestor of HEAD ${head.stdout.trim().slice(0, 12)}; the patch was built on a different line of history`;
   return anc.status === 0 ? null : `could not compare base and HEAD: ${anc.stderr.trim()}`;
 }
@@ -254,8 +384,8 @@ export function decodePatchPathOutput(bytes) {
 }
 
 // The files a patch names, renames as old and new, read from the patch alone (no check against the tree).
-function patchPaths(dir, body, env, direction) {
-  const numstat = git(dir, ['apply', '--numstat', '-z', ...direction, '-'], body, env, 'buffer');
+function patchPaths(dir, body, env, direction, runGit) {
+  const numstat = runGit(dir, ['apply', '--numstat', '-z', ...direction, '-'], body, env, 'buffer');
   if (numstat.error || numstat.status !== 0) throw new Error(`git apply --numstat failed: ${(numstat.stderr?.toString('utf8') || numstat.error?.message || '').trim().slice(0, 300)}`);
   const records = decodePatchPathOutput(numstat.stdout).split('\0');
   const files = [];
@@ -276,31 +406,37 @@ function patchPaths(dir, body, env, direction) {
   return files;
 }
 
-export function listPatchFiles(dir, body, env) {
+export function listPatchFiles(dir, body, env, runGit=git) {
   // Some git apply versions report only the destination in forward numstat.
   // Ask the same parser in reverse too, so rollback captures both endpoints
   // without interpreting a human-readable rename summary or its quoting.
-  return [...new Set([...patchPaths(dir, body, env, []), ...patchPaths(dir, body, env, ['--reverse'])])];
+  return [...new Set([...patchPaths(dir, body, env, [], runGit), ...patchPaths(dir, body, env, ['--reverse'], runGit)])];
 }
 
 // Checks the digest, the base and `git apply --check`, then applies. Preflight failures touch nothing; a failed apply
 // process restores the files it touched (a restore that itself fails is named in the error). Returns the list of touched file names. With checkOnly, it stops after
 // the checks and the file list and writes nothing, so a caller can take an authorization between the check and the write.
-export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false }) {
+export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false, runGit=git }) {
   const body = Buffer.from(patch);
   if (sha256 && createHash('sha256').update(body).digest('hex') !== sha256) throw new Error('patch sha256 does not match the recorded evidence; not applied');
-  const problem = baseProblem(dir, baseSha, env);
+  const problem = baseProblem(dir, baseSha, env, runGit);
   if (problem) throw new Error(`not applied: ${problem}`);
-  dir = worktreeRoot(dir, env);
+  dir = worktreeRoot(dir, env, runGit);
   if (!dir) throw new Error('not applied: could not resolve the repository worktree top level');
-  const check = git(dir, ['apply', '--check', '-'], body, env);
+  const check = runGit(dir, ['apply', '--check', '-'], body, env);
   if (check.status !== 0) throw new Error(`not applied: git apply --check failed: ${(check.stderr || '').trim().slice(0, 300)}`);
-  const files = listPatchFiles(dir, body, env);
+  const files = listPatchFiles(dir, body, env, runGit);
   if (checkOnly) return files;
   // git apply checks everything first but writes file by file, so a write error can leave some files changed. Keep what it
   // may touch and put it back on any failure: the tree is the one it was, or the error names what could not be restored.
   const before = snapshot(dir, files);
-  const run = git(dir, ['apply', '-'], body, env);
+  let run;
+  try { run = runGit(dir, ['apply', '-'], body, env); }
+  catch(error) {
+    const failed=restore(before);
+    if(failed.length) throw new Error(`git apply stopped and ${failed.join(', ')} could not be restored`,{cause:error});
+    throw error;
+  }
   if (run.status !== 0) {
     const failed = restore(before), reason = (run.stderr || run.error?.message || '').trim().slice(0, 300);
     throw new Error(failed.length

@@ -36,29 +36,44 @@ export function authorizationServerMetadataUrl(issuer) {
 // The public address answers as this bridge: trusted TLS (the platform's fetch checks it), discovery that names this origin and
 // resource, an OAuth challenge on an unauthenticated MCP request, and no owner route. The secret path is known only to this bridge,
 // so a matching discovery document also shows that the route reaches it and not another program.
-export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: Date.now, sleep }, timeoutMs, say = () => {}, signal }) {
-  const within = ms => signal ? AbortSignal.any([AbortSignal.timeout(ms), signal]) : AbortSignal.timeout(ms);
+export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clock = { now: () => performance.now(), sleep }, timeoutMs = 30_000, say = () => {}, signal }) {
+  const end = clock.now() + timeoutMs;
+  const budget = AbortSignal.timeout(Math.max(0, Math.ceil(timeoutMs)));
+  const shared = signal ? AbortSignal.any([signal, budget]) : budget;
+  const expired = () => budget.aborted || clock.now() >= end;
+  const within = ms => AbortSignal.any([shared, AbortSignal.timeout(ms)]);
   const check = async () => {
-    const outcome = await checkPublicIdentity({ origin, secret, fetchImpl, signal, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true });
+    const outcome = await raceSignal(checkPublicIdentity({ origin, secret, fetchImpl, signal: shared, timeoutMs: 30_000, requestTimeoutMs: 10_000, startup: true }), shared);
     signal?.throwIfAborted();
     if (outcome.kind !== 'ready') return outcome.detail ?? 'no answer yet';
     for (const owner of ['/admin', '/connect/pending', '/connect/list']) {
-      const res = await fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: within(10_000) });
+      const requestSignal = within(10_000);
+      const res = await raceSignal(fetchImpl(`${origin}${owner}`, { redirect: 'manual', signal: requestSignal }), requestSignal);
       const status = res.status;
       void res.body?.cancel().catch(() => {});
       if (status === 200) return `${owner} answers on the public address`;
     }
     return outcome.identity;
   };
-  const end = clock.now() + timeoutMs;
   let last = 'no answer yet', nextSay = clock.now() + 15_000;
+  // Out of time, say what the last completed check found; only a run that never got an answer reports the deadline.
+  const overdue = () => ({ ready: false, last: last === 'no answer yet' ? 'public readiness deadline exceeded' : last });
   for (;;) {
     signal?.throwIfAborted();
-    try { last = await check(); if (last && typeof last === 'object') return { ready: true, identity: last }; }
-    catch (error) { if (signal?.aborted) throw error; last = safeDiagnostic(error.cause?.code ?? error.message, 120); }
-    if (clock.now() >= end) return { ready: false, last };
+    if (expired()) return overdue();
+    try {
+      const observed = await check();
+      signal?.throwIfAborted();
+      if (observed && typeof observed === 'object' && !expired()) return { ready: true, identity: observed };
+      if (typeof observed === 'string') last = observed;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (!expired()) last = safeDiagnostic(error.cause?.code ?? error.message, 120);
+    }
+    if (expired()) return overdue();
     if (clock.now() >= nextSay) { say(`Still waiting for the public address to answer (${last})…`); nextSay += 15_000; }
-    await raceAbort(clock.sleep(2000), signal);
+    try { await raceSignal(clock.sleep(Math.min(2000, Math.max(0, end - clock.now()))), shared); }
+    catch (error) { if (signal?.aborted) throw error; if (expired()) return overdue(); throw error; }
   }
 }
 
@@ -88,8 +103,8 @@ async function readIdentityJson(response, signal, label, maxBytes = 65_536) {
     }
     let value;
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-    catch { return { kind: 'identity_changed', detail: `${label} returned invalid JSON` }; }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned invalid JSON` };
+    catch { return { kind: 'unresponsive', detail: `${label} returned invalid JSON` }; }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'identity_changed', detail: `${label} returned a non-object identity document` };
     return { value };
   } finally { try { reader.releaseLock(); } catch { /* A timed-out stream may still be cancelling. */ } }
 }

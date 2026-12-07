@@ -1,0 +1,16 @@
+{
+  "dalan": {
+    "command": "dalan",
+    "args": [
+      "mcp"
+    ],
+    "includeTools": [
+      "dalan_work_offer",
+      "dalan_work_recover",
+      "dalan_work_follow",
+      "dalan_work_questions",
+      "dalan_work_answer",
+      "dalan_wait"
+    ]
+  }
+}
