@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import {pathToFileURL} from 'node:url';
+import {recoverService} from '../src/service-update.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 
@@ -26,7 +28,7 @@ const makeFutureDb = file => {
   const assignment = { schema_version: 1, request_id: 'req_future', brief: 'future schema fixture', inputs: [], expected_output: 'report' };
   store.submit(assignment, { mode: 'none' }, null, 'owner');
   store.claim(assignment.request_id, 'dot', 'owner', 6);
-  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=76;");
+  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=77;");
   store.db.close();
 };
 
@@ -34,7 +36,7 @@ try {
   const file = path.join(root, 'bridge.db');
   makeFutureDb(file);
   const before = snapshot(file);
-  assert.equal(before.version, 76);
+  assert.equal(before.version, 77);
   assert.equal(before.claims[0].request_id, 'req_future');
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true });
@@ -49,23 +51,23 @@ try {
   assert.ifError(server.error);
   assert.equal(server.signal, null, 'refusal must complete without a timeout or signal');
   assert.equal(server.status, 1, 'server must refuse startup for a future schema');
-  assert.match(output, /schema version 76.*supported version 75/);
+  assert.match(output, /schema version 77.*supported version 76/);
   assert.match(output, /matching or newer dot-bridge code|consistent compatible backup/);
   assert.doesNotMatch(output, /MCP listening|admin socket/);
   assert.deepEqual(snapshot(path.join(home, '.local/share/dot-bridge/bridge.db')), before, 'startup must not alter schema, claims, lifecycle history, or version');
-  assert.throws(() => new Store(file), /schema version 76.*supported version 75/);
+  assert.throws(() => new Store(file), /schema version 77.*supported version 76/);
   assert.deepEqual(snapshot(file), before, 'refusal must leave future database contents unchanged');
 
   const unknown = path.join(root, 'unknown-schema.db');
   const unknownDb = new DatabaseSync(unknown);
   unknownDb.exec('CREATE TABLE future_only(value TEXT); INSERT INTO future_only VALUES(\'intact\'); PRAGMA user_version=99;');
   unknownDb.close();
-  assert.throws(() => new Store(unknown), /schema version 99.*supported version 75.*Do not reset user_version/);
+  assert.throws(() => new Store(unknown), /schema version 99.*supported version 76.*Do not reset user_version/);
   const unknownAfter = new DatabaseSync(unknown);
   assert.equal(unknownAfter.prepare('PRAGMA user_version').get().user_version, 99);
   assert.equal(unknownAfter.prepare('SELECT value FROM future_only').get().value, 'intact');
   assert.equal(unknownAfter.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='assignments'").get().n, 0, 'guard must run before bootstrap DDL');
-  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 75/);
+  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 76/);
   unknownAfter.close();
 
   // Draft builds may have installed any subset of schema 60 before recording its version.
@@ -88,7 +90,7 @@ try {
     draft.db.close();
     const migrated = new Store(file59);
     try {
-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,75);
+      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76);
       assert.equal(migrated.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='destination_revision'").get().n, 1);
       for (const name of names) assert.ok(migrated.db.prepare('SELECT 1 FROM sqlite_schema WHERE name=?').get(name));
       assert.equal(migrated.db.prepare('SELECT payload_hash FROM assignments WHERE request_id=?').get(id).payload_hash, 'draft-fixture');
@@ -100,7 +102,7 @@ try {
       }
     } finally { migrated.db.close(); }
     const again = new Store(file59);
-    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,75);
+    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,76);
     again.db.close();
   }
 
@@ -117,7 +119,7 @@ try {
     old.db.close();
     const migrated61 = new Store(file60);
     try {
-      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,75);
+      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,76);
       assert.equal(migrated61.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='connection_id'").get().n, 1);
       assert.equal(migrated61.db.prepare('SELECT connection_id FROM claims WHERE request_id=?').get(id).connection_id, null);
     } finally { migrated61.db.close(); }
@@ -125,10 +127,91 @@ try {
 
   const current = path.join(root, 'current.db');
   const store = new Store(current);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,75);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
   store.db.close();
   const reopened = new Store(current);
-  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,75);
+  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,76);
   reopened.db.close();
+  {
+    // Optional exact previous source is supplied by the offline qualification runner.
+    // The ordinary suite never fetches code or changes an installed service.
+    const previousRoot=process.env.DALAN_TEST_PREVIOUS_STORE_ROOT?path.resolve(process.env.DALAN_TEST_PREVIOUS_STORE_ROOT):null;
+    const PreviousStore=previousRoot?(await import(pathToFileURL(path.join(previousRoot,'src/store.mjs')).href)).Store:null;
+    const rollbackHome=path.join(root,'isolated-rollback-home');
+    const state=path.join(rollbackHome,'.local/share/dot-bridge');
+    fs.mkdirSync(state,{recursive:true});
+    fs.mkdirSync(path.join(rollbackHome,'.config'),{recursive:true});
+    const database=path.join(state,'bridge.db');
+    const old=PreviousStore?new PreviousStore(database):new Store(database);
+    const originalJob={schema_version:1,request_id:'rollback_original_work',brief:'Inert original fixture',
+      inputs:[],expected_output:'One result',execution_scope:'read-only'};
+    const original=old.submit(originalJob,{mode:'none'},null,'original fixture owner',false,null,
+      'normal',null,originalJob,null,undefined,null,'none',null,null,'original command');
+    const grant=old.claim(originalJob.request_id,'old host');
+    const durable=old.finish(originalJob.request_id,grant.claim_id,'completed','Old summary','Old report preserved.');
+    if(!PreviousStore){
+      // Construct a historical fixture only, before snapshot/upgrade. The restore
+      // path itself never downgrades a live/new database by modifying its pragma.
+      old.db.exec('DROP TABLE local_attachment_receipts; DROP TABLE local_attachment_bindings; PRAGMA user_version=75;');
+    }
+    assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,75);
+    const reportBefore=old.db.prepare('SELECT * FROM reports WHERE request_id=?').get(originalJob.request_id);
+    const submitBefore=old.db.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id);
+    old.db.close();
+    const folder=path.join(rollbackHome,'update-backup','snapshot');
+    fs.mkdirSync(folder,{recursive:true});
+    for(const name of ['.config','.local'])fs.cpSync(path.join(rollbackHome,name),path.join(folder,name),{recursive:true});
+    fs.writeFileSync(path.join(folder,'.snapshot-complete.json'),JSON.stringify({complete:true,roots:{'.config':true,'.local':true}}));
+    const oldBytes=fs.readFileSync(database);
+    const candidate=new Store(database);
+    assert.equal(candidate.db.prepare('PRAGMA user_version').get().user_version,76);
+    assert.deepEqual(candidate.db.prepare('SELECT * FROM reports WHERE request_id=?').get(originalJob.request_id),reportBefore);
+    assert.deepEqual(candidate.db.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id),submitBefore);
+    const retry=candidate.submit(originalJob,{mode:'none'},null,'original fixture owner',false,null,
+      'normal',null,originalJob,null,undefined,null,'none',null,null,'original command');
+    assert.deepEqual(retry,{...original,duplicate:true});
+    const newer={...originalJob,request_id:'rollback_candidate_work'};
+    candidate.submit(newer,{mode:'none'},null,'candidate fixture owner',false,null,'normal',null,newer,null,
+      undefined,null,'none',null,null,'candidate command',null,null,null,null,null,null,null,undefined,
+      {id:'sg_'+ 'r'.repeat(24)});
+    const thisRun=candidate.claim(newer.request_id,'candidate host');
+    const candidateResult=candidate.finish(newer.request_id,thisRun.claim_id,'completed','New summary','New report retained separately.');
+    candidate.db.close();
+
+    const candidateBytes=fs.readFileSync(database);
+    if(PreviousStore) {
+      assert.throws(()=>new PreviousStore(database),/schema version 76.*supported version 75.*Do not reset/);
+      assert.deepEqual(fs.readFileSync(database),candidateBytes,'prior executable must not modify the upgraded database');
+    }
+    const archiveRoot=path.join(root,'candidate-evidence');
+    fs.cpSync(path.join(rollbackHome,'.local'),archiveRoot,{recursive:true});
+    const oldRepo=previousRoot??path.join(root,'fixture-old-package');
+    if(!previousRoot)fs.mkdirSync(oldRepo);
+    fs.symlinkSync(path.resolve(import.meta.dirname,'..'),path.join(rollbackHome,'current'));
+    const oldReceipt={home:rollbackHome,schema_version:1,unit:'fixture-old',platform:'darwin'};
+    fs.writeFileSync(path.join(rollbackHome,'update-transaction.json'),JSON.stringify({
+      phase:'switched',home:rollbackHome,oldReceipt,oldRepo,oldVersion:'0.9.0',snapshot:folder,
+      unitFile:null,oldUnit:null,oldCatalogs:{},
+    }),{mode:0o600});
+    assert.deepEqual(recoverService({home:rollbackHome}),{outcome:'recovered'});
+    assert.equal(fs.realpathSync(path.join(rollbackHome,'current')),fs.realpathSync(oldRepo));
+    assert.deepEqual(fs.readFileSync(database),oldBytes,'restore must recover the actual pre-upgrade file bytes');
+    const recovered=PreviousStore?new PreviousStore(database):null;
+    const restored=recovered?.db??new DatabaseSync(database,{readOnly:true});
+    try {
+      assert.equal(restored.prepare('PRAGMA user_version').get().user_version,75);
+      assert.deepEqual(restored.prepare('SELECT * FROM reports WHERE request_id=?').get(originalJob.request_id),reportBefore);
+      assert.deepEqual(restored.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id),submitBefore);
+      assert.equal(restored.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(originalJob.request_id).receipt_id,durable.receipt_id);
+      assert.equal(restored.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(newer.request_id),undefined);
+    } finally { restored.close(); }
+    const archived=new Store(path.join(archiveRoot,'share/dot-bridge/bridge.db'));
+    try {
+      const history=archived.subagentHistory('sg_'+ 'r'.repeat(24),'candidate fixture owner');
+      assert.equal(history.work[0].report.receipt_id,candidateResult.receipt_id);
+    } finally { archived.db.close(); }
+    console.log('PASS disposable rollback restores old code and byte-identical pre-upgrade receipts; candidate history remains separately readable'+
+      (PreviousStore?' (actual earlier executable checked)':' (earlier executable optional; storage fixture checked)'));
+  }
   console.log('PASS future schema refusal preserves data before startup recovery; unknown identity gets version guidance; current schema reopens');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -1,0 +1,39 @@
+const prefix='/owner/v1/';
+export const ownerOperations=Object.freeze({
+  '/owner/v1/status':{method:'GET',legacy:'/status'},
+  '/owner/v1/job':{method:'GET',legacy:'/get'},
+  '/owner/v1/job/wait':{method:'GET',legacy:'/wait'},
+  '/owner/v1/job/submit':{method:'POST',legacy:'/submit'},
+  '/owner/v1/job/preview':{method:'POST',legacy:'/submit-preview'},
+  '/owner/v1/job/withdraw':{method:'POST',legacy:'/cancel-if-queued'},
+});
+const versioned=new WeakSet();
+export function ownerOperation(path,method){
+  if(!path.startsWith(prefix))return null;
+  const row=ownerOperations[path];
+  if(!row)return {status:404};
+  return method===row.method?{...row,path}:{status:405,allow:row.method};
+}
+export const bindOwnerProblemResponse=res=>versioned.add(res);
+export const isOwnerProblemResponse=(res,status)=>versioned.has(res)&&status>=400;
+const descriptions={
+  'owner-not-found':{status:404,title:'Owner resource not found',detail:'The named resource is unavailable under the supplied owner capability.'},
+  'unsupported-method':{status:405,title:'HTTP method not allowed',detail:'Use the documented method for this versioned owner operation.'},
+  'owner-store-unavailable':{status:503,title:'Owner store unavailable',detail:'The operation did not return a receipt. Reconcile the original request before retrying.'},
+  'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
+};
+export function ownerProblem(status,raw={}){
+  const hidden=raw.code==='owner_access_unavailable'||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
+  const key=hidden||status===404?'owner-not-found':status===405?'unsupported-method':
+    status>=500?'owner-store-unavailable':'invalid-owner-request';
+  // Fixed strings only: do not expose submitted text, keys, URL/query, or
+  // enough refusal detail to distinguish wrong-owner from unknown.
+  return {type:'urn:dalan:owner-problem:'+key,...descriptions[key]};
+}
+export function tryWriteOwnerProblem(res,status,value){
+  if(!isOwnerProblemResponse(res,status))return false;
+  const problem=ownerProblem(status,value),text=JSON.stringify(problem);
+  res.writeHead(problem.status,{'content-type':'application/problem+json','cache-control':'no-store','content-length':Buffer.byteLength(text)});
+  res.end(text);
+  return true;
+}

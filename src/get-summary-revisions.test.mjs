@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatGetSummary, formatGetEndNote } from './get-summary.mjs';
 
-async function trialHomeCli(t) {
+async function trialHomeCli(t, { trialMode = true } = {}) {
   const { mkdir, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
@@ -10,9 +10,11 @@ async function trialHomeCli(t) {
   const { fileURLToPath } = await import('node:url');
   const home = await mkdtemp(join(tmpdir(), 'dalan-bin-entry-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const trial = join(home, '.local', 'share', 'dalan-trial');
-  await mkdir(trial, { recursive: true });
-  await writeFile(join(trial, '.dalan-trial'), '');
+  if (trialMode) {
+    const trial = join(home, '.local', 'share', 'dalan-trial');
+    await mkdir(trial, { recursive: true });
+    await writeFile(join(trial, '.dalan-trial'), '');
+  }
   const bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   return {version:pkg.version, run(...args) {
@@ -26,7 +28,7 @@ async function trialHomeCli(t) {
 }
 
 test('dalan version flags print the package version with no trial-home requirement', async t => {
-  const {run,version}=await trialHomeCli(t);
+  const {run,version}=await trialHomeCli(t, { trialMode: false });
   for (const flag of ['--version', '-v']) {
     const result=run(flag);
     assert.equal(result.status,0,result.stderr);
@@ -90,15 +92,27 @@ for (const status of ['finished', 'running']) {
     assert.deepEqual(job, before);
   });
 }
-for (const [status, next, note] of [
-  ['finished', 'Next: dalan decide job-original accepted', 'decide: dalan decide job-original accepted|rejected|applied'],
-  ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original', null],
-  ['cancelled', null, null],
+test('unrevised completed report offers a decision', () => {
+  const job = { status: 'finished', report: { outcome: 'completed' } };
+  assert.equal(formatGetSummary(job, options),
+    'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original accepted\nFull record: dalan get job-original --json');
+  assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
+});
+for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
+  test(`finished job with ${outcome ?? 'no report'} offers no acceptance guidance`, () => {
+    const job = { status: 'finished', ...(outcome === undefined ? {} : { report: { outcome } }) };
+    assert.doesNotMatch(formatGetSummary(job, options), /Next:|decide job-original/);
+    assert.equal(formatGetEndNote(job, options), null);
+  });
+}
+for (const [status, next] of [
+  ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original'],
+  ['cancelled', null],
 ]) {
   test(`unrevised ${status} guidance is unchanged`, () => {
     const summary = formatGetSummary({ status }, options);
     assert.equal(summary, `Job job-original: ${status}${next ? '\n\n' + next : ''}\nFull record: dalan get job-original --json`);
-    assert.equal(formatGetEndNote({ status }, options), note);
+    assert.equal(formatGetEndNote({ status }, options), null);
     assert.doesNotMatch(summary, /Correction:/);
   });
 }

@@ -1,3 +1,4 @@
+import { workerRunEvidenceLines } from './worker-runs.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -7,16 +8,20 @@ export function formatGetSummary(job, { id, cli }) {
   const lines = [`Job ${id}: ${state}`];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+  if (job.host_check_availability?.cause === 'job_execution_mode')
+    lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
   if (report?.result) lines.push('', report.result);
+  const workerRuns = workerRunEvidenceLines(job);
+  if (workerRuns.length) lines.push('', ...workerRuns);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
   if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
-  const next = correctionAction(job, cli) ?? (state === 'finished' ? `${cli} decide ${id} accepted`
+  const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
     : state === 'cancelled' ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
@@ -25,11 +30,12 @@ export function formatGetSummary(job, { id, cli }) {
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
+const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.outcome);
 
 // Piped human output retains the full JSON record and adds only this stderr guidance.
 export function formatGetEndNote(job, { id, cli, decideWords }) {
   const correction = correctionAction(job, cli);
-  return correction ? `Next: ${correction}` : job?.status === 'finished' ? `decide: ${cli} decide ${id} ${decideWords}` : null;
+  return correction ? `Next: ${correction}` : job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.

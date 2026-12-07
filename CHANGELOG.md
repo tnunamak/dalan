@@ -4,6 +4,155 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+## 0.9.23
+
+- Explain when agents can hand a whole task to a configured remote worker.
+
+## 0.9.22
+
+- Keep named credential stores out of worker inputs even when the files have environment prefixes or backup suffixes.
+- See every job already handed to a worker at the start of the finish reply, with the claim ID and deadline for each.
+- Record the exact approved checkout and command used for a worker-run check. Its evidence is attributed to the worker.
+
+## 0.9.21
+
+- Give a worker source files whose names describe passwords, credentials or signing. Known credential files and owner exclusions stay out of scope.
+- See a supported way to keep a claim current during local checks and identify where to resume interrupted work.
+- Receive a parse error for a malformed local MCP request and continue using the same connection.
+
+## 0.9.20
+
+- Remind an available worker about waiting work when its last capacity report is out of date. A delayed job no longer prevents a reminder for the next eligible job.
+- Keep hosted release checks moving when a test stalls.
+
+## 0.9.19
+
+- Offer work through native subagents to workers whose existing grants use older permission names.
+- Submit pinned read-only work without a list of paths.
+- See when a report was accepted, delivery was attempted, and the requester acknowledged it.
+
+## 0.9.18
+
+- Correct a definite native offer refusal or recover the same job when an offer reply is lost.
+- Read the exact original receipt with the completed wait result.
+- Use the supplied offer and follow-up examples with Claude Code and Codex.
+
+## 0.9.17
+
+- Offer all eligible queued jobs that fit an owned worker’s available slots. Workers can still report how many jobs they can take.
+- See the queued job count and the last offer in worker status.
+
+## 0.9.16
+
+- Get a next action when Dalan cannot use the worker you selected or needs you to choose one.
+- Recover the complete report from a worker you own, including text that resembles credential examples.
+
+## 0.9.15
+
+- Offer read-only work without naming a worker. See who accepted the offer and send follow-ups to the same worker.
+- Keep worker discovery compatible with older connectors and count worker time across midnight.
+
+## 0.9.14
+
+- Keep the existing worker tools compatible across routine updates.
+- Let a native Codex subagent request a single 30-minute wait on the original job.
+- Send a reminder when an eligible job stays unclaimed and the worker still has free lanes and a verified wake subscription.
+- Report the serving release for the currently connected worker and report observed owner-requested worker time.
+
+## 0.9.13
+
+- Use Dalan as a native subagent in Claude Code and Codex. Send a local brief up to 64 KiB, recover the full result, and follow up on the same subagent.
+- Read job acceptance, start, questions and results as distinct events. Refusals include the reason and how to continue when Dalan knows the next step.
+- Install Dalan in more agent tools and connect approved A2A requesters and workers.
+- See when queued work has no push subscription and which release each worker has acknowledged.
+
+## 0.9.12
+
+- Take back unaccepted work from a native remote subagent by its exact work ID. If a reply is lost, recover the original withdrawal with the same key.
+
+## 0.9.11
+
+- Offer work to a remote subagent through ordinary MCP and keep working while the worker picks it up. Use the same handle to recover the original result and send a follow-up.
+- Select a local text brief for the job. Dalan records the selected bytes and refuses missing or withheld files before submitting.
+- Take a queued offer back only while it remains unaccepted. Retrying the same withdrawal returns its original decision.
+- Resume open work from an accepted checkpoint after a worker loses its run. The bridge labels whether it observed the original work start.
+- See the commands and exit codes a worker reported for a repository job. Owners with a standing publication grant can receive a verified draft pull request for eligible work.
+
+## 0.9.8
+
+- Let a worker declare the slots it can start on this poll. Hosted clients without slot declarations get advice that adjusts to observed completion and capacity pressure.
+- Timed claims report an effective heartbeat interval and an independent run deadline.
+- Report a reserved worker slot separately from the moment work starts.
+
+## 0.9.7
+
+- Read a larger pinned input set as one verified bundle over several replies. Each reply requires the current claim.
+- Keep blocked pull requests out of queue forecasts and prevent old availability notices from waking workers for them.
+- Ignore credential-path hints on full-repository build markers and keep those files out of the worker workspace.
+
+## 0.9.6
+
+- Delegate a full feature to a remote worker from a pushed commit. The worker can use the whole authorized repository, with known credential paths withheld.
+- See how many jobs the bridge is offering, why it cannot offer more, and when a claim expires. Reading active work can renew its lease.
+- Small pinned review inputs arrive together from the bridge instead of requiring individual GitHub reads. Worker history breaks down unsuccessful runs by recorded reason.
+
+## 0.9.5
+
+- Small source edits run the checks that depend on the edited files. Unclear dependencies keep more checks in the run. Release qualification still runs the full suite.
+- Queued reviews end with `pr_head_mismatch` when the pinned pull request head moves. This lets the requester prepare a new review without repeatedly waking a worker for the old request.
+- MCP Tasks can sign and reopen requester task handles without loading the T3 integration.
+
+## 0.9.4
+
+- Delegate in the background from Claude Code through MCP Tasks or from Codex through a custom agent. Supported host versions can bring the result back when the calling conversation is idle.
+- When you delegate from a local checkout, Dalan lists the changed files that the worker will miss. A queued job keeps its requester attached until the job starts, ends, or the requester leaves.
+- Pinned private file bundles include each file's path, content hash and commit. Requesters can inspect the manifest in the work record. Scoped reads and publication have separate permissions.
+- Edits to reviewed standalone tests run their affected checks by default. Release qualification retains every test segment, and the performance check catches added fixture waits and redundant setup.
+
+## 0.9.3
+
+- Pull request review jobs whose pinned revision has changed stop appearing ready. If an explicit claim confirms the original revision is back, the stale status clears even when all worker lanes are busy.
+- Dalan alerts the operator when a worker keeps receiving eligible work without claiming it. Temporary pauses and failed alert delivery preserve the outstanding alert.
+- Blank clarification responses leave the question open and prompt once more. A trial update retains its settings and scratch files if shutdown cannot be confirmed.
+- Recovery after an interrupted apply shows the original result and preserves its patch when publication cannot be verified.
+
+## 0.9.2
+
+- An operator can limit private scoped-file reads to one held read-only assignment and set them to expire within its claim lease. The worker needs a separate grant for other assignments.
+
+- Muse can accept a delegated review of specific files at a pushed commit and return its work ID.
+- The requester reports an oversized bridge reply and stops retrying it, including when the bridge reports a server error.
+- Work that fails, is blocked, or is refused shows its outcome without suggesting acceptance. Linked corrections remain available.
+- If a worker cannot verify a required capability, Dalan points to a supported adapter.
+- A caller can require identified questions on a worker configured for them. The worker must have both question tools enabled and granted.
+- Use `dalan tell --work ID` to attach a lightweight message to your open work. While work is open, a worker-inbox acknowledgment appears in that child's transcript without waking the parent.
+
+## 0.9.0
+
+- **Before upgrading, keep a verified backup and the previous installation.** The bridge still uses schema 75 and adds records for native withdrawal, lane reservations and worker-scoped breaks. Before rolling back, verify the old package can use the retained state. Keep newer reports, receipts, artifacts and delivery acknowledgments.
+- **Native cancellation survives the requester exiting.** Unclaimed work is withdrawn. The caller sees whether the requester stopped and what the bridge knows about the worker. An explicit correction creates a linked revision and keeps the original repository restrictions.
+- **Admission shows eligible work ahead of you.** It says work can start immediately only when a current worker subscription has a lane reserved for that request. Admission and dispatch respect a confirmed break for the affected worker, and a worker's own refusal text remains visible.
+- **Reconnect to paused or interrupted work.** The native adapter restores the existing work handle and approved file list. The recovery inbox uses passive reads. When it can read some pages, it returns their results and flags any unread pages. When every attempted page fails, it reports the bridge error or unavailability.
+- **Review an exact revision and file set.** Native repository reviews can name a pushed revision and approved files. Wide read-only scopes can be paged without passing excluded files or granting host execution. Download manifests confirm completeness for an exact file list when every requested file was included.
+- **Use verified publication and check results.** Successful publication names the draft, its branch and verified commit. If a remote write may have occurred but verification is incomplete, the reply gives the known remote state and retains the patch. Worker-reported checks are labeled separately from bridge checks.
+
+## 0.8.5 (2026-12-03)
+
+- Look up delegated work with `dalan get` and the ID from its first reply, even without an original local receipt. This read uses the installed bridge owner's existing permission.
+- Admission shows a run-length estimate when worker session reports are absent. It names its source and sample count: observed first claim to final report per worker run. Provider start and end times remain unknown.
+
+## 0.8.4 (2026-12-03)
+
+- Identical requests to different workers stay separate. Retries still find matching work submitted before the upgrade.
+- Cancelling withdraws queued or claimed work after a short grace window. An immediate follow-up keeps the original job attached; a late follow-up is not silently run as a new task.
+- Published build results name the branch, draft PR and verified commit. They no longer ask callers to apply and push an already published patch. Changed publication details or verification timeouts keep the patch fallback.
+- Worker-reported runtime safety blocks use the refusal outcome and preserve their text. Ordinary checkout and tool failures remain blocked.
+
+## 0.8.3 (2026-12-03)
+
+## 0.8.2 (2026-12-03)
+
+- **A repository job that asks for a file in your home directory is refused at submission.** `$HOME/` and `${HOME}/` follow the same rule as `~/`. A warning alone used to let these jobs queue even though the worker could not read the file.
 - **The PR-head reviewer is retired, and Dalan no longer reads T3's private database.** `dalan-pr-reviewer` now prints that the reviewer was retired and exits 2; the command stays for one release so an upgrade leaves no dangling command. Its systemd units, example config and docs are removed. Fleet tooling owns PR-head reviews. Disable any `dot-pr-reviewer.timer` you installed.
 - **Each job records its delivery as adapter, address and adapter version (schema 73).** New columns `delivery_adapter`, `delivery_address` and `delivery_adapter_version` hold the delivery tuple next to the existing `delivery` string. Each registered destination declares a version (built-ins are `1`). The upgrade fills the tuple for existing `none` and `t3:` rows and leaves other rows unknown. A Dalan release from before this change refuses to open the upgraded database.
 - **A worker can be told how often to report progress.** Set `worker_heartbeat_ms` for a worker in `limits.json` (for example `{"muse": 120000}`). Its claim, progress and own `get` replies then carry `progress_due_at`, the claim guidance asks for a short progress note at least that often, and `status` shows `heartbeat_ms` for the worker. Nothing is refused or taken over; without the setting replies are unchanged.
@@ -152,7 +301,7 @@ Upgrade note: `@tnunamak/gozar` 0.2.1 is now a dependency (`^0.2.1`). A service 
 ## 0.5.2
 
 - Fix: an invalid assignment `execution_scope` error now names `execution_scope` and lists the allowed values, `read-only` and `implementation`. It previously named the separate execution setting.
-- Fix: a brief that mentions a path outside the repository through a shell variable (`$CONFIG_DIR/client.toml`), a Windows drive path or a UNC path is no longer refused as an undeclared or unknown repository path. The submission warns and grants no scope. Home-directory and absolute paths keep their refusal, and sensitive external paths are still refused.
+- Fix: a brief that mentions a path outside the repository through a shell variable (`$CONFIG_DIR/client.toml`), a Windows drive path or a UNC path is no longer refused as an undeclared or unknown repository path. The submission warns and grants no scope. Paths starting with `~/` or an absolute host path keep their refusal. Sensitive external paths are still refused.
 
 - Fix: a queued job that a worker had skipped is no longer marked skipped again as soon as it expires and is requeued. A job is marked skipped, and lists behind newer jobs, after it has been claimable for 10 minutes without a claim. The expiry requeue cleared the skip mark but kept the time the job first became claimable, so the next listing marked it skipped again at once and it stayed behind every newer job. The requeue now also restarts that time and the job's listing count.
 

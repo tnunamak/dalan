@@ -10,7 +10,7 @@ import {SOCKET_PATH_LIMIT} from '../src/admin-socket.mjs';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import Ajv from 'ajv';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -115,6 +115,13 @@ async function start(label, profile, oauth = false) {
 // initialize case), in addition to the current 2026-07-28 revision.
 const LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const SCHEMA_COMMIT = 'd0e246ea3c69eafaa2806bc4cd28025703ba2c2b';
+const SCHEMA_SHA256 = {
+  '2024-11-05': '61cea2392d4f284092d09bc84b9ac488c0d5618ac2b38a56942fc5b99fd960ce',
+  '2025-03-26': 'e720669548c8100a4282c49e580efd6ddf7f28899ea786fc8db251dbdb356131',
+  '2025-06-18': 'af845e7e5b9d27107d1690f0936022546177a1403e63ffb11470135b296a2e01',
+  '2025-11-25': '268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7',
+  '2026-07-28': 'ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203',
+};
 const schemaPath = version => path.join(root, 'test-fixtures/mcp-schema', version, 'schema.json');
 const schemaUrl = version => 'https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/' + SCHEMA_COMMIT + '/schema/' + version + '/schema.json';
 // One fresh Ajv instance per revision: the revisions share schema keys,
@@ -123,7 +130,10 @@ const schemaUrl = version => 'https://raw.githubusercontent.com/modelcontextprot
 function loadValidator(version) {
   const file = schemaPath(version);
   assert(fs.existsSync(file), 'missing MCP schema fixture for ' + version + ': ' + file + ' — vendor it from ' + schemaUrl(version));
-  const schema = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const bytes = fs.readFileSync(file);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), SCHEMA_SHA256[version],
+    'MCP schema fixture does not match upstream ' + SCHEMA_COMMIT + ': ' + version);
+  const schema = JSON.parse(bytes.toString('utf8'));
   // Revisions up to 2025-06-18 are draft-07 and keep their types under
   // definitions; later ones are 2020-12 and use $defs.
   const draft07 = String(schema?.$schema || '').includes('draft-07');
