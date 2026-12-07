@@ -8,7 +8,8 @@ const { connectCommand } = connect;
 
 test('committed connection gets a fresh callback budget without re-approval', async () => {
   const source = readFileSync(new URL('../src/connect-cli.mjs', import.meta.url), 'utf8');
-  const code = source.slice(source.indexOf('async function completeLocalConnection('), source.indexOf('\nexport async function connectCommand('));
+  const code = source.slice(source.indexOf('async function completeLocalConnection('), source.indexOf('\nexport async function connectCommand('))
+    .replace(/^export /gm, '');
   const first = { aborted: false }, second = { aborted: false };
   let timers = 0, approvals = 0, callbacks = 0;
   const origin = 'https://bridge.example.invalid';
