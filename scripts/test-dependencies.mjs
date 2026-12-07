@@ -110,6 +110,9 @@ function dependencies(file, root, files, names) {
         }
       }
       if (node.type === 'Literal' && typeof node.value === 'string') {
+        // A scan of every tracked file reads sources the graph cannot name.
+        // Treat it like a dynamic import: always selected, never read-traced.
+        if (node.value === 'ls-files') unknown = true;
         addLiterals(node.value);
         if (directoryLiteral.test(node.value)) addDirectory(node.value);
       }

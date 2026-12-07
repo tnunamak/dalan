@@ -128,7 +128,7 @@ export function unnamedWorkerRefusal(status, worker) {
   return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
 }
 
-export function expectedWait(status, worker) {
+export function expectedWait(status, worker, { includeSelf = false } = {}) {
   const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
   const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
   const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
@@ -136,20 +136,21 @@ export function expectedWait(status, worker) {
   const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
   const median = status?.median_job_minutes;
   let minutes_estimate = null;
-  if (state !== 'paused' && free_lanes > 0 && queued !== null) {
-    if (queued === 0) minutes_estimate = 0;
+  const counted = queued === null ? null : queued + (includeSelf ? 1 : 0);
+  if (state !== 'paused' && free_lanes > 0 && counted !== null) {
+    if (counted === 0) minutes_estimate = 0;
     else if (Number.isFinite(median) && median > 0) {
-      const estimate = Math.floor(queued / free_lanes) * median;
+      const estimate = Math.floor(counted / free_lanes) * median;
       if (Number.isFinite(estimate)) minutes_estimate = estimate;
     }
   }
-  return {queued, free_lanes, state, minutes_estimate};
+  return {queued: counted, free_lanes, state, minutes_estimate};
 }
 
-export function withExpectedWait(acknowledgement, status, worker) {
+export function withExpectedWait(acknowledgement, status, worker, { includeSelf = false } = {}) {
   const workers = Object.keys(status?.by_worker ?? {});
   const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
-  const wait = expectedWait(status, target);
+  const wait = expectedWait(status, target, { includeSelf });
   const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
     wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
   return `${acknowledgement}\nExpected wait: ${label}.`;

@@ -386,7 +386,7 @@ async function acquire(s, parsed, ctl) {
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       ...(continuing?{continuing}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
-      expectedWaitLine: withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
