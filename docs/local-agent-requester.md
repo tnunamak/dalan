@@ -103,6 +103,12 @@ The bridge matches the receipt to the held claim, command and pinned tree.
 The result records this as worker-reported evidence. If no authorized checkout
 can resolve the source, report the limitation in `run_limit`.
 
+For verification receipts in `finish.runs`, set `kind: "check"` when the
+command actually checked the work. Set `kind: "source_validation"` for a
+command that only validated the checkout. A check may also include a
+`source_pin` to identify its input. Legacy receipts without `kind` are
+accepted and displayed, but do not count as passing or failing checks.
+
 When the worker cannot run the test on its own computer, ask for the sealed
 patch, the exact intended test command and the reason it could not run. The
 owner can verify the original bytes on its host and record that check
