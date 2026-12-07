@@ -108,11 +108,8 @@ async function main() {
   while(true) {
     const {claims}=cli('claims');
     if(!Array.isArray(claims))fail('the claims list came back without a claims array. Nothing is known about live leases; retry.');
-    const open=claims.filter(claim=>{
-      // Only a full ISO timestamp counts as a lease end; anything else (a number, a bare year) is treated as a live lease.
-      const expiry=typeof claim.lease_expires_at==='string'&&/^\d{4}-\d\d-\d\dT/.test(claim.lease_expires_at)?Date.parse(claim.lease_expires_at):NaN;
-      return !Number.isFinite(expiry)||expiry>Date.now();
-    });
+    // Only the service can say its lease expired. Older servers without this field stay conservatively open.
+    const open=claims.filter(claim=>claim?.expired!==true);
     if(!open.length)break;
     for(const claim of open)console.log(`Waiting for ${claim.request_id}; lease expires ${claim.lease_expires_at}.`);
     if(Date.now()>=deadline)fail('Upgrade drain timed out while claims were still active.');

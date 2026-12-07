@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {DatabaseSync} from 'node:sqlite';
+import {TaskState} from '@a2a-js/sdk';
+import {bindStoreA2aWorker,createA2aWorkerAdapter,createApprovedA2aClient} from './a2a-worker-adapter.mjs';
+const {TASK_STATE_SUBMITTED:Q,TASK_STATE_INPUT_REQUIRED:I,TASK_STATE_COMPLETED:F,TASK_STATE_CANCELED:C}=TaskState;
+const task=(state,extra={})=>({id:'remote-job',contextId:'remote-context',status:{state},...extra});
+const part=value=>({content:{$case:'text',value}});
+const ctx={request_id:'job-fixture',claim_id:'claim-fixture',epoch:1,destination_id:'approved',deadline_ms:2000};
+test('SDK worker lifecycle preserves authorization, original task identity and sealed finish receipt',async()=>{
+  const db=new DatabaseSync(':memory:');
+  let live=true,remote=task(Q),sends=0,finishes=0,questions=[];
+  const adapter=createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:x=>live&&x.epoch===ctx.epoch,
+    client:{async sendMessage(req){sends++;assert(req.message.messageId.startsWith('dln_'));if(sends===2)assert.equal(req.message.taskId,remote.id);return {task:remote};},
+      async getTask(){return remote;},async cancelTask(){return task(C);}},
+    async question(c,id,text){assert.equal(c.claim_id,ctx.claim_id);questions.push([id,text]);},
+    async finish(c,text){assert.equal(c.claim_id,ctx.claim_id);assert.equal(text,'exact result\r\n');finishes++;return {receipt_id:'report_fixture',result_authority:true};},
+  });
+  try{
+    const accepted=await adapter.offer(ctx,'key-one','approved inert text');
+    assert.equal(accepted.task_id,remote.id);
+    assert.equal((await adapter.offer(ctx,'key-one','approved inert text')).replayed,true);
+    await assert.rejects(adapter.offer(ctx,'key-one','changed input'),{code:'a2a_operation_conflict'});
+    await assert.rejects(adapter.offer(ctx,'new-key','approved inert text'),{code:'a2a_operation_conflict'});
+    remote=task(I,{status:{state:I,message:{messageId:'q-remote',parts:[part('one inert question')]}}});
+    const waiting=await adapter.inspect(ctx);
+    assert.equal(waiting.state,'input_required');
+    assert.deepEqual(questions,[[waiting.question_id,'one inert question']]);
+    await assert.rejects(adapter.answer(ctx,'answer-q','wrong','response'),{code:'a2a_question_binding_mismatch'});
+    await adapter.answer(ctx,'answer-q',waiting.question_id,'response');
+    assert.equal(sends,2);
+    assert.deepEqual(await adapter.cancel(ctx),{state:'canceled',cancel_request_acknowledged:true,compute_stopped:null});
+    remote=task(F,{artifacts:[{parts:[part('exact result\r\n')]}]});
+    assert.equal((await adapter.inspect(ctx)).receipt_id,'report_fixture');
+    assert.equal((await adapter.inspect(ctx)).replayed,true);
+    assert.equal(finishes,1);
+    live=false;
+    await assert.rejects(adapter.inspect(ctx),{code:'a2a_claim_or_destination_unavailable'});
+  }finally{db.close();}
+});
+test('lost remote reply across restart reconciles only exact operation without another remote send',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'outbound-a2a-fixture-')),file=join(dir,'state.db');
+  let db=new DatabaseSync(file),sends=0;
+  const make=(reconcileQualified,reconcileOperation)=>createA2aWorkerAdapter({db,route:{id:'approved',qualified:true,reconcileQualified},now:()=>1000,
+    authorize:()=>true,client:{async sendMessage(){sends++;throw Error('lost reply');}},finish(){},question(){},reconcileOperation});
+  try{
+    const first=await make(false).offer(ctx,'stable','inert work');
+    assert.equal(first.state,'acceptance_unresolved');
+    db.close();db=new DatabaseSync(file);
+    assert.equal((await make(false).offer(ctx,'stable','inert work')).state,'acceptance_unresolved');
+    await assert.rejects(make(false).offer({...ctx,claim_id:'new-claim',epoch:2},'new-key','inert work'),{code:'a2a_operation_conflict'});
+    assert.equal((await make(true,async()=>({operation_id:'wrong',task:task(Q)})).recover(ctx,first.operation_id)).state,'acceptance_unresolved');
+    const accepted=await make(true,async input=>({operation_id:input.operation_id,task:task(Q)})).recover(ctx,first.operation_id);
+    assert.equal(accepted.task_id,'remote-job');
+    assert.equal(sends,1);
+  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('SDK wrapper uses pinned JSON-RPC over explicit authenticated fetch, refuses incompatible cards',async()=>{
+  const endpoint='https://fixture.invalid/a2a', calls=[];
+  const card={name:'fixture',description:'inert',version:'1',capabilities:{},skills:[],
+    supportedInterfaces:[{url:endpoint,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]};
+  assert.throws(()=>createApprovedA2aClient(card,{endpoint:'https://elsewhere.invalid/a2a',authenticatedFetch:()=>{}}),{code:'unsupported_a2a_negotiation'});
+  const client=await createApprovedA2aClient(card,{endpoint,authenticatedFetch:async (url,init)=>{
+    const body=JSON.parse(init.body);calls.push([String(url),body,init.redirect]);
+    return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{id:'remote-job',contextId:'remote-context',status:{state:'TASK_STATE_WORKING'}}}),{headers:{'content-type':'application/json'}});
+  }});
+  const response=await client.getTask({tenant:'',id:'remote-job',historyLength:0});
+  assert.equal(calls.length,1);assert.equal(calls[0][0],endpoint);assert.equal(calls[0][2],'error');assert.equal(response.id,'remote-job');
+});
+
+test('Store binding enforces the original grant and owner answer, then keeps the authoritative finish',async()=>{
+  const {Store}=await import('./store.mjs');
+  const tmp=mkdtempSync(join(tmpdir(),'a2a-store-binding-')),store=new Store(join(tmp,'store.db'),{now:()=>1000});
+  try{
+    const payload={schema_version:1,request_id:'job-fixture',brief:'One inert authorized assignment',inputs:[],execution_scope:'read-only',expected_output:'text'};
+    store.submit(payload,{mode:'none'},null,'fixture owner');
+    const claim=store.claim(payload.request_id,'fixture-worker','scope-subject',4);
+    const x={...ctx,claim_id:claim.claim_id,subject:'scope-subject',worker:'dot'};
+    let status=task(Q);
+    const adapter=bindStoreA2aWorker({store,route:{id:'approved',worker:'dot',qualified:true},now:()=>1000,
+      authorizeDestination:a=>a.destination_id==='approved',
+      client:{async sendMessage(){return {task:status};},async getTask(){return status;}}});
+    await assert.rejects(adapter.offer({...x,subject:'foreign'},'bad','inert'),{code:'a2a_claim_or_destination_unavailable'});
+    assert.equal((await adapter.offer(x,'offer','One inert authorized assignment')).task_id,'remote-job');
+    status=task(I,{status:{state:I,message:{messageId:'question-fixture',parts:[part('What is approved?')]}}});
+    const q=await adapter.inspect(x);
+    await assert.rejects(adapter.answer(x,'answer-command',q.question_id,'unapproved'),{code:'a2a_question_binding_mismatch'});
+    store.owner(payload.request_id,'fixture owner');
+    store.answerQuestion(payload.request_id,q.question_id,'fixture answer');
+    await adapter.answer(x,'answer-command',q.question_id,'fixture answer');
+    assert.ok(store.questions(payload.request_id)[0].consumed_at);
+    status=task(F,{artifacts:[{parts:[part('result from remote fixture\r\n')]}]});
+    const final=await adapter.inspect(x);
+    assert.equal(store.get(payload.request_id).report.receipt_id,final.receipt_id);
+    assert.equal(store.get(payload.request_id).report.result,'result from remote fixture\r\n');
+  } finally {store.db.close();rmSync(tmp,{recursive:true,force:true});}
+});

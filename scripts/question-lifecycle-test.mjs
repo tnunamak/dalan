@@ -41,6 +41,8 @@ if(process.argv[2]==='--answer-racer') {
     assert.deepEqual(store.consumeAnswer('durable',grant.claim_id,'Q','subject-1'),{question_id:'Q',answer:'use supplied fixture',duplicate:false});
     const consumed=snapshot();assert.equal(store.consumeAnswer('durable',grant.claim_id,'Q','subject-1').duplicate,true);assert.equal(snapshot(),consumed);
     assert.equal(store.assertQuestionsResolved('durable',grant.claim_id),true);
+    assert.equal(store.finish('durable',grant.claim_id,'completed','done','result','subject-1').deferred,true,'generic notes still require a holder read');
+    assert.equal(store.markNotesSeenByHolder('durable','subject-1'),true);
     const report=store.finish('durable',grant.claim_id,'completed','done','result','subject-1');assert.equal(report.duplicate,false);
     refused('TERMINAL',()=>store.consumeAnswer('durable',grant.claim_id,'Q','subject-1'));
     assert.deepEqual(events('durable'),[{type:'waiting',reason:'question:ask:Q'},{type:'waiting',reason:'question:answer:Q'},{type:'working',reason:'question:consume:Q'}]);

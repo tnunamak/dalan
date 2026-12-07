@@ -27,9 +27,9 @@ export async function fixture(test) {
       if (await hook({ req, res, url, body, rid, json })) return;
       const row = rows.get(rid);
       if (url.pathname === '/get') return row ? json(res, row) : json(res, { error: 'assignment not found' }, 400);
-      if (url.pathname === '/status') return json(res, { counts: [], throttle: {} });
+      if (url.pathname === '/status') return json(res, { counts: [], throttle: {}, default_worker: 'fixture' });
       if (url.pathname === '/submit-preview') return json(res, { verdict: 'admissible', reasons: [] });
-      if (url.pathname === '/submit') { assert.ok(!row, 'duplicate submit'); rows.set(rid, { request_id: rid, assignment: body.assignment, status: 'queued' }); return json(res, { status: 'queued' }); }
+      if (url.pathname === '/submit') { assert.ok(!row, 'duplicate submit'); rows.set(rid, { request_id: rid, assignment: body.assignment, status: 'queued', target_worker: body.worker }); return json(res, { status: 'queued' }); }
       if (url.pathname === '/owner-states') return json(res, { states: body.items.map(i => ({ status: rows.get(i.id)?.status })) });
       if (url.pathname === '/progress') return json(res, { progress: [] });
       if (url.pathname === '/wait') { await sleep(20); return json(res, { status: row?.status === 'finished' ? 'finished' : 'timeout' }); }

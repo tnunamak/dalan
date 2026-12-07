@@ -22,7 +22,22 @@ for(const profile of ['stable','questions-v1','protocol-v0','legacy-v46'])for(co
     await adapter.init();await adapter.reset();
     const response=await fetch(`http://127.0.0.1:${adapter.port}/${adapter.secret}/mcp`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${adapter.token('W1')}`},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}})});
     const reply=await response.json();assert.ok(!reply.error,JSON.stringify(reply.error));
-    const hash=createHash('sha256').update(JSON.stringify(reply.result.tools)).digest('hex'),key=`${profile}/t3-${t3}`;
+    const tools=reply.result.tools;
+    // Opt-in profiles advertise the optional worker evidence. Check its exact
+    // shape, then compare every other field against the released digest.
+    if(profile==='questions-v1'||profile==='protocol-v0') {
+      const {properties,required}=tools.find(tool=>tool.name==='finish').inputSchema;
+      for(const [field,schema] of Object.entries({
+        runs:{type:'array',maxItems:8,items:{type:'object'}},
+        session:{type:'object'},
+        run_limit:{type:'string',maxLength:1024},
+      })) {
+        assert.deepEqual(properties[field],schema,`${profile} finish evidence ${field}`);
+        assert(!required.includes(field),`${profile} finish evidence ${field} must be optional`);
+        delete properties[field];
+      }
+    }
+    const hash=createHash('sha256').update(JSON.stringify(tools)).digest('hex'),key=`${profile}/t3-${t3}`;
     assert.equal(hash,hashes[key],`advertised catalog changed: ${key}`);
   } finally {await adapter.close();}
 }

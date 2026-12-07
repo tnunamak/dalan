@@ -53,8 +53,8 @@ try {
  assert.equal(revision(),revisionBeforeAck);assert.deepEqual(facts(),factsBeforeAck);
  assert.deepEqual(adapter.q("SELECT * FROM lifecycle_events WHERE request_id=? AND type='consumed'",id),nativeBeforeInbox);
  const stateBeforeWrong=snapshot();
- refused(await adapter.admin('POST','/protocol/inbox',{id,waiter:terminal.waiter},'wrong-owner'),/owner capability/);
- refused(await adapter.admin('POST','/protocol/ack',{id,waiter:secondInput.waiter,delivery:second.delivery},'wrong-owner'),/owner capability/);
+ assert.equal((await adapter.admin('POST','/protocol/inbox',{id,waiter:terminal.waiter},'wrong-owner')).errorCode,'owner_access_unavailable');
+ assert.equal((await adapter.admin('POST','/protocol/ack',{id,waiter:secondInput.waiter,delivery:second.delivery},'wrong-owner')).errorCode,'owner_access_unavailable');
  assert.equal(snapshot(),stateBeforeWrong);
  // Exact registration replays its original flat receipt, even after scan and ACK.
  assert.deepEqual(ok(await adapter.admin('POST','/protocol/wait',input,token)),inputReply);

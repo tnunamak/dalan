@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { READ_API_COMMANDS, READ_API_SCHEMA_VERSION } from '../src/read-api.mjs';
 import { fileURLToPath } from 'node:url';
 import { unsupportedRuntime } from '../src/runtime-check.mjs';
 import { followTarget, handOver } from '../src/follow-current.mjs';
@@ -49,7 +50,7 @@ if (help) {
   if (!process.env.DALAN_HOME && command && !['help', '--help', '-h', 'paths', 'doctor'].includes(command) && fs.existsSync(path.join(trial, '.dalan-trial'))) {
     const message = `DALAN_HOME is not set, so "dalan ${command}" does not know which bridge home to use. To use the trial bridge, run this, then run the command again:\n  export DALAN_HOME='${trial.replaceAll("'", "'\\''")}'`;
     const error = { error: message, kind: 'local' };
-    const payload = ['jobs', 'events'].includes(command) ? { schema_version: 1, ...error } : error;
+    const payload = READ_API_COMMANDS.includes(command) ? { schema_version: READ_API_SCHEMA_VERSION, ...error } : error;
     process.stderr.write(process.argv.includes('--json') ? `${JSON.stringify(payload)}\n` : `dalan: ${message}\n`);
     process.exit(1);
   }
@@ -65,7 +66,7 @@ if (help) {
     }
     process.argv.splice(2, 2, 'submit', '--revises', id);
   }
-  if (['jobs', 'events'].includes(command)) {
+  if (READ_API_COMMANDS.includes(command)) {
     (await import('../src/read-api.mjs')).readMain(command, process.argv.slice(3), os.homedir());
   } else await import('./dot-worker.mjs');
 }
