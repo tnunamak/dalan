@@ -1,9 +1,15 @@
 // Node24. Real Store lifecycle facts; no synthesized protocol events.
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
+import {spawn} from 'node:child_process';
+import {EventEmitter,once} from 'node:events';
+import {runInNewContext} from 'node:vm';
+import http from 'node:http';
+import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
 const dir=mkdtempSync(join(tmpdir(),'waiter-native-')),file=join(dir,'store.sqlite');
 let now=Date.UTC(2026,0,1),store;
@@ -53,6 +59,11 @@ try {
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
   store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
+  const deferred=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+  assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
+  assert.equal(store.get(job).report,null);
+  assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');
+  store.markNotesSeen(job,subject,'dot');
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
     store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
@@ -98,4 +109,120 @@ try {
   console.log('real Store durable waiter component integration passed; HTTP/T36 unqualified');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}
 
+// Two simultaneous owner waits share a terminal result, not an exclusive waiter slot.
+{
+  const home=mkdtempSync(join(tmpdir(),'owner-wait-http-'));
+  const env=fixtureEnv(home,{DOT_BRIDGE_PORT:'0',DOT_BRIDGE_BIND_HOST:'127.0.0.1',
+    DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_T3_DRY_RUN:'1'});
+  const child=spawn(process.execPath,['src/server.mjs'],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','pipe','pipe']});
+  const exited=once(child,'exit');
+  let log='',port;
+  child.stdout.on('data',chunk=>{log+=chunk;port=Number(/MCP listening on 127\.0\.0\.1:(\d+)/.exec(log)?.[1]);});
+  const until=async(predicate,label)=>{
+    for(let i=0;i<120;i++){if(await predicate())return;await new Promise(r=>setTimeout(r,25));}
+    throw Error(label);
+  };
+  try {
+    await until(()=>port,'fixture bridge did not start');
+    const homes=['dalan','dot-bridge'];
+    const socketPath=homes.map(x=>adminSocketPath(join(home,'.local','share',x))).find(existsSync);
+    assert.ok(socketPath,'fixture admin socket is available');
+    const envFile=homes.map(x=>join(home,'.config',x,'env')).find(existsSync);
+    const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(envFile,'utf8'))[1];
+    const owner='synthetic-waiter-test-owner',job='req_multi_owner_wait';
+    const admin=(route,payload)=>new Promise((resolve,reject)=>{
+      const req=http.request({socketPath,path:route,method:payload?'POST':'GET',
+        headers:{'x-owner-capability':owner,'content-type':'application/json'}},res=>{
+        let body='';res.on('data',chunk=>body+=chunk);
+        res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));
+      });req.on('error',reject);req.setTimeout(5000,()=>req.destroy(Error('fixture wait timeout')));
+      req.end(payload?JSON.stringify(payload):undefined);
+    });
+    const call=async(name,args)=>{
+      const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',
+        headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+      const result=(await r.json()).result;assert.equal(result.isError,false);
+      return JSON.parse(result.content[0].text);
+    };
+    assert.equal((await admin('/submit',{delivery:'none',owner_token:owner,assignment:{
+      request_id:job,schema_version:1,brief:'Synthetic concurrent wait test',inputs:[],expected_output:'One result',execution_scope:'read-only'
+    }})).status,200);
+    const grant=await call('claim',{request_id:job,claimant:'fixture-worker'});
+    const first=admin('/wait?id='+job+'&timeout=4');
+    const second=admin('/wait?id='+job+'&timeout=4');
+    first.catch(()=>{});second.catch(()=>{});
+    await until(async()=>(await admin('/status')).body.owner_waiter_count===2,'two waits must attach');
+    await call('finish',{request_id:job,claim_id:grant.claim_id,outcome:'completed',summary:'one final summary',result:'fixture'});
+    const replies=await Promise.all([first,second]);
+    assert.deepEqual(replies.map(x=>[x.status,x.body.status,x.body.report_summary]),
+      [[200,'finished','one final summary'],[200,'finished','one final summary']]);
+  } finally {child.kill('SIGKILL');await exited;rmSync(home,{recursive:true,force:true});}
+}
+
+// Exercise the actual server wait handlers with controlled storage and a deferred destination.
+{
+  const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const begin=src.indexOf('const terminalWaiters=new Map();');
+  const end=src.indexOf('// Put the next acquisition',begin);
+  assert.ok(begin>=0&&end>begin);
+  const breakBegin=src.indexOf('function activeBreakWait(row) {');
+  const breakEnd=src.indexOf('function waitSummary(',breakBegin);
+  assert.ok(breakBegin>=0&&breakEnd>breakBegin);
+  const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
+  const replies=[], timers=[], attributed=[];
+  const waiters=new Map();
+  let status='claimed', failRecord=false, failBreakRead=false, now=0, activeBreak=null;
+  let enteredDestination=false, resumeDestination;
+  const destination=new Promise(resolve=>{resumeDestination=resolve;});
+  const store={
+    get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
+    holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
+    recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
+    recordConsumed(){},
+    continuingAttribution(id){attributed.push(id);return {};},
+  };
+  const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
+    store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,
+    breakWaitReply:()=>({status:'break',report_summary:'worker usage break'}),
+    destinations:{for(){enteredDestination=true;return destination;}},
+    json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),
+    waitSummary:()=>({status,report_summary:'one final summary'}),
+    setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
+  });
+  const req=new EventEmitter(), res=new EventEmitter();
+  attachTerminalWaiter(req,res,'storage-fault',1000,true);
+  assert.equal(timers.length,1);
+  status='finished';failRecord=true;
+  timers.shift()();
+  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  assert.equal(req.listenerCount('aborted'),0);
+
+  status='claimed';failRecord=false;
+  const waiting=attachWaiter(new EventEmitter(),new EventEmitter(),'pending-destination',1000,true);
+  assert.equal(enteredDestination,true);
+  status='finished';
+  resumeDestination({});
+  await waiting;
+  assert.deepEqual(replies.shift(),[200,'finished','one final summary']);
+  assert.equal(waiters.size,0);
+  assert.equal(timers.length,0);
+
+  status='claimed';activeBreak={id:'fixture-break'};
+  const breakReq=new EventEmitter(),breakRes=new EventEmitter();
+  attachTerminalWaiter(breakReq,breakRes,'break-at-deadline',1000,true);
+  assert.equal(timers.length,1);
+  now=1001;timers.shift()();
+  assert.deepEqual(replies.shift(),[200,'break','worker usage break']);
+  assert.equal(breakReq.listenerCount('aborted'),0);
+
+  failBreakRead=true;
+  const faultReq=new EventEmitter(),faultRes=new EventEmitter();
+  attachTerminalWaiter(faultReq,faultRes,'break-read-fault',1000,true);
+  assert.equal(timers.length,1);
+  now=2002;assert.doesNotThrow(()=>timers.shift()());
+  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  assert.equal(faultReq.listenerCount('aborted'),0);
+  assert.equal(faultRes.listenerCount('close'),0);
+  assert.deepEqual(attributed,['storage-fault','break-at-deadline','break-read-fault']);
+}
 await import('./protocol-delivery-driver-test.mjs');

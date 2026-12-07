@@ -56,7 +56,7 @@ async function fixture(t) {
   const sentinelApproval = approvalFor(pickCandidate(await gozar.catalogRoutes(sentinelQuery)));
   const sentinel = await gozar.ensureRoute({ ...sentinelQuery, approval: sentinelApproval });
   const service = { home: bridge, auto: true, origin: null, port: null, target: null, workers: ['fixture'], autoUpdate: false };
-  const seams = { env, gozar, platform: 'linux', waitForSocket: async () => false, spawn: () => ({ status: 0, stdout: '' }) };
+  const seams = { env, gozar, platform: 'linux', waitForSocket: async () => false, spawn: (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '' }) };
   const makeRef = (file, phase = 'prepared') => {
     const ref = { home, operationId: randomUUID(), phase, port: 18789 };
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

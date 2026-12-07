@@ -24,12 +24,14 @@ const manifest=JSON.parse(fs.readFileSync(new URL('./test-segments.json',import.
 check('manual setup helper follows configured bridge HOME',()=>assert.match(manualSetup,/HOME="\$DALAN_HOME"/));
 check('pairing instructions include callback allow-list step',()=>assert.match(manualSetup,/connect allow-callback/));
 check('fresh-shell inbox uses all-receipts scope',()=>assert.match(readme,/dalan inbox --all/));
-check('ordered test manifest retains this suite after the original runner',()=>{
+check('ordered test manifest keeps this suite after the runner summary check',()=>{
   const command='node scripts/install-inbox-test.mjs';
-  const runner=manifest.indexOf('node scripts/test-segments.mjs --self-test');
-  assert(runner>=0,'original runner self-test is missing');
+  const runner=manifest.indexOf('node scripts/test-segments.mjs --summary-self-test');
+  assert(runner>=0,'runner summary check is missing');
   assert.equal(manifest.indexOf(command),runner+1);
   assert.equal(manifest.filter(entry=>entry===command).length,1);
+  assert.equal(manifest.filter(entry=>entry==='node --test scripts/test-segments-test.mjs').length,1);
+  assert(!manifest.includes('node scripts/test-segments.mjs --self-test'),'runner fixtures would run twice');
 });
 check('setup prints helper and public-check retry command',()=>{
   assert.match(setup,/const dw = `dalan\(\) \{ HOME=/);

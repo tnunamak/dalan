@@ -3,17 +3,27 @@ import {createHash, timingSafeEqual, randomBytes,createCipheriv,createDecipheriv
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 export const PULL_PAGE_PREFIX='pullpage_';
+const MAX_PAGE_ITEMS=50, MAX_PAGE_SCAN=200;
+const priorityRank="CASE priority WHEN 'normal' THEN 0 ELSE 1 END";
+const absoluteTime=/^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+function parseDeadline(value) {
+  const day=typeof value==='string'&&absoluteTime.exec(value)?.[1];
+  if(!day) return NaN;
+  const midnight=new Date(day+'T00:00:00Z');
+  if(!Number.isFinite(midnight.getTime())||midnight.toISOString().slice(0,10)!==day) return NaN;
+  return Date.parse(value);
+}
 export function routingPolicy(value,assignment) {
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['version','allowed_workers','fan_out','deadline_at'].includes(key))) throw new Error('invalid routing policy: supported fields are version, allowed_workers, fan_out, deadline_at');
   if(value.version!==1||value.fan_out!==undefined&&value.fan_out!==1) throw new Error('routing v1 supports version=1 and fan_out=1 only');
   const names=value.allowed_workers;
   if(!Array.isArray(names)||!names.length||names.length>100||names.some(name=>typeof name!=='string'||!(/^[a-z][a-z0-9_-]{0,31}$/).test(name))||new Set(names).size!==names.length) throw new Error('routing requires 1-100 distinct explicit allowed_workers');
   if(assignment.execution_scope!=='read-only'||Object.hasOwn(assignment,'protocol')) throw new Error('routing v1 supports read-only assignments without protocol only');
-  const deadline=value.deadline_at??assignment.valid_until;
-  if(typeof deadline!=='string'||!/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(deadline)||!Number.isFinite(Date.parse(deadline))) throw new Error('routing requires an explicit RFC3339 deadline_at or assignment.valid_until');
-  const assignmentDeadline=assignment.valid_until===undefined?null:Date.parse(assignment.valid_until);
+  const deadline=parseDeadline(value.deadline_at??assignment.valid_until);
+  if(!Number.isFinite(deadline)) throw new Error('routing requires an explicit RFC3339 deadline_at or assignment.valid_until');
+  const assignmentDeadline=assignment.valid_until===undefined?null:parseDeadline(assignment.valid_until);
   if(assignmentDeadline!==null&&!Number.isFinite(assignmentDeadline))throw new Error('invalid assignment valid_until');
-  return {version:1,allowed_workers:[...names].sort(),fan_out:1,deadline_at:new Date(Math.min(Date.parse(deadline),assignmentDeadline??Infinity)).toISOString()};
+  return {version:1,allowed_workers:[...names].sort(),fan_out:1,deadline_at:new Date(Math.min(deadline,assignmentDeadline??Infinity)).toISOString()};
 }
 export function migratePullQueue(db) {
   db.exec(`CREATE TABLE policy_work_orders (
@@ -32,6 +42,8 @@ export function migratePullQueue(db) {
 export class PullQueue {
   constructor(store) {
     this.store=store;this.db=store.db;
+    // The secondary index orders a single rank by rowid, so paging need not sort all queued rows.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS policy_work_scan ON policy_work_orders(state,(${priorityRank}))`);
     this.db.prepare("INSERT OR IGNORE INTO bridge_state(key,value) VALUES('pull_cursor_key',?)").run(randomBytes(32).toString('hex'));
     this.cursorKey=Buffer.from(this.db.prepare("SELECT value FROM bridge_state WHERE key='pull_cursor_key'").get().value,'hex');
   }
@@ -42,7 +54,13 @@ export class PullQueue {
   }
   readCursor(worker,cursor) {
     try {
-      const bytes=Buffer.from(cursor.slice(PULL_PAGE_PREFIX.length),'base64url'),decipher=createDecipheriv('aes-256-gcm',this.cursorKey,bytes.subarray(0,12));
+      // The nonce, tag and three safe integers encode to 47–87 base64url characters.
+      if(typeof cursor!=='string'||!cursor.startsWith(PULL_PAGE_PREFIX)||cursor.length>PULL_PAGE_PREFIX.length+87) throw new Error();
+      const encoded=cursor.slice(PULL_PAGE_PREFIX.length);
+      if(!/^[A-Za-z0-9_-]{47,87}$/.test(encoded)) throw new Error();
+      const bytes=Buffer.from(encoded,'base64url');
+      if(bytes.toString('base64url')!==encoded) throw new Error();
+      const decipher=createDecipheriv('aes-256-gcm',this.cursorKey,bytes.subarray(0,12));
       decipher.setAAD(Buffer.from(worker));decipher.setAuthTag(bytes.subarray(12,28));
       const value=JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString());
       if(!Array.isArray(value)||value.length!==3||value.some(n=>!Number.isSafeInteger(n)||n<0)||value[1]>1||value[2]>value[0])throw new Error();
@@ -54,8 +72,11 @@ export class PullQueue {
   inbox(id) {
     const row=this.row(id);if(!row||row.child_request_id)return null;
     const projected=this.project(row);
+    // A reason supplied by the owner can also say "expired". The deadline distinguishes an earlier cancellation.
+    const expired=projected.cancelled_reason==='expired'&&(row.state==='queued'||row.cancelled_at>=projected.valid_until);
+    const ownerCancelled=row.state==='cancelled'&&!expired;
     return {target_worker:null,work_order_id:row.work_order_id,brief:projected.assignment.brief,created_at:row.created_at,finished_at:null,outcome:null,consumed:false,decision:null,delivered_t3:false,
-      cancelled_at:projected.cancelled_at,cancelled_reason:projected.cancelled_reason,cancelled_by_owner:row.state==='cancelled',read:row.owner_read_at!==null,failure_type:projected.cancelled_reason==='expired'?'expired':row.state==='cancelled'?'owner_cancelled':null,failure_type_source:projected.cancelled_reason==='expired'?'bridge_observed_transition':row.state==='cancelled'?'bridge_observed_transition':null,unanswered_blocker:null};
+      cancelled_at:projected.cancelled_at,cancelled_reason:projected.cancelled_reason,cancelled_by_owner:ownerCancelled,read:row.owner_read_at!==null,failure_type:expired?'expired':ownerCancelled?'owner_cancelled':null,failure_type_source:expired||ownerCancelled?'bridge_observed_transition':null,unanswered_blocker:null};
   }
   consume(id) {
     const row=this.row(id);if(!row||row.child_request_id)return;
@@ -99,19 +120,31 @@ export class PullQueue {
   get(id,worker,admit) {
     const row=this.row(id);
     if(!row||row.state!=='queued'||Date.parse(JSON.parse(row.routing).deadline_at)<=this.store.nowMs()||!this.eligible(row,worker,admit)) throw new Error('assignment not found');
-    return {...this.project(row),guidance:'Claim this request_id with a fresh acquisition_id. The receipt names the immutable execution child; use its request_id and claim_id for all later tools.'};
+    const offer=this.project(row);
+    if(offer.status!=='queued') throw new Error('assignment not found');
+    return {...offer,guidance:'Claim this request_id with a fresh acquisition_id. The receipt names the immutable execution child; use its request_id and claim_id for all later tools.'};
   }
   list(worker,admit,cursor=null) {
-    let after=0,rank=0,snapshot=this.db.prepare('SELECT COALESCE(max(rowid),0) n FROM policy_work_orders').get().n;
-    if(cursor)[snapshot,rank,after]=this.readCursor(worker,cursor);
-    const rows=this.db.prepare("SELECT rowid AS sequence,CASE priority WHEN 'normal' THEN 0 ELSE 1 END AS rank,* FROM policy_work_orders WHERE state='queued' AND rowid<=? AND (CASE priority WHEN 'normal' THEN 0 ELSE 1 END>? OR (CASE priority WHEN 'normal' THEN 0 ELSE 1 END=? AND rowid>?)) ORDER BY rank,rowid").iterate(snapshot,rank,rank,after);
-    const items=[];let next=null;
-    for(const row of rows) {
-      if(Date.parse(JSON.parse(row.routing).deadline_at)<=this.store.nowMs()||!this.eligible(row,worker,admit)) continue;
-      if(items.length===50) { const last=items.at(-1);next=this.cursor(worker,[snapshot,last._rank,last._sequence]);break; }
-      items.push({request_id:row.request_id,work_order_id:row.work_order_id,title:JSON.parse(row.payload).brief.slice(0,160),created_at:row.created_at,priority:row.priority,deadline_at:JSON.parse(row.routing).deadline_at,remaining_result_slots:1,_sequence:row.sequence,_rank:row.rank});
+    let after=0,rank=0,snapshot;
+    if(cursor!==null) [snapshot,rank,after]=this.readCursor(worker,cursor);
+    else snapshot=this.db.prepare('SELECT COALESCE(max(rowid),0) n FROM policy_work_orders').get().n;
+    const query=this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders
+      WHERE state='queued' AND (${priorityRank})=? AND rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`);
+    const items=[];let scanned=0,last=null,next=null;
+    pages: for(;rank<=1;rank++,after=0) {
+      for(const row of query.iterate(rank,after,snapshot,MAX_PAGE_SCAN-scanned+1)) {
+        if(scanned===MAX_PAGE_SCAN||items.length===MAX_PAGE_ITEMS) {
+          next=this.cursor(worker,last);
+          break pages;
+        }
+        scanned++;
+        last=[snapshot,rank,row.sequence];
+        const {deadline_at}=JSON.parse(row.routing);
+        if(Date.parse(deadline_at)<=this.store.nowMs()||!this.eligible(row,worker,admit)) continue;
+        items.push({request_id:row.request_id,work_order_id:row.work_order_id,title:JSON.parse(row.payload).brief.slice(0,160),created_at:row.created_at,priority:row.priority,deadline_at,remaining_result_slots:1});
+      }
     }
-    return {items:items.map(({_sequence,_rank,...item})=>item),next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot. Capacity limits claims, not this backlog.'};
+    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot. Capacity limits claims, not this backlog.'};
   }
   acquire(id,{worker,subject,connectionId,claimant,acquisitionId,leaseMs,capacity,preflight,admit}) {
     if(typeof acquisitionId!=='string'||!(/^[A-Za-z0-9_-]{1,128}$/).test(acquisitionId)) throw new Error('policy work requires a fresh acquisition_id');
@@ -142,17 +175,19 @@ export class PullQueue {
       return receipt;
     });
   }
-  cancel(id,reason=null) {
+  cancel(id,reason=null,at=this.store.stamp()) {
     return this.store.inTransaction(()=>{
       const row=this.row(id);if(!row||row.child_request_id) return null;
-      this.db.prepare("UPDATE policy_work_orders SET state='cancelled',cancelled_at=COALESCE(cancelled_at,?),cancelled_reason=COALESCE(cancelled_reason,?) WHERE request_id=?").run(this.store.stamp(),reason,id);
+      const expired=row.state==='queued'&&JSON.parse(row.routing).deadline_at<=at;
+      this.db.prepare("UPDATE policy_work_orders SET state='cancelled',cancelled_at=COALESCE(cancelled_at,?),cancelled_reason=COALESCE(cancelled_reason,?) WHERE request_id=?").run(at,expired?'expired':reason,id);
       return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false};
     });
   }
   sweepExpired(limit=100) {
     return this.store.inTransaction(()=>{
-      const rows=this.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued' AND json_extract(routing,'$.deadline_at')<=? ORDER BY json_extract(routing,'$.deadline_at'),rowid LIMIT ?").all(this.store.stamp(),limit);
-      for(const row of rows)this.cancel(row.request_id,'expired');
+      const at=this.store.stamp();
+      const rows=this.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued' AND json_extract(routing,'$.deadline_at')<=? ORDER BY json_extract(routing,'$.deadline_at'),rowid LIMIT ?").all(at,limit);
+      for(const row of rows)this.cancel(row.request_id,'expired',at);
       return rows.map(row=>row.request_id);
     });
   }

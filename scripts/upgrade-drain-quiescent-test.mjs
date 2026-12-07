@@ -49,7 +49,8 @@ test('until-quiescent waits while an admitted call, a delivery or an unverified 
   const root=scratch();
   try {
     fake(root,[{...idle,admitted_in_flight:1},{...idle,delivery_in_flight:1},{...idle,host_checks_unverified:2},idle]);
-    const result=run(root);
+    // Three one-second polls and the subprocess startups must fit even on a shared runner.
+    const result=run(root,'12000');
     assert.equal(result.status,0,result.stderr);
     assert.ok(calls(root).filter(c=>c==='quiesce status').length>=4,'each busy state must be polled until all are zero');
   } finally {fs.rmSync(root,{recursive:true,force:true});}
