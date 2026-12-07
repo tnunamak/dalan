@@ -11,7 +11,60 @@ import { closeAndVerifyRoute, exposureRecord, validateExposure } from './exposur
 import { buildQuery, startSessionRoute, targetFor } from '../../src/gozar-routes.mjs';
 import { createFakeGozar } from '../../src/test-support/gozar-fake.mjs';
 
-import { checkPublicIdentity } from '../../src/try-exposure.mjs';
+import { checkPublicIdentity, verifyPublicReady, watchPublicIdentity } from '../../src/try-exposure.mjs';
+
+for (const stage of ['protected resource', 'authorization server']) {
+  test(`hosted readiness reports an HTML answer from the ${stage} discovery endpoint`, async () => {
+    const origin = 'https://trial.example.invalid';
+    const secret = 'synthetic-fixture';
+    let calls = 0;
+    const html = () => new Response('<html>tunnel error</html>', { status: 200 });
+    let now = 0;
+    const clock = { now: () => now, sleep: async ms => { now += ms; } };
+    const result = await verifyPublicReady({
+      origin, secret, clock, timeoutMs: 1000,
+      fetchImpl: async () => {
+        calls++;
+        if (stage === 'protected resource' || calls === 2) return html();
+        return Response.json({ resource: `${origin}/${secret}/mcp`, authorization_servers: [origin] });
+      },
+    });
+    assert.deepEqual(result, { ready: false, last: stage === 'protected resource' ? 'protected-resource metadata returned invalid JSON' : 'authorization-server metadata returned invalid JSON' });
+    assert.equal(calls, stage === 'protected resource' ? 1 : 2);
+  });
+}
+
+test('live identity watch retries a tunnel error but stops on a different identity', async () => {
+  const origin = 'https://trial.example.invalid', secret = 'synthetic-fixture';
+  const resource = `${origin}/${secret}/mcp`;
+  const authorizationServer = { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register` };
+  const identity = { resource, authorizationServers: [origin], issuer: origin, authorizationServer };
+  for (const phase of ['recover', 'changed']) {
+    let probes = 0;
+    const events = [];
+    const watcher = await watchPublicIdentity({
+      origin, secret, identity, intervalMs: 1, retryMs: 1, timeoutMs: 2000,
+      onStatus: status => events.push(status),
+      fetchImpl: async (url, init) => {
+        if (url.includes('oauth-protected-resource')) {
+          probes++;
+          if (probes === 2 && phase === 'recover') return new Response('<html>tunnel unavailable</html>');
+          return Response.json({ resource: probes === (phase === 'recover' ? 4 : 2) ? `${origin}/different/mcp` : resource, authorization_servers: [origin] });
+        }
+        if (init.method === 'POST') return new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer' } });
+        return Response.json(authorizationServer);
+      },
+    });
+    try {
+      assert.equal(await watcher.ready, true);
+      const lost = await watcher.lost;
+      assert.equal(lost.reason, 'identity_changed');
+      assert.equal(lost.detail, 'protected-resource identity changed');
+      assert.equal(probes, phase === 'recover' ? 4 : 2);
+      assert.deepEqual(events, phase === 'recover' ? ['retrying', 'ready'] : []);
+    } finally { await watcher.stop(); }
+  }
+});
 
 test('non-JSON discovery is transient, but a parsed different identity is not', async () => {
   const origin = 'https://example.invalid', segment = 'synthetic-fixture';
