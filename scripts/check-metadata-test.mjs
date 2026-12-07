@@ -40,6 +40,13 @@ try {
   for(const bad of [{prerequisites:'x'},{prerequisites:{binaries:['a/b']}},{prerequisites:{binaries:'sh'}},{prerequisites:{lockfile:'../x'}},{prerequisites:{runtime:'node'}},{readiness_argv:[]},{readiness_argv:'x'},{test_paths:[]},{test_paths:['/abs']},{test_paths:['a/../b']},{test_paths:['not/in/argv.test.mjs']}])
     assert.throws(()=>availableChecks('o/r',fixture({'.dot-bridge.json':{checks:{default:{argv:['true'],...bad}}}})),/invalid/,JSON.stringify(bad));
 
+  const { normalizeCheck } = await import('../src/projects.mjs');
+  const basicCheck = { argv:['true'] };
+  assert.equal(normalizeCheck({...basicCheck,dependencies:'prepared-npm'},'prepared').dependencies,'prepared-npm');
+  assert.equal(normalizeCheck(basicCheck,'undeclared').dependencies,null);
+  for (const [id,dependencies] of [['wrong-manager','pnpm'],['wrong-type',true]])
+    assert.throws(()=>normalizeCheck({...basicCheck,dependencies},id),{message:`invalid dependencies ${id}`});
+
   // Named checks use a closed argv; flags, shell forms and noncanonical paths are not commands.
   const { namedCheckPath, assignmentNamedCheck } = await import('../src/projects.mjs');
   assert.equal(namedCheckPath('node scripts/a-test.mjs'), 'scripts/a-test.mjs');

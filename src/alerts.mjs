@@ -43,12 +43,17 @@ async function emit(rawTitle,rawMessage,log,settings,options={}) {
   if(options.idempotencyKey) headers['X-Idempotency-Key']=options.idempotencyKey;
   if(settings.NTFY_TOKEN) headers.Authorization=`Bearer ${settings.NTFY_TOKEN}`;
   const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:message,signal:AbortSignal.timeout(5000)});
-  if(!response.ok) {
-    const message=`ntfy HTTP ${response.status}`;
-    if(response.status>=400&&response.status<500) throw notAccepted(message);
-    throw new Error(message);
+  try {
+    if(!response.ok) {
+      const message=`ntfy HTTP ${response.status}`;
+      if(response.status>=400&&response.status<500) throw notAccepted(message);
+      throw new Error(message);
+    }
+    return true;
+  } finally {
+    // The HTTP status determines delivery even if closing the unused body fails.
+    try { await response.body?.cancel(); } catch { /* the response may already be closed */ }
   }
-  return true;
 }
 export async function publishAlert(title,message,log,options={}) { return emit(title,message,log,config(),options); }
 const minutes=ms=>Math.round(ms/60000);
@@ -134,7 +139,10 @@ async function checkAlertsNow(store,log) {
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
-      if(old.attention_sent_at&&!await emit('Dalan recovered',`${name} resolved`,log,settings))continue;
+      if(old.attention_sent_at) {
+        const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
+        if(!await emit('Dalan recovered',`${name} resolved`,log,settings,{idempotencyKey}))continue;
+      }
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }
   }

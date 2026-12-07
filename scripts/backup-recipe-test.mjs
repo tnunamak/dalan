@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
@@ -73,10 +73,50 @@ function scenario(options, body) {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
-test('the backup recipe keeps the key, and the restore check opens and decrypts', { skip }, () => scenario({}, ({ service, operator, backup, restore }) => {
-  const backed = backup();
-  assert.equal(backed.status, 0, backed.stderr);
-  const dir = backupIn(operator);
+let sharedSuccessfulBackup;
+function successfulBackupFixture() {
+  if (sharedSuccessfulBackup) return sharedSuccessfulBackup;
+  const root = fs.mkdtempSync(path.join(root0, 'backup-recipe-shared-'));
+  try {
+    const service = install(root);
+    const operator = path.join(root, 'operator'); fs.mkdirSync(operator);
+    const backed = run(recipe, root, { HOME: operator, DALAN_HOME: service });
+    assert.equal(backed.status, 0, backed.stderr);
+    sharedSuccessfulBackup = { root, service, operator, dir: backupIn(operator) };
+    return sharedSuccessfulBackup;
+  } catch (error) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+after(() => {
+  if (sharedSuccessfulBackup) fs.rmSync(sharedSuccessfulBackup.root, { recursive: true, force: true });
+});
+
+function copyTreePreservingModes(source, destination) {
+  const stat = fs.lstatSync(source);
+  assert.equal(stat.isSymbolicLink(), false, `unexpected symlink in backup fixture: ${source}`);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destination, { mode: stat.mode & 0o777 });
+    for (const name of fs.readdirSync(source)) copyTreePreservingModes(path.join(source, name), path.join(destination, name));
+  } else {
+    fs.copyFileSync(source, destination);
+  }
+  fs.chmodSync(destination, stat.mode & 0o777);
+}
+
+function privateRestoreFixture(body) {
+  const shared = successfulBackupFixture();
+  const root = fs.mkdtempSync(path.join(root0, 'backup-recipe-restore-copy-'));
+  try {
+    const operator = path.join(root, 'operator'); fs.mkdirSync(operator);
+    const dir = path.join(root, 'backup'); copyTreePreservingModes(shared.dir, dir);
+    return body({ shared, root, operator, dir, restore: backupDir => run(restoreCheck, root, { HOME: operator, backup: backupDir, request_id: '' }) });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+test('the backup recipe keeps the key, and the restore check opens and decrypts', { skip }, () => {
+  const { service, root, operator, dir } = successfulBackupFixture();
   const keyFile = path.join(dir, 'data/bridge.db.secrets/storage.key');
   assert.deepEqual(fs.readFileSync(keyFile), fs.readFileSync(path.join(service, '.local/share/dalan/bridge.db.secrets/storage.key')));
   assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600);
@@ -84,29 +124,32 @@ test('the backup recipe keeps the key, and the restore check opens and decrypts'
   assert.equal(fs.existsSync(path.join(dir, 'data/bridge.db.secrets/owner.sqlite')), false, 'the lock database is not backed up');
   assert.equal(fs.existsSync(path.join(dir, 'config/as-storage.key')), true, 'the authorization key is backed up');
   assert.equal(fs.readFileSync(path.join(dir, 'artifacts/a1'), 'utf8'), 'sealed bytes');
-  const restored = restore(dir);
+  const restored = run(restoreCheck, root, { HOME: operator, backup: dir, request_id: '' });
   assert.equal(restored.status, 0, restored.stderr);
   const report = JSON.parse(restored.stdout.trim().split('\n').at(-1));
   assert.equal(report.bridge_db, 'ok');
   assert.equal(report.subscription_secrets_decrypted, 1);
-}));
+});
 
-test('a backup without the key fails the restore check', { skip }, () => scenario({}, ({ operator, backup, restore }) => {
-  assert.equal(backup().status, 0);
-  const dir = backupIn(operator);
+test('a backup without the key fails the restore check', { skip }, () => privateRestoreFixture(({ shared, dir, restore }) => {
+  assert.notEqual(dir, shared.dir, 'restore mutation must use a private backup copy');
   fs.rmSync(path.join(dir, 'data/bridge.db.secrets'), { recursive: true });
   const restored = restore(dir);
   assert.notEqual(restored.status, 0);
   assert.match(restored.stderr, /subscription storage key is missing/);
+  assert.equal(fs.existsSync(path.join(shared.dir, 'data/bridge.db.secrets/storage.key')), true, 'missing-key mutation changed the shared backup');
 }));
 
-test('a wrong key fails the restore check', { skip }, () => scenario({}, ({ operator, backup, restore }) => {
-  assert.equal(backup().status, 0);
-  const dir = backupIn(operator);
-  fs.writeFileSync(path.join(dir, 'data/bridge.db.secrets/storage.key'), Buffer.alloc(32, 7), { mode: 0o600 });
+test('a wrong key fails the restore check', { skip }, () => privateRestoreFixture(({ shared, dir, restore }) => {
+  assert.notEqual(dir, shared.dir, 'restore mutation must use a private backup copy');
+  const keyFile = path.join(dir, 'data/bridge.db.secrets/storage.key');
+  fs.writeFileSync(keyFile, Buffer.alloc(32, 7), { mode: 0o600 });
   const restored = restore(dir);
   assert.notEqual(restored.status, 0);
   assert.match(restored.stderr, /cannot be decrypted/);
+  assert.deepEqual(fs.readFileSync(path.join(shared.dir, 'data/bridge.db.secrets/storage.key')),
+    fs.readFileSync(path.join(shared.service, '.local/share/dalan/bridge.db.secrets/storage.key')),
+    'wrong-key mutation changed the shared backup');
 }));
 
 test('the backup recipe finishes on an install that has stored no artifacts', { skip }, () => scenario({ artifacts: false }, ({ operator, backup }) => {

@@ -4,6 +4,7 @@ import {test,after} from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -31,6 +32,7 @@ function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,reso
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function fixture(t,{native=false}={}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
+  const socket=adminSocketPath(data);
   let port;
   const repository=path.join(home,'repository');fs.mkdirSync(repository);
   const git=args=>execFileSync('git',args,{encoding:'utf8',cwd:repository}).trim();
@@ -70,7 +72,7 @@ Workspace.prototype.quiesce=async function(id,...args) {
   return original.call(this,id,...args);
 };`);
   let child,auth;
-  t.after(async()=>{if(child&&child.exitCode===null&&child.signalCode===null){const stopped=once(child,'exit');child.kill('SIGTERM');await stopped;}auth?.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.after(async()=>{if(child&&child.exitCode===null&&child.signalCode===null){const stopped=once(child,'exit');child.kill('SIGTERM');await stopped;}auth?.close();fs.rmSync(socket,{force:true});fs.rmSync(home,{recursive:true,force:true});});
   await reservedPort({start:async candidate=>{
     port=candidate;env.DALAN_PORT=String(port);
     for(const file of ['as.json','as-jwks.json','as-cookie-keys.json','as.sqlite','as.sqlite-wal','as.sqlite-shm'])fs.rmSync(path.join(config,file),{force:true});
@@ -91,7 +93,7 @@ Workspace.prototype.quiesce=async function(id,...args) {
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
     return {...c,token};
   }
-  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function admin(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
   async function rpc(c,name,args={}) {
     const r=await fetch(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
     if(!r.ok)return {error:`HTTP ${r.status}`};
@@ -106,6 +108,29 @@ Workspace.prototype.quiesce=async function(id,...args) {
   return {a,auth,child,connect,submit,rpc,admin,writeWorkers,sha,home,dbFile:path.join(data,'bridge.db'),
     logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
 }
+
+test('native selection accepts the same legacy work scope that claim authentication accepts',{timeout:30000},async t=>{
+  const f=await fixture(t);
+  const worker='other', legacy=f.connect('NativeLegacy',worker);
+  const owner='fixture-native-legacy-owner';
+  const offer=(id,handle)=>f.admin('/submit',{
+    assignment:assignment(id),worker,owner_token:owner,
+    subagent_id:handle,command_key:id,delivery:'none',execution:'none',continuing_worker_selection:true,
+  },{'x-owner-capability':owner});
+  const id='req_native_legacy_scope';
+  const admitted=await offer(id,'sg_'+'a'.repeat(32));
+  assert.equal(admitted.request_id,id,JSON.stringify(admitted));
+  assert.equal(admitted.selected_worker,worker);
+  assert.ok((await f.rpc(legacy,'claim',{request_id:id,claimant:'fixture-native-run'})).claim_id);
+
+  f.auth.revokeGrant(legacy.grantId,'fixture');
+  const deniedId='req_native_revoked_scope';
+  const denied=await offer(deniedId,'sg_'+'b'.repeat(32));
+  assert.equal(denied.code,'no_eligible_worker',JSON.stringify(denied));
+  const db=new DatabaseSync(f.dbFile,{readOnly:true});
+  try{assert.equal(db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(deniedId),undefined);}
+  finally{db.close();}
+});
 
 test('built-in HTTP replacement cannot replay or claim an old approval',{timeout:30000},async t=>{
   const f=await fixture(t),id='req_http_replace';await f.submit(id);

@@ -13,7 +13,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import './runtime-loopback-guard.mjs';
-import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { listenFixtureLoopback, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 
 process.umask(0o077);
 assert.throws(() => net.connect({ host: '198.51.100.1', port: 9 }), /forbids non-loopback network/);
@@ -155,7 +155,9 @@ class Vendor {
 async function receiver() {
   const events = [];
   const server = http.createServer(async (req, res) => { let body = ''; for await (const b of req) body += b; const parsed = JSON.parse(body); if (parsed.type === 'verification') return res.end(JSON.stringify({ challenge: parsed.challenge })); events.push(parsed); res.end('ok'); });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening'); receivers.push(server); return { events, url: `http://127.0.0.1:${server.address().port}/events` };
+  const receiverPort = await listenFixtureLoopback(server);
+  receivers.push(server);
+  return { events, url: `http://127.0.0.1:${receiverPort}/events` };
 }
 async function eventually(fn, message) { for (let i = 0; i < 120; i++) { if (await fn()) return; await delay(50); } assert.fail(message); }
 

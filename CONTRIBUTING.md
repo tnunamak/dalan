@@ -15,6 +15,8 @@ DALAN_HOST_CHECKS=0 npm test
 
 `DALAN_HOST_CHECKS=0` turns host checks off by default; tests that exercise host checks may still turn them on.
 
+Install `strace` on Linux for affected testing. Use `npm test -- --full` to run every segment serially. See [pull request feedback](docs/test-suite-isolation.md#pull-request-feedback) for how the runner chooses and checks affected segments.
+
 For concurrent runs, use a separate Git worktree and a separate short `TMPDIR` for each run (for example `/tmp/s-a-$$` and `/tmp/s-b-$$`). The temporary directory must exist before the run starts. Unix socket paths must fit within 107 bytes. Each test owns its temporary homes, databases, listeners, and host-check systemd units; installed dependencies and the toolchain may be shared read-only. Host-check resource ceilings apply per check, so concurrent runs add their resource use together.
 
 When running the installed Gozar journey on its own, point `TMPDIR` at a short, existing, writable directory on disk, especially if the isolated `HOME` is deeply nested. The journey creates and removes its own fixture directory under that temporary root.
