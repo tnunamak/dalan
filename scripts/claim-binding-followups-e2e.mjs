@@ -533,7 +533,7 @@ test('workspace normalizes additions only for absent granted output files',()=> 
     const short=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+fixture line\n`;
     assert.deepEqual(apply(short('out.txt')).files,['out.txt']);
     assert.equal(fs.readFileSync(path.join(dir,'out.txt'),'utf8'),'fixture line\n');
-    assert.throws(()=>apply(short('other.txt')),/not creatable.*new file mode 100644/);
+    assert.throws(()=>apply(short('other.txt')),/within the writable implementation scope.*new file mode 100644/);
     assert.equal(fs.existsSync(path.join(dir,'other.txt')),false);
     assert.throws(()=>apply(short('out.txt')),/already exists/);
     assert.deepEqual(apply(NEW_FILE_PATCH.replaceAll('out.txt','canonical.txt')).files,['canonical.txt']);
