@@ -243,7 +243,7 @@ export function cliError(run, label, requestId) {
   if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
     status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
   const body=(run.code===null&&run.termination!=='deadline')?undefined:lastJsonLine(run.stderr??'')??lastJsonLine(run.stdout??'');
-  if (run.termination === 'deadline' && !body) {
+  if (run.termination === 'deadline' && (!mutation || !body)) {
     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
   }
   if (run.termination === 'exec_failed') {
