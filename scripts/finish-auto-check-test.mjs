@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { stopChild } from '../src/test-support/process.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirror.mjs';
 
 // Keep the socket short and the cache under private owner-controlled parents.
 const scratch = path.join(os.homedir(), '.tmp');
@@ -30,6 +31,7 @@ fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify(manifest));
 fs.writeFileSync(path.join(repo,'package-lock.json'),JSON.stringify({...manifest,lockfileVersion:3,packages:{'':manifest}}));
 git('add', '.'); git('commit', '-qm', 'fixture');
 const base = git('rev-parse', 'HEAD');
+seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'host-policy-test', use: 'sig' };
 const jwks = http.createServer((req, res) => res.end(JSON.stringify({ keys: [jwk] })));

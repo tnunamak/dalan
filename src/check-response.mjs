@@ -20,3 +20,10 @@ export async function checkResponse(work, running, {
     if (timer !== undefined) cancel(timer);
   }
 }
+
+// A refused/skipped tool call is diagnostic activity, not executed work.
+export function skippedCheckActivity(tool,result) {
+  if (tool!=='run_check') return null;
+  if (result?.status==='capability_not_available') return 'capability_not_available';
+  return result?.skipped===true ? 'check_skipped' : null;
+}

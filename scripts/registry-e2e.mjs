@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn, execFile } from 'node:child_process';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
@@ -113,6 +114,22 @@ try {
   // what was granted to "dot". Per-agent identity for local callers is out of scope: they use the admin socket.
   const beforeGrant = await listing();
   await s.dalan(['tool', 'grant', 'owner_message', 'dot']);
+  // A malformed persisted scope must remain visible without breaking the operator's other grants.
+  const db = new DatabaseSync(path.join(path.dirname(await s.adminSocket()), 'bridge.db'));
+  const setScope = db.prepare('UPDATE tool_grants SET scope=? WHERE tool=? AND worker=?');
+  const readGrants = async () => JSON.parse(await s.dalan(['grants', '--json'])).grants;
+  try {
+    setScope.run('invalid scope text', 'owner_message', 'dot');
+    const grants = await readGrants();
+    assert.equal(grants.find(g => g.tool === 'owner_message' && g.worker === 'dot').scope, 'invalid scope text');
+    assert.equal(grants.find(g => g.tool === 'owner_message' && g.worker === 'someone-else').scope, null);
+    const scope = { threads: ['fixture-thread'] };
+    setScope.run(JSON.stringify(scope), 'owner_message', 'dot');
+    assert.deepEqual((await readGrants()).find(g => g.tool === 'owner_message' && g.worker === 'dot').scope, scope);
+  } finally {
+    setScope.run(null, 'owner_message', 'dot');
+    db.close();
+  }
   const listed = await listing();
   listed.tools = customTools(listed.tools);
   assert(listed.registry_version > beforeGrant.registry_version, 'a grant moves the registry version');

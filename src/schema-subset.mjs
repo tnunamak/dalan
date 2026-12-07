@@ -38,10 +38,10 @@ const compiledRegex = pattern => {
 };
 
 // ---- compile ------------------------------------------------------------------------------------------------------
-const canonicalLength = value => JSON.stringify(value)?.length ?? 0;
+const canonicalBytes = value => Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
 
 export function compileSchema(schema) {
-  if (canonicalLength(schema) > SUBSET_LIMITS.schemaBytes) throw new SchemaError('schema is too large');
+  if (canonicalBytes(schema) > SUBSET_LIMITS.schemaBytes) throw new SchemaError('schema is too large');
   return compile(schema, 0, 'schema');
 }
 
@@ -98,6 +98,7 @@ function compile(schema, depth, path) {
       only('minLength', 'maxLength', 'pattern', 'enum');
       intKeyword('minLength'); intKeyword('maxLength');
       out.maxLength = Math.min(out.maxLength ?? SUBSET_LIMITS.defaultString, SUBSET_LIMITS.defaultString);
+      if (out.minLength > out.maxLength) bad('minLength exceeds the effective maxLength');
       if (schema.pattern !== undefined) {
         if (typeof schema.pattern !== 'string' || !schema.pattern) bad('pattern must be a non-empty string');
         if (schema.pattern.length > SUBSET_LIMITS.maxPattern) bad(`pattern is longer than ${SUBSET_LIMITS.maxPattern} characters`);
@@ -108,10 +109,14 @@ function compile(schema, depth, path) {
       }
       break;
     }
-    case 'number': case 'integer':
+    case 'number': case 'integer': {
       only('minimum', 'maximum', 'enum');
       numKeyword('minimum'); numKeyword('maximum');
+      const min = schema.type === 'integer' ? Math.ceil(out.minimum) : out.minimum;
+      const max = schema.type === 'integer' ? Math.floor(out.maximum) : out.maximum;
+      if (min > max) bad('minimum exceeds the effective maximum');
       break;
+    }
     case 'boolean':
       only('enum');
       break;
@@ -121,6 +126,7 @@ function compile(schema, depth, path) {
       out.items = compile(schema.items, depth + 1, `${path}[]`);
       intKeyword('minItems'); intKeyword('maxItems');
       out.maxItems = Math.min(out.maxItems ?? SUBSET_LIMITS.defaultArray, SUBSET_LIMITS.defaultArray);
+      if (out.minItems > out.maxItems) bad('minItems exceeds the effective maxItems');
       break;
   }
   return out;
@@ -139,9 +145,9 @@ function valueDepth(value, limit) {
 }
 
 export function validateValue(schema, value) {
-  let text;
-  try { text = JSON.stringify(value); } catch { return ['value: cannot be serialized']; }
-  if ((text?.length ?? 0) > SUBSET_LIMITS.maxBytes) return [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`];
+  let bytes;
+  try { bytes = canonicalBytes(value); } catch { return ['value: cannot be serialized']; }
+  if (bytes > SUBSET_LIMITS.maxBytes) return [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`];
   if (valueDepth(value, SUBSET_LIMITS.maxDepth) > SUBSET_LIMITS.maxDepth) return [`value: nested deeper than ${SUBSET_LIMITS.maxDepth} levels`];
   const errors = [];
   check(schema, value, 'value', errors);

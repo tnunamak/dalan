@@ -608,12 +608,16 @@ async function main() {
       }
       const token=randomBytes(32).toString('hex');
       const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
-      let saved;
+      let saved, previewHasReceipt=false;
       if(dryRun) {
-        try { saved=receipt(id); }
-        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
+        try {
+          saved=receipt(id);
+          // An ACP-derived token is not a journalled submit and has no saved body.
+          previewHasReceipt=saved.acp!==true || saved.body!==undefined;
+        }
+        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background}; }
       } else saved=write();
-      if (callerWaiting && saved.token !== token && saved.caller_waiting !== true)
+      if ((!dryRun||previewHasReceipt) && callerWaiting && saved.token !== token && saved.caller_waiting !== true)
         throw Object.assign(new Error('--caller-waiting cannot be added to a saved request; reconcile the saved request before submitting a new request ID'), {local_code:'receipt_conflict'});
       callerWaiting ||= saved.caller_waiting === true;
       if (callerWaiting && background) throw new Error('--caller-waiting cannot be combined with --background');
@@ -625,7 +629,7 @@ async function main() {
         return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
-      if(dryRun&&conflicts()) throw conflict();
+      if(dryRun&&previewHasReceipt&&conflicts()) throw conflict();
       if(!dryRun&&conflicts()) {
         const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
         if(admission?.exists!==false) throw conflict();
@@ -737,7 +741,15 @@ async function main() {
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
-      refuseUnknownOptions('status',{flags:['--json','--explain']});
+      refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
+      if(args.includes('--request')) {
+        const id=option('--request');
+        if(!id||id.startsWith('-')||args.filter(arg=>arg!=='--json').length!==2)
+          throw new Error('usage: dalan status --request ID [--json]');
+        const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,getReadHeaders(id));
+        result={request_id:row.request_id,status:row.status,timing:row.timing??null};
+        break;
+      }
       result = await request('/status');
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
@@ -822,7 +834,16 @@ async function main() {
       break;
     }
     case 'resume': result=await request('/resume','POST',{}, {'x-operator-key':operator()}); break;
-    case 'quiesce': { const modes=args.filter(x=>x!=='--json'&&!x.startsWith('-')),mode=modes[0]; if(modes.length!==1||!['on','off','status'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json')) throw new Error('quiesce takes on, off or status (optional --json)'); result=mode==='status'?await request('/quiesce','GET',null,{'x-operator-key':operator()}):await request('/quiesce','POST',{on:mode==='on'},{'x-operator-key':operator()}); break; }
+    case 'quiesce': {
+      const modes=args.filter(x=>x!=='--json'&&!x.startsWith('-')),mode=modes[0];
+      if(modes.length!==1||!['on','off','status','drain','seal'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json'))
+        throw new Error('quiesce takes on, off, status, drain or seal (optional --json)');
+      const phase=mode==='drain'?'draining':mode==='seal'?'sealed':null;
+      const headers={'x-operator-key':operator()};
+      result=mode==='status'?await request('/quiesce','GET',null,headers):
+        await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{})},headers);
+      break;
+    }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'abandon': { const id=args[0]; if(!id||id.startsWith('-')) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'accept': case 'reject': { const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{})},{'x-owner-capability':receipt(id).token}); break; }

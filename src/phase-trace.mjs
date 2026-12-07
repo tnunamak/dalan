@@ -44,9 +44,12 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
         return;
       }
       endOffer(worker,'offer_changed');
-      remember(offers,worker,{subject,callId,readyIds,since:now(),alerted:false});
+      remember(offers,worker,{subject,callId,readyIds,since:now(),alerted:false,requests:0,granted:0});
     },
-    claimAttempt(worker) { endOffer(worker,'claim_attempt'); },
+    claimAttempt(worker,subject) {
+      const offer=offers.get(worker);
+      if(offer?.subject===subject) offer.requests++;
+    },
     dueOfferStalls(stillOffered) {
       const at=now(), due=[];
       for(const [worker,offer] of offers) {
@@ -56,7 +59,8 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
         if(ready!==true||offer.alertPending||offer.alerted||
            at-(lastOfferAlert.get(worker)??-Infinity)<OFFER_ALERT_INTERVAL_MS) continue;
         offer.alertPending=true;
-        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at)});
+        due.push({worker,call_id:offer.callId,stall_ms:gap(offer.since,at),
+          claim_requests:offer.requests,granted:offer.granted,offered_unclaimed:offer.readyIds.length});
       }
       return due;
     },
@@ -89,6 +93,12 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
       // A handoff claim has no wake and no listing of its own: whatever an earlier failed or lapsed attempt left behind is not its timing.
       const at=now(),seen=handoff?null:listed.get(requestId)??null,wake=handoff?null:woke.get(requestId)??null,created=Date.parse(createdAt);
       listed.delete(requestId);woke.delete(requestId);
+      const offer=offers.get(worker);
+      if(offer?.subject===subject&&offer.readyIds.includes(requestId)) {
+        offer.granted++;
+        offer.readyIds=offer.readyIds.filter(id=>id!==requestId);
+        if(!offer.readyIds.length) endOffer(worker,'offer_granted');
+      }
       trace('claim',{requestId,claimId,createdAt});
       // Send, answer and listing are separate stamps. A row listed before the answer came back (or before the send) has no known order: null, never a negative gap.
       const wakeToListed=wake&&wake.ackAt!=null&&seen!=null&&seen>=wake.ackAt?gap(wake.ackAt,seen):null;
