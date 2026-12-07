@@ -94,12 +94,39 @@ const activeQuestionClaim = { state: 'active', epoch: 3, claim_id: 'fixture-clai
 const withQuestionClaim = question => ({ epoch: activeQuestionClaim.epoch, claim_id: activeQuestionClaim.claim_id, ...question });
 // BEGIN wait batch fixture
 registerCase(37, async () => {
-  const status = (queued, free_lanes) => ({default_worker:'fixture',median_job_minutes:1,
+  const status = (queued, free_lanes, median = 1) => ({default_worker:'fixture',median_job_minutes:median,
     by_worker:{fixture:{queued_normal:queued,free_lanes}}});
   assert.equal(bridge.expectedWait(status(3,4),'fixture').minutes_estimate,0);
   assert.equal(bridge.expectedWait(status(8,4),'fixture').minutes_estimate,2);
   assert.match(bridge.withExpectedWait('accepted',status(3,4),'fixture'),/Expected wait: 0 minutes/);
   assert.match(bridge.withExpectedWait('accepted',status(8,0),'fixture'),/Expected wait: unknown/);
+  // The line counts the job just submitted: a pre-submit snapshot of four queued with two open
+  // lanes and a median of 3 minutes is five queued, two whole waves, 6 minutes.
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).queued,5);
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).minutes_estimate,6);
+  // A post-submit snapshot counts the same: four ahead of the joined job is five queued.
+  const post = {default_worker:'fixture',median_job_minutes:3,
+    dispatch:{by_worker:{fixture:{queued_ahead:4,free_lanes:2}}}};
+  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).queued,5);
+  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).minutes_estimate,6);
+  // Without the option the same snapshots keep the old counts.
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture').queued,4);
+  assert.equal(bridge.expectedWait(post,'fixture').queued,4);
+  // Five queued is a second discriminating shape: six counted is three waves, 9 minutes.
+  assert.equal(bridge.expectedWait(status(5,2,3),'fixture',{includeSelf:true}).minutes_estimate,9);
+  assert.match(bridge.withExpectedWait('accepted',status(5,2,3),'fixture',{includeSelf:true}),/Expected wait: about 9 min/);
+  // Zero ahead with open lanes is 0 minutes even counting the joined job.
+  const none = {default_worker:'fixture',median_job_minutes:3,
+    dispatch:{by_worker:{fixture:{queued_ahead:0,free_lanes:2}}}};
+  assert.equal(bridge.expectedWait(none,'fixture',{includeSelf:true}).minutes_estimate,0);
+  assert.match(bridge.withExpectedWait('accepted',none,'fixture',{includeSelf:true}),/Expected wait: 0 minutes/);
+  // A paused worker is unchanged: no estimate, whatever the count.
+  const paused = {default_worker:'fixture',median_job_minutes:3,
+    by_worker:{fixture:{queued_normal:4,free_lanes:2,paused:true}}};
+  assert.equal(bridge.expectedWait(paused,'fixture',{includeSelf:true}).minutes_estimate,null);
+  assert.match(bridge.withExpectedWait('accepted',paused,'fixture',{includeSelf:true}),/Expected wait: paused/);
+  // The submit line counts the joined job.
+  assert.match(bridge.withExpectedWait('accepted',status(4,2,3),'fixture',{includeSelf:true}),/Expected wait: about 6 min/);
 });
 // END wait batch fixture
 
