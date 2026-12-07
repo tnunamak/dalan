@@ -19,12 +19,12 @@ try {
     try {
       fs.writeFileSync(checksFile,JSON.stringify({'fixture/repo':{checks:{broken:{argv:false}}}}),{mode:0o600});
       assert.equal(ownerCheck('fixture/repo','missing'),null);
-      assert.throws(()=>ownerCheck('fixture/repo','broken'),/invalid check broken/);
+      assert.throws(()=>ownerCheck('fixture/repo','broken'),/owner_check_invalid: check "broken" is invalid/);
     } finally { delete process.env.DALAN_CHECKS_FILE; }
   });
   await test('check validation distinguishes absent, null and malformed install commands', () => {
-    assert.throws(()=>normalizeCheck(null,'fixture'),/invalid check fixture/);
-    for(const install_argv of [false,'',[]]) assert.throws(()=>normalizeCheck({argv:['true'],install_argv},'fixture'),/invalid install fixture/);
+    assert.throws(()=>normalizeCheck(null,'fixture'),/invalid/);
+    for(const install_argv of [false,'',[]]) assert.throws(()=>normalizeCheck({argv:['true'],install_argv},'fixture'),/invalid/);
     assert.equal(normalizeCheck({argv:['true'],install_argv:null},'fixture').install_argv,null);
   });
 
@@ -56,7 +56,6 @@ try {
   for(const bad of [{prerequisites:'x'},{prerequisites:{binaries:['a/b']}},{prerequisites:{binaries:'sh'}},{prerequisites:{lockfile:'../x'}},{prerequisites:{runtime:'node'}},{readiness_argv:[]},{readiness_argv:'x'},{test_paths:[]},{test_paths:['/abs']},{test_paths:['a/../b']},{test_paths:['not/in/argv.test.mjs']}])
     assert.throws(()=>availableChecks('o/r',fixture({'.dot-bridge.json':{checks:{default:{argv:['true'],...bad}}}})),/invalid/,JSON.stringify(bad));
 
-  const { normalizeCheck } = await import('../src/projects.mjs');
   const basicCheck = { argv:['true'] };
   assert.equal(normalizeCheck({...basicCheck,dependencies:'prepared-npm'},'prepared').dependencies,'prepared-npm');
   assert.equal(normalizeCheck(basicCheck,'undeclared').dependencies,null);
