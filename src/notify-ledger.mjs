@@ -65,6 +65,7 @@ export class NotifyLedger {
       try {
         const published=await publish(hash);
         if(published===false) throw Object.assign(new Error('notification was not accepted'),{notifyOutcome:'not_accepted'});
+        if(published!==true) throw new Error('uncertain notification: publisher returned no acceptance proof');
         const result={notified:true};
         // One synchronous autocommit; never a transaction held across publish.
         this.db.prepare("UPDATE sent SET result_json=?,state='delivered',sent_at=?,reconcile_evidence=NULL WHERE key_sha256=? AND state='pending'").run(JSON.stringify(result),Date.now(),hash);
