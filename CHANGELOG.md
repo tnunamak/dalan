@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.55
+
+- Hosted workers on a job pinned to an exact revision are no longer told to verify a checkout before they start. Before this, a worker with only file reads took that note as a gate and gave up with "nothing applied"; it now returns a patch against the exact revision and says which checks it could not run.
+
 ## 0.9.54
 
 - `dalan status` answers in milliseconds instead of most of a second, so the capacity line shows a number for each worker even when the workers are full, instead of "unavailable".
