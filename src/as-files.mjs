@@ -53,7 +53,10 @@ export function writeAtomic(file, text, {createOnly=false}={}) {
   if(createOnly) {
     try { fs.linkSync(temp, file); }
     finally { fs.rmSync(temp, { force: true }); }
-  } else fs.renameSync(temp, file);
+  } else {
+    try { fs.renameSync(temp, file); }
+    catch (error) { fs.rmSync(temp, { force: true }); throw error; }
+  }
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }

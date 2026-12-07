@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
+import { test } from 'node:test';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -78,6 +79,43 @@ try {
     assert.equal(fs.readFileSync(file, 'utf8'), '{broken');
   }
 
+  for (const action of ['disable', 'daemon-reload']) await test(`Linux uninstall stops on a failed ${action}`, async () => {
+    const home = path.join(root, `failed-uninstall-${action}`), unitDir = path.join(root, `units-${action}`);
+    const unit = path.join(unitDir, 'dalan-fixture.service');
+    const receiptFile = defaultPath(home, '.config/dot-bridge', 'service-install.json');
+    fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(unitDir);
+    fs.writeFileSync(unit, 'fixture');
+    fs.writeFileSync(receiptFile, JSON.stringify({ schema_version: 1, home, unit: 'dalan-fixture', unit_dir: unitDir }), { mode: 0o600 });
+    await assert.rejects(uninstallService({ home }, {
+      env, platform: 'linux',
+      spawn: (_command, args) => ({
+        status: args[1] === action ? 1 : 0,
+        stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '',
+        stderr: '',
+      }),
+    }), new RegExp(action));
+    assert.equal(fs.existsSync(receiptFile), true);
+    assert.equal(fs.existsSync(unit), action === 'disable');
+  });
+
+  await test('service manager errors redact connector credentials before showing details', async () => {
+    const home = path.join(root, 'private-diagnostic');
+    const secret = 'a'.repeat(64);
+    await assert.rejects(installService({ home, origin: route.origin, port: 8787,
+      target: route.target, lanPort: 8787, workers: ['dot'] }, {
+      env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
+      gozar: makeGozar(),
+      spawn: () => ({ status: 1, stdout: '', stderr: `cannot reach https://bridge.example.test/${secret}/mcp` }),
+    }), error => /systemd manager|exit 1/.test(error.message) && !error.message.includes(secret));
+  });
+
+  await test('uninstall help explains the saved route confirmation', async () => {
+    const lines = [];
+    await service.serviceMain(['help'], { out: text => lines.push(text) });
+    assert.match(lines.join(' '), /confirms removal of the saved public route before removing local files/);
+  });
+
   {
     const failedHome = path.join(root, 'autoupdate-setup-failure');
     let attemptedTimer = false;
@@ -98,19 +136,19 @@ try {
     assert.equal(fs.existsSync(path.join(failedHome, 'resource-url')), false);
   }
 
-  {
+  await test('socket readiness clamps each attempt and retry to the monotonic deadline', async () => {
     const oldTime = Date.now, oldTimer = globalThis.setTimeout, oldConnect = net.connect;
     const oldPerformanceNow = Object.getOwnPropertyDescriptor(performance, 'now');
     let wall = 100_000, monotonic = 0, ready, attempts = 0;
-    const timers = [];
+    const timers = [], probeTimeouts = [];
     Date.now = () => wall;
     Object.defineProperty(performance, 'now', { configurable: true, value: () => monotonic });
-    globalThis.setTimeout = fn => { timers.push(fn); return null; };
+    globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return null; };
     net.connect = () => {
       attempts++;
       const probe = new EventEmitter();
       probe.destroy = () => {};
-      probe.setTimeout = () => {};
+      probe.setTimeout = ms => { probeTimeouts.push(ms); };
       queueMicrotask(() => probe.emit('error', new Error('fixture socket unreachable')));
       return probe;
     };
@@ -121,17 +159,19 @@ try {
       wall -= 60_000;
       monotonic += 200;
       assert.equal(timers.length, 1);
-      timers.shift()();
+      const retry = timers.shift();
+      retry.fn();
       await Promise.resolve();
       await Promise.resolve();
       assert.equal(ready, false);
-      assert.deepEqual([attempts, timers.length], [2, 0]);
+      assert.deepEqual({ attempts, remaining: timers.length, retryDelay: retry.ms, probeTimeouts },
+        { attempts: 1, remaining: 0, retryDelay: 100, probeTimeouts: [100] });
     } finally {
       Date.now = oldTime; globalThis.setTimeout = oldTimer; net.connect = oldConnect;
       if (oldPerformanceNow) Object.defineProperty(performance, 'now', oldPerformanceNow);
       else delete performance.now;
     }
-  }
+  });
 
   // The service installer takes Gozar from the install tree (an injected Gozar here); no executable on PATH is searched.
   const bundledCalls = [];
@@ -519,6 +559,15 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const fresh = fs.readFileSync(legacyFile, 'utf8');
   assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
   fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecStartPre=')).join('\n'), { mode: 0o600 });
+  await test('retryable enrollment stays pending when the connector handoff fails', async () => {
+    const handoff = path.join(legacyHome, 'resource-url');
+    fs.unlinkSync(handoff);
+    fs.mkdirSync(handoff);
+    try {
+      await assert.rejects(legacyInstall(), { code: 'EISDIR' });
+      assert.equal(JSON.parse(fs.readFileSync(legacyReceipt, 'utf8')).enrollment_pending, true);
+    } finally { fs.rmdirSync(handoff); }
+  });
   await legacyInstall();
   assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecStartPre is still enrolled and gains recovery');
   assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'enrolling the legacy unit kept its rewritten receipt private');

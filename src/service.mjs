@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
+import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
 import { parseWorkers } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
@@ -393,20 +394,38 @@ function writeUnits(dir, files) {
 
 function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } = {}) {
   const result = spawn(command, args, { encoding: 'utf8', env, timeout, maxBuffer: 1024 * 1024 });
-  if (result.error) throw new Error(`${command} ${args.join(' ')} could not run: ${result.error.message}`);
-  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed (exit ${result.status ?? result.signal}): ${(result.stderr || result.stdout || '').trim().slice(0, 1000)}`);
+  if (result.error) {
+    const code = /^[A-Z][A-Z0-9_]+$/.test(result.error.code ?? '') ? result.error.code : 'spawn_failed';
+    throw new Error(`${command} ${args.join(' ')} could not run (${code})`);
+  }
+  if (result.status !== 0) {
+    const status = Number.isInteger(result.status) ? result.status : (result.signal ?? 'unknown');
+    const details = redactSinkText((result.stderr || result.stdout || '').replace(/\/[a-f0-9]{64}\/mcp\b/gi, '/<secret>/mcp')).trim().slice(0, 1000);
+    throw new Error(`${command} ${args.join(' ')} failed (exit ${status})${details ? `: ${details}` : ''}`);
+  }
   return result.stdout ?? '';
 }
 
 export function socketIsReady(socketPath, timeoutMs = 30000) {
   return new Promise(resolve => {
-    const started = performance.now();
+    const deadline = performance.now() + timeoutMs;
     const attempt = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return resolve(false);
       const probe = net.connect(socketPath);
-      const done = ready => { probe.destroy(); if (ready) resolve(true); else if (performance.now() - started >= timeoutMs) resolve(false); else setTimeout(attempt, 200); };
+      let settled = false;
+      const done = ready => {
+        if (settled) return;
+        settled = true;
+        probe.destroy();
+        const left = deadline - performance.now();
+        if (left <= 0) resolve(false);
+        else if (ready) resolve(true);
+        else setTimeout(attempt, Math.min(200, Math.ceil(left)));
+      };
       probe.once('connect', () => done(true));
       probe.once('error', () => done(false));
-      probe.setTimeout(1000, () => done(false));
+      probe.setTimeout(Math.min(1000, Math.ceil(remaining)), () => done(false));
     };
     attempt();
   });
@@ -623,6 +642,7 @@ async function installServiceLocked(o, seams) {
   }
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
+  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   if (needsEnrollmentRestart) {
     const enrolled = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
     delete enrolled.enrollment_pending;
@@ -632,13 +652,12 @@ async function installServiceLocked(o, seams) {
   for (const name of fs.readdirSync(configDir)) {
     if (/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) fs.rmSync(path.join(configDir, name), { force: true });
   }
-  writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate };
 }
 
-// Stop the service and its update job, delete the generated definitions and the public route, and forget the default home.
+// Confirm cleanup of any saved public route before removing local service definitions and forgetting the default home.
 // The home itself (secrets, grants, data) stays; delete it by hand if you also want that gone.
 export async function uninstallService({ home, confirmRouteStop }, seams = {}) {
   const env = seams.env ?? process.env;
@@ -724,8 +743,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
       fs.rmSync(path.join(unitDir, unit));
       removed.push(`removed ${path.join(unitDir, unit)}`);
     }
-    try { runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn }); }
-    catch (error) { removed.push(`systemd daemon-reload failed after removal: ${error.message}`); }
+    runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn });
   }
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.
@@ -772,7 +790,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--write-units-only]   (an address you already serve)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--write-units-only]   (an address you already serve)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
