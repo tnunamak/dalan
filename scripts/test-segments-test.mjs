@@ -510,8 +510,12 @@ if (process.argv[1]?.endsWith('/scripts/test-segments.mjs')) {
 
   if (process.platform !== 'win32') await check('normal shell exit cleans up its background descendants', async () => {
     const pidFile = path.join(root, 'normal-exit-child.pid');
-    const background = `${node} -e ${quote(`require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`)}`;
-    const command = `${background} </dev/null >/dev/null 2>&1 & while [ ! -s ${quote(pidFile)} ]; do sleep 0.01; done`;
+    const childSource = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); require('node:fs').writeSync(1, 'ready'); setInterval(() => {}, 1000)`;
+    const parentSource = `const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(childSource)}], { stdio: ['ignore', 'pipe', 'ignore'] });
+child.once('error', () => { process.exitCode = 1; });
+child.once('exit', () => { if (!process.exitCode) process.exitCode = 1; });
+child.stdout.once('data', () => { child.removeAllListeners('exit'); child.stdout.destroy(); child.unref(); });`;
+    const command = `${node} -e ${quote(parentSource)}`;
     const f = await fixture('normal-exit-background', [command]);
     let pid;
     try {
