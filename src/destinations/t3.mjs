@@ -123,7 +123,22 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
           }
           if(crashAt('after_t3_send',item.request_id)&&state==='delivered') exit(72);
         }
-      } catch(e) { reason=e.message; state=sendStarted?'uncertain':'pending'; log({kind:'delivery_error',event_id:item.id,reason}); }
+      } catch(e) {
+        reason=e.message;
+        // Only a definite pre-send metadata failure enters the existing held queue.
+        // Positive release still requires a fresh, fully verified inspect.
+        if(!sendStarted&&e.code==='t3_thread_metadata_unverified') {
+          const current=store.get(item.request_id), quietReason=current&&quiet(current);
+          if(quietReason) quietItem(item,quietReason);
+          else if(current&&!store.paused()&&!resolvedBeforeSend(current,item)&&!moot(item)&&
+                  (!store.deliveryAttemptIsCurrent||store.deliveryAttemptIsCurrent(item.id,started.attempt_id))) {
+            reason='t3_thread_metadata_unverified: full thread metadata could not be verified; delivery held';
+            store.holdDelivery(item.id,reason,'t3_thread_metadata_unverified'); notify(item.request_id);
+          }
+          state='pending';
+        } else state=sendStarted?'uncertain':'pending';
+        log({kind:'delivery_error',event_id:item.id,reason});
+      }
       return {state,reason,sendStarted};
     },
     // Called on a timer. A held wake is released when its parent is active again with no held reason: the user started a new

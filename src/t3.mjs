@@ -18,24 +18,70 @@ export function textSummary(text) {
   return { sha256: createHash('sha256').update(text).digest('hex'), first200: text.slice(0, 200) };
 }
 
-// The one place that decides which binary talks to T3 (test mode may point at a fake).
-export const t3Bin = () => (process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')&&readEnv('DALAN_T3CODE_BIN')?readEnv('DALAN_T3CODE_BIN'):'t3code';
-// Is T3 usable on this host: the binary resolves (an absolute path as-is, else a PATH search for an executable file). No spawn, no T3 call.
+// Explicit settings belong to the service operator, never to an assignment.
+export const t3Bin = () => readEnv('DALAN_T3CODE_BIN')??'t3code';
+function executable(file) {
+  try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); }
+  catch { return false; }
+}
+function resolveT3Client(bin,pathVar,explicit) {
+  if(explicit||bin.includes('/')) return path.isAbsolute(bin)&&executable(bin)?bin:null;
+  return pathVar.split(path.delimiter).filter(Boolean).map(dir=>path.resolve(dir,bin)).find(executable)??null;
+}
 export function t3Available(bin=t3Bin(),pathVar=process.env.PATH??'') {
-  const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
-  return bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
+  return !!resolveT3Client(bin,pathVar,bin===t3Bin()&&readEnv('DALAN_T3CODE_BIN')!==undefined);
+}
+const clientProbes=new Map();
+const fixtureMode=()=>process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1';
+export function t3ClientStatus() {
+  const configured=readEnv('DALAN_T3CODE_BIN'), resolved=resolveT3Client(t3Bin(),process.env.PATH??'',configured!==undefined);
+  return {path:resolved,probe:resolved?(clientProbes.get(resolved)?.state??'not_probed'):(configured===undefined?'not_found':'invalid_config')};
+}
+function t3ClientError(state,file) {
+  const detail=state==='not_cli'?'t3 client is not the command-line client (found the desktop launcher or other program)':
+    state==='invalid_config'?'configured t3 client must be an absolute executable file':'t3 command-line client not found';
+  return Object.assign(new Error(`${detail}; path=${JSON.stringify(file)}; set DALAN_T3CODE_BIN to the absolute CLI path`),{code:`t3_client_${state}`});
+}
+export async function verifyT3Client(file,run=runT3Process) {
+  const opts={timeoutMs:2000,maxOutputBytes:8192,raw:true};
+  try {
+    const version=await run(file,['--version'],'',opts);
+    if(!/^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version.trim())) throw new Error('unrecognized version');
+    const output=await run(file,['--json','config','path'],'',opts);
+    const parsed=JSON.parse(output);
+    if(parsed?.ok!==true||typeof parsed.data?.path!=='string'||!path.isAbsolute(parsed.data.path))throw new Error('unrecognized JSON');
+  } catch { throw t3ClientError('not_cli',file); }
+  return file;
+}
+export async function ensureT3Client() {
+  const status=t3ClientStatus();
+  if(!status.path)throw t3ClientError(status.probe,readEnv('DALAN_T3CODE_BIN')??null);
+  // Historical fixtures already inject fake delivery targets; test the probe separately.
+  if(fixtureMode())return status.path;
+  let entry=clientProbes.get(status.path);
+  if(!entry) {
+    entry={state:'probing'};
+    entry.promise=verifyT3Client(status.path).then(path=>{entry.state='verified';return path;},
+      error=>{entry.state='not_cli';throw error;});
+    clientProbes.set(status.path,entry);
+  }
+  return entry.promise;
 }
 
-export function callT3(args,input='',options={}) {
+export async function callT3(args,input='',options={}) {
   if (options.resultDelivery) {
     const { threadId, environmentId, jobId, effectId } = options.resultDelivery;
     return dispatchT3Result(threadId,environmentId,jobId,effectId,input,options.resultDelivery.transportOptions);
   }
+  const file=await ensureT3Client();
+  return runT3Process(file,['--json','--origin',t3Origin,...args],input,options);
+}
+
+function runT3Process(bin,args,input,options={}) {
   const timeoutMs = options.timeoutMs ?? 15000;
   const maxOutputBytes = options.maxOutputBytes ?? 5 * 1024 * 1024;
   return new Promise((resolve,reject)=>{
-    const bin=t3Bin();
-    const child=spawn(bin,['--json','--origin',t3Origin,...args],{stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
+    const child=spawn(bin,args,{stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
     const processGroupId=process.platform!=='win32'?child.pid:null;
     let output='',error='',spawnError=null,limitError=null;
     let outputBytes=0;
@@ -73,6 +119,7 @@ export function callT3(args,input='',options={}) {
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
         return reject(err);
       }
+      if(options.raw)return resolve(output);
       try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
       catch(e){reject(e);}
     });
@@ -179,7 +226,16 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 // transcript read: its truncation happens after fetching the whole history.
 export async function inspectMetadata(threadId, invoke=callT3) {
   try { return await invoke(['threads','inspect','--thread',threadId]); }
-  catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
+  catch(error) {
+    const reason=safeDiagnostic(error.message,2000);
+    const wrapped=new Error('T3 metadata lookup requires supported threads inspect: '+reason,{cause:error});
+    // List summaries do not prove the latest-run ordinal and terminal status.
+    // A transport failure therefore cannot be replaced by a positive list result.
+    if(/^t3code timeout after \d+ms$/.test(error.message)||
+       (typeof error.message==='string'&&error.message.includes(`T3 request failed: GET /api/orchestration/threads/${threadId}`)))
+      wrapped.code='t3_thread_metadata_unverified';
+    throw wrapped;
+  }
 }
 export async function inspectThread(threadId, environmentId) {
   const data=await inspectMetadata(threadId);

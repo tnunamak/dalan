@@ -4618,12 +4618,12 @@ export class Store {
   // leave a sending row that recoverSends turns into uncertain, which heldDeliveries skips.
   // The same transaction writes the typed wake_held event, once per hold: a row that is already held no longer matches the
   // UPDATE (quietDelivery moved its kind to 'wait'), so a repeat hold changes nothing and writes nothing.
-  holdDelivery(id,reason) {
+  holdDelivery(id,reason,reasonCode='parent_stopped') {
     this.inTransaction(() => {
       const held=this.db.prepare("UPDATE notifications SET held_kind=kind WHERE id=? AND kind IN ('t3','blocker','watch','break') AND state IN ('pending','failed','sending')").run(id).changes===1;
       this.quietDelivery(id,reason);
       const request=held&&this.db.prepare('SELECT request_id FROM notifications WHERE id=?').get(id)?.request_id;
-      if(request) this.lifecycle(request,'wake_held','system','parent_stopped',undefined,{scope:`wake:${id}`,outcome:'unknown'});
+      if(request) this.lifecycle(request,'wake_held','system',reasonCode,undefined,{scope:`wake:${id}`,outcome:'unknown'});
     });
   }
   // Oldest first. `after` is the {created_at,id} of the last row a caller saw, so a caller can page past rows it has already
