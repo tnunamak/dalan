@@ -12,7 +12,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { beginPairing, openSession } from '../src/demo-worker.mjs';
 import { CRASH_POINTS, fenceLegacyRecords, legacyRecordFiles, migrateLegacyRoute, unfenceLegacyRecords } from '../src/gozar-routes.mjs';
-import { readJournal, readRouteSetting } from '../src/route-setting.mjs';
+import { readJournal, readRouteSetting, writeJournal } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
@@ -118,6 +118,48 @@ async function legacyInstall() {
   return { home, configDir, origin, host, port, url, token, secret, record, gozar, kit, calls, env: env2, preserved, stop, start, run };
 }
 const adopts = gozar => gozar.fake.state.effects.filter(e => e.type === 'adopt').length;
+
+for (const mismatch of ['routeId', 'origin']) {
+  test(`a committed recovery journal must match the requested ${mismatch}`, async () => {
+    const env = { XDG_CONFIG_HOME: path.join(tmp, `committed-${mismatch}`) };
+    const request = { env, routeId: 'dalan-fixture', origin: 'https://fixture.invalid', generation: 1 };
+    writeJournal({ phase: 'dalan-committed', routeId: request.routeId, origin: request.origin, generation: 1 }, env);
+    const saved = readJournal(env);
+    const other = mismatch === 'routeId' ? 'dalan-other' : 'https://other.invalid';
+    await assert.rejects(migrateLegacyRoute({ ...request, [mismatch]: other }), /different route migration/);
+    assert.deepEqual(readJournal(env), saved);
+    assert.deepEqual(await migrateLegacyRoute(request), { migrated: true, resumed: true });
+    assert.equal(readJournal(env), null);
+  });
+}
+
+for (const failingStep of ['catalog', 'consent']) {
+  test(`a thrown ${failingStep} failure unfences the old route before adoption`, async () => {
+    const home = path.join(tmp, `failed-${failingStep}`);
+    const env = { HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') };
+    const reason = new Error(`fixture ${failingStep} failure`);
+    let fenced = false, adoptions = 0;
+    await assert.rejects(migrateLegacyRoute({
+      env, gozarHome: path.join(home, 'gozar'), routeId: 'dalan-fixture', origin: 'https://fixture.invalid',
+      target: '127.0.0.1:51999', generation: 1, stateFiles: () => [],
+      fence: async () => { fenced = true; },
+      unfence: async () => { fenced = false; },
+      gozar: {
+        inspectLegacyRoute: async () => ({ state: 'adoptable', migrationRef: 'fixture' }),
+        catalogRoutes: async () => {
+          assert.equal(fenced, true);
+          if (failingStep === 'catalog') throw reason;
+          return { candidates: [{ eligible: true, setup: { state: 'ready' }, candidateToken: 'fixture', rank: 1 }] };
+        },
+        adoptRoute: async () => { adoptions++; },
+      },
+      consent: async () => { throw reason; },
+    }), error => error === reason);
+    assert.equal(adoptions, 0);
+    assert.equal(fenced, false);
+    assert.equal(readJournal(env), null);
+  });
+}
 
 test('a lost adoption acknowledgement retains the fence and reconciles without redispatch', async () => {
   const home = path.join(tmp, 'lost-adopt-ack');

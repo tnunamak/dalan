@@ -14,9 +14,9 @@ const scratch = fs.mkdtempSync(path.join(scratchBase, 'tool-registry-admission-'
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const BUDGET = 50;
-let counter = 0;
-function fixture() {
-  const store = new Store(path.join(scratch, `bridge-${counter++}.db`));
+function fixture(t, file = ':memory:') {
+  const store = new Store(file);
+  t.after(() => { if (store.db.isOpen) store.db.close(); });
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
   const runs = [];
   const echo = { run: async ({ args }) => { runs.push(args); return { echoed: args }; } };
@@ -34,8 +34,8 @@ test('the default admission budget is a positive per-worker number that covers o
   assert(Number.isInteger(LIMITS.admissionPerMinute) && LIMITS.admissionPerMinute >= LIMITS.callsPerMinute);
 });
 
-test('1,000 calls to a missing tool by a worker with no grant leave at most the budget in audit rows', async () => {
-  const { store, registry, audited } = fixture();
+test('1,000 calls to a missing tool by a worker with no grant leave at most the budget in audit rows', async t => {
+  const { store, registry, audited } = fixture(t);
   const before = logRows(store);
   const codes = new Set();
   for (let i = 0; i < 1000; i++) {
@@ -49,16 +49,27 @@ test('1,000 calls to a missing tool by a worker with no grant leave at most the 
   assert.equal(store.db.prepare("SELECT count(*) n FROM tool_registry_meta WHERE key LIKE 'admission_refused:%'").get().n, 1);
 });
 
-test('the over-budget refusal has the rate-limit shape and comes before lookup, for read and write calls', async () => {
-  const { registry } = fixture();
+test('the over-budget refusal has the rate-limit shape and comes before lookup, for read and write calls', async t => {
+  // File-backed control for durability. The volume cases still use SQLite but
+  // do not need an fsync for every refusal to prove bounded audit growth.
+  const file = path.join(scratch, 'refusals.db');
+  const { registry, store } = fixture(t, file);
   for (let i = 0; i < BUDGET; i++) assert.equal(await outcome(registry.callTool({ worker: 'dot', tool: 'missing_tool', class: 'read', args: {} })), 'tool_unavailable');
   for (const cls of ['read', 'write']) {
     await assert.rejects(registry.callTool({ worker: 'dot', tool: 'missing_tool', class: cls, args: {} }), e => e instanceof RegistryError && e.code === 'rate_limited' && e.message === 'too many calls; retry later');
   }
+  store.db.close();
+  const reopened = new Store(file);
+  try {
+    assert.equal(refusalCount(reopened, 'dot'), 2, 'refusals survive reopening the database');
+    assert.equal(logRows(reopened), BUDGET, 'only admitted calls occupy audit rows after reopening');
+  } finally {
+    reopened.db.close();
+  }
 });
 
-test('replaying a completed idempotency key without limit is refused past the budget', async () => {
-  const { store, registry, runs, time } = fixture();
+test('replaying a completed idempotency key without limit is refused past the budget', async t => {
+  const { store, registry, runs, time } = fixture(t);
   registry.register(spec()); registry.grant('echo_tool', 'dot');
   const hash = registry.listTools('dot').tools[0].schema_hash;
   const call = () => registry.callTool({ worker: 'dot', tool: 'echo_tool', class: 'read', args: { text: 'x' }, schema_hash: hash, idempotency_key: 'same-key' });
@@ -77,8 +88,8 @@ test('replaying a completed idempotency key without limit is refused past the bu
   assert.equal((await call()).replayed, true, 'a new minute admits calls again');
 });
 
-test('one worker over its budget does not use up another worker\'s budget', async () => {
-  const { registry, store } = fixture();
+test('one worker over its budget does not use up another worker\'s budget', async t => {
+  const { registry, store } = fixture(t);
   for (let i = 0; i < 200; i++) await outcome(registry.callTool({ worker: 'noisy', tool: 'missing_tool', class: 'read', args: {} }));
   assert.equal(await outcome(registry.callTool({ worker: 'quiet', tool: 'missing_tool', class: 'read', args: {} })), 'tool_unavailable');
   assert.equal(refusalCount(store, 'quiet'), 0);

@@ -1,6 +1,6 @@
 // Exercise the real runner in an isolated package, including child-process cleanup.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -57,6 +57,81 @@ async function check(name, fn) {
 }
 
 try {
+  await check('qualification executes exact original ordinals across isolated lanes and serial fallback', async () => {
+    const {runTestQualification, runQualificationLane, validateQualificationReceipts} = await import('./test-segments.mjs?qualification-fixture');
+    const {createHash} = await import('node:crypto');
+    const repeat = node + " -e 'console.log(process.cwd())'";
+    const manifestFor = async (label, serialExit) => {
+      const segments = [repeat,repeat,repeat,`${node} -e 'process.exit(77)'`,`${node} -e 'process.exit(${serialExit})'`];
+      const manifest = JSON.stringify(segments);
+      const manifestHash = createHash('sha256').update(manifest).digest('hex');
+      const roots = ['source','copy-a','copy-b','copy-c'].map(name=>path.join(root,label,name));
+      const [sourceRoot,...copies] = roots;
+      const git = (...args) => execFileSync('git',args,{encoding:'utf8',env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();
+      await fs.mkdir(path.join(sourceRoot,'scripts'),{recursive:true});
+      await fs.writeFile(path.join(sourceRoot,'scripts/test-segments.json'),manifest);
+      await fs.writeFile(path.join(sourceRoot,'scripts/test-segments.mjs'),source);
+      await fs.writeFile(path.join(sourceRoot,'package.json'),JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
+      git('-C',sourceRoot,'init','-q');
+      git('-C',sourceRoot,'add','.');
+      git('-C',sourceRoot,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+        '-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','-qm','fixture');
+      const commit = git('-C',sourceRoot,'rev-parse','HEAD');
+      for (const checkout of copies) git('clone','-q','--',sourceRoot,checkout);
+      const governor = {cgroup:'/fixture',cpu_max:'200000 100000',memory_max:'10240000',pids_max:'32'};
+      const plan = {commit,manifest_sha256:manifestHash,baseline_sha256:'a'.repeat(64),
+        expected:[[0,0],[0,0],[0,0],[77,0],[0,0]],governor,output_dir:path.join(root,label,'out'),
+        lanes:[{root:copies[0],network:'loopback',ordinals:[1]},
+          {root:copies[1],network:'loopback',ordinals:[2,4]},
+          {root:copies[2],network:'host',ordinals:[3]}]};
+      return {plan,options:{manifest,segments,sourceRoot:roots[0],observeGovernor:async()=>governor,
+        runLane:spec=>runQualificationLane({...spec,network:'host'})},manifestHash};
+    };
+    const pass = await manifestFor('qualification-pass',0);
+    const result = await runTestQualification(pass.plan,pass.options);
+    assert.equal(result.ok,true,JSON.stringify(result.failures));
+    assert.deepEqual(result.records.map(r=>[r.segment,r.exit_code]),[[1,0],[2,0],[3,0],[4,77],[5,0]]);
+    assert.equal(result.records[0].command_sha256,result.records[1].command_sha256);
+    assert.notEqual(result.records[0].run_id,result.records[1].run_id);
+    assert.deepEqual(result.serial_ordinals,[5]);
+    const combined = (await fs.readFile(path.join(pass.plan.output_dir,'segments.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(validateQualificationReceipts(combined,[1,2,3,4,5],pass.options.segments,pass.manifestHash),result.run_id);
+    assert.deepEqual(combined.map(r=>r.lane_run_id),result.records.map(r=>r.run_id));
+    assert.equal(new Set(combined.map(r=>r.lane_run_id)).size,4);
+    assert.throws(()=>validateQualificationReceipts([{...combined[0],wall_ms:-1}],[1],
+      pass.options.segments,pass.manifestHash),/invalid timing/);
+    assert((await fs.readFile(path.join(pass.plan.output_dir,'lane-1.log'),'utf8')).includes(pass.plan.lanes[0].root));
+    assert((await fs.readFile(path.join(pass.plan.output_dir,'lane-2.log'),'utf8')).includes(pass.plan.lanes[1].root));
+    assert.throws(()=>validateQualificationReceipts([],[1],pass.options.segments,pass.manifestHash),/missing or extra/);
+    assert.throws(()=>validateQualificationReceipts(result.records.slice(0,2),[1],pass.options.segments,pass.manifestHash),/missing or extra/);
+    assert.throws(()=>validateQualificationReceipts([result.records[1]],[1],pass.options.segments,pass.manifestHash),/unexpected or duplicate ordinal/);
+    await assert.rejects(runTestQualification({...pass.plan,governor:{...pass.plan.governor,pids_max:'33'}},pass.options),/governor differs/);
+    await assert.rejects(runTestQualification({...pass.plan,manifest_sha256:'0'.repeat(64)},pass.options),/manifest mismatch/);
+    const sharedNetwork = pass.plan.lanes.map(lane=>({...lane,network:'host'}));
+    await assert.rejects(runTestQualification({...pass.plan,lanes:sharedNetwork},pass.options),/one shared-network lane/);
+    const mismatched = {...pass.plan,output_dir:path.join(root,'changed-skip'),
+      expected:pass.plan.expected.map((row,i)=>i===3?[0,0]:row)};
+    const differentResult = await runTestQualification(mismatched,pass.options);
+    assert.equal(differentResult.ok,false);
+    assert(differentResult.failures.includes('outcome differs from serial baseline at ordinal 4'));
+    await assert.rejects(fs.access(path.join(mismatched.output_dir,'segments.jsonl')), {code:'ENOENT'});
+    const dirtyCheckout = pass.plan.lanes[2].root;
+    const dependency = path.join(dirtyCheckout,'node_modules');
+    const alternate = path.join(root,'alternate-deps');
+    await fs.mkdir(alternate);
+    await fs.symlink(alternate,dependency);
+    await assert.rejects(runTestQualification(pass.plan,pass.options),/dependencies differ/);
+    await fs.unlink(dependency);
+    await fs.appendFile(path.join(dirtyCheckout,'package.json'),' ');
+    await assert.rejects(runTestQualification(pass.plan,pass.options),/checkout is dirty/);
+    await assert.rejects(runTestQualification({...pass.plan,commit:'0'.repeat(40)},pass.options),/approved commit/);
+    const failed = await manifestFor('qualification-fail',7);
+    const failedResult = await runTestQualification(failed.plan,failed.options);
+    assert.equal(failedResult.ok,false);
+    assert.equal(failedResult.records.at(-1).exit_code,7);
+    assert(failedResult.failures.includes('serial: lane failed'));
+  });
+
   await check('an unreadable skip report fails only its segment and redacts the read error', async () => {
     const preload = path.join(root, 'unreadable-skip.cjs');
     await fs.writeFile(preload, `const f=require('node:fs'),p=f.promises,read=p.readFile.bind(p);let rejected=false;
@@ -120,21 +195,29 @@ require('node:module').syncBuiltinESMExports();`);
     assert((await fs.stat(root)).isDirectory(), 'cleanup preserves the inherited directory');
   });
   await check('home, temporary files and npm cache are private to each suite', async () => {
-    const command = `${node} -e 'console.log("SUITE_STATE="+JSON.stringify({home:require("node:os").homedir(),tmp:require("node:os").tmpdir(),cache:process.env.npm_config_cache,xdg:process.env.XDG_CONFIG_HOME??null}))'`;
-    const first = await fixture('suite-home-first', [command], {HOME:root,XDG_CONFIG_HOME:root});
-    const second = await fixture('suite-home-second', [command], {HOME:root,XDG_CONFIG_HOME:root});
+    const command = `${node} -e 'const os=require("node:os"),fs=require("node:fs"),home=os.homedir(),tmp=os.tmpdir(); console.log("SUITE_STATE="+JSON.stringify({home,tmp,homeMode:fs.statSync(home).mode&511,tmpMode:fs.statSync(tmp).mode&511,fixtureTmp:process.env.DOT_BRIDGE_TEST_TMP,cache:process.env.npm_config_cache,corepack:process.env.COREPACK_HOME,xdgCache:process.env.XDG_CACHE_HOME??null,temp:process.env.TEMP,tmpAlias:process.env.TMP,xdg:process.env.XDG_CONFIG_HOME??null}))'`;
+    const first = await fixture('suite-home-first', [command], {HOME:root,XDG_CONFIG_HOME:root,COREPACK_HOME:root,XDG_CACHE_HOME:root,TEMP:root,TMP:root});
+    const second = await fixture('suite-home-second', [command], {HOME:root,XDG_CONFIG_HOME:root,COREPACK_HOME:root,XDG_CACHE_HOME:root,TEMP:root,TMP:root});
     const a = await first.ended, b = await second.ended;
     assert.equal(a.code, 0, a.output); assert.equal(b.code, 0, b.output);
     const state = output => JSON.parse(/^SUITE_STATE=(.+)$/m.exec(output)[1]);
     const x = state(a.output), y = state(b.output);
     assert.notEqual(x.home, root); assert.notEqual(x.home, y.home);
-    const suite = path.dirname(x.tmp);
-    assert.equal(path.dirname(x.cache), suite);
-    assert.equal(x.xdg, null, 'XDG defaults follow each fixture HOME');
-    await assert.rejects(fs.stat(suite), {code:'ENOENT'});
-    await assert.rejects(fs.stat(x.home), {code:'ENOENT'});
-    await assert.rejects(fs.stat(y.home), {code:'ENOENT'});
-    await assert.rejects(fs.stat(path.dirname(y.tmp)), {code:'ENOENT'});
+    assert.notEqual(x.tmp, y.tmp);
+    assert.notEqual(x.corepack,y.corepack,'inherited mutable Corepack cache must be suite-owned');
+    assert.notEqual(x.xdgCache,y.xdgCache);
+    for (const state of [x, y]) {
+      assert.equal(path.dirname(state.cache), state.tmp);
+      assert.equal(path.dirname(state.corepack),state.tmp);assert.equal(path.dirname(state.xdgCache),state.tmp);
+      assert.equal(state.temp,state.tmp);assert.equal(state.tmpAlias,state.tmp);
+      assert.notEqual(state.corepack,root);assert.notEqual(state.xdgCache,root);
+      assert.equal(state.fixtureTmp, state.tmp);
+      assert.equal(state.homeMode, 0o700);
+      assert.equal(state.tmpMode, 0o700);
+      assert.equal(state.xdg, null, 'XDG defaults follow each fixture HOME');
+      await assert.rejects(fs.stat(state.tmp), {code:'ENOENT'});
+      await assert.rejects(fs.stat(state.home), {code:'ENOENT'});
+    }
     assert((await fs.stat(root)).isDirectory(), 'caller home survives cleanup');
   });
   await check('bootstrap failure removes roots allocated before setup completed', async () => {
@@ -165,15 +248,54 @@ require('node:module').syncBuiltinESMExports();`);
   });
 
   await check('segment lines carry wall-clock seconds and the slowest list is ordered slowest first', async () => {
-    const f = await fixture('timing', [`${node} -e 'setTimeout(()=>{},300)'`, `${node} -e 'setTimeout(()=>{},50)'`, `${node} -e 'setTimeout(()=>{},150)'`]);
+    const preload = path.join(root, 'segment-clock.cjs');
+    await fs.writeFile(preload, `
+const childProcess = require('node:child_process');
+const spawn = childProcess.spawn;
+let now = 0;
+Object.defineProperty(globalThis, 'performance', { value: { now: () => now } });
+childProcess.spawn = (file, args, options) => {
+  const child = spawn(file, args, options);
+  const ticks = Number(args.at(-1).match(/^: (\\d+)$/)?.[1]);
+  child.once('close', () => { now += ticks; });
+  return child;
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    const f = await fixture('timing', [': 300', ': 50', ': 150'], { NODE_OPTIONS: `--require=${preload}` });
     const result = await f.ended;
     assert.equal(result.code, 0, result.output);
-    assert.match(result.output, /=== SEGMENT 1\/3: PASS === \d+\.\d+s/);
-    assert.match(result.output, /=== SEGMENT 2\/3: PASS === \d+\.\d+s/);
-    assert.match(result.output, /=== SEGMENT 3\/3: PASS === \d+\.\d+s/);
+    assert.match(result.output, /=== SEGMENT 1\/3: PASS === 0\.300s/);
+    assert.match(result.output, /=== SEGMENT 2\/3: PASS === 0\.050s/);
+    assert.match(result.output, /=== SEGMENT 3\/3: PASS === 0\.150s/);
     assert.match(result.output, /SLOWEST SEGMENTS:/);
     const slowest = result.output.slice(result.output.indexOf('SLOWEST SEGMENTS:'));
     assert.ok(slowest.indexOf('#1/3') < slowest.indexOf('#3/3') && slowest.indexOf('#3/3') < slowest.indexOf('#2/3'), slowest);
+  });
+
+  await check('a timed-out segment is stopped and the next command runs', async () => {
+    const pidFile = path.join(root, 'timeout-pid');
+    const program = 'require("node:fs").writeFileSync('+JSON.stringify(pidFile)+',String(process.pid));'+
+      'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)';
+    const f = await fixture('segment-timeout', [
+      `${node} -e ${quote(program)}`, `${node} -e 'console.log("AFTER_SEGMENT_TIMEOUT")'`,
+    ], {DALAN_TEST_SEGMENT_TIMEOUT_MS:'600'});
+    const pid = Number(await waitForFile(pidFile));
+    let timer;
+    try {
+      const outcome = await Promise.race([f.ended,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('segment timeout never finished')),12000);
+      })]);
+      assert.equal(outcome.code,1,outcome.output);
+      assert.match(outcome.output,/FAIL #1\/2 exit=124:.*segment timed out after 600ms/);
+      assert.match(outcome.output,/AFTER_SEGMENT_TIMEOUT/);
+      assert.equal(await isRunning(pid),false,'timed-out process survived');
+    } finally {
+      clearTimeout(timer);
+      await killIfAlive(pid,'SIGKILL');
+      f.child.kill('SIGTERM');
+      await f.ended;
+    }
   });
 
   await check('a segment spawn error is reported and does not skip the next command', async () => {
@@ -217,8 +339,8 @@ require('node:module').syncBuiltinESMExports();`);
     assert.match(result.output, /=== SEGMENT 2\/3: PASS ===/);
     assert.match(result.output, /=== SEGMENT 3\/3: SKIP ===/);
     assert.match(result.output, /3 total, 2 passed, 0 failed, 1 skipped, 23 checks skipped/);
-    assert.match(result.output, /^SKIPPED CHECK #1\/3: first check — fixtures absent$/m);
-    assert.match(result.output, /^SKIPPED CHECK #1\/3: second group \(22 checks\) — fixtures absent$/m);
+    assert.match(result.output, /^SKIPPED CHECK #1\/3 count=1: first check — fixtures absent$/m);
+    assert.match(result.output, /^SKIPPED CHECK #1\/3 count=22: second group \(22 checks\) — fixtures absent$/m);
     assert.match(result.output, /^SKIP #3\/3: /m);
   });
 
@@ -238,7 +360,7 @@ require('node:module').syncBuiltinESMExports();`);
       assert.ok(failure, result.output);
       assert.ok(failure.includes('exit=' + expectedExit), failure);
       assert.ok(failure.endsWith('(malformed skip report JSON at line(s): 2)'), failure);
-      assert.match(result.output, /^SKIPPED CHECK #1\/2: synthetic skipped group — synthetic fixture$/m);
+      assert.match(result.output, /^SKIPPED CHECK #1\/2 count=2: synthetic skipped group — synthetic fixture$/m);
     });
   }
 
@@ -250,9 +372,85 @@ require('node:module').syncBuiltinESMExports();`);
     const result = await f.ended;
     assert.equal(result.code, 0, result.output);
     assert.match(result.output, /TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped, 3 checks skipped/);
-    assert.match(result.output, /^SKIPPED CHECK #1\/1: first synthetic — fixture$/m);
-    assert.match(result.output, /^SKIPPED CHECK #1\/1: last synthetic — fixture$/m);
+    assert.match(result.output, /^SKIPPED CHECK #1\/1 count=2: first synthetic — fixture$/m);
+    assert.match(result.output, /^SKIPPED CHECK #1\/1 count=1: last synthetic — fixture$/m);
     assert.ok(!result.output.includes('malformed skip report'));
+  });
+
+  if (process.platform === 'linux') await check('normal shell exit retains suite roots if its process group does not stop', async () => {
+    const rootsFile = path.join(root, 'normal-exit-roots.json');
+    const preload = path.join(root, 'normal-exit-group.cjs');
+    await fs.writeFile(preload, `
+if (process.argv[1]?.endsWith('/scripts/test-segments.mjs')) {
+  const fs = require('node:fs');
+  const { readdir, readFile } = fs.promises;
+  const kill = process.kill.bind(process);
+  const fixturePid = '999999999';
+  let clock = 0, group;
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => clock }, configurable: true });
+  process.kill = (pid, signal) => {
+    if (pid >= 0 || signal !== 0) return kill(pid, signal);
+    if (group !== undefined) clock = 6000;
+    group = -pid;
+    return true;
+  };
+  fs.promises.readdir = async (dir, ...args) => dir === '/proc' ? [fixturePid] : readdir(dir, ...args);
+  fs.promises.readFile = async (file, ...args) => {
+    if (file !== '/proc/' + fixturePid + '/stat') return readFile(file, ...args);
+    process.stdout.write('CONTROL_NORMAL_GROUP_STILL_RUNNING\\n');
+    return fixturePid + ' (inert fixture) S 0 ' + group;
+  };
+  require('node:module').syncBuiltinESMExports();
+}`);
+    const captureRoots = `require('node:fs').writeFileSync(${JSON.stringify(rootsFile)}, JSON.stringify({home:process.env.HOME,tmp:process.env.TMPDIR}))`;
+    const f = await fixture('normal-exit-group', [`${node} -e ${quote(captureRoots)}`, `${node} -e 'console.log("AFTER_UNVERIFIED_GROUP")'`], {
+      NODE_OPTIONS: `--require=${preload}`,
+    });
+    const result = await f.ended;
+    const owned = JSON.parse(await fs.readFile(rootsFile, 'utf8'));
+    try {
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, /CONTROL_NORMAL_GROUP_STILL_RUNNING/);
+      assert.match(result.output, /segment process group did not stop before settlement deadline/);
+      assert.doesNotMatch(result.output, /AFTER_UNVERIFIED_GROUP/);
+      const retained = /^SUITE ROOTS RETAINED (.+)$/m.exec(result.output);
+      assert.ok(retained, result.output);
+      const diagnostic = JSON.parse(retained[1]);
+      assert.equal(diagnostic.stopConfirmed, false);
+      assert.equal(diagnostic.home, owned.home);
+      assert.equal(diagnostic.tmp, owned.tmp);
+      for (const dir of [owned.home, owned.tmp]) assert((await fs.stat(dir)).isDirectory());
+    } finally {
+      for (const dir of [owned.home, owned.tmp]) await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  if (process.platform !== 'win32') await check('an interrupt during normal settlement takes ownership of cleanup', async () => {
+    const preload = path.join(root, 'normal-exit-interrupt.cjs');
+    await fs.writeFile(preload, `
+if (process.argv[1]?.endsWith('/scripts/test-segments.mjs')) {
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid >= 0) return kill(pid, signal);
+    if (signal === 0) {
+      process.emit('SIGTERM');
+      throw Object.assign(new Error('CONTROL_NORMAL_PROBE_FAILED'), { code: 'EIO' });
+    }
+    if (signal === 'SIGTERM') return true;
+    if (signal === 'SIGKILL') {
+      process.stdout.write('CONTROL_INTERRUPT_CLEANUP_SETTLED\\n');
+      throw Object.assign(new Error('inert group stopped'), { code: 'ESRCH' });
+    }
+    return kill(pid, signal);
+  };
+}`);
+    const f = await fixture('normal-exit-interrupt', [`${node} -e 'process.exit(0)'`, `${node} -e 'console.log("AFTER_INTERRUPT")'`], {
+      NODE_OPTIONS: `--require=${preload}`,
+    });
+    const result = await f.ended;
+    assert.equal(result.code, 128 + os.constants.signals.SIGTERM, result.output);
+    assert.match(result.output, /CONTROL_INTERRUPT_CLEANUP_SETTLED/);
+    assert.doesNotMatch(result.output, /AFTER_INTERRUPT|CONTROL_NORMAL_PROBE_FAILED|SUITE ROOTS RETAINED/);
   });
 
   if (process.platform !== 'win32') await check('SIGKILL acceptance does not release a still-running owned group', async () => {
@@ -320,7 +518,7 @@ require('node:module').syncBuiltinESMExports();`);
         assert.equal(code,1,result.output);
         assert.match(result.output,/segment process group did not stop before settlement deadline/);
         assert.match(result.output,/SUITE ROOTS RETAINED/);
-        assert(result.output.includes(owned.home)); assert(result.output.includes(path.dirname(owned.tmp)));
+        assert(result.output.includes(owned.home)); assert(result.output.includes(owned.tmp));
         assert(result.output.includes(String(pid)), 'diagnostic includes the surviving PID');
       } finally {
         clearTimeout(timer);
@@ -328,7 +526,7 @@ require('node:module').syncBuiltinESMExports();`);
         if(pid&&await isRunning(pid))killIfAlive(pid,'SIGKILL');
         if(f.child.exitCode===null&&f.child.signalCode===null)f.child.kill('SIGKILL');
         await f.ended;
-        if(owned) for(const dir of [owned.home,path.dirname(owned.tmp)]) await fs.rm(dir,{recursive:true,force:true});
+        if(owned) for(const dir of [owned.home,owned.tmp]) await fs.rm(dir,{recursive:true,force:true});
       }
     });
   }

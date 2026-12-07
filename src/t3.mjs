@@ -102,6 +102,12 @@ async function settleProcessGroup(groupId) {
 }
 
 function add(args, flag, value) { if (value !== undefined && value !== null && value !== '') args.push(flag, String(value)); }
+function addCount(args, flag, value) {
+  if (value === undefined || value === null) return;
+  if (!Number.isSafeInteger(value) || value < (flag === '--timeout' ? 1 : 0))
+    throw new TypeError(`${flag} requires ${flag === '--timeout' ? 'a positive' : 'a non-negative'} integer`);
+  add(args, flag, value);
+}
 function addBool(args, flag, value) { if (value === true) args.push(flag); }
 
 export function listArgs({ cwd, project, status, workspace_mode } = {}) {
@@ -116,8 +122,8 @@ export function listArgs({ cwd, project, status, workspace_mode } = {}) {
 export function readArgs({ thread, detail, turns, max_chars, last_turn, first_turn } = {}) {
   const args = ['threads','read','--thread',thread];
   add(args,'--detail',detail);
-  add(args,'--turns',turns);
-  add(args,'--max-chars',max_chars);
+  addCount(args,'--turns',turns);
+  addCount(args,'--max-chars',max_chars);
   addBool(args,'--last-turn',last_turn);
   addBool(args,'--first-turn',first_turn);
   return args;
@@ -137,9 +143,9 @@ export function createArgs({ cwd, workspace_mode, project_policy, open, provider
   add(args,'--interaction-mode',interaction_mode);
   for (const option of options ?? []) add(args,'--option',option);
   addBool(args,'--wait',wait);
-  add(args,'--timeout',timeout);
+  addCount(args,'--timeout',timeout);
   add(args,'--detail',detail);
-  add(args,'--max-chars',max_chars);
+  addCount(args,'--max-chars',max_chars);
   return args;
 }
 
@@ -155,17 +161,17 @@ export function threadSendArgs({ thread, if_busy, provider, model, speed_mode, t
   for (const option of options ?? []) add(args,'--option',option);
   addBool(args,'--wake-settled',wake_settled);
   addBool(args,'--wait',wait);
-  add(args,'--timeout',timeout);
+  addCount(args,'--timeout',timeout);
   add(args,'--detail',detail);
-  add(args,'--max-chars',max_chars);
+  addCount(args,'--max-chars',max_chars);
   return args;
 }
 
 export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
   const args = ['threads','wait','--thread',thread];
-  add(args,'--timeout',timeout);
+  addCount(args,'--timeout',timeout);
   add(args,'--detail',detail);
-  add(args,'--max-chars',max_chars);
+  addCount(args,'--max-chars',max_chars);
   return args;
 }
 

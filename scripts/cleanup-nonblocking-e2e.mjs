@@ -6,6 +6,7 @@
 // rows are mid-removal), with a latency bound on every poll.
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import http from 'node:http';import {spawn,spawnSync} from 'node:child_process';import {randomUUID} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';
 import { readLines } from '../src/request-log.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 const assert=(v,m)=>{if(!v)throw new Error(m);};
 // A disk-backed directory is used because /tmp may be tmpfs and 120k cache files do not belong in RAM.
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -53,7 +54,7 @@ try {
 
   const reader=new DatabaseSync(path.join(data,'bridge.db'));reader.exec('PRAGMA busy_timeout=5000');
   const expiredLeft=()=>reader.prepare(`SELECT COUNT(*) n FROM workspaces WHERE request_id IN (${expired.map(()=>'?').join(',')})`).get(...expired).n;
-  const socket=path.join(data,'admin.sock');
+  const socket=adminSocketPath(data);
   const status=()=>new Promise((resolve,reject)=>{const started=performance.now();const req=http.request({socketPath:socket,path:'/status',agent:false,timeout:10000},res=>{let body='';res.on('data',b=>body+=b);res.on('end',()=>res.statusCode===200?resolve(performance.now()-started):reject(new Error(`/status ${res.statusCode} ${body}`)));});req.on('timeout',()=>req.destroy(new Error('/status timed out')));req.on('error',reject);req.end();});
   const env={...process.env,HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_WORKSPACE_ROOT:root,DOT_BRIDGE_MIN_FREE_BYTES:'0'};
   // Pressure eviction (below DOT_BRIDGE_MIN_FREE_BYTES) would also remove the recent row this test keeps; the host's free space must not matter.

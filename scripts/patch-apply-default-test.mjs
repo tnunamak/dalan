@@ -10,7 +10,7 @@ import { applyPatch } from '../src/patch-apply.mjs';
 // BEGIN isolated pre-open permission check
 {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('    let pr_url;'), end = source.indexOf('    return {branch,pr_url};', start);
+  const start = source.indexOf('    let pr_url;'), end = source.indexOf('    // The existing scoped branch', start);
   assert.ok(start >= 0 && end > start);
   const AsyncFunction = (async () => {}).constructor;
   const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary',

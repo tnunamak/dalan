@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "type": "dalan",
+  "destination": "one owner-configured Dalan MCP server",
+  "native": {
+    "claude": {"start":"Agent","continue":"SendMessage","complete":"background completion notification"},
+    "codex": {"start":"spawn_agent","continue":"followup_task","complete":"native wait/completion"}
+  },
+  "identity": ["native_agent_id", "subagent_id", "request_id"],
+  "selection": ["local_context_file", "require_local_context"],
+  "terminal": ["report.receipt_id", "report.result"],
+  "follow": ["subagent_id", "prior_request_id", "assignment.request_id"],
+  "tools": ["dalan_work_offer", "dalan_work_recover", "dalan_work_follow", "dalan_work_questions", "dalan_work_answer", "dalan_wait"]
+}

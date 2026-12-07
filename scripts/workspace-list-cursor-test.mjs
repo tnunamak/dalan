@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { guardedFiles } from '../src/workspace.mjs';
+import { guardedFiles, Workspace } from '../src/workspace.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-list-cursor-'));
 try {
@@ -22,5 +22,17 @@ try {
   assert.equal(new Set(all).size, 251, 'no file is listed twice or missed');
   assert(all.includes('scripts/sub/deep.mjs'));
   assert.throws(() => guardedFiles(dir, 'scripts', 200, null, 'scripts/missing.mjs'), /cursor not found/);
+  fs.mkdirSync(path.join(dir,'withheld'));
+  fs.writeFileSync(path.join(dir,'withheld','marker.txt'),'inert omission');
+  fs.writeFileSync(path.join(dir,'.GIT'),'inert metadata alias');
+  const workspace={ensure:()=>({dir,a:{assignment:{scope_paths:['.'],scope_excluded:[{path:'withheld'}]}}})};
+  const list=(start,cursor='')=>Workspace.prototype.list.call(workspace,'fixture','claim','owner',start,300,'worker',cursor);
+  for(const start of ['withheld','WITHHELD','withheld/marker.txt']) {
+    assert.throws(()=>list(start),/outside scope_paths/);
+  }
+  assert.throws(()=>list('.GIT'),/invalid project-relative path/);
+  assert.throws(()=>Workspace.prototype.read.call(workspace,'fixture','claim','owner','.GIT'),/invalid project-relative path/);
+  assert.throws(()=>list('','withheld/marker.txt'),/cursor not found/);
+  assert.deepEqual(list('').files,all);
   console.log('PASS list_files pages through a 251-file directory with a cursor');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
