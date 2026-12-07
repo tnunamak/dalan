@@ -47,7 +47,7 @@ import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mj
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
-import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
+import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
@@ -1093,9 +1093,11 @@ function plainClaimGuidance(free, waiting) {
   if(waiting>0) return `${free} of your lanes are free and ${waiting} jobs are waiting. Claim again now, and keep claiming until free_lanes is 0 or no job is waiting. Start every job you claim in this turn.`;
   return claimMoreGuidance;
 }
-// A worker with worker_claim_hint (limits.json) is told to hold a few claims, not every free lane: claims it drops when its run ends hold their lanes for a lease.
-const hintGuidance=n=>batchClaimProfile?`${batchGuidance} Send progress at least every 3 minutes.`:`Hold at most ${n} claims at once, however many lanes are free: claim only as many listed assignments as ${n} minus the claims you already hold, and send progress at least every 3 minutes while you work. free_lanes is the bridge's limit, not your target.`;
-const hintMoreGuidance=n=>batchClaimProfile?batchGuidance:`If you hold fewer than ${n} claims and work is queued, claim more now; at ${n}, finish one first.`;
+// The hint counts claims touched in the last three minutes, not every lane occupied by a live lease.
+const hintWindow='claims touched in the last 3 minutes';
+const hintExplanation=n=>`The worker hint targets ${n} ${hintWindow}; older held jobs still occupy lanes. Send progress at least every 2 minutes.`;
+const hintGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`Hold at most ${n} ${hintWindow}; claim only from the current list. ${hintExplanation(n)} free_lanes is the bridge's limit, not your target.`;
+const hintMoreGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`If you hold fewer than ${n} ${hintWindow} and work is queued, claim more now; at ${n}, finish one first. ${hintExplanation(n)}`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
 const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
@@ -1972,6 +1974,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)) throw new Error('invalid assignment: must be a JSON object');
       if(typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
       if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment: inputs must be an array (use [] when the assignment has no repository input)');
+      for(const input of body.assignment.inputs) if(typeof input?.github_repo==='string') input.github_repo=canonicalGithubRepo(input.github_repo);
       if(Object.hasOwn(body.assignment,'protocol')&&(!retry||store.isProtocolJob(body.assignment.request_id))) {
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
@@ -1996,6 +1999,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
+      const refusals=new Map();
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
@@ -2018,7 +2022,11 @@ const adminServer=http.createServer(async(req,res)=>{
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
             admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
-        }catch{return null;}
+        }catch(error){
+          // Keep the first check that refused each worker, so the requester can correct that field.
+          if(typeof error?.message==='string'&&!refusals.has(name))refusals.set(name,publicErrorText(error,'worker eligibility').slice(0,300));
+          return null;
+        }
       };
       // Ordinary legacy submissions retain their original selection and wire.
       // Exact continuing replays and successors retain authenticated binding.
@@ -2028,7 +2036,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
       const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
       const target=continuingSelection&&!legacyContinuing
-        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,
+        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
@@ -2525,7 +2533,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
-    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null}:{}),
+    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   }
 });
