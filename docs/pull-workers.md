@@ -29,7 +29,7 @@ Each progress note retains up to 4,096 UTF-8 bytes. If a tool reply marks `note_
 
 Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered. If a direct T3 send is unavailable, put the update in `progress` on its original job. Use an operator-registered relay only if discovery shows that grant. A cancelled relay with no delivery attempts did not dispatch a message.
 
-Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response.
+Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response. A hosted chat worker acts only when it gets a message, so standing instructions alone do not make it loop. Give it a recurring trigger or a ping per queued job; see [Hosted chats act only when messaged](claude-worker-onboarding.md#hosted-chats-act-only-when-messaged).
 
 ### Claim several ready assignments in one call
 
