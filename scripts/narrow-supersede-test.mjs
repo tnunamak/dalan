@@ -171,25 +171,25 @@ async function group5() {await fixture(async c=>{
   for(const [id,row] of rows)same(s,id,row);
 });}
 
-const capOptions=cap=>({priority:cap==='background'?'background':'normal',maxQueued:cap==='queued'?2:null});
-const capError=cap=>cap==='background'?/^Error: background_capacity_full$/:/^Error: worker queue is full \(2 queued, in-flight cap 2\)$/;
+const capOptions=cap=>({priority:cap==='background'?'background':'normal',maxQueued:2});
+const capError=/^Error: worker queue is full \(2 queued, in-flight cap 2\)$/;
 const queued=s=>s.listPending().filter(row=>row.kind==='assignment').map(row=>row.request_id).sort();
 
 // At each exact cap a replacement keeps the counted population unchanged; a new submit cannot.
 async function group6() {for(const cap of ['queued','background'])for(const claimControl of cap==='background'?[false,true]:[false])
   await fixture(async c=>{
     const s=c.s,options=capOptions(cap);submit(s,T,ownerT,options);submit(s,U,ownerU,options);
-    if(claimControl)s.claim(U,'supersede-worker');
+    if(claimControl){s.claim(U,'supersede-worker');submit(s,'req_sup_extra_queued','extra-owner',options);}
     const counts=s.status().priority_counts,control=snapshot(s,U),before=queued(s);
-    assert.deepEqual(counts[options.priority],{queued:claimControl?1:2,claimed:claimControl?1:0});
-    refuses(s,X,()=>submit(s,X,ownerR,options),capError(cap));
+    assert.deepEqual(counts[options.priority],{queued:2,claimed:claimControl?1:0});
+    refuses(s,X,()=>submit(s,X,ownerR,options),capError);
     const receipt=replace(s,R,ownerR,T,ownerT,null,payload(R),options);
     assert.deepEqual([receipt.status,receipt.duplicate],['queued',false]);
     assert.equal(s.get(T).status,'cancelled');assert.equal(s.get(R).status,'queued');same(s,U,control);
     assert.deepEqual(queued(s),before.map(id=>id===T?R:id).sort());
     assert.deepEqual(s.status().priority_counts,counts,'replacement must not change either capacity population');
-    refuses(s,X,()=>submit(s,X,ownerR,options),capError(cap),[R,T,U]);
-  },{backgroundMaxInFlight:2});
+    refuses(s,X,()=>submit(s,X,ownerR,options),capError,[R,T,U]);
+  });
 }
 
 // Validation must win over either capacity error and leave all original state intact.
@@ -198,14 +198,14 @@ async function group7() {for(const cap of ['queued','background'])for(const stat
     const s=c.s,options=capOptions(cap);submit(s,T,ownerT,options);
     if(state==='claimed')s.claim(T,'supersede-worker');
     submit(s,U,ownerU,options);
-    if(state==='claimed'&&cap==='queued')submit(s,X,ownerU,options);
+    if(state==='claimed')submit(s,X,ownerU,options);
     const counts=s.status().priority_counts,before=queued(s);
-    assert.equal(cap==='queued'?before.length:counts.background.queued+counts.background.claimed,2);
+    assert.equal(before.length,2);
     const token=state==='wrong-token'?'wrong-target':ownerT;
     const error=state==='wrong-token'?/^Error: invalid owner capability$/:/^Error: supersede_target_not_queued$/;
     refuses(s,R,()=>replace(s,R,ownerR,T,token,null,payload(R),options),error,[T,U,X]);
     assert.deepEqual(queued(s),before);assert.deepEqual(s.status().priority_counts,counts);
-  },{backgroundMaxInFlight:2});
+  });
 }
 
 // A valid target grants no room in a count it does not belong to.
@@ -220,9 +220,9 @@ async function group8() {for(const cap of ['queued','background'])
       submit(s,U,ownerU,options);submit(s,X,ownerU,options);
       assert.deepEqual(queued(s).filter(id=>id!==T),[U,X].sort());
       const counts=s.status().priority_counts,before=queued(s);
-      refuses(s,R,()=>replace(s,R,ownerR,T,ownerT,null,payload(R),options),capError(cap),[T,U,X]);
+      refuses(s,R,()=>replace(s,R,ownerR,T,ownerT,null,payload(R),options),capError,[T,U,X]);
       assert.deepEqual(queued(s),before);assert.deepEqual(s.status().priority_counts,counts);
-    },{backgroundMaxInFlight:2});
+    });
 }
 
 // The total queue cap spans priorities: a background target still frees its normal replacement's slot.

@@ -15,7 +15,7 @@ async function descendant(pid) {
     const state=await readFile(`/proc/${pid}/stat`,'utf8');
     const fields=state.slice(state.lastIndexOf(')')+2).split(' ');
     return {state:fields[0],group:Number(fields[2]),parent:Number(fields[1])};
-  } catch(error) { if(error.code==='ENOENT') return null; throw error; }
+  } catch(error) { if(error.code==='ENOENT'||error.code==='ESRCH') return null; throw error; }
 }
 async function assertStopped(pid,label) {
   assert.ok(Number.isSafeInteger(pid)&&pid>1,`${label} fixture must identify an actual descendant PID`);

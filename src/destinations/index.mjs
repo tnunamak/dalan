@@ -29,6 +29,7 @@ export const destinationVersion=name=>destinations.get(name)?.version;
 
 registerDestination('none',{
   version:'1',form:'none', bare:true,
+  routeLabel:'inbox',
   routes:(value,address)=>address===undefined,
   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
   load:createNoneDestination,
@@ -36,11 +37,31 @@ registerDestination('none',{
 registerDestination('t3',{
   version:'1',
   form:'t3:<thread-id>',
+  // This destination can prove a bound host ACK for a legacy terminal result.
+  // Its terminal notifications carry its own name as their kind, plus 'wait'.
+  boundResultAck:true, terminalNotificationKinds:['wait'],
   // Persisted rows predate strict admission parsing and can carry an opaque short ID.
   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
   parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
+
+// Report classification for a persisted route, without loading any adapter:
+// a registered destination reports under its route label (its name unless it
+// declares one); the non-destination read routes keep their own names.
+export function destinationRouteKind(route,fallback) {
+  const kind=typeof route==='string'?route.split(':',1)[0]:undefined;
+  const adapter=destinations.get(kind);
+  if(adapter) return adapter.routeLabel??kind;
+  return ['mcp','a2a','cli'].includes(kind)?kind:fallback;
+}
+
+// Destinations whose legacy terminal results can carry a bound host ACK, with
+// the notification kinds that count as that destination's terminal delivery.
+export function boundAckDestinations() {
+  return [...destinations].filter(([,adapter])=>adapter.boundResultAck)
+    .map(([name,adapter])=>({name,terminalNotificationKinds:[name,...(adapter.terminalNotificationKinds??[])]}));
+}
 
 function parseAddress(mode,adapter,address) {
   if(!adapter.bare&&(typeof address!=='string'||!address)) return null;

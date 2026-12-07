@@ -110,7 +110,39 @@ try {
   const refused=await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:'qualification_all_required',brief:'All capabilities must hold',inputs:[],expected_output:'answer',execution_scope:'read-only'},delivery:'none',owner_token:'qualification-owner',worker:'qualified',execution:'worker',required_capabilities:['identified_questions','private_loopback']});
   assert.match(refused.error,/capability_not_available: private_loopback/);
   assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?','qualification_all_required')[0].n,0);
-  await adapter.killServer();await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'stable'});
+  const submitQueued = async request_id => {
+    const submitted=await adapter.admin('POST','/submit',{
+      assignment:{schema_version:1,request_id,brief:'Queued question fixture',inputs:[],expected_output:'answer',execution_scope:'read-only'},
+      delivery:'none',owner_token:'qualification-owner',worker:'qualified',execution:'worker',required_capabilities:['identified_questions'],
+    });
+    assert(submitted.value,JSON.stringify(submitted));
+  };
+  const downgraded='qualification_adapter_downgrade', changedCatalog='qualification_catalog_downgrade', live='qualification_live_grant';
+  for(const id of [downgraded,changedCatalog,live]) await submitQueued(id);
+  const claim = request_id => adapter.mcp('W1','claim',{request_id,claimant:'qualified-fixture',acquisition_id:'qualified-claim'});
+  const original=await claim(live);
+  assert(original.value,JSON.stringify(original));
+
+  await adapter.killServer();
+  profile.workers.qualified.adapter='mcp';
+  fs.writeFileSync(path.join(adapter.home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
+  await adapter.startServer({DALAN_LEGACY_PROFILE:'0'});
+  const blockedAdapter=await claim(downgraded);
+  assert.match(blockedAdapter.error,/capability_not_available: identified_questions/);
+  assert.equal(adapter.q('SELECT count(*) n FROM claims WHERE request_id=?',downgraded)[0].n,0);
+  assert.equal(adapter.q('SELECT status FROM assignments WHERE request_id=?',downgraded)[0].status,'queued');
+  const retry=await claim(live);
+  assert.equal(retry.value?.claim_id,original.value.claim_id,'an exact retry keeps the live grant');
+  assert.equal(retry.value?.duplicate,true);
+
+  await adapter.killServer();
+  profile.workers.qualified.adapter='protocol-v0';
+  fs.writeFileSync(path.join(adapter.home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
+  await adapter.startServer({DALAN_LEGACY_PROFILE:'0',DOT_BRIDGE_CATALOG_PROFILE:'stable'});
+  const blockedCatalog=await claim(changedCatalog);
+  assert.match(blockedCatalog.error,/capability_not_available: identified_questions/);
+  assert.equal(adapter.q('SELECT count(*) n FROM claims WHERE request_id=?',changedCatalog)[0].n,0);
+  assert.equal(adapter.q('SELECT status FROM assignments WHERE request_id=?',changedCatalog)[0].status,'queued');
   const wrongCatalog=await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:'qualification_wrong_catalog',brief:'Question fixture',inputs:[],expected_output:'answer',execution_scope:'read-only'},delivery:'none',owner_token:'qualification-owner',worker:'qualified',execution:'worker',required_capabilities:['identified_questions']});
   assert.match(wrongCatalog.error,/capability_not_available: identified_questions/);
   assert.equal(adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?','qualification_wrong_catalog')[0].n,0);

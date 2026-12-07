@@ -5,6 +5,12 @@ import { isSensitiveRepoPath, isSourceExemptionPath, withheldRepoPath } from '..
 // Known secret locations and ordinary paths near those boundaries.
 // Columns: path, isSensitiveRepoPath, isSourceExemptionPath. The corpus covers every always-hard name, near misses, nested directories and upper case.
 const cases=[
+  ["reference-implementation/server/data/common-passwords.txt",false,false],
+  ["app/[recordKey]/route.ts",false,true],
+  ["app/[recordKey]/secret-and-token-helpers.ts",false,true],
+  ["app/[recordKey]/auth-token.json",true,false],
+  ["app/[recordKey]/.env.production",true,false],
+  ["app/[recordKey]/identity.pem",true,false],
   ["reference-implementation/server/stores/owner-password-verifier-store.ts",false,true],
   ["src/reset-owner-password.ts",false,true],
   ["auth-token.ts",false,true],
@@ -55,6 +61,8 @@ const cases=[
   ["credential",true,false],
   ["credentials.ts",false,true],
   ["credential-store.json",true,false],
+  ["aws-credentials",true,false],
+  ["credentials/",true,false],
   ["gcp-credentials.json",true,false],
   ["prod-credentials.yaml",true,false],
   ["my-secret.json",true,false],
@@ -125,8 +133,11 @@ const cases=[
   ["src/deep/.ssh/readme.md",true,false],
   ["src/.env.production/index.ts",true,false],
   ["src/kubeconfig.json/nested.ts",true,false],
-  ["src/secrets/readme.md",true,false],
-  ["src/credentials/readme.ts",true,false],
+  ["src/secrets/readme.md",false,true],
+  ["src/credentials/readme.ts",false,true],
+  ["src/credentials/.env.local",true,false],
+  ["src/credentials/secret.json",true,false],
+  ["src/.credentials/readme.ts",true,false],
   ["src/signing/readme.ts",false,true],
   ["src/private-key/readme.md",false,true],
   ["src/.docker/config.json",true,false],
@@ -143,7 +154,7 @@ const cases=[
   [".env.ts",true,false],
   ["src/.ssh/readme.md",true,false],
   ["sign-release.ts",false,true],
-  ["secrets/readme.md",true,false],
+  ["secrets/readme.md",false,true],
   ["passwords.ts",false,true],
   ["owner-credential.ts",false,true],
   ["provider-auth/x.ts",false,true],
@@ -161,4 +172,9 @@ for(const [file,sensitive,exempt] of cases) {
   assert.equal(isSourceExemptionPath(file),exempt,'isSourceExemptionPath: '+file);
   if(sensitive) assert.equal(withheldRepoPath(file),true,'withheldRepoPath: '+file);
 }
+assert.equal(withheldRepoPath('src/credentials',[],{directory:true}),false);
+assert.equal(withheldRepoPath('src/credentials/',[],{directory:true}),false);
+assert.equal(withheldRepoPath('src/credentials'),true);
+assert.equal(withheldRepoPath('src/credentials',['src/credentials'],{directory:true}),true);
+assert.equal(withheldRepoPath('src/.ssh',[],{directory:true}),true);
 console.log('PASS sensitive path boundaries: '+cases.length+' recorded paths');

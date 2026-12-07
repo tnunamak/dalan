@@ -20,11 +20,12 @@ const descriptions={
   'owner-not-found':{status:404,title:'Owner resource not found',detail:'The named resource is unavailable under the supplied owner capability.'},
   'unsupported-method':{status:405,title:'HTTP method not allowed',detail:'Use the documented method for this versioned owner operation.'},
   'owner-store-unavailable':{status:503,title:'Owner store unavailable',detail:'The operation did not return a receipt. Reconcile the original request before retrying.'},
+  'bridge-quiescing':{status:503,title:'Bridge paused for restart',detail:'Retry after the bridge reopens.'},
   'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
 };
 export function ownerProblem(status,raw={}){
   const hidden=raw.code==='owner_access_unavailable'||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
-  const key=hidden||status===404?'owner-not-found':status===405?'unsupported-method':
+  const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
     status>=500?'owner-store-unavailable':'invalid-owner-request';
   // Fixed strings only: do not expose submitted text, keys, URL/query, or
   // enough refusal detail to distinguish wrong-owner from unknown.
