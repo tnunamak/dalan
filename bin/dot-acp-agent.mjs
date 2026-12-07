@@ -230,6 +230,12 @@ async function acquire(s, parsed, ctl) {
   let priorSubmitUncertain = false;
   let conflictExhausted = false;
   const preparedByAttempt=new Map();
+  const clearDefinitiveConflict = rid => {
+    if (currentTurn(s, ctl) && ctl.pending?.rid === rid && ctl.pending.submission_pending) {
+      ctl.pending = null;
+      publishPending(s, ctl);
+    }
+  };
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
@@ -253,7 +259,10 @@ async function acquire(s, parsed, ctl) {
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
-      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      if (row.status === 'cancelled') {
+        clearDefinitiveConflict(rid);
+        throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      }
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
         ...(expected?{continuing:expected}:{}),...(attachment?{decisionAttachment:attachment}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
@@ -263,6 +272,7 @@ async function acquire(s, parsed, ctl) {
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) {
       if(priorSubmitUncertain) throw unconfirmedSubmit();
+      clearDefinitiveConflict(rid);
       throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     }
     const status = ctl.initialStatus??await call('/status', null);

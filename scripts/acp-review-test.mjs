@@ -1749,6 +1749,35 @@ registerCase(116, async () => fixture(async f => {
 
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
 
+for (const [finding, shape] of [[109, 'missing'], [110, 'cancelled']]) {
+  registerCase(finding, async () => fixture(async f => {
+    let submits = 0, allowSubmit = false;
+    f.hook(async ({url, res, json, body, rid}) => {
+      if (url.pathname !== '/submit') return false;
+      submits++;
+      if (allowSubmit) return false;
+      if (shape === 'cancelled' && submits === 3)
+        f.rows.set(rid, {assignment: body.assignment, status:'cancelled'});
+      json(res, {error:'request_id conflict'}, 409);
+      return true;
+    });
+    const root = 'review_definite_conflict_' + shape;
+    const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const brief = '[dot-decision:' + root + ']\nKnown no live work after submit conflict.';
+    const first = await bounded(a.prompt(sid, brief));
+    assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+    assert.equal(submits, 3);
+    assert.equal((await f.state(sid))?.pending ?? null, null);
+    allowSubmit = true;
+    const second = a.prompt(sid, brief);
+    const next = bridge.attemptId(root, shape === 'cancelled' ? 2 : 1);
+    await waitFor(() => f.rows.has(next), 'fresh submit after definitive conflict');
+    assert.equal(submits, 4);
+    f.finish(next, 'AFRESH RESULT');
+    assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+  }));
+}
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
