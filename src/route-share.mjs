@@ -1,7 +1,13 @@
 // These are bounded telemetry labels, never routing or authority inputs.
-const requesterRoutes=['t3_child','mcp','cli','unknown'];
+// Legacy destination labels come from the destination registration; the
+// registry is read without loading any adapter.
+import { legacyDestinationNotices } from './destinations/index.mjs';
+const legacyNotices=legacyDestinationNotices();
+const requesterRoutes=[...legacyNotices.map(notice=>notice.requesterRoute),'mcp','cli','unknown'];
 const wakePaths=['subscription_event','poll_no_wake','unknown'];
-const deliveryPaths=['t3_notification','wait_or_inbox','durable_waiter'];
+const deliveryPaths=[...legacyNotices.map(notice=>notice.deliveryPath),'wait_or_inbox','durable_waiter'];
+const noticeKinds=[...new Set(legacyNotices.flatMap(notice=>notice.kinds))];
+const noticeDeliveryPath=new Map(legacyNotices.map(notice=>[notice.name,notice.deliveryPath]));
 export const normalizeRequesterRoute=x=>requesterRoutes.slice(0,-1).includes(x)?x:null;
 const route=x=>normalizeRequesterRoute(x)??'unknown';
 const counts=labels=>Object.fromEntries(labels.map(label=>[label,0]));
@@ -44,11 +50,11 @@ export function routeShare(db,since,until) {
   const reports=db.prepare(`SELECT a.request_id,a.requester_route,r.receipt_id,
       p.request_id AS protocol,
       (SELECT n.kind FROM notifications n
-        WHERE n.request_id=r.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL
+        WHERE n.request_id=r.request_id AND n.kind IN (${noticeKinds.length?noticeKinds.map(()=>'?').join(','):'NULL'}) AND n.body IS NULL
         ORDER BY n.rowid LIMIT 1) AS notice_kind
     FROM reports r JOIN assignments a ON a.request_id=r.request_id
     LEFT JOIN protocol_jobs p ON p.request_id=r.request_id
-    WHERE r.late=0 AND r.created_at>=? AND r.created_at<?`).all(since,until);
+    WHERE r.late=0 AND r.created_at>=? AND r.created_at<?`).all(...noticeKinds,since,until);
   const native=db.prepare(`SELECT DISTINCT d.delivery_id
     FROM durable_waiter_deliveries d
     JOIN protocol_events e ON e.request_id=d.job AND e.seq=d.event_seq
@@ -61,7 +67,7 @@ export function routeShare(db,since,until) {
       for (const _ of facts) count(deliveries,r,'durable_waiter');
       if(!facts.length) missing++;
     } else if(report.notice_kind) {
-      count(deliveries,r,report.notice_kind==='t3'?'t3_notification':'wait_or_inbox');
+      count(deliveries,r,noticeDeliveryPath.get(report.notice_kind)??'wait_or_inbox');
     } else missing++;
   }
   const {by_path:by_wake_path,by_route_and_path:by_route_and_wake,...workTotals}=work;

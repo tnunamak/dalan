@@ -36,11 +36,25 @@ registerDestination('none',{
 registerDestination('t3',{
   version:'1',
   form:'t3:<thread-id>',
+  // Legacy telemetry labels for this destination: child submissions report
+  // under requesterRoute, and its terminal notifications (its own name plus
+  // 'wait') report under deliveryPath for the named kind.
+  requesterRoute:'t3_child', legacyNoticeKinds:['wait'], legacyNoticeDeliveryPath:'t3_notification',
   // Persisted rows predate strict admission parsing and can carry an opaque short ID.
   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
   parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
+
+// Legacy terminal-notice classification for report telemetry, without
+// loading any adapter: each destination that declares one contributes its
+// child requester-route label, its notice kinds (its name first) and the
+// delivery-path label for notices carrying its own name.
+export function legacyDestinationNotices() {
+  return [...destinations].filter(([,adapter])=>adapter.legacyNoticeDeliveryPath)
+    .map(([name,adapter])=>({name,requesterRoute:adapter.requesterRoute,
+      kinds:[name,...(adapter.legacyNoticeKinds??[])],deliveryPath:adapter.legacyNoticeDeliveryPath}));
+}
 
 function parseAddress(mode,adapter,address) {
   if(!adapter.bare&&(typeof address!=='string'||!address)) return null;

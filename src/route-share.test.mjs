@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {lifecycleMetrics} from './lifecycle.mjs';
 import {Store} from './store.mjs';
+import {legacyDestinationNotices} from './destinations/index.mjs';
+const [legacyNotice]=legacyDestinationNotices();
 
 const assignment = id => ({schema_version:1,request_id:id,brief:'Metrics fixture',inputs:[],
   expected_output:'Metrics fixture',execution_scope:'read-only'});
@@ -22,20 +24,20 @@ test('operator route share separates work, availability paths and logical result
       const first=store.finish(...args);
       assert.equal(store.finish(...args).receipt_id,first.receipt_id);
     };
-    submit('fixture-t3','t3_child',{mode:'t3',threadId:'fixture-thread'});
+    submit('fixture-legacy-notice',legacyNotice.requesterRoute,{mode:legacyNotice.name,threadId:'fixture-thread'});
     submit('fixture-mcp','mcp');
     submit('fixture-cli','cli');
     submit('fixture-legacy',undefined);
     assert.equal(submit('fixture-cli','mcp').duplicate,true);
-    finish('fixture-t3');
+    finish('fixture-legacy-notice');
     finish('fixture-mcp');
     finish('fixture-legacy');
     db.prepare('DELETE FROM notifications WHERE request_id=?').run('fixture-legacy');
     // The same terminal notification was attempted three times. A historical
     // duplicate outbox row is still for the same immutable report receipt.
-    db.exec(`UPDATE notifications SET attempts=3 WHERE request_id='fixture-t3';
+    db.exec(`UPDATE notifications SET attempts=3 WHERE request_id='fixture-legacy-notice';
       INSERT INTO notifications(id,kind,request_id,created_at)
-      SELECT 'second-t3-notice',kind,request_id,created_at FROM notifications WHERE request_id='fixture-t3'`);
+      SELECT 'second-legacy-notice',kind,request_id,created_at FROM notifications WHERE request_id='fixture-legacy-notice'`);
     // Availability can be recorded against a newer submission but name an older queue head.
     db.prepare(`INSERT INTO notifications(id,kind,request_id,body,state,wake_kind,created_at)
       VALUES(?,'event','fixture-cli',?,'delivered','submit',?)`).run('availability-fixture',
@@ -55,10 +57,10 @@ test('operator route share separates work, availability paths and logical result
     assert.equal(got.work.total,5);
     assert.equal(got.result_deliveries.total,2);
     assert.equal(got.result_deliveries.reports_without_delivery_evidence,1);
-    assert.deepEqual(got.work.by_requester_route,{t3_child:1,mcp:1,cli:2,unknown:1});
+    assert.deepEqual(got.work.by_requester_route,{[legacyNotice.requesterRoute]:1,mcp:1,cli:2,unknown:1});
     assert.deepEqual(got.work.by_wake_path,{subscription_event:1,poll_no_wake:1,unknown:3});
-    assert.deepEqual(got.result_deliveries.by_requester_route,{t3_child:1,mcp:1,cli:0,unknown:0});
-    assert.deepEqual(got.result_deliveries.by_delivery_path,{t3_notification:1,wait_or_inbox:1,durable_waiter:0});
+    assert.deepEqual(got.result_deliveries.by_requester_route,{[legacyNotice.requesterRoute]:1,mcp:1,cli:0,unknown:0});
+    assert.deepEqual(got.result_deliveries.by_delivery_path,{[legacyNotice.deliveryPath]:1,wait_or_inbox:1,durable_waiter:0});
     assert.equal(got.work.by_route_and_wake.mcp.subscription_event,1);
     assert.equal(got.work.by_route_and_wake.cli.unknown,1);
     assert.doesNotMatch(JSON.stringify(got),/fixture-|INERT_/);
