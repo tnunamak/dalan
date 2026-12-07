@@ -24,7 +24,8 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
+  const exact = slice('async function flushPatchObservations(', '\n// ---------------------------------------------------------------- the turn') +
+    slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
   const repositoryContext = 'Fixture requester repository context.';
