@@ -672,6 +672,7 @@ async function waitLoop(s, ctl, say, client) {
   let outageSince = null;
   let reportedWaiterConflict = false;
   let breakActive = false;
+  let recoverSavedAnswers = true;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
@@ -719,6 +720,21 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'timeout') {
+      if (recoverSavedAnswers && !ctl.pending.decisionAttachment?.handle) {
+        const dir = path.join(P.stateDir, 'answers', ctl.pending.rid + '.answers');
+        try {
+          if (fs.existsSync(dir)) await handleQuestions(s, ctl, say, client, r, { savedOnly: true });
+          recoverSavedAnswers = false;
+        } catch (error) {
+          if (ctl.cancelled) return { cancelled: true };
+          const message = String(error?.message ?? error);
+          if (ctl.lastQuestionError !== message) {
+            ctl.lastQuestionError = message;
+            await say('agent_message_chunk', 'A saved worker answer is still awaiting delivery; retrying.\n\n');
+          }
+        }
+        if (ctl.cancelled) return { cancelled: true };
+      }
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
       const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
@@ -782,7 +798,7 @@ async function relayProgress(s, ctl, say, row) {
   ctl.pending.progress_count = progress.length;
   publishPending(s, ctl);
 }
-async function handleQuestions(s, ctl, say, client, notice) {
+async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false } = {}) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
   const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed
@@ -799,6 +815,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
     if (!q) continue;
     const purpose = q.purpose ?? 'clarification';
     const expectedRespondent = purpose === 'clarification' ? 'parent_agent' : 'human_owner';
+    if (savedOnly && expectedRespondent !== 'parent_agent') continue;
     const identity = {work_id:rid, question_id:q.question_id, purpose, expected_respondent:expectedRespondent};
     if (expectedRespondent === 'human_owner') {
       if (!ctl.humanNotices?.has(q.question_id)) {
@@ -810,6 +827,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
     // An answer saved before a restart is sent again as saved; the parent is not asked a second time.
     const saved = readJournal(journalPath(receiptsDir, rid, q.question_id), rid, q.question_id);
     let text = saved && saved.state !== 'committed' ? saved.text : null;
+    if (savedOnly && text === null) continue;
     if (text === null) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
       let response;
@@ -858,7 +876,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
     if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
-  if (ctl.cancelled) return;
+  if (ctl.cancelled || savedOnly) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
