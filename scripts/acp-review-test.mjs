@@ -1757,12 +1757,12 @@ registerCase(111, async () => fixture(async f => {
   f.hook(async ({ url, body, res, json }) => {
     if (url.pathname !== '/submit') return false;
     f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
-    json(res, { status: 'queued', admission: { note: 'x'.repeat(500000) } }); return true;
+    json(res, { status: 'queued', admission: { start: 'queued', ahead: { count: 3, oldest_age_ms: 240000 } } }); return true;
   });
   const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during the admission notice`);
   await waitFor(() => f.rows.has(rid), 'submitted');
-  await sleep(50);
+  await waitFor(() => a.rawText('agent_message_chunk').includes('Admission:'), 'admission notice emitted');
   a.cancel(sid);
   assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
   assert.doesNotMatch(a.rawText('agent_message_chunk'), /patch for .* matches the working tree/,
