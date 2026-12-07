@@ -103,6 +103,12 @@ function omittedPinnedReadScope(assignment) {
     typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
     (input.head_sha===undefined||input.head_sha===input.base_sha)&&input.input_patch===undefined;
 }
+// Exact spellings of one repository: github.com/o/r, https://github.com/o/r, a trailing .git or a trailing slash all mean o/r.
+// Anything else stays as written, so the repository policy still sees and refuses what the caller sent.
+export function canonicalGithubRepo(repo) {
+  const bare=repo.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i,'').replace(/\/$/,'').replace(/\.git$/,'');
+  return bare!==repo&&/^[\w.-]+\/[\w.-]+$/.test(bare)?bare:repo;
+}
 export function renderAssignment(assignment) {
   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
   if(assignment.objective===undefined&&assignment.stop_rule===undefined) return assignment;
