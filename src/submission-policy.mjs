@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
+import { decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
@@ -93,15 +94,25 @@ function warnOutputDirectoryMentions(outputs,text,warn) {
   }
 }
 const outputBlock=list=>`${outputPathsHeading}\n${list.join('\n')}`;
+// An explicitly chosen pinned repository is a read request, not a write grant.
+function omittedPinnedReadScope(assignment) {
+  const input=assignment.inputs?.length===1?assignment.inputs[0]:null;
+  return assignment.execution_scope==='read-only'&&assignment.scope_paths===undefined&&assignment.read_paths===undefined&&
+    assignment.read_list===undefined&&assignment.scope_text===undefined&&assignment.protocol===undefined&&
+    (assignment.output_paths===undefined||assignment.output_paths.length===0)&&
+    typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
+    (input.head_sha===undefined||input.head_sha===input.base_sha)&&input.input_patch===undefined;
+}
 export function renderAssignment(assignment) {
   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
   if(assignment.objective===undefined&&assignment.stop_rule===undefined) return assignment;
   if(typeof assignment.objective!=='string'||!assignment.objective.trim()||typeof assignment.stop_rule!=='string'||!assignment.stop_rule.trim()) throw new Error('structured assignment requires objective and stop_rule');
   const scope=assignment.scope_paths===undefined||assignment.scope_paths?.length===0?[]:paths(assignment.scope_paths,'scope_paths');
-  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length) throw new Error('structured repository assignment requires scope_paths');
+  const defaultsToRepository=omittedPinnedReadScope(assignment);
+  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length&&!defaultsToRepository) throw new Error('structured repository assignment requires scope_paths');
   const revisions=(assignment.inputs||[]).map(i=>i.github_repo?`${i.github_repo} at ${i.head_sha||i.base_sha}`:JSON.stringify(i)).join('\n')||'No repository inputs';
   const outs=Array.isArray(assignment.output_paths)&&assignment.output_paths.length&&assignment.output_paths.every(p=>typeof p==='string')?`\n\n${outputBlock(assignment.output_paths)}`:'';
-  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\nRead allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
+  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
 }
 function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
@@ -116,7 +127,7 @@ function loadPolicy() {
   }
   const legacyLocation=()=>new Error('policy_legacy_location: the submission policy is at the legacy location; move it into the service home');
   const unreadable=()=>new Error('policy_unreadable: could not read the service submission policy');
-  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome, stat;
+  let entry, legacyEntry, resolved, resolvedLegacy, canonicalHome;
   try {
     entry=fs.lstatSync(file,{throwIfNoEntry:false});
     if(differentHomes) {
@@ -128,7 +139,6 @@ function loadPolicy() {
     if(entry) {
       resolved=fs.realpathSync(file);
       canonicalHome=fs.realpathSync(serviceHome);
-      stat=fs.statSync(resolved);
       if(legacyEntry) {
         try { resolvedLegacy=fs.realpathSync(legacy); }
         catch(error) { if(!['ENOENT','ELOOP','ENOTDIR'].includes(error.code)) throw error; }
@@ -141,10 +151,18 @@ function loadPolicy() {
   }
   if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
   const relative=path.relative(canonicalHome,resolved);
-  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()) throw unreadable();
-  if((stat.mode&0o777)!==0o600) throw new Error('submission policy must be mode 0600');
-  let raw;
-  try { raw=fs.readFileSync(resolved,'utf8'); } catch { throw unreadable(); }
+  if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)) throw unreadable();
+  // The service owner controls the policy directory. Validate and read one file snapshot during rotation.
+  const modeError=new Error('submission policy must be mode 0600');
+  let fd, raw;
+  try {
+    fd=fs.openSync(resolved,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()) throw unreadable();
+    if((stat.mode&0o777)!==0o600) throw modeError;
+    raw=fs.readFileSync(fd,'utf8');
+  } catch(error) { throw error===modeError?error:unreadable(); }
+  finally { if(fd!==undefined) fs.closeSync(fd); }
   let p;
   try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
   if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
@@ -161,37 +179,26 @@ function loadPolicy() {
   });
   return {version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions};
 }
-// Shared names and suffixes retain the same boundaries for both sensitive-path rules.
-const alwaysHardNames=String.raw`\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.htpasswd|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|sign[-_][^/]*release[^/]*`;
-const sensitivePathTail=String.raw`(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$`;
-const alwaysHard=new RegExp(`(?:^|/)(?:${alwaysHardNames})${sensitivePathTail}`,'i');
-const hardPath=new RegExp(String.raw`(?:^|/)(?:${alwaysHardNames}|service[-_]account(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|[^/]*(?:credentials?|private[-_.]?key|gpg[-_.]?secret)[^/]*|(?:[^/]*[-_.])?signing(?:[-_.][^/]*)?)${sensitivePathTail}`,'i');
-// "token" alone is not a credential: tokens.css and design-tokens.json are design tokens. A token file is sensitive when a
-// credential word qualifies it (auth-token, access_token, gh-tokens.txt, npm.token), or it is a bare `token` file or a
-// `tokens.txt|env|key|secret`. Plain `tokens/` and `tokens.json` are the usual design-token names and pass.
-const credentialToken=/(?:^|[\/_.-])(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?(?=[\/_.-]|$)|(?:^|\/)\.?token(?:\.(?:txt|json|env|yaml|yml|key|secret|cfg|conf|ini))?(?=\/|$)|(?:^|\/)\.?tokens\.(?:txt|env|key|secret)(?=\/|$)|(?:^|[\/_.-])tokens?[-_.](?:secret|key|env)(?=[\/_.-]|$)/i;
-const softPath=new RegExp(`(?:^|\\/)[^/]*(?:auth|secret|credential)[^/]*(?:\\/|$)|(?:^|[\\/_.-])sign(?:ing|ature)?(?=[\\/_.-]|$)|${credentialToken.source}`,'i');
-// Source, test and documentation files often name credentials as code topics rather than secret material. Apply only the
-// name rules that mark secret material regardless of extension; secret content is still refused by secretContent, and
-// policy-listed paths by sensitive_paths. Shell scripts and SQL keep every name rule because they can hold secrets as plain
-// variables, which secretContent does not catch.
-const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix)$/i;
-// A host pin may expose reviewed source code with a sensitive-looking filename (for example credentials.ts), but never a
-// credential store, key, environment file, or file below a secret/credentials data directory.
+// Known secret locations and file formats. A word in an ordinary source or
+// documentation filename is not evidence of a secret.
+const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|secrets?|credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
+const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
+const credentialStoreFormat=String.raw`(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|bak|env|properties|csv)`;
+// Prefixed stores need a known data format. Source and document suffixes still pass.
+const credentialStore=new RegExp(String.raw`(?:^|/)\.?(?:${credentialStoreName}(?:\.${credentialStoreFormat})?|[^/]+[-_.]${credentialStoreName}\.${credentialStoreFormat})$`,'i');
+const secretBackupSuffix=/(?:(?:\.(?:bak|backup|orig|old|save))|~)+$/i;
+// Bare token stores are distinct from names such as design-tokens.json.
+const tokenStore=/(?:^|\/)(?:\.?token(?:\.(?:txt|json|env|ya?ml|key|secret|cfg|conf|ini))?|\.?tokens\.(?:txt|env|key|secret))$/i;
+const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
 export function isSourceExemptionPath(file) {
-  return typeof file==='string'&&(codeFile.test(file)||/\.sql$/i.test(file))&&!alwaysHard.test(file)&&!passwordName.test(file)&&!secretDirectory.test(file);
+  return typeof file==='string'&&codeFile.test(file)&&!hardPath(file);
 }
-// In a code file's own name, the precise secret words still mark secret material (credentials.ts, secrets.py, private-key.ts,
-// service-account.ts, owner-credential.ts); a word inside a longer name (logout-cancels-credential-setup.test.ts) does not.
-const codeSecretName=/(?:^|\/)(?:credentials?|secrets?|private[-_.]?key|service[-_.]?account|[^/]*[-_.](?:credentials?|secrets?))\.[^/.]+$/i;
-// Password stores are secret material by name in any form.
-const passwordName=/(?:^|\/)(?:\.?htpasswd|shadow|[^/]*passw(?:or)?ds?(?:\.[^/]*)?)$/i;
-const secretDirectory=/(?:^|\/)(?:secrets?|credentials?)\//i;
-const hardName=file=>passwordName.test(file)||(codeFile.test(file)?alwaysHard.test(file)||codeSecretName.test(file)||secretDirectory.test(file):hardPath.test(file));
-// The soft rule reads the file name only: a directory named for what its code does (provider-auth/, unified-auth-data-access/)
-// marks no secret. The hard rules still read every segment (secrets/, .ssh/).
-// A name without an extension is usually a directory (add-agent-authored-connectors): only the credential-token pattern applies.
-const softName=file=>{ if(codeFile.test(file)) return false; const base=file.split('/').pop(); return base.includes('.')?softPath.test(base):credentialToken.test(base)||/secret|credential/i.test(base); };
+const knownSecretPath=file=>secretLocation.test(file)||credentialStore.test(file)||tokenStore.test(file);
+const hardPath=file=>{
+  if(knownSecretPath(file)) return true;
+  const original=file.replace(secretBackupSuffix,'');
+  return original!==file&&knownSecretPath(original);
+};
 // A host path the worker is told to read (never a repository path); other leading-slash tokens in prose are routes (/v1, /me).
 // A token shaped like a file (a path, a dotfile, a home path or a known file extension), not an identifier like input.privateKey.
 const fileShaped=file=>/[\/~$]/.test(file)||file.startsWith('.')||sourceExtension.test(file);
@@ -215,30 +222,38 @@ function pathTokens(text) {
 // spelling so a token inside $CONFIG_DIR/client.toml cannot become a repo path.
 function externalPathMentions(text) {
   const pattern=/(?<![A-Za-z0-9_./:@)\]}<-])((?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})[\/\\]|[A-Za-z]:[\/\\]|\\\\)[^\s`"'<>;,!?]*)/g;
-  // Only variable, drive and UNC spellings are external. Plain absolute and home paths (/etc/hosts, ~/.tmp/x.txt) keep their existing refusal: submission-policy-e2e and submission-lint-test pin it.
+  // Capture variable, drive and UNC spellings before splitting ordinary path tokens.
   return [...text.matchAll(pattern)];
 }
 function mentionedPaths(text,knownPaths=[]) {
-  const known=new Set(knownPaths.flatMap(file=>{const parts=file.split('/');return [file,...parts.slice(0,-1).map((_,i)=>parts.slice(0,i+1).join('/'))];}));
-  const authoritative=file=>known.has(file)||knownPaths.some(scope=>file.startsWith(`${scope}/`));
-  const unwrap=file=>{const name=file.replace(/^_+|_+$/g,'');return file.startsWith('_')&&file.endsWith('_')&&(known.has(name)||hardPath.test(name)||(name.startsWith('@')&&(known.has(name.slice(1))||hardPath.test(name.slice(1)))))?name:file;};
+  const roots=new Set(knownPaths),known=new Set(roots);
+  for(const file of roots) for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) known.add(file.slice(0,i));
+  const authoritative=file=>{
+    if(known.has(file)) return true;
+    for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) if(roots.has(file.slice(0,i))) return true;
+    return false;
+  };
+  const unwrap=file=>{const name=file.replace(/^_+|_+$/g,'');return file.startsWith('_')&&file.endsWith('_')&&(known.has(name)||hardPath(name)||(name.startsWith('@')&&(known.has(name.slice(1))||hardPath(name.slice(1)))))?name:file;};
   // Names written with a slash (./old.mjs, Makefile/) stay explicit paths after normalization.
   const explicit=new Set(),external=new Set();
   const hostMentions=externalPathMentions(text);
   const tokens=[...hostMentions,...pathTokens(text).filter(m=>!hostMentions.some(h=>m.index>=h.index&&m.index<h.index+h[0].length))];
   const candidates=tokens.map(m=>{
-    const outside=hostMentions.includes(m),file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
-    if(file!==null) {
-      if(outside) external.add(file);
-      if(m[1].includes('/')) explicit.add(file);
-    }
+    const outside=hostMentions.includes(m);
+    let file=outside?m[1].replace(/[.)]+$/,''):normalize(m);
+    if(file===null) return null;
+    // HOME is a known host location. Keep it out of the warning-only variable path set.
+    const homePrefix=outside&&/^\$(?:HOME|\{HOME\})[/\\]/.exec(file);
+    if(homePrefix) file='$HOME/'+file.slice(homePrefix[0].length).replaceAll('\\','/');
+    else if(outside) external.add(file);
+    if(homePrefix||m[1].includes('/')) explicit.add(file);
     return file;
   });
   function normalize(m) {
     const raw=m[1];
     // A JSX/HTML tag name right after `<` or `</` (</Button>, <Card.Header>, <Icon />) is markup, not a path. A hard
     // sensitive name in that position (<credentials>) is still treated as a reference.
-    if(text[m.index-1]==='<'&&/^\/?[A-Za-z][A-Za-z0-9_.:-]*$/.test(raw)&&!hardPath.test(raw.replace(/^\//,''))) return null;
+    if(text[m.index-1]==='<'&&/^\/?[A-Za-z][A-Za-z0-9_.:-]*$/.test(raw)&&!hardPath(raw.replace(/^\//,''))) return null;
     if(authoritative(raw)) return raw;
     // A leading slash inside an HTTP URL is not a host filesystem reference.
     if(/https?:\/$/i.test(text.slice(0,m.index))) return null;
@@ -246,7 +261,7 @@ function mentionedPaths(text,knownPaths=[]) {
     if(authoritative(file)) return file;
     file=unwrap(file);
     const referenced=unwrap(file.replace(/^@/,''));
-    if(file.startsWith('@')&&(authoritative(referenced)||referenced.includes('/')||referenced.startsWith('.')||sourceExtension.test(referenced)||hardPath.test(referenced))) file=referenced;
+    if(file.startsWith('@')&&(authoritative(referenced)||referenced.includes('/')||referenced.startsWith('.')||sourceExtension.test(referenced)||hardPath(referenced))) file=referenced;
     if(authoritative(file)) return file;
     if(/^(?:~\/|\$HOME\/|\/)/.test(file)) return file;
     return file.replace(/^\.\//,'').replace(/^[ab]\//,'');
@@ -260,9 +275,9 @@ function mentionedPaths(text,knownPaths=[]) {
     if(/^(?:e\.g\.|i\.e\.)\/(?:e\.g|i\.e)\.?$/i.test(file)) return false;
     if(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\//.test(file)) return false;
     if(/^(?:~\/|\$HOME\/|\/)/.test(file)) return true;
-    if(file.startsWith('.')) return hardPath.test(file)||file.includes('/');
+    if(file.startsWith('.')) return hardPath(file)||file.includes('/');
     if(file.includes('/')) return sourceExtension.test(file)||file.split('/').some(part=>part.includes('.'));
-    return sourceExtension.test(file)||(file.includes('.')&&hardPath.test(file));
+    return sourceExtension.test(file)||(file.includes('.')&&hardPath(file));
   });
   return Object.assign(found,{explicit,external});
 }
@@ -337,21 +352,33 @@ function codeInDiffFences(brief,inspect) {
   closeHunk(!(oldLeft>0||newLeft>0));
   return out.join('\n');
 }
-const allowListMarker='Read allow-list (scope_paths';
-export const allowListHeading=`${allowListMarker}; every path below, and everything under a listed directory, may be read):`;
+export const allowListHeading='Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
+const allowListBlock=(list,more=0)=>{
+  const lines=[allowListHeading,...list];
+  if(more) lines.push(`...and ${more} more paths in scope_paths, all readable`);
+  return lines.join('\n');
+};
 const vagueExclusion=/\[excluded (?:file|path)\]|\b(?:omitted|excluded) by policy\b/i;
 function withAllowList(result,warn) {
   if(vagueExclusion.test(result.brief)) warn('the brief mentions an excluded file without naming it; the worker\'s reviewer then refuses in-scope reads that look like it. Name the path, or drop the sentence: the bridge scope note names dropped sensitive files');
   const scope=result.scope_paths||[];
   // The whole repository ('.', the ACP scope) needs no list.
-  if(!scope.length||scope.includes('.')||result.brief.includes(allowListMarker)||result.brief.includes('\nRead allow-list:\n')) return result;
+  if(!scope.length||scope.includes('.')) return result;
+  const blocks=result.brief.split('\n\n');
+  if(blocks.includes(allowListBlock(scope))||blocks.includes(`Read allow-list:\n${scope.join('\n')}`)) return result;
+  // A previous admission may have emitted the exact prefix that fit its brief.
+  for(const block of blocks) {
+    if(!block.startsWith(`${allowListHeading}\n`)) continue;
+    const count=block.split('\n').length-2;
+    if(count>0&&count<scope.length&&block===allowListBlock(scope.slice(0,count),scope.length-count)) return result;
+  }
   const head=`\n\n${allowListHeading}\n`;
   const room=Math.min(submissionLimits.brief-bytes(result.brief),submissionLimits.instructions-(bytes(result.brief)+bytes(result.expected_output)+bytes(result.execution_scope||'')+bytes(typeof result.scope_text==='string'?result.scope_text:'')+bytes(scope.join('\n'))))-bytes(head)-80;
   const listed=[];let used=0;
   for(const p of scope) { if(used+bytes(p)+1>room) break; listed.push(p);used+=bytes(p)+1; }
   if(!listed.length) { warn('the brief has no room for the scope_paths allow-list; the worker\'s reviewer may refuse in-scope reads'); return result; }
   const more=scope.length-listed.length;
-  const expanded={...result,brief:`${result.brief}${head}${listed.join('\n')}${more?`\n...and ${more} more paths in scope_paths, all readable`:''}`};
+  const expanded={...result,brief:`${result.brief}\n\n${allowListBlock(listed,more)}`};
   const n=bytes(expanded.brief);
   if(n>submissionLimits.brief) throw Object.assign(new Error(`brief: ${n} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${n-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   return expanded;
@@ -359,32 +386,31 @@ function withAllowList(result,warn) {
 // The brief names the files the job may create; the worker's reviewer judges a write by the brief's prose. Idempotent.
 function withOutputPaths(result) {
   const list=result.output_paths||[];
-  if(!list.length||result.brief.includes(outputPathsHeading)) return result;
-  const brief=`${result.brief}\n\n${outputBlock(list)}`;
+  if(!list.length) return result;
+  const block=outputBlock(list);
+  if(result.brief.split('\n\n').includes(block)) return result;
+  const brief=`${result.brief}\n\n${block}`;
   const expanded={...result,brief},n=bytes(brief);
   if(n>submissionLimits.brief) throw Object.assign(new Error(`brief: ${n} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${n-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   return expanded;
 }
-// The scope deny rule as a yes/no on one repository path: hard names (keys, env files, credential stores), the soft credential/auth/
-// signing name lint, a router-group spelling of a hard name, and the owner's `sensitive_paths`. Submit uses these rules to refuse or drop
-// scope paths; the check sandbox uses them to mask the same files (src/workspace.mjs). Exceptions are per-submission and do not unmask.
-// A refusal caused by one sensitive path carries that path as `sensitive_path`, apart from its display text.
+// The same path rules protect submission, input delivery and the check sandbox.
+// A one-path refusal carries the path separately from the display text.
 const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensitive_path:file});
-const hardSensitiveRepoPath=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
+const hardSensitiveRepoPath=file=>hardPath(file)||(hasRouterSyntax(file)&&hardPath(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
 const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
 export function isSensitiveRepoPath(file,policyPaths=[]) {
-  return hardSensitiveRepoPath(file)||softName(file)||ownerSensitiveRepoPath(file,policyPaths);
+  return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
 }
-// Soft ancestors describe a code topic, not a credential store. Keep the
-// established source exception, but never for a hard or owner-denied ancestor.
+export function matchesCredentialPathTerm(file,terms=[]) {
+  const name=file.normalize('NFC').toLowerCase();
+  return terms.some(term=>name.includes(term.normalize('NFC').toLowerCase()));
+}
 export function withheldRepoPath(file,policyPaths=[],{directory=false}={}) {
-  if(directory) return hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths);
   if(isSensitiveRepoPath(file,policyPaths)) return true;
+  if(directory) return false;
   const parts=file.split('/');
-  return parts.slice(1).some((_,i)=>{
-    const ancestor=parts.slice(0,i+1).join('/');
-    return hardSensitiveRepoPath(ancestor)||(!codeFile.test(file)&&softName(ancestor));
-  });
+  return parts.slice(1).some((_,i)=>hardSensitiveRepoPath(parts.slice(0,i+1).join('/')));
 }
 // The owner's sensitive_paths, or an error message when the policy file cannot be read (execution callers must fail closed).
 export function sensitivePolicyPaths() {
@@ -409,11 +435,30 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
   }
 }
-export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker}={}) {
+// Only the private continuing owner route selects this mode. Inert prose
+// cannot grow a repository allow-list; actual declarations still use all normal
+// repository/path policy, input-patch checks, worker authority and exclusions.
+export function validateSubmission(assignment,options={}) {
+  if(options.privateOwnerProse===true) {
+    const rendered=renderAssignment(assignment);
+    const snapshot=decodeRequesterLocalContext(rendered.brief);
+    const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
+    const normalized=validateSubmissionBase(base,options,true);
+    return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
+  }
+  return validateSubmissionBase(assignment,options,false);
+}
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
+  if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
   let rendered=renderAssignment(assignment);
+  const denyTerms=rendered.deny_path_terms===undefined?[]:rendered.deny_path_terms;
+  if(Object.hasOwn(rendered,'deny_path_terms')&&(rendered.execution_scope!=='implementation'||
+    !Array.isArray(denyTerms)||denyTerms.length>128||denyTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))) {
+    throw new Error('invalid deny_path_terms: expected credential path terms for an implementation assignment');
+  }
   const briefBytes=cap(rendered.brief,submissionLimits.brief,'brief');
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');
@@ -422,7 +467,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     const total=instructionBytes(r);
     if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
   };
-  checkInstructionSize(rendered);
+  checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
@@ -437,10 +482,9 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   }
   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
-  const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
-  if(input&&rendered.execution_scope==='implementation'&&!review&&scope.length===1&&
-      /(?:\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)(?:test_.+\.py|[^/]+_test\.(?:go|py))$)/i.test(scope[0]))
-    throw new Error('implementation code pointer is a test file; add the production source file to scope_paths');
+  const defaultsToRepository=!!input&&!pagedReadPrior&&inheritedExclusions.length===0&&sensitiveScopeOverride===null&&omittedPinnedReadScope(rendered);
+  const scope=defaultsToRepository?['.']:rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
+  const narrowSensitive=excludeSensitive||defaultsToRepository;
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
@@ -452,19 +496,19 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   }
   const exception=sensitiveScopeOverride===null?null:p.exceptions.find(e=>e.id===sensitiveScopeOverride&&e.github_repo===input?.github_repo);
   if(sensitiveScopeOverride!==null&&!exception) throw new Error('unknown sensitive scope override');
-  // Shared facts keep the directory exclusion policy and the explicit path refusal aligned.
-  const hardSensitive=file=>hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
-  const sensitiveReason=file=>hardSensitive(file)?'hard sensitive path (credential, key or signing material)':policyEntry(file)?'listed in the submission policy sensitive_paths':'name matches the credential, auth or signing lint';
-  const sensitiveRefusal=file=>{
-    const entry=policyEntry(file), base=file.split('/').at(-1);
-    const rule=entry?'owner sensitive_paths entry '+entry:'soft sensitive name: '+(/auth/i.test(base)?'auth':/secret/i.test(base)?'secret':/credential/i.test(base)?'credential':/(?:^|[_.-])sign(?:ing|ature)?(?=[_.-]|$)/i.test(base)?'signing':'credential-style token name');
-    return sensitivePathError(`sensitive scope path: ${file}; ${rule}; rename the file or redact it and give it a name that does not look like a secret, or leave it out of scope_paths`,file);
-  };
+  const sensitiveReason=file=>hardSensitiveRepoPath(file)?'hard sensitive path (credential, key or signing material)':'listed in the submission policy sensitive_paths';
+  const sensitiveRefusal=file=>sensitivePathError(`sensitive scope path: ${file}; owner sensitive_paths entry ${policyEntry(file)}; leave it out of scope_paths`,file);
+  const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
+  const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
   function inspectPath(file) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
-    if(hardSensitive(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
-    if((softName(file)||policyEntry(file))&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
+    if(hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    if(matchesCredentialPathTerm(file,denyTerms)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
+    const parts=outputPathKeys[3](file).split('/');
+    if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
+      throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
+    if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
   for(const file of scope) inspectPath(file);
   // output_paths: shape here, the pinned tree below. Review mode is read-only, so it takes no output file.
@@ -475,18 +519,34 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     if(input.input_patch) throw new Error('output_paths cannot be combined with input_patch: the patch is applied to the workspace and would count as a change outside output_paths. Submit the input patch as a separate job, or push it and pin head_sha');
     for(const file of outputs) {
       try { inspectPath(file); }
-      catch(error) { throw new Error(`output_paths: ${error.message}. Name the new file so that it does not look like credential, auth or signing material`); }
+      catch(error) { throw new Error(`output_paths: ${error.message}. Choose an output path outside the protected locations`); }
     }
   }
   const outputSet=new Set(outputs);
+  const canPage=allowPagedReadScope&&narrowSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
+    !outputs.length&&input&&input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha);
+  if(pagedReadPrior) {
+    const prior=assignmentInput(pagedReadPrior),priorFiles=new Set(pagedReadPrior.scope_paths);
+    if(!canPage||input.github_repo!==prior.github_repo||input.base_sha!==prior.base_sha||scope.some(file=>!priorFiles.has(file))) {
+      throw new Error('a correction must keep the pinned revision and stay within the prior paged read scope');
+    }
+  }
+  const paged=(files)=>{
+    const note='Use list_files to see the approved files. Use read_file to read them at the pinned revision.';
+    const brief=rendered.brief.includes(note)?rendered.brief:`${rendered.brief}\n\n${note}`;
+    cap(brief,submissionLimits.brief,'brief');
+    const result={...rendered,brief,scope_paths:files,paged_read_scope:true,
+      ...(rendered.read_list!==undefined?{read_list:files}:{}),...(rendered.read_paths!==undefined?{read_paths:files}:{})};
+    checkInstructionSize({...result,scope_paths:[]});
+    return result;
+  };
   const namedPaths=submissionNamedCheckPaths(rendered,{review,policyPaths:p.sensitive_paths});
   // Unified-diff /dev/null markers are sentinels, not filesystem requests. An exact exclusion diagnostic grants no
   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
   // a well-formed, actually sensitive name from instruction references.
   // Only a standalone quoted path is a display note. It cannot grant access.
-  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$HOME\/|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(line,quote,file)=>{
-    if(!file.startsWith('/')&&!file.startsWith('~/')&&!file.startsWith('$HOME/')&&!file.startsWith('../')) return line;
-    inspectPath(file);
+  const scopedBrief=inertOwnerProse?'':rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
+    inspectPath(file.replaceAll('\\','/'));
     return 'note: [external path, not an input]';
   });
   const instructionBrief=scopedBrief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
@@ -498,10 +558,10 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
   // A name in code is a reference, not a read. The worker reads only scope files, and every scope and diff file gets inspectPath.
   // A code token refuses only when it points at host secret material (for example, ~/.ssh/id_rsa) or a policy-listed path.
   const inspectCode=(file,raw=file)=>{
-    if(hostPath.test(raw)&&hardPath.test(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
+    if(hostPath.test(raw)&&hardPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
-  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,rendered.objective||'',rendered.stop_rule||'',JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
+  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
   warnOutputDirectoryMentions(outputs,text,warn);
   if(input) {
     for(const list of text.matchAll(/(?:read[- ](?:allow[- ]?list|list|paths)|allowed (?:files|paths))[ \t]*:[ \t]*(?:\n)?([^\n]*(?:\n(?!\n)[^\n]+)*)/gi)) {
@@ -513,11 +573,14 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     }
   }
   const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
-  const dropped=[];let narrowedScope=null;
+  // Every implementation directory keeps its write grant while withholding sensitive files.
+  // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
+  const withholdImplementation=rendered.execution_scope==='implementation';
+  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null;
   const firstPass=mentionedPaths(text,scope);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
-    if(bare&&bareWord(file)&&!hardPath.test(file)) continue;
+    if(bare&&bareWord(file)&&!hardPath(file)) continue;
     // Repository work resolves every mention against the tree below; without a repository, mentions are only inspected.
     if(input) continue;
     inspectPath(file);
@@ -538,14 +601,30 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // A free-form read-only or review assignment may grow its scope by the files its own brief names and its PR changes: the
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
-    const growable=(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
+    const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
     const added=[],undeclared=[],fixable=[],ambiguous=[],mentionedAs=new Map();
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
     const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else fixable.push(file); };
-    const treeFiles=new Set(scan.files),isTreeDir=file=>scan.files.some(f=>f.startsWith(`${file}/`));
+    const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(text,[...scope,...scan.files]);
+    // Index only the suffixes the brief mentions. Keep tree order for ambiguity
+    // diagnostics and recheck matches against the scope as that scope grows.
+    const mentions=new Set(treePass),suffixMatches=new Map();
+    const indexMatch=(suffix,file)=>{
+      if(!mentions.has(suffix))return;
+      if(!suffixMatches.has(suffix))suffixMatches.set(suffix,[]);
+      suffixMatches.get(suffix).push(file);
+    };
+    for(const file of scan.files) {
+      indexMatch(file,file);
+      for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) {
+        treeDirs.add(file.slice(0,i));
+        indexMatch(file.slice(i+1),file);
+      }
+    }
+    const isTreeDir=file=>treeDirs.has(file);
     for(const file of treePass) {
       if(file===input.github_repo||outputSet.has(file)) continue;
       if(treePass.external.has(file)) {
@@ -553,14 +632,15 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);
         continue;
       }
+      if(file.startsWith('$HOME/')) inspectPath(file);
       const bare=bareToken(file)&&!treePass.explicit.has(file);
-      if(bare&&bareWord(file)&&!hardPath.test(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
+      if(bare&&bareWord(file)&&!hardPath(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
       if(within(file,scope)) { inspectPath(file);continue; }
       if(scope.some(s=>s.startsWith(`${file}/`))) continue;
       // A bare filename (README.md) names a file only when it resolves to exactly one tree path.
       if(bare) {
-        const matches=scan.files.filter(f=>f===file||f.endsWith(`/${file}`));
+        const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { inspectPath(matches[0]);want(matches[0],file);continue; }
         // A file name the tree lacks (gh-tokens.txt, secrets.yaml) may point the worker at a host file: full inspect. An identifier
@@ -570,13 +650,15 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
         ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), or remove the mention`);
         continue;
       }
-      if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
-      if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      if(!hostPath.test(file)) {
+        if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
+        if(isTreeDir(file)) { inspectPath(file);warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+      }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
-      if(fileShaped(file)&&(hardName(file)||(hasRouterSyntax(file)&&hardName(file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,''))))) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+      if(fileShaped(file)&&hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
       // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
@@ -588,7 +670,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       if(!file.startsWith('/')) {
         const invalid=hasRouterSyntax(file)||file.split('/').includes('..')||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
         if(invalid) { undeclared.push(file);continue; }
-        const matches=scan.files.filter(f=>f.endsWith(`/${file}`));
+        const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { inspectPath(matches[0]);want(matches[0],file);continue; }
         if(matches.length) { ambiguous.push(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`);continue; }
@@ -615,8 +697,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches
     // an existing tree path, directory or PR-diff path after lowercasing or NFC normalization (or both) would overwrite it there.
     const lookalikeKeys=outputPathKeys.slice(1);
-    const existingPaths=new Set([...scan.files,...scan.diffFiles]);
-    for(const f of scan.files) for(let i=f.indexOf('/');i>0;i=f.indexOf('/',i+1)) existingPaths.add(f.slice(0,i));
+    const existingPaths=new Set([...treeFiles,...scan.diffFiles,...treeDirs]);
     const lookalikes=lookalikeKeys.map(key=>{const byKey=new Map();for(const e of existingPaths) { const k=key(e); if(!byKey.has(k)) byKey.set(k,e); } return byKey;});
     // The output itself or any ancestor directory: an exact existing path is handled by the branches below, not here.
     const lookalikeOf=file=>{
@@ -637,7 +718,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       else if(parent) taken.push(`${file} cannot be created: ${parent} is a file at ${input.head_sha||input.base_sha}; choose a path whose parent directories are not files`);
     }
     if(taken.length) throw new Error(`output_paths: ${taken.join('\n')}`);
-    const unknown=scope.filter(s=>s!=='.'&&!scan.files.some(f=>f===s||f.startsWith(`${s}/`))&&!scan.diffFiles.includes(s));
+    const unknown=scope.filter(s=>s!=='.'&&!treeFiles.has(s)&&!treeDirs.has(s)&&!scan.diffFiles.includes(s));
     if(unknown.length) {
       const error=new Error(`unknown scope path: ${unknown.join(', ')}`), rest=scope.filter(s=>!unknown.includes(s));
       // Where a path looks like a typo, the requester gets the tree paths it may have meant.
@@ -645,34 +726,57 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       if(rest.length) error.suggested_scope_paths=rest;
       throw error;
     }
-    // Repository-wide implementation scopes withhold unnamed sensitive files physically.
-    // Read-only directory scopes are physically narrowed for soft names. Directory-scoped
-    // implementations retain refusal because their source tree is not stripped of exclusions.
+    // Implementation scopes keep their directory grants and physically withhold unnamed
+    // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
-      if(repositoryImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
-        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'sensitive ancestor directory (withheld)'});continue;
+      if(priorOmittedPaths.has(file)) continue;
+      if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
+        dropped.push({path:file,reason:'refused: configured credential path term'});continue;
       }
-      if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
-        dropped.push({path:file,reason:'soft sensitive name (dropped, not refused)'});continue;
+      if((withholdImplementation||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
+        dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }
       try { inspectPath(file); }
       catch(error) {
         if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
-        if(!excludeSensitive) throw error;
-        // Narrowing turns a directory into a file list; for implementation work that would forbid new files, so it is refused.
-        if(rendered.execution_scope==='implementation') throw new Error(`${error.message} (--exclude-sensitive applies to read-only work, not implementation scope)`);
+        if(!narrowSensitive) throw error;
         dropped.push({path:file,reason:sensitiveReason(file)});
       }
     }
     for(const file of scan.files.filter(f=>scope.includes(f))) inspectPath(file);
-    // A symlink inside a directory scope: the workspace never follows one (list skips it, read refuses), so read-only work
-    // with excludeSensitive records it as dropped instead of refusing the scope. A named symlink still refuses.
-    for(const file of scan.symlinks||[]) if(within(file,scope)&&!scope.includes(file)&&excludeSensitive&&rendered.execution_scope!=='implementation') dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
-    // A scope whose narrowing needs more than maxNarrowedEntries entries is refused (fail closed): keeping the broad scope
-    // would rest on an exact-path exclusion that a case or Unicode alias on a case-insensitive filesystem can miss.
-    if(dropped.length) narrowedScope=repositoryImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+    // Implementation directories withhold unnamed links while keeping write access to safe files.
+    // Read-only exclusion still narrows scope. An explicitly named link refuses.
+    const explicit=new Set(scope.map(outputPathKeys[3]));
+    for(const file of scan.symlinks||[]) {
+      if(!within(file,scope)) continue;
+      if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
+      if(withholdImplementation||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
+        if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
+      }
+    }
+    if(dropped.length) {
+      const refused=dropped.filter(({reason})=>reason.startsWith('refused:'));
+      if(refused.length) warn(`Sharing refused for ${refused.slice(0,5).map(({path,reason})=>`${path} (${reason.slice('refused: '.length)})`).join(', ')}${refused.length>5?', and '+(refused.length-5)+' more':''}`);
+      try {
+        narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+      } catch(error) {
+        if(error.code!=='scope_representation_limit'||!canPage||scan.diff||scan.diffFiles.length||!Array.isArray(scan.regularFiles)) throw error;
+        // Persist exact approved files in the ordinary scope field. Older bridge
+        // binaries can enforce those paths without understanding paging.
+        const files=pagedReadFiles(scan.regularFiles,scope,dropped);
+        if(!files?.length) throw error;
+        return paged(files);
+      }
+    }
     for(const file of scan.symlinks||[]) if(within(file,narrowedScope??scope)&&!dropped.some(d=>d.path===file)) throw new Error(`symlink in repository scope: ${file}`);
+    const inspectPatchPath=file=>{
+      inspectPath(file);
+      const key=file.normalize('NFC').toLowerCase();
+      if(dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
+      if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+    };
+    for(const file of scan.diffFiles) inspectPatchPath(file);
     if(input.input_patch) {
       if(/^new (?:file )?mode 120000$/m.test(input.input_patch)) throw new Error('symlink in input patch scope');
       const parsed=spawnSync('git',['apply','--numstat','-z','-'],{input:input.input_patch,encoding:'utf8',timeout:10000,maxBuffer:1048576,env:gitEnv()});
@@ -681,7 +785,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
       for(const entry of parsed.stdout.split('\0').filter(Boolean)) {
         const file=entry.includes('\t')?entry.split('\t').slice(2).join('\t'):entry;
         if(!file) continue;
-        inspectPath(file);if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+        inspectPatchPath(file);
       }
     }
     const patch=[scan.diff,input.input_patch||''].join('\n');
@@ -689,18 +793,20 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
     codeInDiffFences(patch,inspectCode);
     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {
-      inspectPath(file);if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
+      inspectPatchPath(file);
     }
     if(input.input_patch&&!/^diff --git /m.test(input.input_patch)) throw new Error('incomplete input patch');
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
   // Persist exactly the normalized scope used above, including the no-growth path.
+  if(pagedReadPrior) return paged(scope);
   const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
-  const normalized=!same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
+  const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
+    !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
-  const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are outside scope_paths; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
+  const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;
-  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
+  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
   warn(`${dropped.length} sensitive file(s) dropped from the directory scope (reasons in scope_excluded): ${dropped.slice(0,5).map(d=>d.path).join(', ')}${dropped.length>5?', ...':''}`);
@@ -715,6 +821,23 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
 // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
 // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
 const maxNarrowedEntries=200;
+function pagedReadFiles(regularFiles,scope,dropped) {
+  const key=path=>path.normalize('NFC').toLowerCase();
+  const excluded=new Set(dropped.map(entry=>key(entry.path)));
+  const parents=new Set();
+  for(const path of excluded) {
+    for(let i=path.indexOf('/');i>=0;i=path.indexOf('/',i+1)) parents.add(path.slice(0,i));
+  }
+  const matchesExcluded=path=>{
+    if(parents.has(path)||excluded.has(path)) return true;
+    for(let i=path.indexOf('/');i>=0;i=path.indexOf('/',i+1)) if(excluded.has(path.slice(0,i))) return true;
+    return false;
+  };
+  const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
+  if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
+  // Bound the persisted and machine-readable list independently of the brief.
+  return bytes(JSON.stringify(files))<=256*1024?files:null;
+}
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};
   for(const file of files) {
@@ -732,7 +855,7 @@ export function narrowScope(scope,files,bad) {
   for(const entry of scope) visit(entry==='.'?'':entry);
   const narrowed=[...new Set(out)];
   if(!narrowed.length) throw sensitivePathError(`sensitive scope path: ${bad[0]} (every file in the scope is sensitive)`,bad[0]);
-  if(narrowed.length>maxNarrowedEntries) throw new Error(`sensitive scope path: ${bad[0]} (too many files to exclude from ${scope.map(s=>`"${s}"`).join(', ')}: dropping ${bad.length} sensitive file(s) would need ${narrowed.length} scope entries, over the ${maxNarrowedEntries} limit; submit a narrower scope that avoids them)`);
+  if(narrowed.length>maxNarrowedEntries) throw Object.assign(new Error(`sensitive scope path: ${bad[0]} (too many files to exclude from ${scope.map(s=>`"${s}"`).join(', ')}: dropping ${bad.length} sensitive file(s) would need ${narrowed.length} scope entries, over the ${maxNarrowedEntries} limit; submit a narrower scope that avoids them)`),{code:'scope_representation_limit'});
   const unnameable=narrowed.find(entry=>{try{paths([entry],'scope_paths');return false;}catch{return true;}});
   if(unnameable!==undefined) throw new Error(`sensitive scope path: ${bad[0]} (cannot narrow the scope: ${unnameable} has a name that scope_paths cannot hold; exclude it or name the files you want)`);
   return paths(narrowed,'scope_paths');

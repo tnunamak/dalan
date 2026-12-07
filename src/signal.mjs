@@ -3,13 +3,12 @@ import path from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { writeAtomic } from './as-files.mjs';
 
-// Public wake signal for hook-driven workers (built-in mode only). GET /signal/<token> answers {"work":true|false}: is a
+// Capability wake signal for hook-driven workers (built-in mode only). The existing work bit answers: is a
 // queued, live assignment waiting for the one worker the token belongs to. The token is its own 256-bit secret, never the MCP path secret.
-// The response reveals one bit: no ids, titles or counts. Work is a queued job for the worker, or (resume wake, DALAN_RESUME_IDLE_MS)
-// one of the worker's own claims that has gone idle.
+// The response also counts eligible queued work for the token's worker, without ids, titles or other workers.
+// The existing work bit includes an idle own claim during resume wake.
 const PREFIX = '/signal/';
 const TOKEN = /^[a-f0-9]{64}$/;
-const CACHE_MS = 10000;
 const IP_BURST = 3, IP_REFILL_MS = 5000; // about one request per 5 s with a small burst
 const GLOBAL_PER_MINUTE = 30;
 const MAX_TRACKED_IPS = 4096;
@@ -56,14 +55,6 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
     return { url: new URL(`${PREFIX}${token}`, publicUrl).href, worker: name, rotated: !!rotate };
   }
 
-  const cached = new Map(); // worker -> { at, work }
-  const work = worker => {
-    const at = now(), hit = cached.get(worker);
-    if (hit && at >= hit.at && at - hit.at < CACHE_MS) return hit.work;
-    const fresh = { at, work: store.hasWakeFor(worker) };
-    cached.set(worker, fresh);
-    return fresh.work;
-  };
   // Hash both sides so the compare takes the same time for any input length; a worker without a token matches nothing.
   // Every configured worker is compared, so timing does not reveal which worker matched.
   const workerFor = given => {
@@ -107,8 +98,11 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
     if (req.method !== 'GET') { log({ kind: 'signal', status: 405 }); res.writeHead(405, { allow: 'GET' }); res.end(); return true; }
     const wait = admit(req.socket.remoteAddress ?? 'unknown');
     if (wait) { log({ kind: 'signal', status: 429 }); res.writeHead(429, { 'retry-after': String(wait), 'cache-control': 'no-store' }); res.end(); return true; }
-    const answer = work(worker);
-    const body = JSON.stringify({ work: answer });
+    // Compute after rate admission from current SQLite state. A committed
+    // enqueue, claim, pause or expiry is visible on the next admitted poll.
+    const answer = store.hasWakeFor(worker);
+    const ready_queued = store.signalPendingCount(worker);
+    const body = JSON.stringify({ work: answer, ready_queued });
     log({ kind: 'signal', status: 200, worker, work: answer });
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) });
     res.end(body);

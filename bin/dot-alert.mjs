@@ -5,7 +5,7 @@
 import { publishAlert } from '../src/alerts.mjs';
 const args = process.argv.slice(2);
 const [title, message] = args;
-if (args.length !== 2 || !title || !message) { console.error('usage: dalan-alert TITLE MESSAGE'); process.exit(2); }
+if (args.length !== 2 || !title.trim() || !message.trim()) { console.error('usage: dalan-alert TITLE MESSAGE'); process.exit(2); }
 try {
   await publishAlert(title, message, () => {}, { requirePublisher: true });
 } catch (error) {

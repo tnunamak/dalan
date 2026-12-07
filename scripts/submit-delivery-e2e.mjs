@@ -39,7 +39,7 @@ function migrateExistingCopy() {
   chmodSync(`${copy}.secrets`,0o700);
   chmodSync(`${copy}.secrets/storage.key`,0o600);
   const migrated=new Store(copy);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,75,'migration version');
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76,'migration version');
   assert.equal(migrated.get(oldId).delivery_mode,'t3:mcp:12345678-1234-1234-1234-123456789abc','legacy delivery');
   migrated.db.close();
 }
@@ -55,7 +55,7 @@ else if(args.includes('send')) { let text=''; process.stdin.on('data',b=>text+=b
 else console.log(JSON.stringify({ok:true,data:{}}));
 `,{mode:0o755});
 // A blocker wake goes to a T3 parent on the stable-id path (HTTP and WebSocket), so this test needs the fake T3 server too.
-const drainThread='00000000-0000-4000-8000-000000000002';
+const drainThread='thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000002%3Adelegate-task%3Afixture-delivery';
 const t3Fixture=await startT3ResultFixture({home,threadId:drainThread,fakeCommand:join(home,'bin','t3code'),messageFile:'t3-sends.log'});
 Object.assign(env,t3Fixture.env);
 let service;
@@ -160,6 +160,55 @@ try {
   const quarantined=badDrain.delivery.find(item=>item.kind==='blocker');
   assert.equal(quarantined.state,'suppressed');assert.match(quarantined.last_error,/invalid delivery mode/);
   assert.equal(goodDrain.delivery.find(item=>item.kind==='blocker')?.state,'delivered','valid row did not deliver after malformed row');
+  const ackId=`req_${randomUUID()}`;
+  const cli=(...args)=>run([process.execPath,'bin/dalan.mjs',...args,'--json']);
+  const offered=await submit(`t3:${drainThread}`,ackId);assert.equal(offered.code,0,offered.stderr);
+  const ackClaim=await rpc('claim',{request_id:ackId,claimant:'delivery-test'});
+  const hold=await cli('pause','--reason','hold result delivery');assert.equal(hold.code,0,hold.stderr);
+  const resultText='Exact inert report for the requester.';
+  await rpc('finish',{request_id:ackId,claim_id:ackClaim.claim_id,outcome:'completed',summary:'ack fixture',result:resultText});
+  const accepted=await get(ackId);
+  const delivery=accepted.result_delivery;
+  assert.equal(accepted.report.result,resultText);
+  assert.equal(delivery.report_receipt_id,accepted.report.receipt_id);
+  assert.equal(delivery.attempt_state,'not_attempted');
+  assert.equal(delivery.acknowledgment,'not_observed');
+  const acknowledge=(event=delivery.event_id,receipt=delivery.report_receipt_id)=>
+    cli('acknowledge-result',ackId,'--event',event,'--receipt',receipt);
+  const tooEarly=await acknowledge();
+  assert.equal(tooEarly.code,1,tooEarly.stdout);
+  assert.match(tooEarly.stderr,/result delivery not available/);
+  const unhold=await cli('resume');assert.equal(unhold.code,0,unhold.stderr);
+  let delivered;
+  await waitFor(async()=>{
+    delivered=(await get(ackId)).result_delivery;
+    return delivered.delivery_state==='delivered';
+  },'terminal report delivered on original event');
+  assert.equal(delivered.event_id,delivery.event_id);
+  assert.equal(delivered.attempt_state,'attempt_observed');
+  assert.equal(delivered.acknowledgment,'not_observed');
+  const received=readFileSync(join(home,'t3-sends.log'),'utf8').split('\n')
+    .filter(line=>line.includes(`[dot-bridge event ${delivery.event_id}]`));
+  assert.equal(received.length,1,'original event reached the requester once');
+  assert.match(received[0],new RegExp(ackId));
+  assert.equal((await acknowledge('wrong-event')).code,1);
+  assert.equal((await acknowledge(delivery.event_id,'wrong-receipt')).code,1);
+  const unauthorized=await admin('/result-ack',{id:ackId,event_id:delivery.event_id,
+    report_receipt_id:delivery.report_receipt_id,thread_id:drainThread,environment_id:'fake-environment'},
+    {'x-operator-key':operator});
+  assert.equal(unauthorized.code,400);
+  assert.equal((await get(ackId)).result_delivery.acknowledgment,'not_observed');
+  const acknowledged=await acknowledge();
+  assert.equal(acknowledged.code,0,acknowledged.stderr);
+  const ackReceipt=JSON.parse(acknowledged.stdout);
+  assert.equal(ackReceipt.report_receipt_id,delivery.report_receipt_id);
+  assert.equal(ackReceipt.event_id,delivery.event_id);
+  assert.equal(ackReceipt.acknowledgment,'acknowledged');
+  const replayed=await acknowledge();assert.equal(replayed.code,0,replayed.stderr);
+  assert.deepEqual(JSON.parse(replayed.stdout),ackReceipt);
+  assert.deepEqual((await get(ackId)).result_delivery,
+    {...delivered,acknowledgment:'acknowledged',acknowledged_at:ackReceipt.acknowledged_at});
+  console.log('PASS exact T3 delivery is acknowledged only by its requester, once per stable event');
   const requestLog=readFileSync(join(home,'.local','state','dot-bridge','requests.jsonl'),'utf8');
   assert.match(requestLog,/delivery_quarantined/,'quarantine error was not logged');
   console.log('PASS operator admission, quiet default, runtime protection, wait retention, submit delivery modes, T3 ID forms, main-thread guard, no-send wait delivery, and v15 migration copy');

@@ -6,6 +6,7 @@ import {test,after} from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
 import os from 'node:os';
 import {spawn,execFileSync} from 'node:child_process';
@@ -19,7 +20,11 @@ import {fullSnapshot,fileSnapshot,changedColumns} from '../src/test-support/full
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const root=fs.mkdtempSync(path.join(scratch,'claim-binding-http-'));
-after(()=>fs.rmSync(root,{recursive:true,force:true}));
+const suiteTeardowns=[];
+after(async()=>{
+  try { for(const teardown of suiteTeardowns) await teardown(); }
+  finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
 const declaration=(provider='Fixture')=>({operator:'Fixture',provider,data_categories:['assignment','results'],retention:'30 days',training:'none',terms:'v1'});
 const REPO='acme/project';
 const protocol=()=>({profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',retain_until_ms:Date.now()+3600000});
@@ -44,6 +49,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
 // workers: the workers.json object written at 0600, or null for a legacy profile with no file.
 async function fixture(t,{workers,native=false}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
+  const socket=adminSocketPath(data);
   let port;
   const repository=path.join(home,'repository');fs.mkdirSync(repository);
   const git=args=>execFileSync('git',args,{encoding:'utf8',cwd:repository}).trim();
@@ -58,8 +64,9 @@ import fs from 'node:fs';
 const iterate=http.IncomingMessage.prototype[Symbol.asyncIterator];
 http.IncomingMessage.prototype[Symbol.asyncIterator]=function(...args){
   // The MCP handler starts readBody only after verifyBearer and resolveWorker.
-  if(this.headers['x-claim-body-barrier']==='1'&&this.url?.endsWith('/mcp'))
-    fs.writeFileSync(process.env.TEST_CLAIM_BODY_READY,'authenticated');
+  const barrier=this.headers['x-claim-body-barrier'];
+  if(typeof barrier==='string'&&/^[0-9a-f-]{36}$/.test(barrier)&&this.url?.endsWith('/mcp'))
+    fs.writeFileSync(process.env.TEST_CLAIM_BODY_READY+'-'+barrier,'authenticated');
   return iterate.apply(this,args);
 };
 import {syncBuiltinESMExports} from 'node:module';
@@ -110,7 +117,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
       throw error;
     }
   }
-  t.after(async()=>{await stop();auth?.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.after(async()=>{await stop();auth?.close();fs.rmSync(socket,{force:true});fs.rmSync(home,{recursive:true,force:true});});
   await reservedPort({start:async candidate=>{
     port=candidate;env.DALAN_PORT=String(port);
     for(const file of ['as.json','as-jwks.json','as-cookie-keys.json','as.sqlite','as.sqlite-wal','as.sqlite-shm'])fs.rmSync(path.join(config,file),{force:true});
@@ -125,25 +132,25 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
     return {...c,token};
   }
-  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
   async function rpc(c,name,args={}) {
     const r=await fetch(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
     if(!r.ok)return {error:`HTTP ${r.status}`};
     const b=await r.json();if(b.error)return {error:JSON.stringify(b.error)};if(b.result?.isError)return {error:b.result.content[0].text};return JSON.parse(b.result.content[0].text);
   }
-  async function heldRpc(c,name,args) {
-    const marker=path.join(home,'body-ready');fs.rmSync(marker,{force:true});
+  async function heldRpc(c,name,args,caseContext=t) {
+    const barrier=randomUUID(),marker=path.join(home,'body-ready-'+barrier);
     const body=JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}});
     let req;
     const result=new Promise((resolve,reject)=>{
       req=http.request(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json',
-        'content-length':Buffer.byteLength(body),'x-claim-body-barrier':'1'}},res=>{
+        'content-length':Buffer.byteLength(body),'x-claim-body-barrier':barrier}},res=>{
         let text='';res.on('data',b=>text+=b);res.on('end',()=>{
           try {resolve({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}
         });
       });req.on('error',reject);req.write(body.slice(0,-1));
     });
-    t.after(()=>req.destroy());
+    caseContext.after(()=>{req.destroy();fs.rmSync(marker,{force:true});});
     // Avoid an unhandled rejection if setup fails before the caller completes the body.
     result.catch(()=>{});
     for(let i=0;i<400&&!fs.existsSync(marker);i++)await delay(10);
@@ -185,12 +192,45 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
   function claimRow(id) {const d=db();try {return d.prepare('SELECT * FROM claims WHERE request_id=?').get(id);}finally{d.close();}}
   function revision(id) {const d=db();try {return d.prepare('SELECT revision FROM claim_command_revisions WHERE job=?').get(id)?.revision;}finally{d.close();}}
   // Owner-side calls go through the admin socket with the capability the fixture submits with.
-  function ownerPost(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json','x-owner-capability':'owner'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function ownerPost(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json','x-owner-capability':'owner',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
   return {auth,connect,submit,submitRaw,rpc,heldRpc,mutationState,snapshot,claimRow,revision,ownerPost,claimArgs,state,writeWorkers,workersFile,home,config,stop,start,getOutput:()=>stdout+stderr,logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
 }
 
 const baseWorkers=(over={})=>({default_execution:'worker',workers:{dot:{destination:declaration(),repos:[REPO],workspaceAllowed:true,...over},other:{}}});
 const noDestination=()=>({default_execution:'worker',workers:{dot:{repos:[REPO],workspaceAllowed:true},other:{}}});
+
+test('scoped artifact requires the live granting connection even for the same subject',{timeout:60000},async t=>{
+  const f=await fixture(t,{workers:noDestination()});
+  const a=f.connect('scoped-a');
+  const id='req_scoped_holder',control='req_scoped_other_holder';
+  await f.submit(id,{repo:true});
+  await f.submit(control);
+  const granted=await f.rpc(a,'claim',f.claimArgs(id));
+  assert.ok(granted.claim_id,JSON.stringify(granted));
+  const tool='fetch_scoped_input';
+  const operator=fs.readFileSync(path.join(f.config,'operator.key'),'utf8').trim();
+  const permission=await f.ownerPost('/tools/grant',{name:tool,worker:'dot'},{'x-operator-key':operator});
+  assert.ok(!permission.error,JSON.stringify(permission));
+  const listed=await f.rpc(a,'list_tools');
+  const schema_hash=listed.tools.find(definition=>definition.name===tool)?.schema_hash;
+  assert.ok(schema_hash,JSON.stringify(listed));
+  const args={tool,schema_hash,arguments:{request_id:id,claim_id:granted.claim_id}};
+  const controlResult=await f.rpc(a,'call_tool_read',args);
+  assert.ok(controlResult.data_base64,JSON.stringify(controlResult));
+  const complete=await f.heldRpc(a,'call_tool_read',args);
+  const b=f.connect('scoped-b','dot',true);
+  const other=await f.rpc(b,'claim',f.claimArgs(control));
+  assert.ok(other.claim_id,JSON.stringify(other));
+  assert.equal(f.claimRow(id).subject,f.claimRow(control).subject);
+  assert.notEqual(f.claimRow(id).connection_id,f.claimRow(control).connection_id);
+  const refused=await f.rpc(b,'call_tool_read',args);
+  assert.match(refused.error,/granting connection is not live or does not match/);
+  assert.doesNotMatch(JSON.stringify(refused),/data_base64/);
+  const after=await complete();
+  assert.equal(after.body.result?.isError,true,JSON.stringify(after));
+  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match/);
+  assert.doesNotMatch(JSON.stringify(after),/data_base64/);
+});
 
 const CANARY='PRIVATE_CONFIG_CANARY_7f3a';
 // Mirrors Store.destinationConfigurationError: the only text a caller may receive for any configuration failure.
@@ -493,7 +533,7 @@ test('workspace normalizes additions only for absent granted output files',()=> 
     const short=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+fixture line\n`;
     assert.deepEqual(apply(short('out.txt')).files,['out.txt']);
     assert.equal(fs.readFileSync(path.join(dir,'out.txt'),'utf8'),'fixture line\n');
-    assert.throws(()=>apply(short('other.txt')),/not creatable.*new file mode 100644/);
+    assert.throws(()=>apply(short('other.txt')),/patch rejected: other\.txt:.*new file mode 100644/);
     assert.equal(fs.existsSync(path.join(dir,'other.txt')),false);
     assert.throws(()=>apply(short('out.txt')),/already exists/);
     assert.deepEqual(apply(NEW_FILE_PATCH.replaceAll('out.txt','canonical.txt')).files,['canonical.txt']);
@@ -532,15 +572,23 @@ test('held legacy artifact_chunk refuses revoke and changes nothing (legacy uplo
 test('workspace listing shows authorized future files before creation only on the first page',()=>{
   const dir=fs.mkdtempSync(path.join(root,'creatable-'));
   try {
-    fs.mkdirSync(path.join(dir,'tests'));
-    fs.mkdirSync(path.join(dir,'elsewhere'));
-    fs.writeFileSync(path.join(dir,'tests','existing.mjs'),'fixture');
-    fs.writeFileSync(path.join(dir,'elsewhere','existing.mjs'),'fixture');
     const assignment={scope_paths:['tests','elsewhere'],output_paths:['tests/new.test.mjs','tests/another.test.mjs']};
     const list=(p='',limit=200,cursor='')=>Workspace.prototype.list.call(
       {ensure:()=>({dir,a:{assignment}})},'id','claim','subject',p,limit,'dot',cursor);
     const future=['tests/another.test.mjs','tests/new.test.mjs'];
     assert.deepEqual(list().creatable,future);
+    assert.deepEqual(list('tests'),{files:[],truncated:false,creatable:future});
+    assert.throws(()=>list('elsewhere'),/file not found/);
+    assert.throws(()=>list('tests',1,'tests/old.test.mjs'),/cursor not found/);
+
+    fs.mkdirSync(path.join(dir,'elsewhere'));
+    fs.symlinkSync('elsewhere',path.join(dir,'tests'));
+    assert.throws(()=>list('tests'),/symlink traversal denied/);
+    fs.unlinkSync(path.join(dir,'tests'));
+
+    fs.mkdirSync(path.join(dir,'tests'));
+    fs.writeFileSync(path.join(dir,'tests','existing.mjs'),'fixture');
+    fs.writeFileSync(path.join(dir,'elsewhere','existing.mjs'),'fixture');
     assert.deepEqual(list('tests').creatable,future);
     assert.deepEqual(list('elsewhere').creatable,[]);
     const page=list('',1);
@@ -554,16 +602,60 @@ test('workspace listing shows authorized future files before creation only on th
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+// Share only the serial native workspace matrix. Every case has a fresh
+// authenticated connection and work ID. The case closes its held requests,
+// withdraws its claim and revokes its credentials before the next test.
+// Tests with other profiles, configuration edits or restarts keep their own server.
+let workspaceBridge;
+let workspaceCase=0;
+async function workspaceFixture(t) {
+  const f=await (workspaceBridge??=fixture({after:fn=>suiteTeardowns.push(fn)},{workers:baseWorkers(),native:true}));
+  const caseId=++workspaceCase;
+  const grants=[],jobs=[],requests=[];
+  const c = {
+    ...f,
+    connect(name,...args) {
+      const grant=f.connect(caseId+'-'+name,...args);
+      grants.push(grant);
+      return grant;
+    },
+    async submit(id,...args) {
+      assert.equal(f.state(id).status,undefined,'case job already exists');
+      const result=await f.submit(id,...args);
+      jobs.push(id);
+      return result;
+    },
+    heldRpc:(client,name,args)=>f.heldRpc(client,name,args,{after:fn=>requests.push(fn)}),
+  };
+  t.after(async()=>{
+    try {
+      for(const close of requests) close();
+      for(const id of jobs) {
+        const result=await f.ownerPost('/cancel',{id,command_key:'fixture-close-'+id,expected_revision:f.revision(id)});
+        assert.equal(result.error,undefined,JSON.stringify(result));
+        assert.equal(f.state(id).status,'cancelled','case still has an active job');
+      }
+      assert.equal(fs.readFileSync(f.workersFile,'utf8'),JSON.stringify(baseWorkers()),'shared config changed');
+    } finally {
+      for(const grant of grants) f.auth.revokeGrant(grant.grantId,'fixture case complete');
+    }
+    for(const grant of grants) {
+      assert.equal((await f.rpc(grant,'list_tools')).error,'HTTP 401','previous case can still use its credential');
+    }
+  });
+  return c;
+}
+
 const WORKSPACE_TOOLS=['list_files','read_file','apply_patch','run_check','workspace_result'];
 for(const tool of WORKSPACE_TOOLS) test('control: held native '+tool+' by the live holder succeeds',{timeout:90000},async t=>{
-  const f=await fixture(t,{workers:baseWorkers(),native:true}),a=f.connect('held-a'),id='req_ws_control_'+tool;
+  const f=await workspaceFixture(t),a=f.connect('held-a'),id='req_ws_control_'+tool;
   await f.submit(id,{repo:true,implementation:true});const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
   const reply=await (await f.heldRpc(a,tool,workspaceArgs(tool,id,claim)))();
   assert.equal(reply.body.result?.isError,false,JSON.stringify(reply));
 });
 for(const tool of WORKSPACE_TOOLS) for(const change of ['revoke','replace'])
 test('held native '+tool+' refuses '+change+' and changes nothing (read-only tools included)',{timeout:90000},async t=>{
-  const f=await fixture(t,{workers:baseWorkers(),native:true}),a=f.connect('held-a'),id='req_ws_'+tool+'_'+change;
+  const f=await workspaceFixture(t),a=f.connect('held-a'),id='req_ws_'+tool+'_'+change;
   await f.submit(id,{repo:true,implementation:true});const claim=await f.rpc(a,'claim',f.claimArgs(id));assert.ok(claim.claim_id,JSON.stringify(claim));
   // Create the worktree first, so a refused call that wrote to it would show in the file snapshot.
   assert.equal((await f.rpc(a,'list_files',{request_id:id,claim_id:claim.claim_id})).error,undefined);
@@ -639,10 +731,33 @@ for(const native of [false,true]) {
   };
   test('control: the granting connection get advances the note cursor ('+mode+')',{timeout:60000},async t=>{
     const {f,a,id}=await cursorFixture(t,'control'),before=f.snapshot(id);
+    const lastObserved = Math.max(Date.parse(before.tables.claims[0].last_claim_activity_at),
+      Date.parse(before.tables.claims[0].last_tool_at));
+    assert.ok(Number.isFinite(lastObserved), 'the initial grant has an activity timestamp');
+    const stopWaiting = performance.now() + 1000;
+    while (Date.now() <= lastObserved) {
+      assert.ok(performance.now() < stopWaiting, 'fixture clock did not advance beyond the persisted timestamps');
+      await new Promise(resolve => setImmediate(resolve));
+    }
     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
     const after=f.snapshot(id);
-    assert.equal(after.tables.claims[0].last_seen_note_seq,1);
-    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),CURSOR_ACTIVITY);
+    const previous=before.tables.claims[0], current=after.tables.claims[0];
+    assert.equal(current.last_seen_note_seq,1);
+    assert.ok(Date.parse(current.last_claim_activity_at)>Date.parse(previous.last_claim_activity_at),'holder get did not record activity');
+    assert.equal(current.tool_calls,previous.tool_calls+1);
+    assert.equal(current.last_tool,'get');
+    const leaseFields=['lease_deadline_at','lease_deadline_monotonic_ms','lease_boot_id','lease_ms'];
+    const changed=changedColumns(previous,current);
+    assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
+    if(native) {
+      assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'native get must not implicitly renew the protocol deadline');
+    } else {
+      assert.ok(Date.parse(current.lease_deadline_at)>Date.parse(previous.lease_deadline_at),'compatibility get did not renew the lease');
+      assert.equal(current.lease_ms,previous.lease_ms);
+      assert.equal(current.lease_boot_id,previous.lease_boot_id);
+      if(previous.lease_deadline_monotonic_ms!==null)
+        assert.ok(current.lease_deadline_monotonic_ms>previous.lease_deadline_monotonic_ms,'compatibility get did not advance the monotonic deadline');
+    }
     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });
@@ -657,14 +772,40 @@ for(const native of [false,true]) {
     assert.equal(f.claimRow(id).connection_id!==b.connection_id,true,'the claim stays bound to the replaced connection');
     const got=await f.rpc(b,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
     assert.equal(got.request_id??got.assignment?.request_id,id);
+    const current=(await f.ownerPost('/status',{})).worker_instruction_release.workers.find(row=>row.worker==='dot');
     const after=f.snapshot(id);
-    assert.deepEqual(after,before);assert.equal(after.tables.claims[0].last_seen_note_seq,0);
+    // A successful read sends release instructions to the live caller. This is per connection and leaves the job unchanged.
+    const original=before.tables.worker_instruction_receipts, observed=after.tables.worker_instruction_receipts;
+    const added=observed.filter(row=>!original.some(prior=>prior.principal_key===row.principal_key&&prior.release_id===row.release_id&&prior.worker===row.worker));
+    assert.equal(added.length,1,JSON.stringify({original:original.length,observed:observed.length,released:!!got.worker_release,current}));
+    const [receipt]=added;
+    assert.equal(receipt.worker,'dot');
+    assert.equal(receipt.release_id,got.worker_release.release_id);
+    assert.ok(Number.isFinite(Date.parse(receipt.sent_at)));
+    assert.equal(receipt.acknowledged_at,null);
+    assert.equal(receipt.work_observed_at,null);
+    assert.equal(current.identity_binding,'current');    assert.equal(current.sent_at,receipt.sent_at);
+    assert.deepEqual({...after,tables:{...after.tables,worker_instruction_receipts:observed.filter(row=>row!==receipt)}},before);
+    assert.equal(after.tables.claims[0].last_seen_note_seq,0);
   });
   test('get with no claim advances nothing and creates no claim ('+mode+')',{timeout:60000},async t=>{
     const f=await fixture(t,{workers:noDestination(),native}),a=f.connect('cursor-a'),id='req_cursor_noclaim_'+mode;
     await f.submit(id);assert.ok(!(await f.ownerPost('/note',{id,text:'owner note'})).error);
     const before=f.snapshot(id);
     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
-    assert.deepEqual(f.snapshot(id),before);assert.deepEqual(f.snapshot(id).tables.claims,[]);
+    const after=f.snapshot(id);
+    const sent=after.tables.worker_instruction_receipts.filter(row=>!before.tables.worker_instruction_receipts
+      .some(prior=>prior.worker===row.worker&&prior.principal_key===row.principal_key&&prior.release_id===row.release_id));
+    assert.ok(sent.length<=1,'a passive read cannot record multiple instruction sends');
+    for(const row of sent) {
+      assert.equal(row.worker,'dot');
+      assert.equal(row.release_id,got.worker_release?.release_id);
+      assert.ok(Number.isFinite(Date.parse(row.sent_at)));
+      assert.equal(row.acknowledged_at,null);
+      assert.equal(row.work_observed_at,null);
+    }
+    assert.deepEqual({...after,tables:{...after.tables,worker_instruction_receipts:after.tables.worker_instruction_receipts
+      .filter(row=>!sent.includes(row))}},before);
+    assert.deepEqual(after.tables.claims,[]);
   });
 }
