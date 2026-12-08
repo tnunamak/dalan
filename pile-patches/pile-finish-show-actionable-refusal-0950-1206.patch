@@ -1,0 +1,116 @@
+diff --git a/scripts/finish-keeps-result-test.mjs b/scripts/finish-keeps-result-test.mjs
+index ea05647..428d16f 100644
+--- a/scripts/finish-keeps-result-test.mjs
++++ b/scripts/finish-keeps-result-test.mjs
+@@ -141,7 +141,20 @@ async function main() {
+   job = await newClaim('refusals');
+   for (const [label, args, pattern] of refusals) {
+     const refused = await call('finish', { request_id: job.requestId, claim_id: job.claimId, ...args });
+-    assert(refused.isError && pattern.test(refused.text), `${label}: refusal must name the fix, got ${refused.text}`);
++    if (label === 'oversize result' || label === 'bad outcome') {
++      assert(refused.isError && pattern.test(refused.text));
++    } else {
++      const code=label === 'null result'?'invalid_finish_result':'finish_result_required';
++      assert.equal(refused.isError,false,label);
++      assert.equal(refused.data?.error_code,code,label);
++      assert.equal(refused.data?.ok,false,label);
++      assert.equal(refused.data?.status,'refused',label);
++      assert.equal(refused.data?.terminal,false,label);
++      assert.equal(refused.data?.retry_same_claim,true,label);
++      assert.match(refused.data?.action,/call finish again with the same claim_id/);
++      assert.equal(refused.data?.receipt_id,undefined,label);
++      assert(!await reportOf(job.requestId),label);
++    }
+   }
+   const noReport = await reportOf(job.requestId);
+   assert(!noReport, 'refused finishes must not store a report');
+@@ -151,6 +164,10 @@ async function main() {
+   finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: 'second try' });
+   assert(!finish.isError, `finish after refusals: ${finish.text}`);
+   assert.equal((await reportOf(job.requestId)).result, 'second try');
++  assert.equal(typeof finish.data.receipt_id,'string');
++  const exactRetry=await call('finish',{request_id:job.requestId,claim_id:job.claimId,outcome:'completed',result:'second try'});
++  assert.equal(exactRetry.data.receipt_id,finish.data.receipt_id);
++  assert.equal(exactRetry.data.duplicate,true);
+   console.log('PASS kept refusals name the next call');
+ 
+   // 8. Authority is unchanged: a wrong claim is refused and nothing is stored.
+diff --git a/scripts/finish-result-presence.test.mjs b/scripts/finish-result-presence.test.mjs
+index dce1d77..44af190 100644
+--- a/scripts/finish-result-presence.test.mjs
++++ b/scripts/finish-result-presence.test.mjs
+@@ -1,6 +1,7 @@
+ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+ import {Store} from '../src/store.mjs';
++import {finishResultWorkerReply} from '../src/finish-result.mjs';
+ const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
+ function fixture(t){
+  const s=new Store(':memory:'), id='finish-output-fixture';
+@@ -11,7 +12,18 @@ function fixture(t){
+ test('missing or malformed report keeps its live grant and accepts a concrete retry',t=>{
+  const {s,id,c}=fixture(t);
+  for(const result of [placeholder,undefined,null,42,'','  \n  ']) {
+-  assert.throws(()=>s.finish(id,c,'completed','undefined',result),/finish_result_required|invalid_finish_result/);
++  assert.throws(()=>s.finish(id,c,'completed','undefined',result),error=>{
++   const frame=finishResultWorkerReply(error);
++   assert.equal(frame.isError,false);
++   const body=JSON.parse(frame.content[0].text);
++   assert.deepEqual(frame.structuredContent,body);
++   assert.equal(body.error_code,result===null||result===42?'invalid_finish_result':'finish_result_required');
++   assert.equal(body.ok,false);
++   assert.equal(body.terminal,false);
++   assert.equal(body.receipt_id,undefined);
++   assert.match(body.action,/call finish again with the same claim_id/);
++   return true;
++  });
+   assert.equal(s.get(id).status,'claimed');
+   assert.equal(s.get(id).report,null);
+  }
+diff --git a/src/finish-result.mjs b/src/finish-result.mjs
+index 105b5c3..1520157 100644
+--- a/src/finish-result.mjs
++++ b/src/finish-result.mjs
+@@ -1,7 +1,18 @@
+ const PILE_REVIEW_FOOTER='Only supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
+ const FIX='send concrete result text or an appropriate blocked report, then call finish again with the same claim_id';
++class FinishResultInputError extends Error {
++  constructor(code) {
++    super(JSON.stringify({error:code,message:FIX}));
++    this.code=code;
++  }
++}
++export function finishResultWorkerReply(error) {
++  if(!(error instanceof FinishResultInputError)) return null;
++  const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:FIX,retry_same_claim:true};
++  return {content:[{type:'text',text:JSON.stringify(refused)}],structuredContent:refused,isError:false};
++}
+ export function checkFinishResult(result,summary,{allowExplicitEmpty=false,allowLegacyReplay=false}={}) {
+-  const problem=code=>new Error(JSON.stringify({error:code,message:FIX}));
++  const problem=code=>new FinishResultInputError(code);
+   if(typeof result!=='string') throw problem(result===undefined?'finish_result_required':'invalid_finish_result');
+   const normalized=result.replace(/\r\n/g,'\n').trim();
+   if(!normalized&&!(allowExplicitEmpty&&result===''&&typeof summary==='string'&&summary.trim()))
+diff --git a/src/server.mjs b/src/server.mjs
+index c9205a6..e8ee74e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,4 +1,4 @@
+-import {checkFinishResult} from './finish-result.mjs';
++import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
+ import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+ import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
+@@ -1992,6 +1992,12 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
+       } catch(e) {
+         traceBridge('refuse',p.arguments?.request_id,p.name);
++        // An actionable finish-input refusal is domain data, not a connector error.
++        // Keep it distinguishable from a finish receipt (and available on older connectors).
++        if(p.name==='finish') {
++          const refusal=finishResultWorkerReply(e);
++          if(refusal) return refusal;
++        }
+         if(e instanceof ClaimRecoveryError){
+           log({kind:'claim_recovery',call_id:callId,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
+           return withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},p.arguments??{},principal,e.detail);

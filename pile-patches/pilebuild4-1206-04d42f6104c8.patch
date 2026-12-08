@@ -1,0 +1,46 @@
+diff --git a/scripts/dalan-try-test.mjs b/scripts/dalan-try-test.mjs
+index a35ec5c..c041b8a 100644
+--- a/scripts/dalan-try-test.mjs
++++ b/scripts/dalan-try-test.mjs
+@@ -718,12 +718,14 @@ test('a trial home that already runs on one port refuses a different --port and
+   assert.equal((await first.exitsWithin(60_000, 'first run on the tied home')).code, 0, first.stderr);
+   const asJson = path.join(home, '.config/dalan/as.json');
+   const before = fs.readFileSync(asJson, 'utf8');
++  assert.ok(before, 'the first run persisted its route identity');
+ 
+   const changed = startTry(['--home', home, '--port', String(other)]);
+   changed.child.stdin.end();
+   const exit = await changed.exitsWithin(30_000, 'a different port on a reused home');
+   assert.equal(exit.code, 1, changed.stdout);
+   assert.match(changed.stderr, new RegExp(`tied to port ${port}`));
++  assert.doesNotMatch(changed.stdout, /tied to port/, 'the refusal is written to stderr');
+   assert.doesNotMatch(changed.stderr, /NEW_DIR|NEW_PORT/);
+   await assertNewHomeCommand(argvOf(commandLines(changed.stderr).at(-1)), path.resolve(dalanBin), { port: other });
+   assert.doesNotMatch(changed.stdout, /Bridge up/, 'no bridge was started on the new port');
+@@ -738,6 +740,9 @@ test('a trial home that already runs on one port refuses a different --port and
+     assert.equal((await busy.exitsWithin(30_000, 'the tied port is in use')).code, 1);
+     assert.match(busy.stderr, new RegExp(`port ${port} is in use`));
+     assert.match(busy.stderr, new RegExp(`tied to port ${port}`));
++    assert.doesNotMatch(busy.stdout, /port .* is in use|tied to port/, 'the refusal is written to stderr');
++    assert.equal(fs.readFileSync(asJson, 'utf8'), before, 'the busy attempt left the saved route unchanged');
++    assert.ok(await portClosed(other), 'the refusal did not bind another port');
+     assert.doesNotMatch(busy.stderr, /choose another with --port|NEW_DIR|NEW_PORT/);
+     await assertNewHomeCommand(argvOf(commandLines(busy.stderr).at(-1)), path.resolve(dalanBin));
+ 
+@@ -754,10 +759,15 @@ test('a trial home that already runs on one port refuses a different --port and
+       const own = startTry(['--home', home]);
+       own.child.stdin.end();
+       assert.equal((await own.exitsWithin(30_000, 'this home already runs')).code, 1);
++      assert.equal(own.stdout, `Dalan trial. Home: ${home}\n`, 'only the trial heading is written to stdout');
++      assert.equal(fs.readFileSync(asJson, 'utf8'), before, 'the running home retained the saved route');
+       assert.equal(own.stderr, `dalan: the trial bridge for this home is already running on http://127.0.0.1:${port}. Use it from another terminal (export DALAN_HOME='${home}'), or stop it with Ctrl-C in its terminal first.\n`);
+       assert.ok(fs.existsSync(path.join(home, 'demo', 'in-use')), 'the running trial\'s files are untouched');
+     } finally { await new Promise(resolve => admin.close(resolve)); }
+-  } finally { blocker.close(); }
++  } finally {
++    await new Promise((resolve, reject) => blocker.close(error => error ? reject(error) : resolve()));
++    assert.ok(await portClosed(port), 'the occupied-port fixture closes before another test can rebind');
++  }
+ });
+ 
+ test('the local-filesystem refusal names the alternate trial command', { skip: process.platform !== 'linux' && 'the refusal reads statfs magic numbers on Linux only' }, async () => {

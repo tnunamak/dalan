@@ -1,0 +1,119 @@
+diff --git a/scripts/finish-patch-association-test.mjs b/scripts/finish-patch-association-test.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/finish-patch-association-test.mjs
+@@ -0,0 +1,54 @@
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++
++const home=mkdtempSync(join(tmpdir(),'dalan-finish-patch-'));
++process.env.HOME=home;
++try {
++  const { Store }=await import('../src/store.mjs');
++  const { Workspace }=await import('../src/workspace.mjs');
++  const store=new Store(join(home,'bridge.db'),{capacity:2});
++  const workspace=new Workspace(store,false);
++  const subject='fixture-worker', summary='Full gate unavailable', detail='The fixture did not start the gate.';
++  const bytes=Buffer.from('diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-before\n+after\n');
++
++  function open(id) {
++    store.submit({schema_version:1,request_id:id,brief:'Verify finish evidence',inputs:[],
++      expected_output:'fixture evidence',execution_scope:'read-only'},{mode:'none'},'','fixture-owner');
++    return store.claim(id,'fixture-claimant',subject,2).claim_id;
++  }
++  function blocked(id,claimId) {
++    return store.finish(id,claimId,'blocked',summary,detail,subject,null,'dot');
++  }
++
++  const one=open('one_patch');
++  const expected=workspace.saveArtifact('one_patch',one,'patch',bytes,'art_finish_patch_one');
++  blocked('one_patch',one);
++  const report=store.get('one_patch').report;
++  assert.equal(report.outcome,'blocked');
++  assert.deepEqual(report.workspace_evidence.patch_artifact,{...expected,sealed:true});
++  assert.equal(blocked('one_patch',one).duplicate,true);
++  assert.deepEqual(store.get('one_patch').report.workspace_evidence,report.workspace_evidence);
++
++  const two=open('two_patches');
++  workspace.saveArtifact('two_patches',two,'patch',bytes,'art_finish_patch_two_a');
++  workspace.saveArtifact('two_patches',two,'patch',bytes,'art_finish_patch_two_b');
++  blocked('two_patches',two);
++  const ambiguous=store.get('two_patches').report.workspace_evidence;
++  assert.equal(ambiguous.patch_artifact,undefined);
++  assert.deepEqual(ambiguous.patch_association_note,{
++    code:'ambiguous_sealed_patches',artifact_ids:['art_finish_patch_two_a','art_finish_patch_two_b'],
++  });
++
++  const none=open('no_patch');
++  blocked('no_patch',none);
++  assert.equal(store.get('no_patch').report.workspace_evidence,null);
++
++  const old=open('previous_epoch');
++  workspace.saveArtifact('previous_epoch',old,'patch',bytes,'art_finish_previous_epoch');
++  store.db.prepare("UPDATE artifacts SET origin_epoch=0 WHERE id=?").run('art_finish_previous_epoch');
++  blocked('previous_epoch',old);
++  assert.equal(store.get('previous_epoch').report.workspace_evidence,null);
++  console.log('PASS blocked finish retains one same-epoch patch, reports ambiguity, and leaves absent/prior evidence alone');
++} finally {rmSync(home,{recursive:true,force:true});}
+diff --git a/src/finish-patch-association.mjs b/src/finish-patch-association.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/finish-patch-association.mjs
+@@ -0,0 +1,16 @@
++// Associate only bridge-sealed native patch artifacts within this exact grant.
++// A finish that already has a workspace association keeps that association.
++export function associateFinishPatch(evidence,db,requestId,claimId,epoch) {
++  if(evidence?.patch_artifact!=null)return evidence;
++  const rows=db.prepare(`SELECT id,size,sha256 FROM artifacts
++    WHERE request_id=? AND claim_id=? AND origin_claim_id=? AND origin_epoch=?
++      AND kind='patch' AND sealed=1 ORDER BY id`).all(requestId,claimId,claimId,epoch);
++  if(rows.length>1) return {...evidence,patch_association_note:{
++    code:'ambiguous_sealed_patches',artifact_ids:rows.map(row=>row.id),
++  }};
++  const patch=rows[0];
++  if(!patch||!Number.isSafeInteger(patch.size)||patch.size<=0||!/^[a-f0-9]{64}$/.test(patch.sha256??''))return evidence;
++  return {...evidence,patch_artifact:{
++    artifact_id:patch.id,size:patch.size,sha256:patch.sha256,kind:'patch',sealed:true,
++  }};
++}
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -504,4 +504,5 @@
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node scripts/finish-patch-association-test.mjs"
+ ]
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "3d29bb4439cb0862066f8bc98202c08dec9a05375cbbf814107e5ed234c6ef8d",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -10,6 +10,7 @@
+ import { validateOwnerNote } from './submission-policy.mjs';
+ import { redactOutput } from './redaction.mjs';
+ import { statusEvidence } from './status-evidence.mjs';
++import {associateFinishPatch} from './finish-patch-association.mjs';
+ import { assertPreflight } from './pr-preflight.mjs';
+ import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes } from './lifecycle.mjs';
+ import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
+@@ -4316,6 +4317,7 @@
+     }
+     if(captureEvidence) evidence=captureEvidence();
+     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
++    evidence=associateFinishPatch(evidence,this.db,id,claimId,claim.epoch);
+     const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+     // Authorize and timestamp the report at the insert, after evidence capture.
+     const recordedAt=this.nowMs();

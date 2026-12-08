@@ -1,0 +1,633 @@
+diff --git a/scripts/alert-debounce-test.mjs b/scripts/alert-debounce-test.mjs
+index 06b2dec..849a407 100644
+--- a/scripts/alert-debounce-test.mjs
++++ b/scripts/alert-debounce-test.mjs
+@@ -4,7 +4,7 @@ import os from 'node:os';
+ import path from 'node:path';
+ import {test} from 'node:test';
+ import {Store} from '../src/store.mjs';
+-import {checkAlerts} from '../src/alerts.mjs';
++import {checkAlerts,publishAlert} from '../src/alerts.mjs';
+ import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
+ 
+ const MIN=60_000,origin=Date.parse('2026-10-27T12:00:00Z');
+@@ -13,7 +13,7 @@ async function fixture(run) {
+   const originalFile=process.env.DOT_BRIDGE_ALERTS_FILE,originalFetch=globalThis.fetch;
+   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
+   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
+-  let now=origin,store,skipped=0,pause=0,mode='ok';
++  let now=origin,store,skipped=0,pause=0,mode='ok',expiresAt=null;
+   const attempts=[],accepted=[],logged=[],closedBodies=[];
+   const response=status=>new Response(new ReadableStream({
+     cancel() {
+@@ -25,7 +25,7 @@ async function fixture(run) {
+     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
+     const notice={title:options.headers.Title,body:options.body,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
+     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
+-    if(mode==='fail')return response(503);
++    if(mode==='fail'||(mode==='fail-delivery'&&notice.body.startsWith('uncertain_delivery:')))return response(503);
+     accepted.push(notice);return response(200);
+   };
+   const configure=enabled=>writeFile(alertsFile,enabled?'NTFY_URL=http://publisher.invalid/fixture\n':'',{mode:0o600});
+@@ -36,7 +36,7 @@ async function fixture(run) {
+       queue_classes:{pause_suspected:pause,transport_failing:0},
+       skipped_by_worker:{count:skipped,request_ids:skipped?['fixture-job']:[]},
+       claimed_outer_count:0,max_claimed_outer_assignments:2,
+-      subscription:{expires_at:null,auth_failures:0},subscriptions_active:1,
++      subscription:{expires_at:expiresAt,auth_failures:0},subscriptions_active:1,
+       stale_claims:{count:0,max_idle_ms:0},unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
+     store.overEstimate=()=>[];
+     store.denialNotes=()=>({matches:[]});store.ackDenialNotes=()=>{};
+@@ -44,7 +44,7 @@ async function fixture(run) {
+   const h={
+     get store(){return store;},get now(){return now;},set now(value){now=value;},
+     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
+-    publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
++    publisher:value=>{mode=value;},expire:value=>{expiresAt=value;},alertsFile,configure,attempts,accepted,logged,closedBodies,
+     removeConfig:()=>rm(alertsFile,{force:true}),
+     tick:()=>checkAlerts(store,notice=>logged.push(notice)),
+     reopen:()=>{store.db.close();open();},
+@@ -277,3 +277,44 @@ await test('historical migration fixtures retain columns already present on repl
+   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
+   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
+ }));
++
++await test('publisher safely encodes non-ASCII titles and bounds UTF-8 bodies',()=>fixture(async h=>{
++  await publishAlert('🌿 hedge', '🌿'.repeat(1200),()=>{});
++  assert.match(h.accepted[0].title,/^=\?UTF-8\?B\?/);
++  assert.ok(Buffer.byteLength(h.accepted[0].body)<=4096);
++  await publishAlert('🌿'.repeat(1000),'body',()=>{});
++  assert.ok(Buffer.byteLength(h.accepted[1].title)<=1024);
++}));
++
++await test('epoch expiry is observed and invalid lead time is rejected',()=>fixture(async h=>{
++  h.expire('1970-01-01T00:00:00Z');
++  await h.tick();h.advance(30*MIN);await h.tick();
++  h.advance(-MIN);await h.tick();h.advance(MIN);await h.tick();
++  assert.equal(h.count('attention','subscription_lapse:'),1);
++  await writeFile(h.alertsFile,'ALERT_LEAD_MS=invalid\n',{mode:0o600});
++  await assert.rejects(h.tick(),/ALERT_LEAD_MS/);
++}));
++
++await test('automatic push summaries keep request details local',()=>fixture(async h=>{
++  h.skip(1);await h.tick();h.advance(30*MIN);await h.tick();
++  assert.match(h.logged.find(e=>e.message.startsWith('skipped_by_worker:')).message,/fixture-job/);
++  assert.doesNotMatch(h.accepted[0].body,/fixture-job/);
++}));
++
++await test('a break recovery backlog is split across ticks',()=>fixture(async h=>{
++  for(let i=0;i<9;i++) {
++    h.store.setBreak('old fixture break');h.advance(MIN);h.store.clearBreak();
++  }
++  h.store.db.exec("UPDATE worker_breaks SET attention_published_at=since");
++  await h.tick();
++  assert.equal(h.count('recovered','worker_break resolved:'),4);
++  await h.tick();await h.tick();
++  assert.equal(h.count('recovered','worker_break resolved:'),9);
++}));
++
++await test('one failed push does not prevent later alerts',()=>fixture(async h=>{
++  h.store.pendingDeliveryAlerts=()=>[{notification_id:'fixture-notice',reason:'fixture note',logged_at:h.store.stamp()}];
++  h.skip(1);await h.tick();h.advance(30*MIN);h.publisher('fail-delivery');
++  await assert.rejects(h.tick(),/ntfy HTTP 503/);
++  assert.equal(h.count('attention','skipped_by_worker:'),1);
++}));
+diff --git a/scripts/as-store-boundaries-test.mjs b/scripts/as-store-boundaries-test.mjs
+new file mode 100644
+index 0000000..417616f
+--- /dev/null
++++ b/scripts/as-store-boundaries-test.mjs
+@@ -0,0 +1,95 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { test } from 'node:test';
++import { AsStore } from '../src/as-store.mjs';
++
++function fixture(t, options) {
++  const dir = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir(), 'as-store-boundaries-'));
++  const file = path.join(dir, 'as.sqlite');
++  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++  return { file, keyFile: path.join(dir, 'as-storage.key'), open: () => new AsStore(file, options) };
++}
++
++test('an oversized storage key is rejected without reading its entire file', t => {
++  const { open, keyFile } = fixture(t);
++  open().close();
++  fs.truncateSync(keyFile, 1024 * 1024);
++  const read = t.mock.method(fs, 'readFileSync');
++  assert.throws(open, /encrypted storage could not be opened/);
++  assert.ok(!read.mock.calls.some(call => call.arguments[0] === keyFile));
++});
++
++test('a schema setup error closes its database handle', t => {
++  const { file, open } = fixture(t);
++  const db = new DatabaseSync(file);
++  db.exec('CREATE TABLE oidc (model TEXT, id TEXT, payload TEXT, uid TEXT, user_code TEXT, grant_id TEXT)');
++  db.close();
++  const close = t.mock.method(DatabaseSync.prototype, 'close');
++  assert.throws(open, /expires_at/);
++  assert.equal(close.mock.callCount(), 1);
++});
++
++test('storage migration and verification do not collect unbounded row arrays', t => {
++  const { file, open } = fixture(t);
++  open().close();
++  const db = new DatabaseSync(file);
++  db.exec('DELETE FROM as_storage_meta');
++  const insert = db.prepare('INSERT INTO oidc VALUES(?,?,?,?,?,?,?,?,?)');
++  db.exec('BEGIN');
++  for (let n = 0; n < 300; n++) {
++    insert.run('RefreshToken', 'legacy-' + n, JSON.stringify({ n }), 'grant', null, null, null, Date.now(), null);
++  }
++  db.exec('COMMIT');
++  const statementPrototype = Object.getPrototypeOf(db.prepare('SELECT 1'));
++  db.close();
++  const runAll = statementPrototype.all;
++  t.mock.method(statementPrototype, 'all', function (...args) {
++    if (/SELECT .* FROM (oidc|connections|pairings)\b/i.test(this.sourceSQL)) {
++      assert.match(this.sourceSQL, /\bLIMIT\b/i, 'startup must bound each materialized result');
++    }
++    return runAll.apply(this, args);
++  });
++  for (let restart = 0; restart < 2; restart++) {
++    const store = open();
++    try {
++      for (let n = 0; n < 300; n++) assert.equal(store.find('RefreshToken', 'legacy-' + n).n, n);
++    } finally { store.close(); }
++  }
++});
++
++test('an expired approval cannot replace the active connection', t => {
++  let now = 1000;
++  const { open } = fixture(t, { now: () => now });
++  const store = open();
++  try {
++    const client = { client_id: 'client', client_name: 'Fixture', redirect_uri: 'https://app.example/cb',
++      resource: 'https://bridge.example/mcp', scopes: 'dalan.read', interaction_expires_at: now + 5 };
++    store.addStaticClient(client.client_id, { client_id: client.client_id, redirect_uris: [client.redirect_uri], token_endpoint_auth_method: 'none' });
++    const window = store.openWindow('worker', 1);
++    const first = store.pairingFor('first', client, window);
++    assert.equal(store.reserve(first.code), true);
++    const original = store.commitApproval({ code: first.code, worker: 'worker', grantId: 'old', snapshot: first, replace: false });
++    const replacement = store.pairingFor('replacement', client, window);
++    assert.equal(store.reserve(replacement.code), true);
++    now = replacement.expires_at;
++    assert.throws(() => store.commitApproval({ code: replacement.code, worker: 'worker', grantId: 'new', snapshot: replacement, replace: true }), /pairing approval expired/);
++    assert.equal(store.activeConnection('worker').connection_id, original.connection_id);
++    assert.equal(store.connectionByGrant('new'), undefined);
++  } finally { store.close(); }
++});
++
++test('pairing windows reject unknown workers and invalid durations before writing', t => {
++  const { open } = fixture(t, { workerNames: () => ['worker'] });
++  const store = open();
++  try {
++    assert.throws(() => store.openWindow('other', 5), /unknown worker/);
++    for (const minutes of [NaN, Infinity, -1, 0, 0.5, 61, '5']) {
++      assert.throws(() => store.openWindow('worker', minutes), /minutes must be an integer from 1 to 60/);
++    }
++    assert.equal(store.window(), null);
++    assert.equal(store.openWindow('worker', 60).worker, 'worker');
++  } finally { store.close(); }
++});
+diff --git a/scripts/claim-denial-test.mjs b/scripts/claim-denial-test.mjs
+index 3aafec8..f6a3845 100644
+--- a/scripts/claim-denial-test.mjs
++++ b/scripts/claim-denial-test.mjs
+@@ -100,7 +100,7 @@ try {
+     now+=30*MIN;
+     s.progress('host-1',h.claim_id,'BLOCKED: the claim of denied-2 was denied by auto-review for capacity overrun.','local-principal');
+     await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+-    assert(pages().length===1&&/denied-2/.test(pages()[0].body)&&/capacity overrun/.test(pages()[0].body),'claim_denied page: '+JSON.stringify(received));
++    assert(pages().length===1&&!/denied-2/.test(pages()[0].body)&&/capacity overrun/.test(pages()[0].body),'claim_denied page: '+JSON.stringify(received));
+     s.cancel('denied-2','owner');await checkAlerts(s,()=>{});
+     assert(pages().length===2&&pages()[1].title==='Dalan recovered','recovery: '+JSON.stringify(pages()));
+     server.closeAllConnections();await new Promise(r=>server.close(r));s.db.close();
+diff --git a/scripts/delivery-recovery-order-test.mjs b/scripts/delivery-recovery-order-test.mjs
+index d5d56cf..0b09d0a 100644
+--- a/scripts/delivery-recovery-order-test.mjs
++++ b/scripts/delivery-recovery-order-test.mjs
+@@ -109,8 +109,8 @@ try {
+       await Promise.all([checkAlerts(store,()=>{}),checkAlerts(store,()=>{})]);
+       assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
+       assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
+-      assert.match(accepted[0],new RegExp(f.id));
+-      assert.ok(accepted.every(text=>text.includes(`notification ${pending.notification_id}`)),'every transport identifies the same notice');
++      assert.ok(accepted.every(text=>!text.includes(f.id)));
++      assert.ok(accepted.every(text=>!text.includes(pending.notification_id)),'push summaries omit local notification identifiers');
+       assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
+       assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
+       store.db.close();store=new Store(h.dbPath);
+@@ -196,7 +196,7 @@ try {
+       const old=process.env.DOT_BRIDGE_ALERTS_FILE;process.env.DOT_BRIDGE_ALERTS_FILE=config;
+       try { await checkAlerts(store,()=>{});await checkAlerts(store,()=>{}); }
+       finally { if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old; }
+-      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/);assert.match(alerts[0],/No action is required/);
++      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/i);assert.match(alerts[0],/No action is required/);
+       assert.equal(store.get(f.id).status,'queued','terminal notice does not change request or owner capability state');
+       assert.deepEqual(accepted.filter(id=>id===event.id),[event.id],'terminal callback never retries');
+       assert.deepEqual(await h2.sends(),[],'quiet webhook recovery must not send a T3 message');
+diff --git a/scripts/worker-break-test.mjs b/scripts/worker-break-test.mjs
+index f89bf2b..f43bd98 100644
+--- a/scripts/worker-break-test.mjs
++++ b/scripts/worker-break-test.mjs
+@@ -110,7 +110,7 @@ try {
+     s.setBreak('Your worker is on a break.');await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+     assert(starts().length===1,'owner break paged before its threshold');
+     now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+-    assert(starts().length===2&&/\(owner\): Your worker is on a break\./.test(starts()[1].body),'owner start alert: '+JSON.stringify(starts()));
++    assert(starts().length===2&&/\(owner\)/.test(starts()[1].body)&&!starts()[1].body.includes('Your worker is on a break.'),'owner start alert: '+JSON.stringify(starts()));
+     assert(/the worker is on a usage break/.test(starts()[1].body)&&/limited to one probe every 30 min/.test(starts()[1].body),'owner start alert text: '+starts()[1].body);
+     s.clearBreak();await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+     assert(ends().length===2&&/by owner/.test(ends()[1].body),'owner end alert');
+@@ -122,7 +122,7 @@ try {
+     ntfy=null;
+     s.db.close();
+   }
+-  log('ntfy: exactly one start (source, reason, no assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
++  log('ntfy: exactly one start (source, without private reasons or assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
+ 
+   // probe cadence: during a break one re-wake every 30 min and nothing else; normal cadence after
+   {
+diff --git a/src/alerts.mjs b/src/alerts.mjs
+index eed76ea..7482cf2 100644
+--- a/src/alerts.mjs
++++ b/src/alerts.mjs
+@@ -31,6 +31,28 @@ export function sanitizeAlertFields(rawTitle,rawMessage) {
+   }
+   return {title,message};
+ }
++function truncateUtf8(text,limit) {
++  let bytes=0,end=0;
++  for(const char of text) {
++    bytes+=Buffer.byteLength(char);
++    if(bytes>limit) break;
++    end+=char.length;
++  }
++  return text.slice(0,end);
++}
++function ntfyTitle(title) {
++  const safe=title.replace(/[\x00-\x1f\x7f]/g,' ');
++  if(!/[^\x20-\x7e]/.test(safe)) return safe.slice(0,1024);
++  // Encoded words fit RFC 2047's 75-character limit and ntfy's 1 KiB header limit.
++  const words=[];
++  let remaining=truncateUtf8(safe,480);
++  while(remaining) {
++    const word=truncateUtf8(remaining,45);
++    words.push(`=?UTF-8?B?${Buffer.from(word).toString('base64')}?=`);
++    remaining=remaining.slice(word.length);
++  }
++  return words.join(' ');
++}
+ async function emit(rawTitle,rawMessage,log,settings,options={}) {
+   // One pass before both the log and the transport: a caller never reaches either with a raw secret.
+   const {title,message}=sanitizeAlertFields(rawTitle,rawMessage);
+@@ -39,10 +61,11 @@ async function emit(rawTitle,rawMessage,log,settings,options={}) {
+   if(options.logOnly) return false;
+   // With no publisher, writing the log is delivery; configured POST failures still retry.
+   if(!settings.NTFY_URL) return !options.skipLog;
+-  const headers={Title:title,'Content-Type':'text/plain'};
++  const headers={Title:ntfyTitle(title),'Content-Type':'text/plain'};
+   if(options.idempotencyKey) headers['X-Idempotency-Key']=options.idempotencyKey;
+   if(settings.NTFY_TOKEN) headers.Authorization=`Bearer ${settings.NTFY_TOKEN}`;
+-  const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:message,signal:AbortSignal.timeout(5000)});
++  const pushMessage=options.pushMessage===undefined?message:sanitizeAlertFields(title,options.pushMessage).message;
++  const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:truncateUtf8(pushMessage,4096),signal:AbortSignal.timeout(5000)});
+   try {
+     if(!response.ok) {
+       const message=`ntfy HTTP ${response.status}`;
+@@ -64,11 +87,13 @@ export function redactNote(text) {
+   return terminalSafeLine(redactSinkText(String(text)).replace(/\s+/g,' ').trim());
+ }
+ // One start and one end alert per usage break; mark after delivery (log-only or published), so a failed publish retries.
+-async function breakAlerts(store,log,settings,limits) {
++async function breakAlerts(store,publish,limits) {
++  let remaining=4;
+   store.pruneWorkerCalls();
+   store.inferBreak(limits);
+   const queued=store.hasQueuedFor(['dot']);
+   for(const b of store.breakAlertsDue()) {
++    if(remaining===0)break;
+     if(!b.until&&!b.attention_published_at) {
+       if(!queued) {store.observeBreakAlert(b.id,null);continue;}
+       const first=b.alert_first_observed_at??store.stamp();
+@@ -76,11 +101,15 @@ async function breakAlerts(store,log,settings,limits) {
+       if(store.nowMs()-Date.parse(first)<ALERT_ATTENTION_DELAY_MS||!Number.isFinite(Date.parse(first)))continue;
+       // An inferred break is silence, not evidence: it is reported and holds nothing until the owner confirms it.
+       const effect=b.source==='owner'?`Re-wakes are limited to one probe every ${minutes(limits.breakProbeMs??1800000)} min; the queue stays intact.`:'Not confirmed, so nothing is held; if the worker client reports a usage limit, confirm with dalan break --reason TEXT.';
+-      const published=await emit('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,log,settings);
++      remaining--;
++      const summary=`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break (${b.source})`;
++      const published=await publish('Dalan attention',`${summary} since ${b.since}: ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,
++        {pushMessage:`${summary}. ${effect} Inspect with dalan breaks.`});
+       if(published)store.markBreakAlert(b.id,'start');
+     }
+     if(b.until&&b.attention_published_at&&!b.end_alerted_at) {
+-      const published=await emit('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,log,settings);
++      remaining--;
++      const published=await publish('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`);
+       if(published)store.markBreakAlert(b.id,'end');
+     }
+   }
+@@ -94,6 +123,17 @@ export function checkAlerts(store,log) {
+ }
+ async function checkAlertsNow(store,log) {
+   const settings=config(),limits=loadRedeliveryLimits();
++  const rawLead=settings.ALERT_LEAD_MS??'21600000';
++  const lead=Number(rawLead);
++  if(!rawLead.trim()||!Number.isFinite(lead)||lead<0) throw new Error('ALERT_LEAD_MS must be a finite nonnegative number');
++  let firstPublishError;
++  async function publish(title,message,options) {
++    try { return await emit(title,message,log,settings,options); }
++    catch(error) {
++      firstPublishError??=new Error(redactNote(error.message).slice(0,200));
++      return false;
++    }
++  }
+   for(const alert of store.pendingDeliveryAlerts()) {
+     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
+     if(!alert.logged_at) {
+@@ -101,13 +141,14 @@ async function checkAlertsNow(store,log) {
+       store.deliveryAlertLogged(alert.notification_id);
+     }
+     if(!settings.NTFY_URL)continue;
+-    await emit('Dalan attention',message,log,settings,{requirePublisher:true,skipLog:true});
+-    store.deliveryAlertPublished(alert.notification_id);
++    const published=await publish('Dalan attention',message,{requirePublisher:true,skipLog:true,
++      pushMessage:'uncertain_delivery: Delivery unknown, not proven undelivered. This notice will not be resent automatically. No action is required.'});
++    if(published)store.deliveryAlertPublished(alert.notification_id);
+   }
+-  await breakAlerts(store,log,settings,limits);
++  await breakAlerts(store,publish,limits);
+   // Episodes opened under the old condition name continue under the current one.
+   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
+-  const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
++  const status=store.status({limits});
+   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
+   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;
+   const expiresAt=status.subscription.expires_at?Date.parse(status.subscription.expires_at):null;
+@@ -118,7 +159,7 @@ async function checkAlertsNow(store,log) {
+     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported that its reviewer denied the claim of ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}${denied.capacity_hold_until?`. It was a capacity overrun, so re-wakes hold until a claimed assignment ends (at most until ${denied.capacity_hold_until})`:''}. The worker will not retry them and the bridge no longer re-wakes them; cancel or resubmit. Inspect with dalan get ID.`},
+     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
+     usage_over_estimate:{active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
+-    subscription_lapse:{active:status.subscriptions_active>0&&expiresAt&&expiresAt-store.nowMs()<=lead},
++    subscription_lapse:{active:status.subscriptions_active>0&&Number.isFinite(expiresAt)&&expiresAt-store.nowMs()<=lead},
+     subscription_inactive:{active:status.subscriptions_active===0},
+     callback_auth:{active:status.subscription.auth_failures>=3},
+     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
+@@ -127,6 +168,8 @@ async function checkAlertsNow(store,log) {
+     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
+   };
+   for(const [name,{active,message}] of Object.entries(conditions)) {
++    const pushMessage=name==='claim_denied'? `claim_denied: ${denied.count} queued assignment(s) denied${denied.capacity_hold_until?' after a capacity overrun':''}. Inspect with dalan status --json.`
++      :name==='skipped_by_worker'? `skipped_by_worker: ${status.skipped_by_worker.count} queued assignment(s) skipped. Inspect with dalan status --json.`:undefined;
+     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
+     const now=store.stamp();
+     if(active) {
+@@ -135,13 +178,13 @@ async function checkAlertsNow(store,log) {
+       if(store.nowMs()-Date.parse(started)>=ALERT_ATTENTION_DELAY_MS&&!old?.attention_sent_at) {
+         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
+         const idempotencyKey=`alert:attention:${name}:${started}`;
+-        const published=await emit('Dalan attention',message?message():`${name}: inspect dalan status --json`,log,settings,{idempotencyKey});
++        const published=await publish('Dalan attention',message?message():`${name}: inspect dalan status --json`,{idempotencyKey,pushMessage});
+         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
+       }
+     } else if(old?.active) {
+       if(old.attention_sent_at) {
+         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
+-        if(!await emit('Dalan recovered',`${name} resolved`,log,settings,{idempotencyKey}))continue;
++        if(!await publish('Dalan recovered',`${name} resolved`,{idempotencyKey}))continue;
+       }
+       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
+     }
+@@ -153,4 +196,5 @@ async function checkAlertsNow(store,log) {
+     await emit('Dalan attention',`denial_mentioned: a worker note mentions a denial or pause: "${quote}"${more}. Likely pause cause; no action taken.`,log,settings,{logOnly:true});
+   }
+   store.ackDenialNotes(denials);
++  if(firstPublishError) throw firstPublishError;
+ }
+diff --git a/src/as-store.mjs b/src/as-store.mjs
+index 7a83a83..06d5e80 100644
+--- a/src/as-store.mjs
++++ b/src/as-store.mjs
+@@ -17,6 +17,17 @@ const CLOCK_TOLERANCE_S = 15; // the provider's default clockTolerance; consumed
+ export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
+ const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
+ const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
++const STORAGE_VERSION = 'v1';
++const MIGRATION_BATCH_ROWS = 128;
++
++function* migrationRows(first, next, cursor) {
++  let rows = first.all();
++  while (rows.length) {
++    yield* rows;
++    if (rows.length < MIGRATION_BATCH_ROWS) return;
++    rows = next.all(...cursor(rows.at(-1)));
++  }
++}
+ 
+ import { normalizeCode } from './as-files.mjs';
+ export { normalizeCode } from './as-files.mjs';
+@@ -26,7 +37,7 @@ const showCode = code => `${code.slice(0, 4)}-${code.slice(4)}`;
+ export function openAsValue(key, value, context) {
+   try {
+     const [version, nonce, tag, data, extra] = value.split('.');
+-    if (version !== 'v1' || extra !== undefined || !nonce || !tag || data === undefined) throw new Error();
++    if (version !== STORAGE_VERSION || extra !== undefined || !nonce || !tag || data === undefined) throw new Error();
+     const iv = Buffer.from(nonce, 'base64url'), auth=[redacted secret], 'base64url');
+     if (iv.length !== 12 || auth.length !== 16) throw new Error();
+     const cipher = createDecipheriv('aes-256-gcm', key, iv); cipher.setAuthTag(auth); cipher.setAAD(Buffer.from(context));
+@@ -34,49 +45,55 @@ export function openAsValue(key, value, context) {
+   } catch { throw new Error('as: encrypted storage is damaged or its key is invalid'); }
+ }
+ export class AsStore {
+-  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 } } = {}) {
++  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 }, workerNames } = {}) {
+     this.now = now;
+     this.file = file;
+     this.limits = limits;
++    this.workerNames = workerNames;
+     this.admission = new AsyncLocalStorage();
+     this.refreshExchange = new AsyncLocalStorage();
+     // Create the file with mode 0600 before SQLite sees it; WAL and shared-memory files copy the mode of the main file.
+     fs.closeSync(fs.openSync(file, 'a', 0o600));
+     fs.chmodSync(file, 0o600);
+     this.db = new DatabaseSync(file);
+-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
+-    this.db.exec(`
+-      CREATE TABLE IF NOT EXISTS oidc(
+-        model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
+-        consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
+-      CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
+-      CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
+-      CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
+-      CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
+-      CREATE TABLE IF NOT EXISTS refresh_receipts(
+-        grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+-      CREATE TABLE IF NOT EXISTS refresh_heads(
+-        grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
+-      CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
+-      CREATE TABLE IF NOT EXISTS connections(
+-        connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
+-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+-        revoked_at INTEGER, revoked_reason TEXT);
+-      CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
+-      CREATE TABLE IF NOT EXISTS pairings(
+-        code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
+-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+-        expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
+-        grant_id TEXT, connection_id TEXT);
+-      CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+-    `);
+-    const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
+-    if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
+-    if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
+-    const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
+-    if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
+-    if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
+-    try { this.#initializeCodec(); } catch { this.db.close(); throw new Error('as: encrypted storage could not be opened'); }
++    try {
++      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
++      this.db.exec(`
++        CREATE TABLE IF NOT EXISTS oidc(
++          model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
++          consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
++        CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
++        CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
++        CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
++        CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
++        CREATE TABLE IF NOT EXISTS refresh_receipts(
++          grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
++        CREATE TABLE IF NOT EXISTS refresh_heads(
++          grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
++        CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
++        CREATE TABLE IF NOT EXISTS connections(
++          connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
++          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
++          revoked_at INTEGER, revoked_reason TEXT);
++        CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
++        CREATE TABLE IF NOT EXISTS pairings(
++          code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
++          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
++          expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
++          grant_id TEXT, connection_id TEXT);
++        CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
++      `);
++      const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
++      if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
++      if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
++      const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
++      if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
++      if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
++      try { this.#initializeCodec(); } catch { throw new Error('as: encrypted storage could not be opened'); }
++    } catch (error) {
++      this.db.close();
++      throw error;
++    }
+     this.onGrantRevoked = () => {};
+     const self = this;
+     // oidc-provider builds one adapter object for each model name.
+@@ -136,10 +153,15 @@ export class AsStore {
+         try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+       } finally { fs.rmSync(temp, { force: true }); }
+     }
+-    const stat = fs.lstatSync(keyFile);
+-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || (dirStat.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && (stat.uid !== process.getuid() || dirStat.uid !== process.getuid()))) throw new Error('as: storage key or directory permissions are invalid');
+-    this.key = fs.readFileSync(keyFile);
+-    if (this.key.length !== 32) throw new Error('as: storage key is invalid');
++    const keyFd = fs.openSync(keyFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
++    try {
++      const stat = fs.fstatSync(keyFd);
++      if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) throw new Error('as: storage key permissions are invalid');
++      if (stat.size !== 32) throw new Error('as: storage key is invalid');
++      const key = Buffer.alloc(32);
++      if (fs.readSync(keyFd, key, 0, key.length, 0) !== key.length) throw new Error('as: storage key is invalid');
++      this.key = key;
++    } finally { fs.closeSync(keyFd); }
+     // Recovery may see a complete link whose publication was interrupted before fsync.
+     // Make that directory entry durable before committing any encrypted state.
+     const keyDir = fs.openSync(path.dirname(keyFile), 'r');
+@@ -149,22 +171,42 @@ export class AsStore {
+       if (!['cleanup', 'ready'].includes(marker.state)) throw new Error('as: storage state is invalid');
+     } else {
+       this.tx(() => {
+-        for (const row of this.db.prepare('SELECT model,id,payload,uid,user_code FROM oidc').all()) {
++        // Changing the primary key can move a migrated row into a later batch. The
++        // encrypted prefix cannot appear at the start of a valid legacy JSON value.
++        const sealed = `payload GLOB '${STORAGE_VERSION}.*'`;
++        if (this.db.prepare(`SELECT 1 FROM oidc WHERE ${sealed} LIMIT 1`).get()) throw new Error('as: storage marker is missing');
++        const select = 'SELECT model,id,payload,uid,user_code FROM oidc';
++        const limit = `ORDER BY model,id LIMIT ${MIGRATION_BATCH_ROWS}`;
++        const rows = migrationRows(
++          this.db.prepare(`${select} WHERE NOT (${sealed}) ${limit}`),
++          this.db.prepare(`${select} WHERE (model,id) > (?,?) AND NOT (${sealed}) ${limit}`),
++          row => [row.model, row.id],
++        );
++        const update = this.db.prepare('UPDATE oidc SET id=?,payload=?,uid=?,user_code=? WHERE model=? AND id=?');
++        for (const row of rows) {
+           JSON.parse(row.payload);
+-          this.db.prepare('UPDATE oidc SET id=?,payload=?,uid=?,user_code=? WHERE model=? AND id=?').run(this.#id(row.model, row.id), this.#seal(row.payload, `oidc:${row.model}:${this.#id(row.model, row.id)}`), this.#lookup('uid', row.uid), this.#lookup('user_code', row.user_code), row.model, row.id);
++          const id = this.#id(row.model, row.id);
++          update.run(id, this.#seal(row.payload, `oidc:${row.model}:${id}`), this.#lookup('uid', row.uid), this.#lookup('user_code', row.user_code), row.model, row.id);
+         }
+-        for (const table of ['connections', 'pairings']) {
+-          const key = table === 'connections' ? 'connection_id' : 'code';
+-          for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).all()) this.db.prepare(`UPDATE ${table} SET resource=? WHERE ${key}=?`).run(this.#seal(row.resource, `${table}:${row.id}`), row.id);
++        for (const [table, key] of [['connections', 'connection_id'], ['pairings', 'code']]) {
++          const select = `SELECT ${key} AS id,resource FROM ${table}`;
++          const limit = `ORDER BY ${key} LIMIT ${MIGRATION_BATCH_ROWS}`;
++          const rows = migrationRows(
++            this.db.prepare(`${select} ${limit}`),
++            this.db.prepare(`${select} WHERE ${key}>? ${limit}`),
++            row => [row.id],
++          );
++          const update = this.db.prepare(`UPDATE ${table} SET resource=? WHERE ${key}=?`);
++          for (const row of rows) update.run(this.#seal(row.resource, `${table}:${row.id}`), row.id);
+         }
+         this.db.prepare("INSERT INTO as_storage_meta VALUES(1,'cleanup',?)").run(this.#seal('dot-bridge storage v1', 'verifier'));
+       });
+     }
+     // Validate all ciphertext at startup, even rows that are not currently in use.
+-    for (const row of this.db.prepare('SELECT model,id,payload FROM oidc').all()) JSON.parse(this.#open(row.payload, `oidc:${row.model}:${row.id}`));
++    for (const row of this.db.prepare('SELECT model,id,payload FROM oidc').iterate()) JSON.parse(this.#open(row.payload, `oidc:${row.model}:${row.id}`));
+     for (const table of ['connections', 'pairings']) {
+       const key = table === 'connections' ? 'connection_id' : 'code';
+-      for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).all()) this.#open(row.resource, `${table}:${row.id}`);
++      for (const row of this.db.prepare(`SELECT ${key} AS id,resource FROM ${table}`).iterate()) this.#open(row.resource, `${table}:${row.id}`);
+     }
+     if (!marker || marker.state === 'cleanup') {
+       this.#checkpoint();
+@@ -182,7 +224,7 @@ export class AsStore {
+     const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', this.key, iv);
+     cipher.setAAD(Buffer.from(context));
+     const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+-    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
++    return [STORAGE_VERSION, iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
+   }
+   #open(value, context) { return openAsValue(this.key, value, context); }
+   #lookup(domain, value) { return value == null ? null : createHmac('sha256', this.key).update(domain).update('\0').update(value).digest('base64url'); }
+@@ -362,6 +404,8 @@ export class AsStore {
+ 
+   // ---- pairing window --------------------------------------------------------------------------------------------
+   openWindow(worker, minutes) {
++    if (typeof worker !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(worker) || (this.workerNames && !this.workerNames().includes(worker))) throw new Error('unknown worker');
++    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('minutes must be an integer from 1 to 60');
+     return this.tx(() => {
+       const now = this.now(), open = this.window();
+       if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
+diff --git a/src/as.mjs b/src/as.mjs
+index 26fb848..5f0a9b7 100644
+--- a/src/as.mjs
++++ b/src/as.mjs
+@@ -49,7 +49,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
+   owner.pruneKeys(now());
+   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
+   const files = asFiles(dir);
+-  const store = new AsStore(files.db, { now, limits: config.limits });
++  const store = new AsStore(files.db, { now, limits: config.limits, workerNames });
+   const publicUrl = new URL(config.public_url);
+   const resourceUrl = new URL(resource);
+   if (!/^\/[^/]+\/mcp$/.test(resourceUrl.pathname) || resourceUrl.search || resourceUrl.hash) throw new Error('as: resource needs a secret path prefix and /mcp');

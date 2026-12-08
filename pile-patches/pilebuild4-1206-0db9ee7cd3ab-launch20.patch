@@ -1,0 +1,176 @@
+diff --git a/scripts/claim-binding-followups-e2e.mjs b/scripts/claim-binding-followups-e2e.mjs
+index 38f1ab8..a52d643 100644
+--- a/scripts/claim-binding-followups-e2e.mjs
++++ b/scripts/claim-binding-followups-e2e.mjs
+@@ -649,10 +649,26 @@ for(const native of [false,true]) {
+   };
+   test('control: the granting connection get advances the note cursor ('+mode+')',{timeout:60000},async t=>{
+     const {f,a,id}=await cursorFixture(t,'control'),before=f.snapshot(id);
++    await delay(2); // make activity and renewal changes distinguishable from the original millisecond
+     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
+     const after=f.snapshot(id);
+-    assert.equal(after.tables.claims[0].last_seen_note_seq,1);
+-    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),CURSOR_ACTIVITY);
++    const previous=before.tables.claims[0], current=after.tables.claims[0];
++    assert.equal(current.last_seen_note_seq,1);
++    assert.ok(Date.parse(current.last_claim_activity_at)>Date.parse(previous.last_claim_activity_at),'holder get did not record activity');
++    assert.equal(current.tool_calls,previous.tool_calls+1);
++    assert.equal(current.last_tool,'get');
++    const leaseFields=['lease_deadline_at','lease_deadline_monotonic_ms','lease_boot_id','lease_ms'];
++    const changed=changedColumns(previous,current);
++    assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
++    if(native) {
++      assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'native get must not implicitly renew the protocol deadline');
++    } else {
++      assert.ok(Date.parse(current.lease_deadline_at)>Date.parse(previous.lease_deadline_at),'compatibility get did not renew the lease');
++      assert.equal(current.lease_ms,previous.lease_ms);
++      assert.equal(current.lease_boot_id,previous.lease_boot_id);
++      if(previous.lease_deadline_monotonic_ms!==null)
++        assert.ok(current.lease_deadline_monotonic_ms>previous.lease_deadline_monotonic_ms,'compatibility get did not advance the monotonic deadline');
++    }
+     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
+     assert.deepEqual(after.files,before.files);
+   });
+diff --git a/scripts/conformance/adapter-dot-bridge.mjs b/scripts/conformance/adapter-dot-bridge.mjs
+index 6902744..ba4bb02 100644
+--- a/scripts/conformance/adapter-dot-bridge.mjs
++++ b/scripts/conformance/adapter-dot-bridge.mjs
+@@ -18,7 +18,7 @@ import os from 'node:os';
+ import path from 'node:path';
+ import http from 'node:http';
+ import { spawn } from 'node:child_process';
+-import { generateKeyPairSync, sign, createHash } from 'node:crypto';
++import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
+ import { FIXTURE_PROFILE_VERSION } from './profile-version.mjs';
+ import { DatabaseSync } from 'node:sqlite';
+ import {protocolServiceCapability} from '../../src/protocol-services.mjs';
+@@ -94,6 +94,16 @@ export class DotBridgeAdapter {
+     this.jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'conf', use: 'sig', alg: 'RS256' };
+     this.jwksServer = null; this.jwksPort = null; this.home = null; this.child = null;
+     this.waits = new Map(); this.trace = []; this.logs = [];
++    this.phaseFile = process.env.DALAN_CONFORMANCE_PHASE_FILE;
++    this.fixtureId = this.phaseFile ? randomUUID() : undefined;
++    this.notePhase('fixture');
++  }
++  notePhase(phase) {
++    if (!this.phaseFile) return;
++    // Only opaque grouping IDs, never keys, paths, logs or fixture data.
++    fs.appendFileSync(this.phaseFile, JSON.stringify({
++      phase, fixture: this.fixtureId, home: this.home ? sha256(this.home) : null,
++    }) + '\n', { mode: 0o600 });
+   }
+   async init() {
+     this.jwksServer = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ keys: [this.jwk] })); });
+@@ -108,6 +118,7 @@ export class DotBridgeAdapter {
+     await this.killServer(); this.abortWaits(); this.cleanupHome();
+     fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
+     this.home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'cf-'));
++    this.notePhase('reset');
+     const cfg = path.join(this.home, '.config/dot-bridge');
+     fs.mkdirSync(cfg, { recursive: true, mode: 0o700 });
+     fs.writeFileSync(path.join(cfg, 'oauth.env'), `OAUTH_ISSUER=http://127.0.0.1:${this.jwksPort}/realms/fake\nOAUTH_AUDIENCE=${AUDIENCE}\nOAUTH_JWKS_URI=http://127.0.0.1:${this.jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=W1,W2,W3\n`, { mode: 0o600 });
+@@ -150,6 +161,7 @@ export class DotBridgeAdapter {
+     fs.mkdirSync(env.TMPDIR, { recursive: true });
+     const child = spawn(process.execPath, ['--import', PRELOAD, 'scripts/conformance/service-bootstrap.mjs'], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
+     this.child = child; this.serverLog = '';
++    child.once('spawn', () => this.notePhase('process_start'));
+     let ready = 0; let port = null;
+     child.stdout.on('data', b => { const s = String(b); this.serverLog += s; if (s.includes('admin socket')) ready |= 1; const m = /MCP listening on [^:]+:(\d+)/.exec(s); if (m) { port = Number(m[1]); ready |= 2; } });
+     child.stderr.on('data', b => { this.serverLog += String(b); });
+diff --git a/scripts/conformance/runner-full-test.mjs b/scripts/conformance/runner-full-test.mjs
+index c3a7631..f6a61fa 100644
+--- a/scripts/conformance/runner-full-test.mjs
++++ b/scripts/conformance/runner-full-test.mjs
+@@ -1,5 +1,8 @@
+ import assert from 'node:assert/strict';
+ import { spawnSync } from 'node:child_process';
++import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
+ 
+ // The conformance gate must pass. Each required variant has a pinned status so that a downgrade (for example PASS to
+ // SAFETY_HOLDS_NOT_EXACT) is noticed. SAFETY_HOLDS_NOT_EXACT means the safety property held but the variant does not claim an
+@@ -27,8 +30,53 @@ assert.throws(() => assertExpectedEvidence(failingGate), /conformance gate must
+ const mutated = { variants: EXPECTED_VARIANTS.map(([id, status], i) => ({ id, status: i === 0 ? 'SAFETY_VIOLATED' : status })), gateErrors: [], exitStatus: 0, counts: { PASS: 42, FAIL: 0 } };
+ assert.throws(() => assertExpectedEvidence(mutated), /full run variant evidence changed/, 'a V01 status mutation must fail for variant evidence');
+ 
+-const result = spawnSync(process.execPath, ['scripts/conformance/runner.mjs', '--no-diagnostic', '--json'], { encoding: 'utf8', timeout: 900_000 });
+-assert.equal(result.error, undefined, result.error?.message);
+-const report = JSON.parse(result.stdout);
+-assertExpectedEvidence(report);
+-assert.equal(result.status, report.exitStatus, 'CLI exit status must match the complete report');
++function assertPhaseEvidence(rows, minResets) {
++  const fixtures = new Set();
++  const resets = new Map();
++  const started = new Set();
++  for (const { phase, fixture, home } of rows) {
++    if (phase === 'fixture') {
++      assert.ok(fixture && !fixtures.has(fixture) && home === null, 'fresh fixture identity');
++      fixtures.add(fixture);
++    } else {
++      assert.ok(fixtures.has(fixture) && home, 'phase belongs to a constructed fixture');
++      if (phase === 'reset') {
++        assert.ok(!resets.has(home), 'reset must create a fresh Store home');
++        resets.set(home, fixture);
++      } else {
++        assert.equal(phase, 'process_start');
++        assert.equal(resets.get(home), fixture, 'process must use its own reset Store home');
++        started.add(home);
++      }
++    }
++  }
++  assert.ok(resets.size >= minResets, 'expected enough real fixture resets');
++  assert.equal(started.size, resets.size, 'each reset must start its own process');
++}
++
++const splitState = [
++  { phase: 'fixture', fixture: 'one', home: null },
++  { phase: 'fixture', fixture: 'two', home: null },
++  { phase: 'reset', fixture: 'one', home: 'store-a' },
++  { phase: 'reset', fixture: 'two', home: 'store-b' },
++  { phase: 'process_start', fixture: 'two', home: 'store-a' },
++];
++assert.throws(() => assertPhaseEvidence(splitState, 2), /process must use its own reset Store home/);
++
++const dir = mkdtempSync(join(tmpdir(), 'dalan-conformance-phases-'));
++try {
++  const phaseFile = join(dir, 'phases.jsonl');
++  const result = spawnSync(process.execPath, ['scripts/conformance/runner.mjs', '--no-diagnostic', '--json'], {
++    encoding: 'utf8', timeout: 900_000, env: { ...process.env, DALAN_CONFORMANCE_PHASE_FILE: phaseFile },
++  });
++  assert.equal(result.error, undefined, result.error?.message);
++  const report = JSON.parse(result.stdout);
++  assertExpectedEvidence(report);
++  assert.equal(result.status, report.exitStatus, 'CLI exit status must match the complete report');
++  const phases = readFileSync(phaseFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
++  assertPhaseEvidence(phases, 42);
++  const counts = Object.fromEntries(['fixture', 'reset', 'process_start'].map(phase => [phase, phases.filter(row => row.phase === phase).length]));
++  console.log('Conformance fixture phase counts:', JSON.stringify(counts));
++} finally {
++  rmSync(dir, { recursive: true, force: true });
++}
+diff --git a/scripts/service-update-prepared-rollback.test.mjs b/scripts/service-update-prepared-rollback.test.mjs
+index 75fec9c..51e3e3b 100644
+--- a/scripts/service-update-prepared-rollback.test.mjs
++++ b/scripts/service-update-prepared-rollback.test.mjs
+@@ -43,9 +43,20 @@ test('a prepared update abort preserves the unit edit and original selection', a
+       }
+     },
+   };
++  const resultFile = path.join(home, 'update-result.json');
++  const staleSuccess = { outcome: 'updated', started_at_ms: 1, timestamp: '2000-01-01T00:00:00.000Z' };
++  writeJson(resultFile, staleSuccess);
++  const assertPreparedRollback = result => {
++    assert.equal(result.outcome, 'rolled_back', 'prepared rollback must replace a stale successful result');
++    assert.equal(result.phase, 'switch');
++    assert.ok(Number.isFinite(result.started_at_ms) && result.started_at_ms > staleSuccess.started_at_ms);
++    assert.ok(Number.isFinite(Date.parse(result.timestamp)));
++  };
++  assert.throws(() => assertPreparedRollback(staleSuccess), /prepared rollback must replace/);
+   await assert.rejects(updateService({ home }, seams), /configuration changed while stopping/);
+   assert.equal(fs.readFileSync(unit, 'utf8'), originalUnit + '# operator edit\n');
+   assert.equal(fs.lstatSync(current).ino, currentInode, 'the selection symlink was never replaced');
+   assert.equal(fs.realpathSync(current), oldRepo);
+   assert.deepEqual(serviceCalls, ['stop', 'stop', 'daemon-reload', 'restart']);
++  assertPreparedRollback(JSON.parse(fs.readFileSync(resultFile, 'utf8')));
+ });

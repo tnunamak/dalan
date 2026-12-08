@@ -1,0 +1,73 @@
+diff --git a/scripts/connect-approve-miss-test.mjs b/scripts/connect-approve-miss-test.mjs
+index 681a2d6c6c2b2c6c5273805430904a99b30993be..f77359f117fd16a2cf6d4797598e6b0280bc91c5 100644
+--- a/scripts/connect-approve-miss-test.mjs
++++ b/scripts/connect-approve-miss-test.mjs
+@@ -3,7 +3,7 @@
+ import { test } from 'node:test';
+ import { readFileSync } from 'node:fs';
+ import { runInNewContext } from 'node:vm';
+-import { connectCommand } from '../src/connect-cli.mjs';
++import { connectCommand, PostApprovalCallbackError } from '../src/connect-cli.mjs';
+ 
+ test('committed connection gets a fresh callback budget without re-approval', async () => {
+   const source = readFileSync(new URL('../src/connect-cli.mjs', import.meta.url), 'utf8');
+@@ -18,7 +18,7 @@
+     pending: [{ interaction_fingerprint: 'fixture', worker: 'local', native: true, redirect_uri: redirect, code: 'fixture' }] };
+   const complete = runInNewContext(code + '\ncompleteLocalConnection', {
+     URL, fingerprint: () => 'fixture', authorityEndpoint: () => 'fixture', isLocalRedirect: () => true,
+-    q: JSON.stringify,
++    q: JSON.stringify, PostApprovalCallbackError,
+     AbortSignal: { timeout: () => (++timers === 1 ? first : second) },
+     interactionBrowser: (_issuer, initial) => async (url, phase = initial) => {
+       if (phase.aborted) throw new Error('fixture deadline expired');
+@@ -39,6 +39,17 @@
+   assert.equal(callbacks, 1);
+ });
+ 
++test('a callback delivery failure reports the committed connection and discourages another approval', () => {
++  const error = new PostApprovalCallbackError('fixture-connection', new Error('private transport fixture'));
++  assert.equal(error.name, 'PostApprovalCallbackError');
++  assert.equal(error.code, 'post_approval_callback_failed');
++  assert.equal(error.connection_id, 'fixture-connection');
++  assert.equal(error.cause, undefined);
++  assert.match(error.message, /Approval is already committed.*fixture-connection/);
++  assert.match(error.message, /dalan connect list.*do not approve again/);
++  assert.doesNotMatch(error.message, /private transport fixture/);
++});
++
+ test('a code that matches no pending pairing names expiry, a mistyped code and the fix', async () => {
+   const request = async route => route === '/connect/pending' ? { window: { worker: 'local', expires_at: 'later' }, pending: [] } : assert.fail(`unexpected request ${route}`);
+   const options = new Map([['--worker', 'local']]);
+diff --git a/src/connect-cli.mjs b/src/connect-cli.mjs
+index 3733287af988215b39e4a5769e58953a4eac843e..288d534ea0bb791bbf19bc7058eda3b2a2599cd0 100644
+--- a/src/connect-cli.mjs
++++ b/src/connect-cli.mjs
+@@ -124,6 +124,17 @@
+   });
+ }
+ 
++// This is a follow-up delivery failure, not a failed approval. Do not retain
++// the transport error: its details are unnecessary for finding the committed record.
++export class PostApprovalCallbackError extends Error {
++  constructor(connectionId) {
++    super(`Approval is already committed for connection ${q(connectionId)}. Callback delivery failed. Run dalan connect list to check the connection; do not approve again.`);
++    this.name = 'PostApprovalCallbackError';
++    this.code = 'post_approval_callback_failed';
++    this.connection_id = connectionId;
++  }
++}
++
+ async function completeLocalConnection(input, worker, replace, request, headers, outerSignal) {
+   let auth;
+   try { auth = new URL(input); } catch { throw new Error('Use this bridge’s exact authorization endpoint URL.'); }
+@@ -177,8 +188,8 @@
+       step = target;
+     }
+     throw new Error('No verified local callback was returned.');
+-  } catch (cause) {
+-    throw new Error(`Connection ${q(result.connection_id)} was approved, but the local callback did not complete. Check the connection before retrying.`, { cause });
++  } catch {
++    throw new PostApprovalCallbackError(result.connection_id);
+   }
+ }
+ 

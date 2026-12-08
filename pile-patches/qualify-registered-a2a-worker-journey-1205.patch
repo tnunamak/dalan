@@ -1,0 +1,586 @@
+diff --git a/docs/a2a-owner-worker.md b/docs/a2a-owner-worker.md
+index 15aab24..8b066fe 100644
+--- a/docs/a2a-owner-worker.md
++++ b/docs/a2a-owner-worker.md
+@@ -3,7 +3,9 @@
+ No route runs unless the bridge operator explicitly configures one new worker,
+ outside the existing built-in workers, with the bridge's built-in auth,
+ normal worker connection/claim and a destination disclosure whose provider is
+-the exact approved HTTPS endpoint. The requester approves the destination
++the exact approved HTTPS endpoint. Declare `adapter: "a2a-owner-step-v1"` in
++that worker’s existing profile. This opt-in does not qualify capabilities or
++start a new dispatcher loop. The requester approves the destination
+ revision on normal submission. The worker still acquires its ordinary lane.
+ 
+ Set an owned mode-0600 absolute JSON file in `DALAN_A2A_WORKER_CONFIG` with
+@@ -23,6 +25,40 @@ original lease is live. After a lost reply, recover the same operation; without
+ a provider-specific qualified proof it may remain unresolved. A new claim
+ must not resend the offer. Remote cancel acknowledgment is not physical stop
+ or automatic local cancellation. Existing built-in worker lanes are unchanged.
++Private bridge status reports the configured adapter under the named worker's
++`worker_adapter` field. Registration alone leaves negotiated version and
++qualification unknown; this is not an authorization or a live transport check.
+ 
+ Host fixture: `node --test src/a2a-owner-worker.test.mjs src/a2a-worker-adapter.test.mjs`.
+ It uses a fake SDK transport and a disposable Store; it sends no live work.
++
++## Operator checklist
++
++1. Keep the existing hosted worker definitions unchanged. Give outbound A2A
++   its own approved worker name and exact destination provider URL. Verify the
++   configured connection, subject and approved destination for that worker.
++   The dedicated service configuration file is private, regular and mode 0600;
++   keep the authorization value in the service's approved secret mechanism,
++   not in the card, profile, shell transcript or evidence.
++2. From the approved card, verify the exact configured HTTPS URL is a
++   JSON-RPC 1.0 supported interface and that push notifications are not
++   requested. The destination disclosure and the current owner-approved
++   revision must agree at the time of each operation. No connection,
++   verified destination or active grant means no work leaves the bridge.
++3. At this pinned version the existing private operator step is manual.
++   A candidate with a registered provider must separately prove the
++   installed profile's adapter declaration, routing and explicit unavailable
++   response. Registration alone proves neither automatic dispatch nor any
++   required feature. Keep an adapter qualification record through the
++   [qualification guide](../qualification/README.md). Attach only observed
++   receipts, separating result acceptance from delivery and cancellation
++   acknowledgment from observed stop.
++4. To disable only the outward route on an approved maintenance restart,
++   unset its dedicated A2A worker config and secret; do not alter other
++   worker profiles or routing. Unresolved remote work is not proven stopped
++   by disabling the route. Reconcile it through the established owner
++   procedure without re-offering it.
++
++Offline source check: `node scripts/a2a-owner-config-check.mjs`. This checks
++the existing parser and negotiation boundary with a reserved example domain;
++it loads no installed config and makes no request.
+diff --git a/src/a2a-owner-worker.test.mjs b/src/a2a-owner-worker.test.mjs
+index 377c9c1..bf74c47 100644
+--- a/src/a2a-owner-worker.test.mjs
++++ b/src/a2a-owner-worker.test.mjs
+@@ -6,14 +6,15 @@ import {join} from 'node:path';
+ import {Store} from './store.mjs';
+ import {parseWorkers,destinationDisclosure} from './workers.mjs';
+ import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
++import {workerAdapterDispatcher} from './worker-adapter-registry.mjs';
+ 
+ test('production owner worker seam uses an ordinary approved Store claim, fake SDK endpoint, and authoritative receipt',async()=>{
+   const root=mkdtempSync(join(tmpdir(),'a2a-route-'));
+   const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
+   const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
+     supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
+-  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
+-  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
++  let now=Date.now(), allowed=true, changed=false, declared='a2a-owner-step-v1', state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
++  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{adapter:'a2a-owner-step-v1',destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
+   const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection&&allowed});
+   const job=(id,lease=60000)=>{
+     const a={schema_version:1,request_id:id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'};
+@@ -36,14 +37,28 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
+     if(state==='TASK_STATE_COMPLETED')remote.artifacts=[{artifactId:'inert',parts:[{text:'Exact returned text\r\n'}]}];
+     return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:remote}),{headers:{'content-type':'application/json'}});
+   };
+-  const make=()=>createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
++  const make=()=>{
++    const step=createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
++    return workerAdapterDispatcher({store,configuredAdapter:()=>declared,
++      entries:[{worker,adapter:'a2a-owner-step-v1',step}]}).step;
++  };
+   try{
+     assert.equal(createA2aOwnerWorker({store}),null);
+     assert.throws(()=>createA2aOwnerWorker({store,config:{...config,endpoint:'http://invalid/no'},authenticatedFetch:fake,connectionLive:()=>true}),/unqualified/);
+     const run=make(), id='fixture_worker_001';
++    const statusRegistry=workerAdapterDispatcher({store,configuredAdapter:name=>name===worker?declared:undefined,
++      entries:[{worker,adapter:'a2a-owner-step-v1',step:run}]});
++    assert.equal(statusRegistry.status('ordinary-worker'),null);
++    assert.deepEqual(statusRegistry.status(worker),{adapter:'a2a-owner-step-v1',registered:true,
++      negotiated_version:null,qualification_readiness:'unknown'});
+     job(id);
+     const step=(action,extra={})=>run({requestId:id,ownerCapability:'fixture-owner-token',action,...extra});
+     await assert.rejects(run({requestId:id,ownerCapability:'foreign',action:'offer'}),/invalid owner capability/);
++    declared=undefined;
++    assert.equal(statusRegistry.status(worker).registered,false);
++    await assert.rejects(step('offer'),error=>error.code==='worker_adapter_unavailable');
++    assert.equal(calls.length,0);
++    declared='a2a-owner-step-v1';
+     changed=true;await assert.rejects(step('offer'),/destination/);changed=false;
+     allowed=false;await assert.rejects(step('offer'),/destination/);allowed=true;
+     assert.equal(calls.length,0);
+@@ -72,3 +87,81 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
+     assert.equal(sends,3);
+   }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
+ });
++
++test('lost reply after peer acceptance recovers the same outbound job with independent evidence',async()=>{
++  const {bindStoreA2aWorker,createApprovedA2aClient}=await import('./a2a-worker-adapter.mjs');
++  const {TaskState}=await import('@a2a-js/sdk');
++  const root=mkdtempSync(join(tmpdir(),'a2a-accepted-reply-'));
++  const filename=join(root,'store.db'),worker='fixture-a2a',subject='fixture-holder',owner='fixture-owner';
++  const workers=parseWorkers({workers:{[worker]:{}},default_execution:'worker'},{builtin:true});
++  const open=()=>new Store(filename,{workers,now:()=>1000});
++  let store=open(),offerCount=0,answerCount=0,cancelCount=0;
++  const accepted=new Map();
++  const endpoint='https://peer.invalid/a2a';
++  const card={name:'fixture',description:'inert',version:'1',skills:[],capabilities:{},
++    supportedInterfaces:[{url:endpoint,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]};
++  const taskId='remote-original',contextId='context-original';
++  let remote={id:taskId,contextId,status:{state:'TASK_STATE_SUBMITTED'}};
++  try{
++    const payload={schema_version:1,request_id:'request-a2a-journey',brief:'one inert observation',
++      inputs:[],expected_output:'text',execution_scope:'read-only'};
++    store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'worker');
++    const claim=store.claim(payload.request_id,'synthetic-holder',subject,4,null,worker);
++    const ctx={worker,subject,request_id:payload.request_id,claim_id:claim.claim_id,epoch:claim.epoch,
++      deadline_ms:50000,destination_id:'inert-pinned-route'};
++    const client=await createApprovedA2aClient(card,{endpoint,authenticatedFetch:async (url,init)=>{
++      assert.equal(String(url),endpoint);
++      const rpc=JSON.parse(init.body);
++      let reply=remote;
++      if(rpc.method==='SendMessage'){
++        const message=rpc.params.message;
++        if(!message.taskId){
++          offerCount++;
++          accepted.set(message.messageId,structuredClone(remote));
++          throw Error('fixture lost reply after peer acceptance');
++        }
++        answerCount++;
++        assert.equal(message.taskId,taskId);assert.equal(message.contextId,contextId);
++        reply={task:remote};
++      }else if(rpc.method==='CancelTask'){
++        cancelCount++;
++        assert.equal(rpc.params.id,taskId);
++        reply={...remote,status:{state:'TASK_STATE_CANCELED'}};
++      }else assert.equal(rpc.method,'GetTask');
++      return Response.json({jsonrpc:'2.0',id:rpc.id,result:reply});
++    }});
++    const adapter=reconcileQualified=>bindStoreA2aWorker({store,client,now:()=>1000,
++      route:{worker,id:ctx.destination_id,qualified:true,reconcileQualified},authorizeDestination:x=>x.destination_id===ctx.destination_id,
++      reconcileOperation:async ({operation_id})=>{
++        const task=accepted.get(operation_id);
++        return task?{operation_id,task:{...task,status:{state:TaskState.TASK_STATE_SUBMITTED}}}:null;
++      }});
++    const original=await adapter(false).offer(ctx,'original-offer',payload.brief);
++    assert.equal(original.state,'acceptance_unresolved');assert.equal(accepted.size,1);
++    store.db.close();store=open();
++    assert.equal((await adapter(false).recover(ctx,original.operation_id)).state,'acceptance_unresolved');
++    const mounted=adapter(true);
++    const stable=await mounted.recover(ctx,original.operation_id);
++    assert.deepEqual([stable.operation_id,stable.task_id,stable.context_id],[original.operation_id,taskId,contextId]);
++    assert.equal((await mounted.offer(ctx,'original-offer',payload.brief)).replayed,true);
++    assert.equal(offerCount,1);
++    remote={...remote,status:{state:'TASK_STATE_INPUT_REQUIRED',message:{messageId:'inert-question',role:'ROLE_AGENT',parts:[{text:'Clarify fixture?'}]}}};
++    const q=await mounted.inspect(ctx);
++    store.owner(payload.request_id,owner);store.answerQuestion(payload.request_id,q.question_id,'Yes, inert');
++    await mounted.answer(ctx,'original-answer',q.question_id,'Yes, inert');
++    assert.equal(answerCount,1);
++    assert.ok(store.questions(payload.request_id)[0].consumed_at);
++    const stop=await mounted.cancel(ctx);
++    assert.equal(stop.cancel_request_acknowledged,true);assert.equal(stop.compute_stopped,null);
++    await mounted.cancel(ctx);assert.equal(cancelCount,1);
++    const exact='A2A original report ☕\r\n';
++    remote={...remote,status:{state:'TASK_STATE_COMPLETED'},artifacts:[{artifactId:'original',parts:[{text:exact}]}]};
++    const end=await mounted.inspect(ctx);
++    store.owner(payload.request_id,owner);
++    const report=store.get(payload.request_id).report;
++    assert.equal(report.receipt_id,end.receipt_id);
++    assert.equal(report.result,exact);assert.equal(report.request_id,payload.request_id);
++    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,1);
++    assert.equal(offerCount,1);assert.throws(()=>store.owner(payload.request_id,'different-owner'));
++  }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
++});
+diff --git a/src/a2a-worker-adapter.test.mjs b/src/a2a-worker-adapter.test.mjs
+index 36348b8..301c7c3 100644
+--- a/src/a2a-worker-adapter.test.mjs
++++ b/src/a2a-worker-adapter.test.mjs
+@@ -98,3 +98,36 @@ test('Store binding enforces the original grant and owner answer, then keeps the
+     assert.equal(store.get(payload.request_id).report.result,'result from remote fixture\r\n');
+   } finally {store.db.close();rmSync(tmp,{recursive:true,force:true});}
+ });
++
++test('A2A qualification requires every exact lifecycle receipt including independent stop observation',async()=>{
++  const {evaluateA2aAdapterEvidence}=await import('./a2a-adapter-evidence.mjs');
++  const pin={adapter_id:'a2a-owner-step-v1',revision:'a'.repeat(64),resource_fingerprint:'b'.repeat(64),protocol:'1.0',binding:'JSONRPC',sdk:'a2a-sdk-1.3.0'};
++  const work={request_id:'work-original',remote_task_id:'task-1',remote_context_id:'context-1',lease_id:'lease-1',epoch:1};
++  const stop={...work,request_id:'work-stop',remote_task_id:'task-2',remote_context_id:'context-2',lease_id:'lease-2'};
++  const stages=[
++    ['offer','adapter_admission','offered',{operation_id:'operation-1'}],
++    ['accept','remote_task','accepted',{operation_id:'operation-1'}],
++    ['question','owner_question','identified',{question_id:'q-1'}],
++    ['result','owner_report','sealed',{report_sha256:'c'.repeat(64)}],
++    ['stop_requested','adapter_receipt','requested',{compute_stopped:null}],
++    ['stop_observed','independent_stop_observer','stopped',{compute_stopped:true,request_receipt_id:'receipt-4'}],
++    ['recover','owner_recovery','original',{report_sha256:'c'.repeat(64),original_receipt_id:'receipt-3'}],
++  ];
++  const receipts=stages.map(([stage,issuer,state,extra],sequence)=>({...pin,...(stage.startsWith('stop_')?stop:work),
++    stage,issuer,state,sequence,id:'receipt-'+sequence,...extra}));
++  const whole={...pin,work,stop_case:stop,receipts};
++  const forStop=changed=>({...whole,stop_case:changed,receipts:receipts.map(row=>row.stage.startsWith('stop_')?{...row,...changed}:row)});
++  assert.ok(evaluateA2aAdapterEvidence(forStop({...stop,remote_task_id:work.remote_task_id}),pin).problems.includes('invalid_or_nonindependent_case_binding'));
++  assert.ok(evaluateA2aAdapterEvidence(forStop({...stop,lease_id:work.lease_id}),pin).problems.includes('invalid_or_nonindependent_case_binding'));
++  assert.deepEqual(evaluateA2aAdapterEvidence(forStop({...stop,remote_context_id:work.remote_context_id}),pin),{qualified:true,problems:[]});
++  assert.deepEqual(evaluateA2aAdapterEvidence(whole,pin),{qualified:true,problems:[]});
++  for(const row of receipts){
++    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.filter(r=>r!==row)},pin).problems.includes(row.stage+'_missing'));
++    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r===row?{...r,epoch:2}:r)},pin).problems.includes(row.stage+'_receipt_binding_mismatch'));
++  }
++  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='stop_observed'?{...r,issuer:'remote_ack'}:r)},pin)
++    .problems.includes('stop_observed_receipt_binding_mismatch'));
++  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='recover'?{...r,original_receipt_id:'substitute'}:r)},pin)
++    .problems.includes('recovery_did_not_return_original_result'));
++  assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
++});
+diff --git a/src/execution.mjs b/src/execution.mjs
+index d10bba7..e29ff57 100644
+--- a/src/execution.mjs
++++ b/src/execution.mjs
+@@ -116,6 +116,7 @@ export function withEvidence(row) {
+ 
+ // Committed adapter qualification is independent of per-worker authority grants.
+ export const ADAPTER_QUALIFICATIONS = Object.freeze({
++  'a2a-owner-step-v1': Object.freeze({capabilities: Object.freeze({})}),
+   mcp: Object.freeze({capabilities: Object.freeze({})}),
+   'registry-questions-v1': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
+   'protocol-v0': Object.freeze({capabilities: Object.freeze({identified_questions: 'verified'})}),
+diff --git a/src/server.mjs b/src/server.mjs
+index 1c1d8c0..f74f8a8 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -5,6 +5,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
+ import { ACCOUNT as builtinAccount } from './as.mjs';
+ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
++import { workerAdapterDispatcher } from './worker-adapter-registry.mjs';
+ import { createA2aRequester } from './a2a-requester.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+@@ -429,7 +430,7 @@ store.retireUnknownSubscriptions();
+ // Config and auth validation above must finish before Store opens or migrates the database.
+ store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
+ const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
+-let a2aOwnerWorker=null;
++const registeredWorkerAdapters=[];
+ if(a2aRouteFile){
+   if(!as||!path.isAbsolute(a2aRouteFile))throw Error('A2A worker needs an absolute private config path and built-in authorization');
+   const info=fs.lstatSync(a2aRouteFile);
+@@ -437,16 +438,20 @@ if(a2aRouteFile){
+     throw Error('A2A worker config must be a local owned mode-0600 regular file');
+   const config=JSON.parse(fs.readFileSync(a2aRouteFile,'utf8'));
+   const token=readEnv('DALAN_A2A_WORKER_TOKEN');
+-  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
++  if(!token||workers.workers.get(config.worker)?.adapter!=='a2a-owner-step-v1')
++    throw Error('A2A worker requires authentication and an explicitly declared a2a-owner-step-v1 profile');
+   registerSecret(token);
+-  a2aOwnerWorker=createA2aOwnerWorker({store,config,
++  const step=createA2aOwnerWorker({store,config,
+     connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
+     authenticatedFetch:(url,init)=>{
+       const headers=new Headers(init.headers);headers.set('Authorization','Bearer '+token);
+       return fetch(url,{...init,headers,redirect:'error'});
+     },
+   });
++  registeredWorkerAdapters.push({worker:config.worker,adapter:'a2a-owner-step-v1',step});
+ }
++const workerAdapters=workerAdapterDispatcher({store,entries:registeredWorkerAdapters,
++  configuredAdapter:worker=>currentRepoPolicy().workers.get(worker)?.adapter});
+ const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
+ const workspace=workspaceEnabled?new Workspace(store):null;
+ const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
+@@ -1878,10 +1883,11 @@ const adminServer=http.createServer(async(req,res)=>{
+       });
+     }
+     if(url.pathname==='/a2a-worker/step'&&req.method==='POST'){
+-      if(!a2aOwnerWorker)return json(res,404,{error:'not found'});
++      if(!workerAdapters.enabled)return json(res,404,{error:'not found'});
+       adminOperator(req);
+-      return json(res,200,await a2aOwnerWorker({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
+-        action:body.action,operationId:body.operation_id,questionId:body.question_id}));
++      try{return json(res,200,await workerAdapters.step({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
++        action:body.action,operationId:body.operation_id,questionId:body.question_id}));}
++      catch(error){if(error?.code==='worker_adapter_unavailable')return json(res,409,{code:error.code,error:error.code});throw error;}
+     }
+     if(url.pathname.startsWith('/protocol/service/')) {
+       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
+@@ -2258,7 +2264,14 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status'){
++      const status=store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight});
++      for(const [worker,row] of Object.entries(status.by_worker)){
++        const observed=workerAdapters.status(worker);
++        if(observed)row.worker_adapter=observed;
++      }
++      return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...status,max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    }
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/docs/a2a-adapter-evidence.md b/docs/a2a-adapter-evidence.md
+new file mode 100644
+index 0000000..529c373
+--- /dev/null
++++ b/docs/a2a-adapter-evidence.md
+@@ -0,0 +1,18 @@
++# Check evidence for an outbound worker
++
++The offline evidence checker answers whether a recorded adapter run proves the
++outbound A2A lifecycle you intend to claim. Compare it with a separately
++verified adapter ID, revision, vetted resource fingerprint, SDK version and
++A2A 1.0 JSON-RPC negotiation. Use source-reviewed receipts from the authorized
++probe, not names asserted by a remote agent. The checker does not verify
++signatures, enable a worker, or establish that an arbitrary export is true.
++
++Record one scoped offer and corresponding accepted remote task, an identified
++owner question, a sealed report and recovery of that original receipt/digest.
++In a separate job, record both the stop request and an independently observed
++physical stop. A remote cancellation acknowledgement is not physical stop.
++Missing, duplicate or cross-bound evidence remains unqualified. These are
++offline worker-adapter facts, not a new wire protocol, host capability record
++or admission override.
++
++Run `node --test src/a2a-worker-adapter.test.mjs` for the synthetic controls.
+diff --git a/qualification/a2a-owner-step-v1.json b/qualification/a2a-owner-step-v1.json
+new file mode 100644
+index 0000000..8b6a89f
+--- /dev/null
++++ b/qualification/a2a-owner-step-v1.json
+@@ -0,0 +1,121 @@
++{
++  "schema_version": 1,
++  "record_kind": "draft_internal_qualification_record_not_wire_protocol",
++  "adapter_id": "a2a-owner-step-v1",
++  "observed_on": "2026-12-05",
++  "pins": {
++    "dalan_commit": "6989ff9ce4fc7aa7315dafa3a190b47efbda7614",
++    "requester_ref": "operator-stepped private admin route",
++    "worker_host_ref": "isolated synthetic SDK fixture only",
++    "protocol": "a2a-1.0-jsonrpc",
++    "sdk": "@a2a-js/sdk 1.3.0",
++    "catalog_fingerprint": null
++  },
++  "roles": [
++    "worker"
++  ],
++  "continuity": "unknown",
++  "activation": "unknown",
++  "capabilities": [
++    {
++      "name": "private_loopback",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "host_loopback_denied",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "lan_denied",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "unix_sockets_denied",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "credential_services_denied",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "closed_inherited_fds",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "read_scope_enforced",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "write_scope_enforced",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "full_tree_cancel_verified",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "offline_transition_revokes_connections",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "artifact_export_no_follow",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "runner_observed_evidence",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "native_darwin_execution",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "immutable_input_snapshot",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    },
++    {
++      "name": "identified_questions",
++      "declared": "unknown",
++      "observed": "not_tested",
++      "required": false
++    }
++  ],
++  "qualification": {
++    "state": "not_run",
++    "evidence_level": "documentation",
++    "run_refs": []
++  },
++  "limits": [
++    "Registration does not verify a live provider or enable automatic execution.",
++    "No requirement is satisfied by this configuration-only record.",
++    "Existing owner, destination, live-claim and SDK transport fences still apply."
++  ]
++}
+diff --git a/src/a2a-adapter-evidence.mjs b/src/a2a-adapter-evidence.mjs
+new file mode 100644
+index 0000000..e19db95
+--- /dev/null
++++ b/src/a2a-adapter-evidence.mjs
+@@ -0,0 +1,55 @@
++// Offline evidence gate only. A passing record cannot authorize dispatch.
++const requirements=['offer','accept','question','result','stop_requested','stop_observed','recover'];
++const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
++const word=x=>typeof x==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(x);
++const seq=x=>Number.isSafeInteger(x)&&x>=0;
++const types={
++  offer:['adapter_admission','offered'],
++  accept:['remote_task','accepted'],
++  question:['owner_question','identified'],
++  result:['owner_report','sealed'],
++  stop_requested:['adapter_receipt','requested'],
++  stop_observed:['independent_stop_observer','stopped'],
++  recover:['owner_recovery','original'],
++};
++
++export function evaluateA2aAdapterEvidence(record,expected){
++  const problems=[];
++  const base=['adapter_id','revision','resource_fingerprint','protocol','binding','sdk'];
++  if(!word(expected?.adapter_id)||!hex(expected?.revision)||!hex(expected?.resource_fingerprint)||
++     expected?.protocol!=='1.0'||expected?.binding!=='JSONRPC'||!word(expected?.sdk)||
++     !record||base.some(k=>record[k]!==expected[k]))problems.push('adapter_identity_or_negotiation_mismatch');
++  const work=record?.work,stop=record?.stop_case;
++  const validCase=c=>word(c?.request_id)&&word(c?.remote_task_id)&&word(c?.remote_context_id)&&
++    seq(c?.epoch)&&c.epoch>=1&&word(c?.lease_id);
++  // A conversation context may span both observations, but the provider
++  // task and the claim lease must be independent as well as the local request.
++  if(!validCase(work)||!validCase(stop)||work.request_id===stop.request_id||
++    work.remote_task_id===stop.remote_task_id||work.lease_id===stop.lease_id)
++    problems.push('invalid_or_nonindependent_case_binding');
++  const rows=Array.isArray(record?.receipts)?record.receipts:[];
++  if(rows.some(row=>!row||!requirements.includes(row.stage)))problems.push('unexpected_receipt_stage');
++  const byStage={};
++  for(const stage of requirements){
++    const selected=rows.filter(row=>row?.stage===stage);
++    if(selected.length!==1){problems.push(stage+(selected.length?'_ambiguous':'_missing'));continue;}
++    const r=selected[0],bound=stage.startsWith('stop_')?stop:work,[issuer,state]=types[stage];
++    if(!word(r.id)||!seq(r.sequence)||r.issuer!==issuer||r.state!==state||
++      r.adapter_id!==expected?.adapter_id||r.revision!==expected?.revision||r.resource_fingerprint!==expected?.resource_fingerprint||
++      !bound||['request_id','remote_task_id','remote_context_id','lease_id','epoch'].some(k=>r[k]!==bound[k]))
++      problems.push(stage+'_receipt_binding_mismatch');
++    byStage[stage]=r;
++  }
++  const {offer,accept,question,result,recover,stop_requested:requestStop,stop_observed:observedStop}=byStage;
++  if(new Set(Object.values(byStage).map(x=>x.id)).size!==Object.keys(byStage).length)problems.push('duplicate_receipt_identity');
++  if(offer&&accept&&(!word(offer.operation_id)||accept.operation_id!==offer.operation_id||accept.sequence<=offer.sequence))
++    problems.push('accept_did_not_follow_original_offer');
++  if(accept&&question&&result&&(!word(question.question_id)||question.sequence<=accept.sequence||result.sequence<=question.sequence||!hex(result.report_sha256)))
++    problems.push('question_or_authoritative_result_unbound');
++  if(result&&recover&&(recover.original_receipt_id!==result.id||recover.report_sha256!==result.report_sha256||recover.sequence<=result.sequence))
++    problems.push('recovery_did_not_return_original_result');
++  if(requestStop&&observedStop&&(requestStop.id!==observedStop.request_receipt_id||observedStop.sequence<=requestStop.sequence||
++      requestStop.compute_stopped!==null||observedStop.compute_stopped!==true))
++    problems.push('physical_stop_not_independently_observed');
++  return {qualified:problems.length===0,problems};
++}
+diff --git a/src/worker-adapter-registry.mjs b/src/worker-adapter-registry.mjs
+new file mode 100644
+index 0000000..be8da54
+--- /dev/null
++++ b/src/worker-adapter-registry.mjs
+@@ -0,0 +1,31 @@
++import {ADAPTER_QUALIFICATIONS} from './execution.mjs';
++import {workerAdapterStatus} from './worker-adapter-status.mjs';
++
++const unavailable=()=>Object.assign(Error('worker_adapter_unavailable'),{code:'worker_adapter_unavailable'});
++
++// A configured route is a callable local binding, not permission to start
++// a job. Keep the existing operator-driven boundary and adapter fences.
++export function workerAdapterDispatcher({store,configuredAdapter,entries=[]}){
++  const registered=new Map();
++  for(const {worker,adapter,step} of entries){
++    if(!Object.hasOwn(ADAPTER_QUALIFICATIONS,adapter)||typeof step!=='function'||registered.has(worker)||
++      configuredAdapter(worker)!==adapter)throw unavailable();
++    registered.set(worker,{adapter,step});
++  }
++  return {
++    enabled:registered.size>0,
++    status(worker){
++      const adapter=configuredAdapter(worker);
++      if(adapter===undefined&&!registered.has(worker))return null;
++      const active=registered.get(worker)?.adapter===adapter&&registered.has(worker);
++      return workerAdapterStatus({adapter,registration:active?{adapter,registered:true}:null});
++    },
++    async step(input){
++      store.owner(input.requestId,input.ownerCapability);
++      const worker=store.get(input.requestId).target_worker;
++      const binding=registered.get(worker);
++      if(!binding||configuredAdapter(worker)!==binding.adapter)throw unavailable();
++      return binding.step(input);
++    }
++  };
++}
+diff --git a/src/worker-adapter-status.mjs b/src/worker-adapter-status.mjs
+new file mode 100644
+index 0000000..650f4bd
+--- /dev/null
++++ b/src/worker-adapter-status.mjs
+@@ -0,0 +1,13 @@
++import {ADAPTER_QUALIFICATIONS} from './execution.mjs';
++
++// Owner by-worker status projection only. The calling registry supplies
++// observed metadata from its qualified side. This never grants a capability.
++export function workerAdapterStatus({adapter,registration,known=ADAPTER_QUALIFICATIONS}={}){
++  const name=typeof adapter==='string'&&Object.hasOwn(known,adapter)?adapter:null;
++  const registered=name!==null&&registration?.adapter===name&&registration.registered===true;
++  const version=registered&&typeof registration?.negotiated_version==='string'&&
++    /^[0-9]+(?:\.[0-9]+){1,2}$/.test(registration.negotiated_version)?registration.negotiated_version:null;
++  const readiness=registered&&version&&registration.qualification_readiness==='ready'?'ready':
++    registered&&registration.qualification_readiness==='unqualified'?'unqualified':'unknown';
++  return {adapter:name,registered,negotiated_version:version,qualification_readiness:readiness};
++}

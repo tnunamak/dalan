@@ -1,0 +1,129 @@
+diff --git a/scripts/finish-keeps-result-test.mjs b/scripts/finish-keeps-result-test.mjs
+index d12ab17..ea05647 100644
+--- a/scripts/finish-keeps-result-test.mjs
++++ b/scripts/finish-keeps-result-test.mjs
+@@ -133,6 +133,10 @@ async function main() {
+     ['oversize result', { outcome: 'completed', summary: 's', result: 'r'.repeat(262145) }, /262144.*call finish again/is],
+     ['bad outcome', { outcome: 'done', summary: 's', result: 'r' }, /outcome.*completed.*blocked.*failed.*call finish again/is],
+     ['missing result', { outcome: 'completed', summary: 's' }, /result.*call finish again/is],
++    ['null result', { outcome: 'completed', summary: 's', result: null }, /invalid_finish_result.*call finish again/is],
++    ['placeholder report', { outcome: 'completed', summary: 'undefined', result: 'undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.' }, /finish_result_required.*call finish again/is],
++    ['blank result despite summary', { outcome: 'completed', summary: 's', result: '  ' }, /finish_result_required.*call finish again/is],
++
+   ];
+   job = await newClaim('refusals');
+   for (const [label, args, pattern] of refusals) {
+@@ -146,6 +150,7 @@ async function main() {
+   // The claim is still good: the same worker can finish after the refusals above.
+   finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: 'second try' });
+   assert(!finish.isError, `finish after refusals: ${finish.text}`);
++  assert.equal((await reportOf(job.requestId)).result, 'second try');
+   console.log('PASS kept refusals name the next call');
+ 
+   // 8. Authority is unchanged: a wrong claim is refused and nothing is stored.
+diff --git a/src/server.mjs b/src/server.mjs
+index dea1dd9..e7ecdf3 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import {checkFinishResult} from './finish-result.mjs';
+ import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+ import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
+@@ -845,6 +846,7 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
+   };
+   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
+   const s=definition.inputSchema;
++  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true});
+   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) throw new Error(name==='run_check'?`unknown field ${field}: ${argumentFixes.run_check.check_id}`:`unknown field ${field}`);
+   for(const field of s.required) if(!Object.hasOwn(args,field)) throw refuse('missing',field);
+   if(name==='claim'&&batchClaimProfile) {
+@@ -1810,9 +1812,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+         store.assertFinishClaim(requestId,claimId,subject,worker);
+         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
+         workspaceFence();
+-        store.applyFacadeWithdrawal(requestId);
+         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
+-        const existing=findExisting(),request=existing?null:store.get(requestId);
++        const existing=findExisting();
++        // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
++        // Historical exact repeats still take the stored-result comparator in Store.finish.
++        if(!existing) checkFinishResult(a.result,a.summary);
++        store.applyFacadeWithdrawal(requestId);
++        const request=existing?null:store.get(requestId);
+         let captureEvidence=null;
+         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
+         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
+diff --git a/src/store.mjs b/src/store.mjs
+index 502e2d8..77344ee 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {checkFinishResult} from './finish-result.mjs';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+@@ -4221,6 +4222,7 @@ export class Store {
+     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
+     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+     if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); return {receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
++    checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
+     const a=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
+     if(a.status==='cancelled') {
+       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+diff --git a/scripts/finish-result-presence.test.mjs b/scripts/finish-result-presence.test.mjs
+new file mode 100644
+index 0000000..dce1d77
+--- /dev/null
++++ b/scripts/finish-result-presence.test.mjs
+@@ -0,0 +1,33 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from '../src/store.mjs';
++const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
++function fixture(t){
++ const s=new Store(':memory:'), id='finish-output-fixture';
++ t.after(()=>s.db.close());
++ s.submit({schema_version:1,request_id:id,brief:'Fixture job'},{mode:'none'},null,'fixture-owner');
++ return {s,id,c:s.claim(id,'fixture worker').claim_id};
++}
++test('missing or malformed report keeps its live grant and accepts a concrete retry',t=>{
++ const {s,id,c}=fixture(t);
++ for(const result of [placeholder,undefined,null,42,'','  \n  ']) {
++  assert.throws(()=>s.finish(id,c,'completed','undefined',result),/finish_result_required|invalid_finish_result/);
++  assert.equal(s.get(id).status,'claimed');
++  assert.equal(s.get(id).report,null);
++ }
++ const actual='Exact owner prose\n\nIncludes the word undefined as data.';
++ const receipt=s.finish(id,c,'completed','Exact owner prose',actual);
++ assert.equal(s.get(id).report.result,actual);
++ assert.deepEqual(s.finish(id,c,'completed','Exact owner prose',actual),{...receipt,duplicate:true});
++});
++test('intentional text, explicit blocked legacy output and exact historical receipt replay remain valid',t=>{
++ const a=fixture(t);
++ const receipt=a.s.finish(a.id,a.c,'completed','Observed JavaScript return value','undefined');
++ assert.equal(a.s.get(a.id).report.result,'undefined');
++ const b=fixture(t);
++ b.s.finish(b.id,b.c,'blocked','BLOCKED: fixture dependency unavailable','');
++ assert.equal(b.s.get(b.id).report.outcome,'blocked');
++ // Represent a legacy persisted report; no new finish can write this placeholder shape.
++ a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
++ assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);
++});
+diff --git a/src/finish-result.mjs b/src/finish-result.mjs
+new file mode 100644
+index 0000000..105b5c3
+--- /dev/null
++++ b/src/finish-result.mjs
+@@ -0,0 +1,11 @@
++const PILE_REVIEW_FOOTER='Only supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
++const FIX='send concrete result text or an appropriate blocked report, then call finish again with the same claim_id';
++export function checkFinishResult(result,summary,{allowExplicitEmpty=false,allowLegacyReplay=false}={}) {
++  const problem=code=>new Error(JSON.stringify({error:code,message:FIX}));
++  if(typeof result!=='string') throw problem(result===undefined?'finish_result_required':'invalid_finish_result');
++  const normalized=result.replace(/\r\n/g,'\n').trim();
++  if(!normalized&&!(allowExplicitEmpty&&result===''&&typeof summary==='string'&&summary.trim()))
++    throw problem('finish_result_required');
++  if(!allowLegacyReplay&&((normalized==='undefined'&&(typeof summary!=='string'||!summary.trim()||summary.trim()==='undefined'))||
++    normalized==='undefined\n\n'+PILE_REVIEW_FOOTER))throw problem('finish_result_required');
++}

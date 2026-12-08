@@ -1,0 +1,47 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -716,7 +716,11 @@
+     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
+     if (r.status === 'worker_break') {
+       breakActive = true;
+-      await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
++      const expectedEnd = r.until ?? r.expected_end ?? 'unknown';
++      const description = r.until_source === 'owner_reported'
++        ? 'owner hold (explicit owner-confirmed break)'
++        : `worker usage break: ${r.notice ?? ''}`;
++      await say('agent_message_chunk', `Work ${ctl.pending.rid}: ${description}; expected end: ${expectedEnd}. The child turn remains held.\n\n`);
+       await sleep(HEARTBEAT_MS, signal);
+       continue;
+     }
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -40,9 +40,9 @@
+       if (step === 'hang') {
+         await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+       }
+-      const { status, after = 0 } = typeof step === 'string' ? { status: step } : step;
++      const { after = 0, ...reply } = typeof step === 'string' ? { status: step } : step;
+       now += after;
+-      return { status };
++      return reply;
+     },
+     safeRequesterAdvice,
+     refuse: (message, details) => Object.assign(new Error(message), details),
+@@ -60,6 +60,15 @@
+   const s = scenario(['worker_break', {status:'timeout',after:OUTAGE_MS+30}, 'worker_break', 'finished'],active);
+   assert.equal((await s.completion).text,'synthetic result');
+   assert.ok(s.seen.some(([channel,text])=>channel==='agent_message_chunk' && /usage break.*expected end/.test(text)));
++}
++
++// An explicitly owner-reported break is not provider-usage exhaustion.
++{
++  const until = '2030-01-01T00:00:00.000Z';
++  const s = scenario([{status:'worker_break',notice:'The worker is on a usage break.',until_source:'owner_reported',until},'finished']);
++  assert.equal((await s.completion).text,'synthetic result');
++  assert.ok(s.seen.some(([channel,text])=>channel==='agent_message_chunk' && text.includes(`owner hold (explicit owner-confirmed break); expected end: ${until}`)));
++  assert.ok(!s.seen.some(([,text])=>text.includes('usage break')));
+ }
+ // A terminal reply after the old deadline still finishes the original turn.
+ {

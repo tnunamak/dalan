@@ -1,0 +1,38 @@
+diff --git a/scripts/revises-e2e.mjs b/scripts/revises-e2e.mjs
+index e04cab7..ca332ae 100644
+--- a/scripts/revises-e2e.mjs
++++ b/scripts/revises-e2e.mjs
+@@ -72,6 +72,7 @@ try {
+   assert.equal(olderView.owner_notes.length,1); assert.match(olderView.owner_notes[0].text,/revised by req_new_bbbbbbb1/);
+   const newerView=(await cli(['get','req_new_bbbbbbb1','--json'])).value;
+   assert.equal(newerView.revises.request_id,'req_old_aaaaaaa1'); assert.equal(newerView.revises.input_revision,'r2'); assert.equal(newerView.status,'queued');
++  assert.equal(newerView.report,null,'a revision link is not a report');
+   const retried=await submit('req_new_bbbbbbb1',['--revision','r2','--revises','req_old_aaaaaaa1']);
+   assert.equal(retried.value.duplicate,true); assert.equal(read('SELECT * FROM job_revisions').length,1); assert.equal((await cli(['get','req_old_aaaaaaa1','--json'])).value.owner_notes.length,1);
+   const retriedBare=await submit('req_new_bbbbbbb1',['--revision','r2']);
+@@ -81,9 +82,13 @@ try {
+   pass('the correction commits while the prior job runs: it is queued, the prior is claimed and told, the link shows on both, retries replay');
+ 
+   // ---- a restart between the correction and the finish (d), then the old job finishes (a)
+-  await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_aaaaaaa1','local-principal'),true);assert.equal(typeof s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result').receipt_id,'string');});
++  const oldFinish=await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_aaaaaaa1','local-principal'),true);return s.finish('req_old_aaaaaaa1',grant.claim_id,'completed','old summary','old result');});
++  assert.equal(typeof oldFinish.receipt_id,'string');
+   const afterRestart=(await cli(['get','req_old_aaaaaaa1','--json'])).value;
+   assert.equal(afterRestart.status,'finished'); assert.equal(afterRestart.revised_by.request_id,'req_new_bbbbbbb1'); assert.equal(afterRestart.report.summary,'old summary');
++  assert.equal(afterRestart.report.receipt_id,oldFinish.receipt_id,'old report retains its own receipt after restart');
++  const correctionView=(await cli(['get','req_new_bbbbbbb1','--json'])).value;
++  assert.equal(correctionView.status,'queued'); assert.equal(correctionView.report,null,'the late old result does not populate the correction');
+   const decide=await cli(['decide','req_old_aaaaaaa1','accepted','--json']);
+   assert.equal(decide.code,1); assert.match(JSON.stringify(decide.value),/stale_revision: req_old_aaaaaaa1 was revised by req_new_bbbbbbb1/);
+   const accept=await cli(['accept','req_old_aaaaaaa1','--json']); assert.equal(accept.code,1); assert.match(JSON.stringify(accept.value),/stale_revision/);
+@@ -96,7 +101,9 @@ try {
+   pass('(a)+(d) correction first, restart, then the old job finishes: the report is kept, decide/accept/apply are refused, stale is recorded once');
+ 
+   // the successor is ordinary work
+-  const bGrant=await whileStopped(s=>{const g=s.claim('req_new_bbbbbbb1','W1','local-principal',100);s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return g;});
++  const bGrant=await whileStopped(s=>{const g=s.claim('req_new_bbbbbbb1','W1','local-principal',100);const f=s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return {...g,receipt_id:f.receipt_id};});
++  assert.equal(typeof bGrant.receipt_id,'string');
++  assert.notEqual(bGrant.receipt_id,oldFinish.receipt_id,'the successor has a separate report receipt');
+   assert.equal(bGrant.request_id,'req_new_bbbbbbb1');
+   assert.equal((await cli(['decide','req_new_bbbbbbb1','accepted','--json'])).code,0);
+   pass('the successor is accepted normally');

@@ -1,0 +1,12 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 792971d..4b6780a 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -187,6 +187,7 @@
+   "node scripts/pr-preflight-commit-test.mjs",
+   "node scripts/pr-preflight-e2e.mjs",
+   "node scripts/check-metadata-test.mjs",
++  "node --test src/nr-bf72bd92.test.mjs",
+   "node scripts/check-test-paths-test.mjs",
+   "node scripts/check-readiness-e2e.mjs",
+   "node scripts/deadman-test.mjs",

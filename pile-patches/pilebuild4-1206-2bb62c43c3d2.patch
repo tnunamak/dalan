@@ -1,0 +1,69 @@
+diff --git a/scripts/acp-e2e.mjs b/scripts/acp-e2e.mjs
+index b95dcddd2d0fff5cfb0db6c388951bb56f2aeabd..e6b5acb147304796f39e65ad6b4a5fcac970adc7 100644
+--- a/scripts/acp-e2e.mjs
++++ b/scripts/acp-e2e.mjs
+@@ -112,10 +112,10 @@
+   assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
+   assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
+   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
+-  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
++  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.doesNotMatch(ev, /```diff|\+more/);
+   assert.match(ev, /dalan artifact art_x1234567 --output/);
+   assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 e+, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
+-  assert.match(buildResultText(evRow, 'DONE', Buffer.from(patch + 'x'.repeat(4000))), /preview omitted/);
++  assert.doesNotMatch(buildResultText(evRow, 'DONE', Buffer.from(patch + 'x'.repeat(4000))), /```diff|\+more/);
+   assert.match(buildResultText({ ...evRow, report: { workspace_evidence: { patch_artifact: { artifact_id: 'art_e', size: 0 } } } }, 'DONE', null), /patch: none \(empty diff\)/);
+ 
+   {
+diff --git a/scripts/acp-materialize-test.mjs b/scripts/acp-materialize-test.mjs
+index c2a992b71579909bb400b7d7601b779254e4f448..8e54b65673a48b86bd2fd08d5e6067ed4dd615c2 100644
+--- a/scripts/acp-materialize-test.mjs
++++ b/scripts/acp-materialize-test.mjs
+@@ -76,7 +76,7 @@
+   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
+   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
+   fs.unlinkSync(grant);
+-  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.ok(noGrant.includes('```diff\n'+patch));
++  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.doesNotMatch(noGrant, /```diff/); assert.match(noGrant, /dalan artifact artifact-test --output/);
+   assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
+   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
+   setGrant(); fs.writeFileSync(fail,'fail');
+@@ -85,7 +85,7 @@
+   assert.match(failed,/Branch push succeeded: dalan\/materialize_acp_fail/);
+   assert.match(failed,/A draft pull request may already exist/);
+   assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
+-  assert.ok(failed.includes('```diff\n'+patch));
++  assert.doesNotMatch(failed, /```diff/); assert.match(failed, /dalan artifact artifact-test --output/);
+   fs.unlinkSync(fail);
+   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
+   const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
+@@ -108,7 +108,7 @@
+   assert.match(stale,/Publication unverified: could not verify publication/);
+   assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
+   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
+-  assert.ok(stale.includes('```diff\n'+patch));
++  assert.doesNotMatch(stale, /```diff/); assert.match(stale, /dalan artifact artifact-test --output/);
+   // A new-path install keeps the policy in the same resolved root as the CLI.
+   fs.unlinkSync(grant);
+   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index 80244ca539e67ce5f172482bd7352c44933cfb97..b1b80511dfc2f4507be425b4b29a923c18486383 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -518,7 +518,6 @@
+   };
+ }
+ 
+-const PREVIEW_BYTES = 3072;
+ const CODE_COMMENT = /^(?:\/\/|\/\*|\*|#(?!\s*(?:include\b|!\/))|--|<!--)/;
+ function addedProse(patch) {
+   const prose = [];
+@@ -687,7 +686,7 @@
+   else {
+     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
+     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
+-    if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
++    if (body !== null) lines.push(...diffstat(body));
+     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
+   }
+   if (published) {

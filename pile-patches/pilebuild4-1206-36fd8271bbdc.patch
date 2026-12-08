@@ -1,0 +1,25 @@
+diff --git a/scripts/service-install-test.mjs b/scripts/service-install-test.mjs
+--- a/scripts/service-install-test.mjs
++++ b/scripts/service-install-test.mjs
+@@ -528,6 +528,21 @@
+   await legacyInstall();
+   assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecStartPre is still enrolled and gains recovery');
+   assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'enrolling the legacy unit kept its rewritten receipt private');
++  const beforeFailedStop = fs.readFileSync(legacyReceipt, 'utf8');
++  const stopCommands = [];
++  await assert.rejects(uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
++    env, platform: 'linux', gozar: legacyGozar, spawn: (command, args) => {
++      assert.equal(command, 'systemctl');
++      stopCommands.push(args[1]);
++      return args[1] === 'disable'
++        ? { status: 1, stdout: '', stderr: 'fixture stop failure' }
++        : { status: 0, stdout: '', stderr: '' };
++    },
++  }), /fixture stop failure/);
++  assert.deepEqual(stopCommands, ['show-environment', 'disable']);
++  assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh);
++  assert.equal(fs.readFileSync(legacyReceipt, 'utf8'), beforeFailedStop);
++  assert.equal(fs.existsSync(legacyHome), true);
+   const uninstalledLegacy = await uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
+     env, platform: 'linux', gozar: legacyGozar, spawn: (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' }),
+   });

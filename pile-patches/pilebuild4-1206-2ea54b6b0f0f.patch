@@ -1,0 +1,174 @@
+diff --git a/scripts/test-shard-plan-test.mjs b/scripts/test-shard-plan-test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf3e221a9373fd2d125f19c28eeb84fc88043c14
+--- /dev/null
++++ b/scripts/test-shard-plan-test.mjs
+@@ -0,0 +1,82 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { createHash } from 'node:crypto';
++
++const cases = [
++  {ordinal:1, command:'repeat', measuredMs:10},
++  {ordinal:2, command:'repeat', measuredMs:10},
++  {ordinal:3, command:'longest', measuredMs:30},
++  {ordinal:4, command:'host-only', measuredMs:100, serial:true},
++  {ordinal:5, command:'small', measuredMs:5},
++  {ordinal:6, command:'unmeasured'},
++];
++const loadPlanner = async () => {
++  try {
++    return await import('./test-shard-plan.mjs');
++  } catch (error) {
++    if (error.code !== 'ERR_MODULE_NOT_FOUND' || !error.url?.endsWith('/test-shard-plan.mjs')) throw error;
++    assert.fail('the opt-in shard planner must be available');
++  }
++};
++
++test('opt-in shard planner is available and schedules stable measured work before the exclusive phase', async () => {
++  const {planTestShards, assertPlanCoverage} = await loadPlanner();
++  const plan = planTestShards(cases, 2);
++  assert.deepEqual(plan, planTestShards([...cases].reverse(), 2));
++  assert.deepEqual(plan.lanes.map(lane => lane.entries.map(x => x.ordinal)), [[3], [1,2,5]]);
++  assert.deepEqual(plan.lanes.map(lane => lane.estimatedMs), [30,25]);
++  assert.deepEqual(plan.exclusive.map(x => x.ordinal), [4,6]);
++  assertPlanCoverage(cases, plan);
++});
++
++test('shard coverage rejects wrong assignments, duplicate ordinals and missing ordinals independently', async () => {
++  const {planTestShards, assertPlanCoverage} = await loadPlanner();
++  const wrong = planTestShards(cases, 2);
++  wrong.lanes[0].entries[0].command = 'different';
++  assert.throws(() => assertPlanCoverage(cases, wrong), /command does not match manifest ordinal/);
++  const duplicate = planTestShards(cases, 2);
++  duplicate.lanes[1].entries.push(duplicate.lanes[0].entries[0]);
++  assert.throws(() => assertPlanCoverage(cases, duplicate), /duplicate planned ordinal/);
++  const missing = planTestShards(cases, 2);
++  missing.lanes[0].entries.pop();
++  assert.throws(() => assertPlanCoverage(cases, missing), /missing planned ordinal/);
++});
++
++test('affected plan preserves original ordinals, including repeated standalone commands', async () => {
++  const {planAffectedOrdinals} = await loadPlanner();
++  const manifest = JSON.stringify([
++    'node --test scripts/a-test.mjs',
++    'node scripts/b-test.mjs',
++    '  node   --test   scripts/a-test.mjs   ',
++    'node scripts/helper.mjs',
++  ]);
++  const manifestSha256 = createHash('sha256').update(manifest).digest('hex');
++  const base = { manifest, manifestSha256, reviewedFixtures: {
++    'scripts/a-test.mjs': 'standalone-test',
++    'scripts/b-test.mjs': 'standalone-test',
++  }};
++  const a = {status:'modified', path:'scripts/a-test.mjs'};
++  assert.deepEqual(planAffectedOrdinals({...base, changes:[a]}),
++    {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[1,3]});
++  assert.deepEqual(planAffectedOrdinals({...base, changes:[{status:'modified', path:'scripts/b-test.mjs'}, a]}),
++    {selection:'affected', reason:'reviewed-standalone-tests', ordinals:[1,2,3]});
++  for (const change of [
++    {status:'deleted', path:a.path},
++    {status:'renamed', path:a.path, previousPath:'scripts/old-test.mjs'},
++    {status:'modified', path:'scripts/helper.mjs'},
++    {status:'modified', path:'scripts/not-registered-test.mjs'},
++    {status:'modified', path:' scripts/a-test.mjs'},
++    {status:'modified', path:'scripts/../scripts/a-test.mjs'},
++    {status:'modified', path:'scripts/a-test.mjs; true'},
++  ]) {
++    assert.deepEqual(planAffectedOrdinals({...base, changes:[change]}).ordinals,[1,2,3,4]);
++    assert.equal(planAffectedOrdinals({...base, changes:[change]}).selection,'full');
++  }
++  assert.equal(planAffectedOrdinals({...base, changes:[a], manifestSha256:'0'.repeat(64)}).reason,'manifest-mismatch');
++  assert.equal(planAffectedOrdinals({...base, changes:[a], reviewedFixtures:{}}).reason,'unreviewed-or-unsafe-file');
++  assert.equal(planAffectedOrdinals({...base, changes:[]}).reason,'no-verified-changes');
++  const ambiguous = JSON.stringify(['node --test scripts/a-test.mjs','node --test scripts/a-test.mjs scripts/b-test.mjs']);
++  assert.deepEqual(planAffectedOrdinals({...base, manifest:ambiguous,
++    manifestSha256:createHash('sha256').update(ambiguous).digest('hex'), changes:[a]}),
++  {selection:'full',reason:'unregistered-or-ambiguous-command',ordinals:[1,2]});
++});
+diff --git a/scripts/test-shard-plan.mjs b/scripts/test-shard-plan.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..96ae1772ee92b3da038b492a2b54b6b93e0f5c8a
+--- /dev/null
++++ b/scripts/test-shard-plan.mjs
+@@ -0,0 +1,80 @@
++// Pure, opt-in planning. The serial runner does not import this module.
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++
++export function planTestShards(entries, laneCount = 4) {
++  assert(Number.isInteger(laneCount) && laneCount >= 1 && laneCount <= 4, 'lane count must be 1–4');
++  const ordinals = new Set();
++  const ranked = [];
++  const exclusive = [];
++  for (const entry of entries) {
++    const { ordinal, command, measuredMs, serial = false } = entry;
++    assert(Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= entries.length, 'ordinal outside manifest');
++    assert(!ordinals.has(ordinal), 'duplicate manifest ordinal');
++    assert(typeof command === 'string' && command.trim(), 'empty segment command');
++    assert(typeof serial === 'boolean', 'invalid serial marker');
++    assert(measuredMs === undefined || (Number.isFinite(measuredMs) && measuredMs >= 0), 'invalid segment duration');
++    ordinals.add(ordinal);
++    const segment = { ordinal, command, measuredMs: measuredMs ?? null };
++    // Unmeasured segments get no estimated speedup and stay in the serial phase.
++    (serial || measuredMs === undefined ? exclusive : ranked).push(segment);
++  }
++  ranked.sort((a,b) => b.measuredMs - a.measuredMs || a.ordinal - b.ordinal);
++  const lanes = Array.from({ length: laneCount }, (_, index) => ({ lane: index + 1, estimatedMs: 0, entries: [] }));
++  for (const entry of ranked) {
++    const lane = lanes.reduce((best,next) => next.estimatedMs < best.estimatedMs ? next : best);
++    lane.entries.push(entry);
++    lane.estimatedMs += entry.measuredMs;
++  }
++  exclusive.sort((a,b) => a.ordinal - b.ordinal);
++  return { lanes, exclusive };
++}
++
++export function assertPlanCoverage(entries, plan) {
++  const expected = new Map(entries.map(({ordinal,command}) => [ordinal,command]));
++  assert.equal(expected.size, entries.length, 'duplicate manifest ordinal');
++  const seen = new Set();
++  for (const entry of [...plan.lanes.flatMap(lane => lane.entries), ...plan.exclusive]) {
++    assert(expected.has(entry.ordinal), 'unexpected planned ordinal');
++    assert(!seen.has(entry.ordinal), 'duplicate planned ordinal');
++    assert.equal(entry.command, expected.get(entry.ordinal), 'command does not match manifest ordinal');
++    seen.add(entry.ordinal);
++  }
++  assert.equal(seen.size, expected.size, 'missing planned ordinal');
++}
++
++// This is qualification planning, not permission to skip any release test.
++// A reviewed category explicitly vouches that a path is a standalone fixture,
++// not a test shared as a helper or picked up by a glob or another runner.
++const directTest = /^node[ \t]+(?:--test[ \t]+)?(scripts\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.mjs)$/;
++const safePath = /^scripts\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.mjs$/;
++
++export function planAffectedOrdinals({manifest, manifestSha256, changes, reviewedFixtures}) {
++  assert(typeof manifest === 'string', 'raw segment manifest is required');
++  const segments = JSON.parse(manifest);
++  assert(Array.isArray(segments) && segments.length > 0 &&
++    segments.every(command => typeof command === 'string' && command.trim()), 'invalid segment manifest');
++  const full = reason => ({selection:'full',reason,ordinals:segments.map((_,i)=>i+1)});
++  if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) return full('manifest-mismatch');
++  if (!Array.isArray(changes) || changes.length === 0) return full('no-verified-changes');
++  const ordinals = new Set();
++  const seen = new Set();
++  for (const item of changes) {
++    if (!item || typeof item !== 'object' || item.status !== 'modified' || Object.keys(item).length !== 2 ||
++        typeof item.path !== 'string' || !safePath.test(item.path) || seen.has(item.path) ||
++        !reviewedFixtures || !Object.hasOwn(reviewedFixtures,item.path) || reviewedFixtures[item.path] !== 'standalone-test') {
++      return full('unreviewed-or-unsafe-file');
++    }
++    seen.add(item.path);
++    const matches = [];
++    for (const [i,command] of segments.entries()) {
++      const direct = directTest.exec(command.trim())?.[1];
++      if (direct === item.path) matches.push(i+1);
++      // Refuse any recognizable reference whose semantics would require shell parsing.
++      else if (command.includes(item.path)) return full('unregistered-or-ambiguous-command');
++    }
++    if (matches.length === 0) return full('unregistered-or-ambiguous-command');
++    for (const ordinal of matches) ordinals.add(ordinal);
++  }
++  return {selection:'affected',reason:'reviewed-standalone-tests',ordinals:[...ordinals].sort((a,b)=>a-b)};
++}

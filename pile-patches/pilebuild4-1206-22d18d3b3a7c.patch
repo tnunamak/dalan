@@ -1,0 +1,211 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index b6a186e6bd0d2caa8656a046a9a7c64294d036a0..f878ac7c36a4aa4a828569730fbbf8571a1c9aa8 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -43,8 +43,14 @@ const LABEL = process.env.DOT_ACP_LABEL || (WORKER ? `Dalan worker: ${WORKER}` :
+ const P = paths();
+ const log = (...a) => console.error('[dot-acp]', ...a);
+ const sleep = (ms, signal) => new Promise(resolve => {
+-  const t = setTimeout(resolve, ms);
+-  signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
++  if (signal?.aborted) return resolve();
++  const done = () => {
++    clearTimeout(timer);
++    signal?.removeEventListener('abort', done);
++    resolve();
++  };
++  const timer = setTimeout(done, ms);
++  signal?.addEventListener('abort', done, { once: true });
+ });
+ 
+ // ---------------------------------------------------------------- durable session state
+@@ -780,9 +786,13 @@ async function waitLoop(s, ctl, say, client) {
+ // Progress stays on this child transcript. The cursor survives adapter restarts.
+ async function relayProgress(s, ctl, say, row) {
+   const progress = row.progress ?? [];
+-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
+-  ctl.pending.progress_count = progress.length;
+-  publishPending(s, ctl);
++  const pending = ctl.pending;
++  for (let index = pending.progress_count ?? 0; index < progress.length; index++) {
++    const sent = await say('agent_message_chunk', `${progress[index].note}\n\n`, { required: true });
++    if (sent === false || ctl.pending !== pending) return;
++    pending.progress_count = index + 1;
++    publishPending(s, ctl);
++  }
+ }
+ async function handleQuestions(s, ctl, say, client, notice) {
+   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
+@@ -918,7 +928,16 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+       throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
+     }
+     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
+-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
++    const say = async (type, text, { required = false } = {}) => {
++      if (!currentTurn(s, ctl)) return false;
++      try {
++        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } });
++        return true;
++      } catch (error) {
++        if (required) throw error;
++        return false;
++      }
++    };
+     let lock;
+     try {
+       lock = await lockSession(s.id);
+@@ -958,7 +977,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+       if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
+         const completed = await withdrawSavedCancellation(s, ctl);
+         if (completed?.terminal) {
+-          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
++          await sendCompleted(s, completed, say);
+           return { stopReason: 'end_turn' };
+         }
+         if ((!ctl.pending && text.trim() === CONTINUE_PROMPT) || ctl.pending?.cancel_requested) {
+@@ -1008,8 +1027,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+         if (ctl.hostTaskId && !replay.later_host_task_ids.includes(ctl.hostTaskId)) replay.later_host_task_ids.push(ctl.hostTaskId);
+         if (requestId !== replay.original_prompt_request_id && !replay.later_prompt_request_ids.includes(requestId)) replay.later_prompt_request_ids.push(requestId);
+         saveSession(s);
+-        // Replay what the first delivery sent, notes included.
+-        await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
++        await sendCompleted(s, replay, say);
+         return { stopReason: 'end_turn' };
+       }
+       ctl.observations = [];
+@@ -1045,13 +1063,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+         if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested) throw refuse('Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.', {failure_type:'transport_error',failure_type_source:'dot_acp_cancel_pending'});
+         return { stopReason: 'cancelled' };
+       }
+-      const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
+-      // Record completion before sending: a crash between the two then replays the saved result once on
+-      // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.
+-      s.completed.push(ctl.pending);
++      // Persist before notifying. This records local send success, not a requester acknowledgment.
++      const completed = ctl.pending;
++      completed.terminal.delivery = 'unknown';
++      s.completed.push(completed);
+       ctl.pending = null;
+       publishPending(s, ctl);
+-      await say('agent_message_chunk', outcome.text + notes);
++      await sendCompleted(s, completed, say);
+       return { stopReason: 'end_turn' };
+     } finally {
+       if (currentTurn(s, ctl)) {
+@@ -1138,6 +1156,19 @@ function completedReplay(s, text, recovery) {
+     (!item.continuing&&!item.decisionAttachment&&!recovery&&text.includes(item.work_id))) ??
+     (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
+ }
++async function sendCompleted(s, completed, say) {
++  const notes = (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('');
++  try {
++    if (await say('agent_message_chunk', completed.terminal.text + notes, { required: true }) === false) return;
++  } catch {
++    log('result notification failed; saved result remains available for replay');
++    return;
++  }
++  if (completed.terminal.delivery !== 'sent') {
++    completed.terminal.delivery = 'sent';
++    saveSession(s);
++  }
++}
+ const cancellationRetries = new Map();
+ function retryWithdrawal(s, rid) {
+   if (cancellationRetries.has(s.id)) return;
+@@ -1255,7 +1286,7 @@ async function cancelPending(s, ctl) {
+       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
+       const completed = {...pending,work_id:pending.work_id ?? pending.rid,preserved_on_cancel:true,
+         terminal_event_id:terminal?.id ?? row.report?.receipt_id ?? null,
+-        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null}};
++        terminal:{text,report_receipt_id:row.report?.receipt_id ?? null,delivery:'unknown'}};
+       s.completed ??= [];
+       if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);
+       s.cancelledRid = null; ctl.pending = null; publishPending(s, ctl);
+diff --git a/scripts/acp-delivery-regression.test.mjs b/scripts/acp-delivery-regression.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..773f451a80843c11093ffc855d0139696b293bd0
+--- /dev/null
++++ b/scripts/acp-delivery-regression.test.mjs
+@@ -0,0 +1,69 @@
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { getEventListeners } from 'node:events';
++import { runInNewContext } from 'node:vm';
++import test from 'node:test';
++
++const source = readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
++function section(start, end) {
++  const at = source.indexOf(start);
++  const until = source.indexOf(end, at + start.length);
++  assert.ok(at >= 0 && until > at);
++  return source.slice(at, until);
++}
++
++test('abortable sleep removes its timer listener', async () => {
++  const fixture = section('const sleep =', '// ---------------------------------------------------------------- durable session state') + '\nsleep';
++  const active = new AbortController();
++  await runInNewContext(fixture, {setTimeout, clearTimeout})(1, active.signal);
++  assert.equal(getEventListeners(active.signal, 'abort').length, 0);
++  active.abort();
++  await runInNewContext(fixture, {
++    setTimeout: () => assert.fail('allocated a timer after abort'), clearTimeout,
++  })(60_000, active.signal);
++});
++
++test('progress persists each successful notification before trying the next', async () => {
++  const ctl = {pending: {progress_count: 0}};
++  const receipts = [], seen = [];
++  const relay = runInNewContext(section('async function relayProgress', 'async function handleQuestions') + '\nrelayProgress', {
++    publishPending: () => receipts.push(ctl.pending.progress_count),
++  });
++  const row = {progress: [{note: 'one'}, {note: 'two'}]};
++  await assert.rejects(relay({}, ctl, async (_, text) => {
++    if (text.trim() === 'two') throw new Error('fixture interruption');
++    seen.push(text.trim());
++  }, row), /fixture interruption/);
++  await relay({}, ctl, async (_, text) => seen.push(text.trim()), row);
++  assert.deepEqual(seen, ['one', 'two']);
++  assert.deepEqual(receipts, [1, 2]);
++});
++
++test('a notification failure leaves terminal delivery unknown until explicit replay', async () => {
++  const handlers = new Map(), sent = [];
++  const state = {id: 'fixture', ctl: null, completed: []};
++  let saved = {completed: []}, jobs = 0;
++  const agent = {onRequest(name, fn) { handlers.set(name, fn); return this; }};
++  const acp = {methods: {agent: {session: {load: 'load', setConfigOption: 'config', prompt: 'prompt'}}, client: {session: {update: 'update'}}}};
++  const saveSession = () => { saved = structuredClone({completed: state.completed}); };
++  runInNewContext('agent' + section('  .onRequest(acp.methods.agent.session.load,', '  // ACP cancel is a local interruption') + ';\n' +
++    section('function completedReplay', 'const cancellationRetries'), {
++    agent, acp, AbortController, WORKER: 'dot', CONTINUE_PROMPT: 'continue-fixture',
++    parsePrompt: brief => ({brief}), log: () => {}, readJsonPrivate: () => null,
++    cancellationFile: () => '', touchSession: () => state, lockSession: async () => ({release() {}}),
++    currentTurn: (s, ctl) => s.ctl === ctl, readSession: () => structuredClone(saved), promptText: value => value,
++    saveSession, publishPending: saveSession, reportPresentPatches: async () => {},
++    runTurn: async (s, ctl) => {
++      jobs++;
++      ctl.pending = {work_id: 'fixture-work', original_prompt_request_id: 1, later_prompt_request_ids: [], later_host_task_ids: [], notes: [], terminal: {text: 'result'}};
++      return {text: 'result'};
++    },
++  });
++  const prompt = (text, requestId, notify) => handlers.get('prompt')({params: {sessionId: state.id, prompt: text}, requestId, client: {notify}});
++  assert.equal((await prompt('new work', 1, async () => { throw new Error('fixture interruption'); })).stopReason, 'end_turn');
++  assert.equal(saved.completed[0].terminal.delivery, 'unknown');
++  assert.equal((await prompt('fixture-work', 2, async (_, {update}) => sent.push(update.content.text))).stopReason, 'end_turn');
++  assert.equal(saved.completed[0].terminal.delivery, 'sent');
++  assert.deepEqual(sent, ['result']);
++  assert.equal(jobs, 1);
++});
+diff --git a/scripts/acp-regression-test.mjs b/scripts/acp-regression-test.mjs
+index 5f0656cf963d5a9eab03c07cb6d9eebb2a6be4ab..ed6978c685e0e29dbde26ab87e2cfa318aec53ac 100644
+--- a/scripts/acp-regression-test.mjs
++++ b/scripts/acp-regression-test.mjs
+@@ -226,7 +226,7 @@ try {
+     assert.equal(reply.stopReason,'end_turn');
+     assert.equal(newTurns,0,'continue must not create a new turn');
+     assert.deepEqual(messages,['saved answer']);
+-    assert.equal(saves,1);
++    assert.equal(saves,2);
+     assert.equal(state.cwd,join(work,'new-location'));
+   });
+ 

@@ -1,0 +1,31 @@
+diff --git a/src/answer-journal.mjs b/src/answer-journal.mjs
+--- a/src/answer-journal.mjs
++++ b/src/answer-journal.mjs
+@@ -176,7 +176,10 @@
+     } catch (error) {
+       const kind = classify(error);
+       if (kind === 'transport' && attempt < attempts) { await sleep(retryDelayMs * attempt); continue; }
+-      if (kind === 'transport') throw Object.assign(error, { fix: [`the answer may or may not have been applied; run the same answer command again to re-send the saved attempt (${file})`] });
++      if (kind === 'transport') {
++        setState(file, entry, 'unknown'); // the last reply may have been lost after the write
++        throw Object.assign(error, { fix: [`the answer may or may not have been applied; run the same answer command again to re-send the saved attempt (${file})`] });
++      }
+       if (kind === 'unknown') { setState(file, entry, 'unknown'); throw unknownError(job, questionId, file, error); }
+       if (kind !== 'readback') throw error;
+       const settled = await settle(prepared, readQuestion, error);
+diff --git a/scripts/answer-journal-e2e.mjs b/scripts/answer-journal-e2e.mjs
+--- a/scripts/answer-journal-e2e.mjs
++++ b/scripts/answer-journal-e2e.mjs
+@@ -303,7 +303,11 @@
+     const down = Object.assign(new Error('socket hang up'), { kind: 'transport' });
+     await assert.rejects(answerThroughJournal({ ...base, attempts: 3, readRevision: async () => (reads++, 7), post: async e => { sent.push(JSON.stringify(e)); throw down; }, readQuestion: async () => assert.fail('no read-back for a transport failure') }), /socket hang up/);
+     assert.equal(sent.length, 3); assert.equal(new Set(sent).size, 1, 'every attempt carries the identical envelope'); assert.equal(reads, 1);
+-    assert.equal(JSON.parse(sent[0]).expected_revision, 7); assert.equal(JSON.parse(fs.readFileSync(journalPath(unitDir, base.job, base.questionId), 'utf8')).state, 'prepared');
++    assert.equal(JSON.parse(sent[0]).expected_revision, 7);
++    const exhausted = JSON.parse(fs.readFileSync(journalPath(unitDir, base.job, base.questionId), 'utf8'));
++    assert.equal(exhausted.state, 'unknown');
++    assert.equal(exhausted.key, JSON.parse(sent[0]).command_key);
++    assert.equal(exhausted.text, JSON.parse(sent[0]).text);
+     assert(journalPath(unitDir, base.job, base.questionId).endsWith('req_unit_job_1.answers/Q%3A1%2Ea.json'));
+     const timeout = Object.assign(new Error('admin request timed out after 30000 ms'), { kind: 'transport', code: 'ETIMEDOUT' });
+     let calls = 0;
