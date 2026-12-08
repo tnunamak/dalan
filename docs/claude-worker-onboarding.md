@@ -105,6 +105,17 @@ dalan get REQUEST_ID --json
 
 Confirm that the job's status is `finished` and its report outcome is `completed`. Check the intended worker, execution `none` and the exact `SMOKE` value from `first-job.json`. A chat answer without the matching bridge report is not completion. After reviewing the report, run `dalan decide REQUEST_ID accepted`. Stop after this one job; repository work and recurring runs need their own setup.
 
+## Hosted chats act only when messaged
+
+A hosted chat worker, such as a claude.ai or Duet conversation, runs only when it receives a message. It cannot wait in the background and keep checking the queue, so "check again every few minutes" in its instructions does nothing once its reply ends. A worker that finds the queue empty stops there.
+
+To keep it working, choose one:
+
+- **Recurring trigger.** Use the client's own scheduled or recurring check to send the worker the loop from [pull workers](pull-workers.md#what-one-run-does) on a timer. The client may set a minimum interval: one claude.ai (Duet) account allowed hourly at most and refused every 5 minutes. Each run costs a model run even when the queue is empty.
+- **Ping per job.** Send the chat a message (by hand, or from a signal hook that sees `work: true`) each time a job is queued. Nothing runs while the queue is empty.
+
+Either way, each wake should claim at most one job, finish or block it, and then stop. Two wakes that overlap are safe because `claim` is atomic.
+
 ## 5. Limits and owner acceptance record
 
 Record a redacted date/account-feature/bridge-commit ledger: worker profile, public-surface outcomes, official callback source and actual match, DCR selection, exact pairing-code comparison outcome, displayed catalog/schema, request ID, manual trigger, claim/finish result and owner `get`. Keep resource URLs (they contain the secret path), codes, credentials and claim/acquisition IDs out of shared evidence.
