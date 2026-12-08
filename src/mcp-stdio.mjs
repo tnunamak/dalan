@@ -731,7 +731,16 @@ const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { co
 const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
 // One JSON-RPC message in, zero or one frame out.
-export async function handleFrame(message, {requesterWork=localRequesterWork,signal}={}) {
+export function continuingCatalog() {
+  const contract=JSON.parse(fs.readFileSync(new URL('../integrations/harnesses/shared/contract.json',import.meta.url),'utf8'));
+  const available=new Map([...workTools,TOOLS.find(t=>t.name==='dalan_wait')].map(tool=>[tool.name,tool]));
+  if(!Array.isArray(contract.tools)||contract.tools.length!==6||new Set(contract.tools).size!==6||
+     !contract.tools.every(name=>available.has(name)))throw Error('invalid continuing catalog contract');
+  return new Map(contract.tools.map(name=>[name,available.get(name)]));
+}
+const CONTINUING_INSTRUCTIONS='Offer, wait, recover or follow authorized work on the original Dalan handle. This catalog does not expose native Tasks.';
+
+export async function handleFrame(message, {requesterWork=localRequesterWork,signal,catalog=null}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -751,27 +760,31 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   }
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
-  const hasTasks = modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
+  const hasTasks = !catalog && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
     && isRecord(capabilities.extensions[TASKS_EXTENSION]);
   const missingTasks = () => rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension',
     { requiredCapabilities: TASKS_CAPABILITIES });
   try {
     if (taskMethods.has(method) && modern) {
-      return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
+      return catalog ? rpcError(id,-32601,'method not found') : hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
     }
     switch (method) {
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
-          capabilities:{tools:{},...TASKS_CAPABILITIES},params,
-          instructions:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
+          capabilities:catalog?{tools:{}}:{tools:{},...TASKS_CAPABILITIES},params,
+          instructions:catalog?CONTINUING_INSTRUCTIONS:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: catalog?CONTINUING_INSTRUCTIONS:INSTRUCTIONS });
       case 'ping': return ok({});
-      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,delegateTool],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+      case 'tools/list': {
+        const tools=catalog?[...catalog.values()]:[...TOOLS,...workTools,...(modern?[delegateTool]:[])];
+        return ok(modern?{tools,ttlMs:0,cacheScope:'private'}:{tools});
+      }
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
+        if (catalog&&!catalog.has(params.name)) return rpcError(id,-32602,'tool not in the continuing catalog');
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
         }
@@ -825,7 +838,7 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
-export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork } = {}) {
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, catalog=null } = {}) {
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
@@ -852,7 +865,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=handleFrame(message,{requesterWork,signal:controller?.signal}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=handleFrame(message,{requesterWork,signal:controller?.signal,catalog}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       return send(rpcError(message?.id??null,-32603,'internal error'));
     }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});
