@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { isLiteralScopePath, withheldRepoPath } from './submission-policy.mjs';
+import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
+import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
 
 export const requesterLocalContextMaxBytes = 256 * 1024;
 // Independent client-side safety ceiling. A newer owner may advertise a larger
@@ -19,8 +20,10 @@ const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
 const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
-function scan(text) {
+function scan(text,bytes) {
   if (controls.test(text)) fail('context_not_plain_text');
+  if (artifactSecretRule(bytes) || hasSecretContent(text) || hasCredentialFieldText(text))
+    fail('context_sensitive_content_withheld');
 }
 function checkedPolicy(policy) {
   if (!policy || policy.error || !Array.isArray(policy.excludedPaths) ||
@@ -41,7 +44,9 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     fail('context_invalid_selection');
   const display_name=path.posix.basename(selection).normalize('NFC');
   if (!nameOK(display_name)) fail('context_unsupported_document');
-  if (withheldRepoPath(selection,policy.excludedPaths)) fail('context_path_withheld');
+  if (withheldRepoPath(selection,policy.excludedPaths) ||
+      matchesCredentialPathTerm(selection,policy.credentialPathTerms) ||
+      hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
   let fd;
   try {
     if (fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory()) fail('context_invalid_selection');
@@ -71,7 +76,7 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     let text;
     try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(selected); }
     catch { fail('context_invalid_utf8'); }
-    scan(text);
+    scan(text,selected);
     return {manifest:{version:1,kind:'requester_text',display_name,encoding:'utf-8',
       byte_length:selected.length,sha256:digest(selected)},text};
   } catch(e) {
@@ -90,8 +95,8 @@ function validate({manifest,text}={},maxBytes=requesterLocalContextMaxBytes) {
   if (bytes.length>maxBytes) fail('context_too_large');
   if (bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
       new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)!==text) fail('context_digest_mismatch');
-  scan(manifest.display_name);
-  scan(text);
+  scan(manifest.display_name,Buffer.from(manifest.display_name));
+  scan(text,bytes);
   return {manifest:{version:1,kind:'requester_text',display_name:manifest.display_name,encoding:'utf-8',
     byte_length:bytes.length,sha256:manifest.sha256},text};
 }
