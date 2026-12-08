@@ -35,7 +35,7 @@ function snapshot(id) {
 }
 function unchanged(id,fn,pattern){const before=snapshot(id);assert.throws(fn,pattern);assert.equal(snapshot(id),before);}
 function finish(id,c,ctx,result=body,outcome='completed',who=subject,worker='dot') {
-  return finishProtocol(store,id,c.claim_id,outcome,'Summary',result,who,null,worker,ctx);
+  return finishProtocol(store,id,c.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, Summary':'Summary',result,who,null,worker,ctx);
 }
 try {
   store=open();

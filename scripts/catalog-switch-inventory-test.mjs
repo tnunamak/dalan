@@ -107,7 +107,7 @@ try {
   store.submit({ ...payload, request_id: blockedId }, { mode: 'none' }, null, 'owner');
   const blockedGrant = store.claim(blockedId, 'W1', 'subject-1', 60000);
   store.askQuestion(blockedId, blockedGrant.claim_id, 'Q', 'choose', 'subject-1');
-  store.finish(blockedId, blockedGrant.claim_id, 'blocked', 'cannot proceed', 'audit', 'subject-1');
+  store.finish(blockedId, blockedGrant.claim_id, 'blocked', 'reason: other, cannot proceed', 'audit', 'subject-1');
   assert.deepEqual(snapshot().open_jobs, []);
   assert.deepEqual(snapshot().open_questions, [{ job: blockedId, question_id: 'Q' }]);
   assert.equal(snapshot().safe_to_switch, false, 'terminal unanswered audit question is retained');

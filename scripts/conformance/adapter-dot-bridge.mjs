@@ -446,7 +446,10 @@ export class DotBridgeAdapter {
   }
   async op_finish(ctx, ignore) {
     const b = ctx.command.body;
-    const args = { request_id: ctx.requestId, claim_id: this.nativeClaim(ctx.command.claim), outcome: b.outcome, summary: b.summary, result: JSON.stringify({ source: b.source, policy: b.policy }),...this.commandFields(ctx) };
+    // The frozen v0 fixture supplies a free-text blocker. Supply the native
+    // bridge reason without changing the fixture, its outcome, or its detail.
+    const summary = b.outcome === 'blocked' && b.summary?.trim() && !b.summary.startsWith('reason:') ? `reason: other, ${b.summary}` : b.summary;
+    const args = { request_id: ctx.requestId, claim_id: this.nativeClaim(ctx.command.claim), outcome: b.outcome, summary, result: JSON.stringify({ source: b.source, policy: b.policy }),...this.commandFields(ctx) };
     if (b.artifacts.length) args.artifact_ids = b.artifacts.map(a => this.artifactId(a));
     const r = await this.mcp(ctx.principal, 'finish', args);
     if (r.error) return r;

@@ -1,5 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
-import {checkFinishResult} from './finish-result.mjs';
+import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
@@ -3141,6 +3141,7 @@ export class Store {
     }),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
+    if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
     // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
@@ -4384,6 +4385,7 @@ export class Store {
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
     }
+    checkBlockedReportReason(outcome,summary);
     if(captureEvidence) evidence=captureEvidence();
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};

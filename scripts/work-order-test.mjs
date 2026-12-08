@@ -128,7 +128,7 @@ try {
   const ownerEnded=put();store.cancel(ownerEnded,'owner stopped');assert.deepEqual([store.get(ownerEnded).failure_type,store.get(ownerEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   const leaseEnded=put(),leaseClaim=claim(leaseEnded);store.abandon(leaseEnded,{actor:'system',reason:'lease_expired'});store.cancel(leaseEnded,'owner stopped later');assert.deepEqual([store.get(leaseEnded).failure_type,store.get(leaseEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   assert.deepEqual(observeTransition({leaseExpired:true}),{type:'lease_expired',source:'bridge_observed_transition'});
-  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','BLOCKED: opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
+  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','reason: other, opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
   const recovered=put(),recoveredClaim=claim(recovered);
   store.lifecycle(recovered,'check_failed','system','earlier failed check',{claim_id:recoveredClaim.claim_id,epoch:1,worker:'dot'});
   store.finish(recovered,recoveredClaim.claim_id,'completed','fixed and verified','result');
@@ -336,7 +336,7 @@ try {
       const g=record.claim(id,'fixture','local-principal',20,null,worker);
       assert.ok(g.claim_id);
       nowTrack+=duration;
-      record.finish(id,g.claim_id,outcome,message,message,'local-principal',null,worker);
+      record.finish(id,g.claim_id,outcome,outcome==='blocked'?`reason: other, ${message}`:message,message,'local-principal',null,worker);
     }
     try {
       const at=nowTrack, day=86400000;

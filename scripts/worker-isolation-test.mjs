@@ -331,7 +331,7 @@ await check('denials and capacity holds come only from the target worker: a non-
   // lark names the worker's request, plain and with a capacity claim: nothing is recorded, nothing is held
   store.progress(m1, held.claim_id, `Claim ${a} was denied by the reviewer.`, 'owner', false, 'lark');
   store.progress(m1, held.claim_id, `Claim ${a} was denied: capacity exceeded.`, 'owner', false, 'lark');
-  store.finish(m1, held.claim_id, 'blocked', `Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
+  store.finish(m1, held.claim_id, 'blocked', `reason: other, Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
   assert.equal(snapshot(), before, 'a non-target report changed a denial or hold');
   assert.equal(store.claimDenial(a), null);
   // the target worker can still report about its own queued work, and the hold stays its own

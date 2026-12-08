@@ -86,7 +86,7 @@ try {
   assert.equal(fs.existsSync(path.join(home, 'SHOULD_NOT_RUN')), false);
   console.log('PASS authenticated HTTP unallowlisted run_check: no runnable advertisement, process, row or artifact');
   if(process.platform==='linux') {
-    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'Owner authorization is required',result:'The unallowlisted check was refused.'});
+    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'reason: scope_denied, owner authorization is required',result:'The unallowlisted check was refused.'});
     const budget={cpu_ms:10000,wall_ms:15000,memory_bytes:256*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
     const check={argv:['/runtime/node','-e','const fs=require("fs");try{fs.writeFileSync("node_modules/new-file","bad");process.exit(9)}catch(e){if(!["EROFS","EACCES"].includes(e.code))throw e}console.log("HTTP_PREPARED_VERIFIED")'],host_budget:budget,timeout_ms:15000,output_bytes:8192};
     fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:check}}}),{mode:0o600});

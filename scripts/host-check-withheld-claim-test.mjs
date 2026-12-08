@@ -132,7 +132,7 @@ try {
   assert.ok(!checked.output_preview.includes('SECRET_A'));
   const explicitlyForbidden=await sendOwner({...filteredAssignment,request_id:`req_${randomUUID()}`,scope_paths:['.','.env']},'/submit-preview');
   assert.notEqual(explicitlyForbidden.body.verdict,'admissible');
-  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',result:'Fixture is done.'});
+  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',summary:'reason: other, fixture is done',result:'Fixture is done.'});
 
   // 1. Admission withholds the one sensitive file; claim and get report the checks as available.
   const one = open(baseOne);
@@ -168,7 +168,7 @@ try {
   } finally {
     fs.unlinkSync(generated);
   }
-  const finish = (id, claim_id) => call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'Fixture is done', result: 'Fixture is done.' });
+  const finish = (id, claim_id) => call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'reason: other, fixture is done', result: 'Fixture is done.' });
   await finish(one.id, claim.claim_id);
   console.log('PASS withheld host job: claim and get advertise the check from the persisted exclusions; the check runs only while the checkout has no sensitive files');
 

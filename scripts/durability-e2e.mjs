@@ -141,7 +141,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
 
   const reportId=`req_${randomUUID()}`;await submit(reportId);const rc=await tool(secret,'claim',{request_id:reportId,claimant:'dot'});
   await stop();await start('after_report_persistence',reportId);
-  await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'missing tool',result:'Need tool'}).catch(()=>{});
+  await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, missing tool',result:'Need tool'}).catch(()=>{});
   await waitFor(()=>service.exitCode!==null,'report crash');await start();
   await waitFor(async()=>{const x=(await cli('get',reportId)).value;return x.report&&x.delivery.some(n=>n.kind==='t3'&&n.state==='delivered');},'report recovery');
   log('T7 report survives crash before response');

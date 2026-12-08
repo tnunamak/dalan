@@ -202,12 +202,14 @@ if(sub==='inspect'||sub==='read') {
     assert(reopened.kind === 'wait' && reopened.state === 'pending' && tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: restart sent or lost the held wake`);
     assert(JSON.stringify(JSON.parse(query('SELECT parent_generation g FROM assignments WHERE request_id=?', held)[0].g)) === JSON.stringify({ threadId: thread, environmentId, runId: r4ThreadStates.finished.latestRun.runId, ordinal: 1 }), `${state}: generation lost across restart`);
     // F21: the result of this job also reaches an ended parent only as retained evidence.
-    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'stopped parent', result: 'result for an ended parent' });
+    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
     assert(!finished.error, `finish: ${JSON.stringify(finished)}`);
     await waitFor(() => notices(held).some(n => n.kind === 'wait' && n.body === null && n.last_error === 'thread held: latest run interrupted'), `${state}: result held`);
     await sleep(300);
     assert(tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: the result woke a held parent`);
-    assert((await cli('get', held)).value.report?.summary === 'stopped parent', `${state}: report not retained`);
+    const retained = (await cli('get', held)).value.report;
+    assert(retained?.summary === 'reason: other, stopped parent', `${state}: report not retained`);
+    assert(retained.blocked_reason === 'other', `${state}: blocked reason not retained`);
     log(`F21/F22/F05: latest run ${state} holds the question and the result; both stay queued across a restart`);
     // The user starts a new run: the held result is released once, on the stable command id. The question that the
     // finish superseded stays suppressed.

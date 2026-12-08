@@ -50,7 +50,7 @@ try {
   async function rpc(name,args) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
   async function submit(who=producer,brief='inbox test\nsecond line',extra={}) { const request_id=`req_${randomUUID()}`;const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--producer-thread',who,'--stdin','--json'],JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only',...extra}));assert.equal(r.code,0,r.stderr);return request_id; }
   const claim=async request_id=>({request_id,claim_id:(await rpc('claim',{request_id,claimant:'inbox-test'})).claim_id});
-  const finish=(item,outcome='completed')=>rpc('finish',{...item,outcome,summary:'done',result:'done'});
+  const finish=(item,outcome='completed')=>rpc('finish',{...item,outcome,summary:outcome==='blocked'?'reason: other, fixture blocked':'done',result:'done'});
   const json=r=>JSON.parse(r.stdout.trim());
   const rawInbox=async(...a)=>{ const r=await cli('inbox','--json',...(a.length?a:['--producer',producer])); assert.equal(r.code,0,r.stderr); return json(r); };
   // Sections 0-9 are about unread work; results the owner read and has not decided yet are the 'undecided' group (section 10).

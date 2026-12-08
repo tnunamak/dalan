@@ -240,7 +240,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(scopeUnavailable.pinned_input_error,'scope_not_exact');
     assert.equal(scopeUnavailable.pinned_input_bundle,undefined);
     writePolicy(exceptions,ownerPaths);
-    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'Fixture cannot read a large bundle.',result:'No source bytes returned.'}));
+    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'reason: scope_denied, fixture cannot read a large bundle.',result:'No source bytes returned.'}));
     assert.equal((await ownerGet(largeId)).status,'finished');
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
 
