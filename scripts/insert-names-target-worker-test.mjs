@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // No row may take its owner from a column default. Every INSERT into assignments or messages in src/ must name target_worker.
+// It lists every module in src/.
+'dalan-test: reads sources found at run time';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

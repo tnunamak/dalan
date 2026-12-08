@@ -1,3 +1,5 @@
+// It reads every source file the design documents cite.
+'dalan-test: reads sources found at run time';
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';

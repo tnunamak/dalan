@@ -12,6 +12,9 @@ export function isTestSource(file) {
     parts.every(part => /^[\w.-]+$/.test(part) && !['.', '..', 'node_modules'].includes(part));
 }
 
+// A test names this string to declare that it reads sources it finds at run time.
+export const readsSourcesFoundAtRunTime = 'dalan-test: reads sources found at run time';
+
 const directoryLiteral = /^(?:\.\.?\/)+(?:[\w.-]+\/)+$/;
 const reference = /(?<![\w.-])(?:[\w.-]+\/)*[\w.-]+\.(?:[cm]?js|py|sh)(?![\w.-])/g;
 
@@ -110,9 +113,11 @@ function dependencies(file, root, files, names) {
         }
       }
       if (node.type === 'Literal' && typeof node.value === 'string') {
-        // A scan of every tracked file reads sources the graph cannot name.
-        // Treat it like a dynamic import: always selected, never read-traced.
-        if (node.value === 'ls-files') unknown = true;
+        // A scan of every tracked file reads sources the graph cannot name, and
+        // so does a test that declares it reads sources it finds at run time
+        // (a directory listing, the package's command map, paths cited in
+        // docs). Treat both like a dynamic import: always selected, never read-traced.
+        if (node.value === 'ls-files' || node.value === readsSourcesFoundAtRunTime) unknown = true;
         addLiterals(node.value);
         if (directoryLiteral.test(node.value)) addDirectory(node.value);
       }
