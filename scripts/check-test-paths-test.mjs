@@ -13,7 +13,7 @@ process.env.HOME = home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT = path.join(home, 'work');
 const checksFile = path.join(home, 'checks.json');
 process.env.DOT_BRIDGE_CHECKS_FILE = path.join(home, 'none.json');
-const { availableChecks, detectCheck, argvNamesPath, argvTestFiles } = await import('../src/projects.mjs');
+const { availableChecks, detectCheck, argvNamesPath, argvTestFiles, normalizeCheck, selectCheckTestFiles } = await import('../src/projects.mjs');
 const { filesNamedById } = await import('../src/check-lint.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
@@ -36,6 +36,18 @@ try {
   const drifted = fixture({ focused: { argv: [NODE, '--test', 'tests/a.test.mjs'], test_paths: ['tests/a.test.mjs', 'tests/b.test.mjs'] } });
   assert.throws(() => availableChecks('o/r', drifted), /invalid check metadata/);
   assert.throws(() => detectCheck('o/r', drifted, 'focused'), /invalid check metadata/);
+  const template=normalizeCheck({argv:[NODE,'--test','{test_files}'],test_path_globs:['tests/**/*.test.mjs']},'changed-tests');
+  const present=p=>['tests/a.test.mjs','tests/deep/b.test.mjs','docs/c.test.mjs'].includes(p);
+  const selected=selectCheckTestFiles(template,undefined,['README.md','docs/c.test.mjs','tests/a.test.mjs','tests/deep/b.test.mjs'],present);
+  assert.deepEqual(selected.argv,[NODE,'--test','--','./tests/a.test.mjs','./tests/deep/b.test.mjs']);
+  assert.deepEqual(selected.test_paths,['tests/a.test.mjs','tests/deep/b.test.mjs']);
+  assert.deepEqual(selectCheckTestFiles(template,['tests/deep/b.test.mjs'],[],present).test_paths,['tests/deep/b.test.mjs']);
+  for(const invalid of [[],['docs/c.test.mjs'],['tests/../tests/a.test.mjs'],['tests/*.mjs'],['tests/a.test.mjs','tests/a.test.mjs']])
+    assert.throws(()=>selectCheckTestFiles(template,invalid,[],present),/check_test_files_invalid/);
+  assert.throws(()=>selectCheckTestFiles(template,undefined,[],present),/check_test_files_invalid/);
+  assert.throws(()=>selectCheckTestFiles(detectCheck('o/r',ok,'focused'),['tests/a.test.mjs'],[],present),/check_test_files_not_supported/);
+  assert.throws(()=>normalizeCheck({argv:['bash','-c','{test_files}'],test_path_globs:['tests/*.mjs']},'unsafe'),/invalid test-file template/);
+  assert.throws(()=>normalizeCheck({argv:[NODE,'--test','{test_files}'],test_path_globs:['tests/*.mjs']}),/invalid test-file template/);
   await import('./require-host-checks.mjs');
 
   // Run: the declared file is missing from the checkout, so nothing runs.
