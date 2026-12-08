@@ -85,6 +85,9 @@ try {
    summary:'fixture done',result:JSON.stringify({source:'git:BASE',policy:'P0'}),artifact_ids:[],
    command_key:'finish',expected_revision:revision(),epoch:grant.epoch}));
  assert.ok(finish.receipt_id);assert.equal(facts().at(-1).event_type,'finished');
+ // The finish transaction materializes the terminal delivery before any inbox read can do it.
+ const committedDelivery=adapter.q1('SELECT fact FROM durable_waiter_deliveries WHERE job=? AND waiter=?',id,terminal.waiter);
+ assert.equal(JSON.parse(committedDelivery.fact).type,'finished');
  assert.equal((await inbox(terminal.waiter)).length,1);
  assert.deepEqual(await inbox(expired.waiter),[],'exact waiter deadline excludes later result');
  assert.deepEqual(await inbox(input.waiter),[],'result must not satisfy input predicate');

@@ -135,15 +135,17 @@ try {
   assert(reported(a),'the worker report is stored after the automatic check');
   console.log('PASS a patch finished without run_check gets a check_started and check_passed event from the bridge');
   // The asker's wait result says which checks ran on the owner's machine and how they ended; the worker's report cannot.
-  const waited=await new Promise((resolve,reject)=>{
-    const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:'/wait?id='+encodeURIComponent(a)+'&timeout=1&peek=1',
+  const waitForResult=id=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:'/wait?id='+encodeURIComponent(id)+'&timeout=1&peek=1',
       method:'GET',headers:{'x-owner-capability':'auto-check-owner'}},res=>{let body='';res.on('data',c=>body+=c);res.on('end',()=>{try{resolve(JSON.parse(body));}catch(e){reject(e);}});});
     req.on('error',reject);req.end();
   });
+  const waited=await waitForResult(a);
   assert.equal(waited.status,'finished',JSON.stringify(waited));
   assert.deepEqual(waited.checks.map(c=>[c.check_id,c.status,c.exit_code,c.timed_out]),[['default','completed',0,false]],JSON.stringify(waited.checks));
-  assert.match(waited.checks_summary,/^Checks run on the owner's machine: default passed in \d+\.\d s\.$/);
-  console.log('PASS the wait result names the check the bridge ran and that it passed');
+  assert.match(waited.checks_summary,/^Checks recorded on the owner's machine: default passed in \d+\.\d s \(delivered diff\)\.$/);
+  assert.deepEqual(waited.checks.map(c=>[c.phase,c.diff_relation,c.claim_relation]),[['check','delivered','report_claim']]);
+  console.log('PASS the wait result identifies the successful check of the delivered diff');
 
   // 2. The worker already checked this exact diff: no second run.
   const b=submit('host'),bClaim=await claimJob(b);
@@ -161,7 +163,12 @@ try {
   await call('apply_patch',{request_id:c,claim_id:cClaim,patch:patch('two.txt')});
   await finish(c,cClaim);
   assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status=?',c,'completed')[0].n,2,'the changed diff is checked again');
-  console.log('PASS a diff changed after the worker\'s check is checked again');
+  const revisedWait=await waitForResult(c);
+  assert.deepEqual(revisedWait.checks.map(check=>[check.diff_relation,check.claim_relation]),[
+    ['earlier','report_claim'],['delivered','report_claim'],
+  ]);
+  assert.match(revisedWait.checks_summary,/\(earlier diff\).*\(delivered diff\)/);
+  console.log('PASS the wait result distinguishes the earlier check from the delivered diff check');
 
   // 4. A failing check is recorded and the report is still stored.
   writeCheck('process.exit(3)');
