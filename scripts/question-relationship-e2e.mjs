@@ -233,7 +233,7 @@ if(args.includes('inspect')||args.includes('read')) {
     const wrongOwner = await answer(other, 'JSON', owner(followup.id));
     cut(mode, 'concurrent questions require their own owner capability', () => {
       assert.notEqual(owner(followup.id), owner(other.id));
-      assert.match(wrongOwner.error, /invalid owner capability/);
+      assert.match(wrongOwner.error, /unavailable to this requester/);
       assert.equal(question(followup.id).answer, null);
       assert.equal(question(other.id).answer, null);
     });
