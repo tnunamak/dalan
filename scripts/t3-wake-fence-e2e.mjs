@@ -204,7 +204,10 @@ if(sub==='inspect'||sub==='read') {
   assert(ambiguousNotice.state !== 'delivered', 'the bridge recorded a receipt it never received');
   ticketLimit = Infinity;
   await start();
-  await waitFor(() => questionNotice(ambiguous)?.state === 'delivered', 'accepted wake reconciled after restart');
+  // Without a durable acceptance acknowledgment the bridge keeps the wake uncertain and never sends it again.
+  await sleep(1500);
+  assert(questionNotice(ambiguous)?.state === 'uncertain', `an unacknowledged accepted wake must stay uncertain: ${JSON.stringify(questionNotice(ambiguous))}`);
+  assert((await marked(ambiguousNotice.id)).length === 1, 'restart sent the unacknowledged wake a second time');
   assert(questionNotice(ambiguous).id === ambiguousNotice.id, 'restart changed the event identity');
   const replayArgs = [thread, environmentId, ambiguous, ambiguousNotice.id, 'duplicate receipt probe'];
   const beforeReplays = (await transcript()).length;
@@ -217,7 +220,7 @@ if(sub==='inspect'||sub==='read') {
   } finally { ticketLimit = Infinity; }
   assert((await marked(ambiguousNotice.id)).length === 1 && (await transcript()).length === beforeReplays,
     'a receipt replay or a refused retry added a second message');
-  log('a lost destination receipt survives bridge restart; one effect, changed destination and missing authority refused');
+  log('a lost destination receipt stays uncertain across a bridge restart; one effect, changed destination and missing authority refused');
 
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
