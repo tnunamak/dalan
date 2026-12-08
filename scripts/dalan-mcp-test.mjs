@@ -15,6 +15,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 import { adminRequest } from '../src/admin-http-client.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
@@ -25,8 +26,8 @@ process.env.DALAN_TEST_NO_GITHUB = '1';
 // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
-  const postCalls=[], ownerJobs=new Map();
-  let legacy=false, offer=true, native=false;
+  const postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  let legacy=false, offer=true, native=false, verifyOffer=true;
   const credential=()=> 'fixture qualification';
   const call=async(route,{method,token,payload})=>{
     assert.equal(token,'fixture qualification');
@@ -42,11 +43,17 @@ if(process.argv.includes('--continuing-fixture-only')) {
       assert.equal(payload.owner_token,token);
       if(ownerJobs.has(job.request_id))return {...job,duplicate:true};
       ownerJobs.set(job.request_id,job);
+      fingerprints.set(job.request_id,workOfferFingerprint(payload,token));
       return job;
     }
     if(url.pathname==='/get') {
       assert.equal(url.searchParams.get('peek'),'1');
       const job=ownerJobs.get(url.searchParams.get('id'));
+      const fingerprint=url.searchParams.get('offer_fingerprint');
+      if(fingerprint!==null&&verifyOffer) {
+        if(fingerprint!==fingerprints.get(job?.request_id))throw {code:'work_offer_conflict'};
+        return {...job,offer_identity_verified:true};
+      }
       return {...job,...(offer?{offer:{state:'accepted'}}:{})};
     }
     if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
@@ -121,7 +128,9 @@ if(process.argv.includes('--continuing-fixture-only')) {
     assert.equal(reply.structuredContent.request_certainty,'unconfirmed');
     assert.equal(reply.structuredContent.subagent_id,key.subagent_id);
     assert.equal(reply.structuredContent.request_id,key.request_id);
-    assert.deepEqual(reply.structuredContent.recovery,{tool:'dalan_work_recover',arguments:key});
+    const recovery=reply.structuredContent.recovery;
+    assert.match(recovery.arguments.offer_fingerprint,/^[a-f0-9]{64}$/);
+    assert.deepEqual(recovery,{tool:'dalan_work_recover',arguments:{...key,offer_fingerprint:recovery.arguments.offer_fingerprint}});
     if(loss!=='before_commit') {
       const recovered=await route(reply.structuredContent.recovery.tool,reply.structuredContent.recovery.arguments);
       assert.equal(recovered.structuredContent.status,'queued');
@@ -129,6 +138,24 @@ if(process.argv.includes('--continuing-fixture-only')) {
     assert.equal(posts,1);
     assert.ok(!JSON.stringify(reply).includes('fixture qualification'));
   }
+  let remembered=false;
+  const ambiguous=createRequesterWorkRoute({credential,remember:()=>{remembered=true;},
+    call:async(url,opts)=>{
+      if(url==='/submit')throw new Error('fixture lost offer response');
+      return call(url,opts);
+    }});
+  const reply=await ambiguous('dalan_work_offer',{...initial,assignment:{...assignment,brief:'Read a different sample'}});
+  assert.equal(reply.structuredContent.request_certainty,'unconfirmed');
+  const recovery=reply.structuredContent.recovery;
+  const collision=await ambiguous(recovery.tool,recovery.arguments);
+  assert.equal(collision.structuredContent.code,'work_offer_conflict');
+  assert.equal(collision.structuredContent.report,undefined);
+  assert.equal(remembered,false);
+  verifyOffer=false;
+  const unsupportedBridge=await ambiguous(recovery.tool,recovery.arguments);
+  assert.equal(unsupportedBridge.structuredContent.code,'work_offer_unverified');
+  assert.equal(unsupportedBridge.structuredContent.report,undefined);
+  assert.equal(remembered,false);
   console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
   process.exit(0);
 }

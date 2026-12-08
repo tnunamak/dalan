@@ -1,7 +1,7 @@
 import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
-import { asFreshAcpIntent } from './owner-capability.mjs';
+import { asFreshAcpIntent, workOfferFingerprint } from './owner-capability.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
@@ -2368,12 +2368,14 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)) throw new Error('invalid assignment: must be a JSON object');
       if(typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
       if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment: inputs must be an array (use [] when the assignment has no repository input)');
+      // Bind the original owner wire offer, not the payload after server normalization.
+      const offerFingerprint=body.continuing_worker_selection===true?workOfferFingerprint(body,owner):null;
       for(const input of body.assignment.inputs) if(typeof input?.github_repo==='string') input.github_repo=canonicalGithubRepo(input.github_repo);
       if(Object.hasOwn(body.assignment,'protocol')&&(!retry||store.isProtocolJob(body.assignment.request_id))) {
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
-      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint};
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
@@ -2614,6 +2616,9 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      const offerFingerprint=url.searchParams.get('offer_fingerprint');
+      if(offerFingerprint!==null&&(req.method!=='GET'||url.searchParams.get('peek')!=='1'||!/^[a-f0-9]{64}$/.test(offerFingerprint)))
+        throw new Error('offer_fingerprint requires a SHA-256 fingerprint and an owner peek');
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
         if(operation)throw ownerAccessError('assignment not found');
         if(/^msg_/.test(requestId)&&req.headers['x-owner-capability']===undefined) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
@@ -2631,9 +2636,18 @@ const adminServer=http.createServer(async(req,res)=>{
       if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
+      if(offerFingerprint!==null) {
+        if(operatorPeek) throw ownerAccessError('offer recovery requires the owner capability');
+        const saved=store.db.prepare(`SELECT json_extract(c.receipt,'$.offer_fingerprint') AS fingerprint
+          FROM owner_submit_commands c JOIN continuing_subagent_jobs j USING(request_id)
+          WHERE c.request_id=? AND j.subagent_id=?`).get(requestId,url.searchParams.get('subagent_id'));
+        if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
+        if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
+      }
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      if(offerFingerprint!==null)got.offer_identity_verified=true;
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;
