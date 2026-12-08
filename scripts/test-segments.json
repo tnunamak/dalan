@@ -507,5 +507,6 @@
   "node --test src/worker-declared-idle.test.mjs",
   "node --test src/uploaded-apply-patch.test.mjs",
   "node scripts/cancel-own-jobs-test.mjs",
-  "node --test src/requester-defaults.test.mjs"
+  "node --test src/requester-defaults.test.mjs",
+  "node --test src/paged-read-scope.test.mjs"
 ]
