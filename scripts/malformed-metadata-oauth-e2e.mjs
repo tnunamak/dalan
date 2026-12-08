@@ -24,10 +24,14 @@ const id = () => `req_${randomUUID()}`;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const must = (value, message) => assert.ok(value, message);
 const cleanText = value => value || '(none)';
+const fixtureBusyTimeoutMs = 5000;
 
 function sql(file, query, ...args) {
   const db = new DatabaseSync(file);
   try {
+    // The bridge can be committing while this fixture seeds or reads its next case.
+    // A transient lock should wait briefly, not fail the journey or retry a write.
+    db.exec(`PRAGMA busy_timeout=${fixtureBusyTimeoutMs}`);
     const statement = db.prepare(query);
     return /^\s*select/i.test(query) ? statement.all(...args) : statement.run(...args);
   } finally { db.close(); }
@@ -352,6 +356,8 @@ async function runHost(bridge, access, baseSha) {
 
 let bridge;
 try {
+  const sqliteSettings = sql(path.join(root, 'fixture-settings.sqlite'), 'SELECT timeout FROM pragma_busy_timeout');
+  assert.equal(sqliteSettings[0]?.timeout, fixtureBusyTimeoutMs, 'fixture SQLite connections must wait for a transient writer');
   bridge = await new Bridge().init();
   const fixture = path.join(root, 'fixture');
   fs.mkdirSync(fixture, { recursive: true });
