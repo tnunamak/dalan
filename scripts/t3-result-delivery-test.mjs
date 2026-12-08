@@ -9,6 +9,9 @@ const item={id:effectId,kind:'t3',request_id:jobId};
 const row={request_id:jobId,delivery_mode:`t3:${threadId}`,thread_id:threadId,environment_id:environmentId,
   target_worker:'dot',status:'finished',report:{outcome:'completed',summary:'fixture result'},t3_muted:false};
 const receipts=new Map(), messages=new Map(), runs=new Map(), sessions=[];
+// Disposable acknowledgement recorder, distinct from provider acceptance at the receiver.
+const ackRecords=new Map();
+const ackLedger={key:(id,message,destination)=>[id,destination,message].join('\0'),has:key=>ackRecords.has(key),record:key=>ackRecords.set(key,true)};
 let dropFirstResponse=true, transportAvailable=true;
 const assertSameReceiptIdentity=(expected,observed)=>
   assert.deepEqual(observed,expected,'stable identity survives session replacement');
@@ -16,7 +19,8 @@ assert.throws(()=>assertSameReceiptIdentity(
   resultDeliveryIds(jobId,effectId),resultDeliveryIds(jobId,'other-offline-effect'),
 ),/stable identity survives session replacement/);
 const targetReads=[];
-const destination=createT3Destination({
+const makeDestination=()=>createT3Destination({
+  ackLedger,
   store:{get:id=>{assert.equal(id,jobId);return row;},paused:()=>false,deliveryAttemptIsCurrent:()=>true},
   inspectThread:async(thread,environment)=>{
     targetReads.push([thread,environment]);
@@ -39,9 +43,12 @@ const destination=createT3Destination({
     return {accepted:true};
   },
 });
+const destination=makeDestination();
 
 const first=await destination.send(item,{started:{attempts:0,attempt_id:'attempt-first'}});
 assert.equal(first.state,'uncertain','unknown response stays uncertain');
+assert.equal(ackRecords.size,0,'provider acceptance with a lost reply is not an acknowledgement');
+assert.equal((await destination.reconcilePositiveAck(item,row)).state,'ambiguous','no distinct acknowledgement recorded yet');
 transportAvailable=false;
 const offlineRetry=await destination.send(item,{started:{attempts:1,attempt_id:'attempt-offline'}});
 assert.equal(offlineRetry.state,'uncertain','unavailable transport cannot confirm the result');
@@ -50,6 +57,8 @@ assert.equal(receipts.size,1,'unavailable transport cannot issue a replacement r
 transportAvailable=true;
 const retry=await destination.send(item,{started:{attempts:2,attempt_id:'attempt-retry'}});
 assert.equal(retry.state,'delivered','receiver receipt makes retry safe');
+assert.equal(ackRecords.size,1,'exactly one distinct acknowledgement recorded');
+assert.equal((await destination.reconcilePositiveAck(item,row)).state,'confirmed','acknowledgement is separately confirmable');
 assert.equal(sessions.length,2,'retry used a separate transport session');
 assertSameReceiptIdentity(sessions[0].ids,sessions[1].ids);
 assert.equal(receipts.size,1);
@@ -64,4 +73,14 @@ for(const epoch of [1,2,99]) {
   void epoch;
   assert.deepEqual(resultDeliveryIds(jobId,effectId),sessions[0].ids);
 }
+// Bridge restart: a fresh destination instance reconciles the original delivery from the
+// durable acknowledgement, keeping the original event identity and destination binding,
+// without a second wake/message/run.
+const restarted=makeDestination();
+const afterRestart=await restarted.send(item,{started:{attempts:3,attempt_id:'attempt-after-restart'}});
+assert.equal(afterRestart.state,'delivered','restart reconciles the original delivery');
+assert.match(afterRestart.reason,/durable T3 acceptance acknowledgment/);
+assert.equal(sessions.length,2,'restart created no second wake');
+assert.equal(messages.size,1);assert.equal(runs.size,1);assert.equal(receipts.size,1);
+assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'confirmed');
 console.log('PASS: retries across sessions persist one message, run, effect, and receipt with bound target');
