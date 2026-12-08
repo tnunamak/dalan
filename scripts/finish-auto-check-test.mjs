@@ -134,6 +134,16 @@ try {
   assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='completed'",a)[0].n,1);
   assert(reported(a),'the worker report is stored after the automatic check');
   console.log('PASS a patch finished without run_check gets a check_started and check_passed event from the bridge');
+  // The asker's wait result says which checks ran on the owner's machine and how they ended; the worker's report cannot.
+  const waited=await new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:'/wait?id='+encodeURIComponent(a)+'&timeout=1&peek=1',
+      method:'GET',headers:{'x-owner-capability':'auto-check-owner'}},res=>{let body='';res.on('data',c=>body+=c);res.on('end',()=>{try{resolve(JSON.parse(body));}catch(e){reject(e);}});});
+    req.on('error',reject);req.end();
+  });
+  assert.equal(waited.status,'finished',JSON.stringify(waited));
+  assert.deepEqual(waited.checks.map(c=>[c.check_id,c.status,c.exit_code,c.timed_out]),[['default','completed',0,false]],JSON.stringify(waited.checks));
+  assert.match(waited.checks_summary,/^Checks run on the owner's machine: default passed in \d+\.\d s\.$/);
+  console.log('PASS the wait result names the check the bridge ran and that it passed');
 
   // 2. The worker already checked this exact diff: no second run.
   const b=submit('host'),bClaim=await claimJob(b);

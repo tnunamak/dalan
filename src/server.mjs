@@ -911,6 +911,15 @@ function activeBreakWait(row) {
   const active=store.holdingBreak(row.target_worker??'dot');
   return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),request_id:row.request_id,...store.continuingAttribution(row.request_id)}:null;
 }
+// The checks the bridge ran for a job on the owner's machine, and one sentence about them: the worker's report cannot say
+// whether these ran, so without this an asker read a passed check as "no tests ran" (12-08 acceptance run).
+function hostCheckSummary(requestId) {
+  const checks=store.db.prepare("SELECT j.check_id,j.status,r.exit_code,r.timed_out,r.duration_ms FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(requestId)
+    .map(c=>({check_id:c.check_id,status:c.status,exit_code:c.exit_code??null,timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null}));
+  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':c.exit_code===0?'passed':`failed (exit ${c.exit_code})`;
+  const said=checks.map(c=>`${c.check_id} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''}`);
+  return {checks,checks_summary:checks.length?`Checks run on the owner's machine: ${said.join('; ')}.`:'No check ran on the owner\'s machine for this job.'};
+}
 function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
@@ -922,7 +931,7 @@ function waitSummary(requestId, attention=null) {
   const report = status==='finished' ? row.report : null;
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
   const advice=lifecycleAdvice({...row,...failure,status});
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
