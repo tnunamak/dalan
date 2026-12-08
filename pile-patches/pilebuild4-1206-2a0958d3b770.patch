@@ -1,0 +1,78 @@
+diff --git a/scripts/dalan-try-test.mjs b/scripts/dalan-try-test.mjs
+index a35ec5c..653dc7a 100644
+--- a/scripts/dalan-try-test.mjs
++++ b/scripts/dalan-try-test.mjs
+@@ -439,6 +439,17 @@ test('try refuses the real home before creating anything, and leaves a foreign d
+   // A long home is no problem: the admin socket gets a short path (scripts/admin-socket-path-test.mjs).
+ });
+ 
++test('try requires the trial home itself to be a directory', async () => {
++  const target = fs.mkdtempSync(path.join(tmp, 'trial-target-'));
++  const alias = path.join(tmp, 'trial-home-alias');
++  fs.symlinkSync(target, alias, 'dir');
++  await assert.rejects(runTry({
++    argv: ['--home', alias], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
++    pickPort: async () => { throw new Error('trial setup reached port selection'); },
++  }), /trial home is a symbolic link/);
++  assert.deepEqual(fs.readdirSync(target), []);
++});
++
+ test('DALAN_HOME selects the bridge home for other commands, relative paths included, and help lists try', () => {
+   const bridgeHome = path.join(tmp, 'named-home');
+   const paths = spawnSync(process.execPath, [dalanBin, 'paths', '--json'], { env: cleanEnv({ DALAN_HOME: bridgeHome }), cwd: runCwd, encoding: 'utf8' });
+diff --git a/scripts/worker-instructions-write-test.mjs b/scripts/worker-instructions-write-test.mjs
+index 653ec73..19bfcb6 100644
+--- a/scripts/worker-instructions-write-test.mjs
++++ b/scripts/worker-instructions-write-test.mjs
+@@ -49,6 +49,20 @@ test('replaces a target symlink without writing or chmodding its outside referen
+   assert.deepEqual(temps(home), []);
+ });
+ 
++test('guidance requires the home itself to be a directory', t => {
++  const { root, home } = fixture(t);
++  const alias = path.join(root, 'home-alias');
++  try { fs.symlinkSync(home, alias, 'dir'); }
++  catch (error) {
++    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) {
++      t.skip('symlink creation is unavailable on this Windows host'); return;
++    }
++    throw error;
++  }
++  assert.throws(() => writeWorkerInstructions(alias), /bridge home must be a directory/);
++  assert.deepEqual(fs.readdirSync(home), []);
++});
++
+ test('a partial temp write followed by ENOSPC keeps the old target and removes the temp', t => {
+   const { home, file } = fixture(t);
+   fs.writeFileSync(file, 'old guidance', { mode: 0o600 });
+diff --git a/src/try.mjs b/src/try.mjs
+index 7226180..e98db11 100644
+--- a/src/try.mjs
++++ b/src/try.mjs
+@@ -216,8 +216,10 @@ function realPathThroughAncestors(target) {
+ function prepareHome(candidate, realHome) {
+   const home = path.resolve(candidate);
+   if (realPathThroughAncestors(home) === realHome) throw new Error('refusing to use your real home as the trial home; choose another with --home DIR');
+-  if (fs.existsSync(home)) {
+-    if (!fs.statSync(home).isDirectory()) throw new Error(`${home} is not a directory; choose another with --home DIR`);
++  const existing = fs.lstatSync(home, { throwIfNoEntry: false });
++  if (existing?.isSymbolicLink()) throw new Error(`${home}: the trial home is a symbolic link; choose another with --home DIR`);
++  if (existing) {
++    if (!existing.isDirectory()) throw new Error(`${home} is not a directory; choose another with --home DIR`);
+     if (!fs.existsSync(path.join(home, MARKER)) && fs.readdirSync(home).length) {
+       throw new Error(`${home} already holds files that a trial did not create (it could be a real Dalan home); choose a new or empty directory with --home DIR`);
+     }
+diff --git a/src/worker-instructions.mjs b/src/worker-instructions.mjs
+index a05e90b..1939cd4 100644
+--- a/src/worker-instructions.mjs
++++ b/src/worker-instructions.mjs
+@@ -20,7 +20,9 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
+ export const WORKER_INSTRUCTIONS_FILE = 'worker-instructions.md';
+ 
+ // Writes the guidance into a bridge home (mode 0600), replacing an older copy.
++// The caller must choose a trusted parent path and keep it stable during the write.
+ export function writeWorkerInstructions(home, { fs: io = fs } = {}) {
++  if (!io.lstatSync(path.resolve(home)).isDirectory()) throw new Error('bridge home must be a directory');
+   const file = path.join(home, WORKER_INSTRUCTIONS_FILE);
+   const temp = path.join(home, `.${WORKER_INSTRUCTIONS_FILE}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`);
+   let fd;

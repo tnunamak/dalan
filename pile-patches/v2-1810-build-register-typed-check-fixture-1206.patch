@@ -1,0 +1,158 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 24de99a..a07723c 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "ee00d1343e77ca45e42db5d2b80011f36e6a6a193e28a8a9c6977750cb7a2d05",
++  "manifest_sha256": "2ad0dcb87212bcde1cedb181b163b69044719668ad543db2d2a915e858be84f3",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -18,19 +18,19 @@
+     251,
+     312,
+     313,
+-    314,
+     315,
+     316,
+     317,
+     318,
+-    322,
+-    369,
++    319,
++    323,
+     370,
+-    374,
+-    377,
+-    405,
++    371,
++    375,
++    378,
+     406,
+-    451
++    407,
++    452
+   ],
+   "local": [
+     25,
+@@ -65,16 +65,16 @@
+     169,
+     170,
+     171,
+-    325,
+     326,
+-    339,
+-    343,
++    327,
++    340,
+     344,
+     345,
+-    350,
+-    352,
+-    354,
+-    475
++    346,
++    351,
++    353,
++    355,
++    476
+   ],
+   "loopback": [
+     1,
+@@ -331,12 +331,11 @@
+     309,
+     310,
+     311,
+-    319,
+     320,
+     321,
+-    323,
++    322,
+     324,
+-    327,
++    325,
+     328,
+     329,
+     330,
+@@ -348,16 +347,16 @@
+     336,
+     337,
+     338,
+-    340,
++    339,
+     341,
+     342,
+-    346,
++    343,
+     347,
+     348,
+     349,
+-    351,
+-    353,
+-    355,
++    350,
++    352,
++    354,
+     356,
+     357,
+     358,
+@@ -371,12 +370,12 @@
+     366,
+     367,
+     368,
+-    371,
++    369,
+     372,
+     373,
+-    375,
++    374,
+     376,
+-    378,
++    377,
+     379,
+     380,
+     381,
+@@ -403,7 +402,7 @@
+     402,
+     403,
+     404,
+-    407,
++    405,
+     408,
+     409,
+     410,
+@@ -447,7 +446,7 @@
+     448,
+     449,
+     450,
+-    452,
++    451,
+     453,
+     454,
+     455,
+@@ -470,9 +469,10 @@
+     472,
+     473,
+     474,
+-    476,
++    475,
+     477,
+     478,
+-    479
++    479,
++    480
+   ]
+ }
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8eaf863..6a69704 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -312,6 +312,7 @@
+   "node scripts/qualification-gate-test.mjs",
+   "node scripts/host-stop-production-path-test.mjs",
+   "node scripts/check-evidence-test.mjs",
++  "node --test src/could-not-check.test.mjs",
+   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/check-scope-confinement-test.mjs",
+   "node scripts/sandbox-source-exemption-test.mjs",
+   "node scripts/check-cancel-await-test.mjs",

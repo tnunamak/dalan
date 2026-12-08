@@ -1,0 +1,107 @@
+diff --git a/scripts/dalan-help-test.mjs b/scripts/dalan-help-test.mjs
+index 41f309e..ec2efc2 100644
+--- a/scripts/dalan-help-test.mjs
++++ b/scripts/dalan-help-test.mjs
+@@ -20,6 +20,10 @@ test('no arguments print grouped help and exit 0', () => {
+   assert.match(run.stdout, /dalan help --all/);
+   assert.ok(run.stdout.split('\n').length < 40, 'the first screen stays short');
+   assert.ok(!run.stdout.includes('break-usage-backfill'), 'internal commands stay off the first screen');
++  assert.match(run.stdout, /^  offer\s/m);
++  assert.match(run.stdout, /^  service\s/m);
++  const all = dalan('help', '--all').stdout;
++  for (const name of ['correct-active', 'follow', 'paths']) assert.match(all, new RegExp('^  ' + name + '\\s', 'm'));
+   assert.ok(!run.stdout.includes('|'), 'no jammed usage line');
+ });
+ 
+@@ -74,7 +78,7 @@ test('per-command help prints usage and does not run the command', () => {
+ 
+ test('every command the CLI dispatches has a help entry', () => {
+   const source = fs.readFileSync('bin/dot-worker.mjs', 'utf8');
+-  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', 'jobs', 'events']); // bin/dalan.mjs dispatches these before the CLI loads
++  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', 'jobs', 'events', 'offer', 'follow', 'correct-active']); // bin/dalan.mjs dispatches these before the CLI loads
+   for (const line of source.match(/^ {4}case '[a-z-]+'(?:: case '[a-z-]+')*/gm)) for (const m of line.matchAll(/'([a-z-]+)'/g)) dispatched.add(m[1]);
+   const documented = new Set(COMMANDS.map(c => c.name));
+   for (const name of dispatched) assert.ok(documented.has(name), `${name} has no entry in src/cli-help.mjs`);
+diff --git a/scripts/work-order-test.mjs b/scripts/work-order-test.mjs
+index b4ef713..0f80c16 100644
+--- a/scripts/work-order-test.mjs
++++ b/scripts/work-order-test.mjs
+@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
+ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
++import { execFileSync } from 'node:child_process';
+ const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
+ process.env.HOME=home;
+ const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
+@@ -281,16 +282,32 @@ try {
+   // Only work the same worker could pick up belongs in the admission count.
+   {
+     let at=Date.parse('2026-01-03T00:00:00Z');
+-    const store=new Store(':memory:',{now:()=>at,capacity:2});
+-    const add=(id,worker='dot')=>{
+-      const row=assignment({request_id:id});
++    const repository='test/fixture', checkout=path.join(home,'ahead-pin');
++    fs.mkdirSync(checkout);
++    const git=(...args)=>execFileSync('git',['-C',checkout,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
++      {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
++    git('init','-q');
++    fs.writeFileSync(path.join(checkout,'safe.txt'),'exact readiness fixture');
++    git('add','safe.txt'); git('-c','commit.gpgsign=false','commit','-qm','fixture source');
++    const base_sha=git('rev-parse','HEAD');
++    const ready=(row,worker)=>{
++      const input=row.inputs[0];
++      if (!['dot','muse'].includes(worker)||input.github_repo!==repository||input.base_sha!==base_sha) return false;
++      return git('cat-file','-t',input.base_sha)==='commit'&&git('show',input.base_sha+':safe.txt')==='exact readiness fixture';
++    };
++    const store=new Store(':memory:',{now:()=>at,capacity:2,repositoryOfferReady:ready,repositoryReady:ready});
++    const add=(id,worker='dot',pin=base_sha)=>{
++      const row=assignment({request_id:id,inputs:[{github_repo:repository,base_sha:pin}]});
+       store.submit(row,{mode:'none'},'',id,false,null,'normal',{task_kind:'review'},row,null,worker);
+       at+=1000;
+     };
+     try {
+       add('ahead_policy_blocked'); add('ahead_withdrawal_fixture'); add('ahead_other_worker','muse'); add('ahead_eligible_fixture');
++      // One row requires reapproval. Do not simulate a global profile outage:
++      // the real listing deliberately fails closed for all rows after one.
++      store.db.prepare('INSERT INTO destination_approvals VALUES(?,?,?,?,?)')
++        .run('ahead_policy_blocked','retired-fixture-revision','{}','{}',iso(at));
+       store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('ahead_policy_blocked','{}');
+-      store.destinationProfile=()=>{throw new Error('fixture policy unavailable');};
+       store.armFacadeWithdrawal('ahead_withdrawal_fixture','fixture-withdrawal');
+       const pending=store.listPending('dot',{batch:true});
+       assert.ok(pending.some(row=>row.request_id==='ahead_policy_blocked'&&row.blocked));
+@@ -299,6 +316,7 @@ try {
+       const admission=store.admissionAnswer('dot','review','normal');
+       assert.equal(admission.start,'queued');
+       assert.deepEqual(admission.ahead,{count:1,oldest_age_ms:1000});
++      assert.throws(()=>add('ahead_missing_pin','dot','0'.repeat(40)), /pinned_source_unavailable/);
+     } finally { store.db.close(); }
+   }
+ 
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index df02fb4..1505abf 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -55,10 +55,10 @@ export const COMMANDS = [
+   { name: 'offer', group: 'everyday', summary: 'Offer work with one selected local text file',
+     usage: 'dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json',
+     detail: ['Uses the current bridge and the local operator-configured requester root. The owner route validates the selected evidence. JSON output contains work IDs or a typed refusal, never the attachment.'] },
+-  { name: 'correct-active', group: 'everyday', summary: 'Replace active work and revoke its earlier grant',
++  { name: 'correct-active', summary: 'Replace active work and revoke its earlier grant',
+     usage: 'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json',
+     detail: ['Use the same subagent and give the correction a new stable request ID. The bridge revokes the earlier grant when it queues the replacement. It does not confirm that the old process stopped or that the replacement started.'] },
+-  { name: 'follow', group: 'everyday', summary: 'Follow up with the same Dalan subagent',
++  { name: 'follow', summary: 'Follow up with the same Dalan subagent',
+     usage: 'dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json',
+     detail: ['Use the subagent and request IDs printed by the earlier offer.', 'Choose a distinct request ID for the follow-up. It keeps the selected worker and can include one selected local text file.', 'If a reply is uncertain, look up that exact request ID before retrying.'] },
+   { name: 'submit', group: 'everyday', summary: 'Queue a job for a worker', usage: 'dalan submit (--file PATH | --stdin | --brief TEXT) [options]',
+@@ -106,7 +106,7 @@ export const COMMANDS = [
+     detail: ['Manages the owner-side tool registry. A worker sees and calls only the tools granted to it. Changing the registry never changes the advertised MCP tool list.', '', 'Subcommands:', '  add --file PATH         register a tool from a JSON file: name, description, class (read|write), inputSchema, handler', '  remove NAME             remove a tool and its grants', '  list                    show tools, classes, schema hashes and granted workers', '  grant NAME WORKER       let a worker call a tool', '  revoke NAME WORKER      stop a worker calling a tool'] },
+   { name: 'doctor', group: 'operator', summary: 'Check the host setup', usage: 'dalan doctor [--checks | --auth [--worker NAME]] [--json]',
+     detail: ['Reports whether this host can run jobs.', '', 'Options:', '  --checks  lint the owner\'s checks.json instead (local only)', '  --auth    walk the public MCP URL as an OAuth client: challenge, discovery, sign-in, token, tools. Needs a running bridge and a resource-url file in this home.', '            It approves one pairing for the worker through the owner socket and revokes it after. A worker that already has a connection is not touched: only the steps that need no approval run (exit 2).', '  --worker  the worker to walk with --auth (required when several are configured)', '  --json    print JSON'] },
+-  { name: 'paths', group: 'operator', summary: 'Print where Dalan keeps its files', usage: 'dalan paths [--json | --workspace-root | --config-root | --data-root | --state-root]' },
++  { name: 'paths', summary: 'Print where Dalan keeps its files', usage: 'dalan paths [--json | --workspace-root | --config-root | --data-root | --state-root]' },
+   { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs', usage: 'dalan pause --reason TEXT' },
+   { name: 'resume', group: 'operator', summary: 'Resume handing out jobs', usage: 'dalan resume' },
+   // Reachable, but not on the first screen.

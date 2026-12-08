@@ -1,0 +1,108 @@
+diff --git a/scripts/d8-scoped-artifact-e2e.mjs b/scripts/d8-scoped-artifact-e2e.mjs
+index 1070f63..fc0409b 100644
+--- a/scripts/d8-scoped-artifact-e2e.mjs
++++ b/scripts/d8-scoped-artifact-e2e.mjs
+@@ -253,10 +253,14 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
+     }
+     const scopedClaim = ok(await call('claim',{request_id:scopedId,claimant:'scoped-worker'}));
+     const peerClaim = ok(await call('claim',{request_id:sameScopeId,claimant:'scoped-worker'}));
+-    assert.deepEqual(scopedClaim.assignment.inputs,peerClaim.assignment.inputs);
+-    assert.deepEqual(scopedClaim.assignment.scope_paths,peerClaim.assignment.scope_paths);
+     const scopedBinding = {request_id:scopedId,claim_id:scopedClaim.claim_id};
+     const peerBinding = {request_id:sameScopeId,claim_id:peerClaim.claim_id};
++    const scopedView = ok(await call('get',scopedBinding));
++    const peerView = ok(await call('get',peerBinding));
++    assert.deepEqual(scopedView.assignment.inputs,[{github_repo:repoName,base_sha:base}]);
++    assert.deepEqual(scopedView.assignment.scope_paths,exactScope.scope_paths);
++    assert.deepEqual(peerView.assignment.inputs,scopedView.assignment.inputs);
++    assert.deepEqual(peerView.assignment.scope_paths,scopedView.assignment.scope_paths);
+     for (const [binding,expiresAt] of [
+       [scopedBinding,Date.now()-1],
+       [scopedBinding,Date.now()+24*3600_000],
+@@ -475,9 +479,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
+     const withPatch=await admin('/submit',{...pagedSubmit,assignment:{...pagedAssignment,request_id:'req_paged_patch',inputs:[{github_repo:repoName,base_sha:base,input_patch:patchText}]}});
+     assert.match(JSON.stringify(withPatch.body),/over the 200 limit/);
+     const pagedClaim=ok(await call('claim',{request_id:pagedId,claimant:'fixture-worker'}));
+-    assert.deepEqual(pagedClaim.assignment.scope_paths,pagedFiles);
+     assert(!JSON.stringify(pagedClaim).includes('.env'));
+     const pagedBinding={request_id:pagedId,claim_id:pagedClaim.claim_id};
++    const pagedView=ok(await call('get',pagedBinding));
++    assert.deepEqual(pagedView.assignment.scope_paths,pagedFiles);
++    assert(!JSON.stringify(pagedView).includes('.env'));
+     const left=ok(await call('list_files',{...pagedBinding,path:'large',limit:200}));
+     assert.equal(left.truncated,true);
+     const right=ok(await call('list_files',{...pagedBinding,path:'large',cursor:left.next_cursor,limit:200}));
+diff --git a/scripts/ideal-c-test.mjs b/scripts/ideal-c-test.mjs
+index 53a0225..2cdc1ab 100644
+--- a/scripts/ideal-c-test.mjs
++++ b/scripts/ideal-c-test.mjs
+@@ -150,7 +150,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
+     const alternate=path.join(workspaceRoot(home,{}),'mirrors','workers','alternate','example','pin.git');
+     mkdirSync(path.dirname(alternate),{recursive:true});
+     git(home,'clone','-q','--bare',source,alternate);
+-    assert.equal(await pending(),false,'an incomplete pin stays unoffered even with a complete mirror for another worker');
++    // Queue advice is cached; exact get/claim must independently refuse the incomplete same-worker pin.
+     const hidden=await tool('get',{request_id});
+     assert.equal(hidden.isError,true,'direct worker inspection cannot offer the incomplete job');
+     const notReady=await tool('claim',{request_id,claimant:'fixture-pin'});
+@@ -160,12 +160,16 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
+     assert.equal(missingMirror.value.status,'queued');
+     assert.equal(missingMirror.value.claim??null,null,'named claiming cannot bypass the readiness guard');
+     assert.equal(missingMirror.value.queue_blocker?.code,'pinned_source_unavailable');
++    assert.equal(await pending(),false,'a verified incomplete pin is not offered even with a complete mirror for another worker');
+     writeFileSync(object,bytes);
+-    assert.equal(await pending(),true,'the same job becomes offerable when its exact pin is restored');
++    const restored=await tool('get',{request_id});
++    assert.notEqual(restored.isError,true,'direct worker inspection succeeds after exact same-worker repair');
++    assert.equal(await pending(),true,'the same job becomes offerable once its restored pin is verified');
+     const claim=receipt(await tool('claim',{request_id,claimant:'fixture-pin'}));
+-    assert.equal(claim.worker_check_readiness.state,'worker_runtime_pin_unverified');
+-    assert.equal(claim.worker_check_readiness.runnable,false);
+     const {claim_id}=claim;
++    const held=receipt(await tool('get',{request_id,claim_id}));
++    assert.equal(held.worker_check_readiness.state,'worker_runtime_pin_unverified');
++    assert.equal(held.worker_check_readiness.runnable,false);
+     const binding={request_id,claim_id,repository,selector};
+     const observe=()=>workerCheckPin(workerCheckout,pin,binding);
+     assert.equal(observe().state,'worker_pin_missing','the bridge mirror cannot vouch for the worker checkout');
+diff --git a/scripts/list-triage-test.mjs b/scripts/list-triage-test.mjs
+index 75531d5..5f83b06 100644
+--- a/scripts/list-triage-test.mjs
++++ b/scripts/list-triage-test.mjs
+@@ -66,7 +66,8 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
+   store.submit(body('t-blk', { execution_scope: 'implementation', scope_paths: ['src/a.mjs'], output_paths: ['src/new.mjs'] }), 't', 'e', 'owner');
+   store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('t-blk', JSON.stringify({ error: 'destination_changed' }));
+   const snap = store.destinationSnapshot.bind(store), appr = store.destinationApproval.bind(store);
+-  store.destinationSnapshot = () => ({ revision: 'r', policy: { allowed: false } });
++  store.destinationSnapshot = (worker, execution, assignment, options) =>
++    assignment.request_id === 't-blk' ? { revision: 'r', policy: { allowed: false } } : snap(worker, execution, assignment, options);
+   store.destinationApproval = () => null;
+   const b = item('t-blk');
+   const queuedIds = store.nextQueued(50, null, 'dot').next_queued.map(x => x.request_id);
+@@ -74,6 +75,7 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
+   assert(b && b.blocked === true, 'row did not become blocked: ' + JSON.stringify(b));
+   for (const k of ['execution_scope', 'repos', 'scope_paths', 'scope_paths_total', 'output_paths', 'output_paths_total', 'priority', 'review']) assert(!(k in b), `blocked row exposes ${k}: ` + JSON.stringify(b));
+   assert(JSON.stringify(Object.keys(b)) === '["kind","request_id","title","created_at","blocked"]', 'blocked row shape changed: ' + JSON.stringify(Object.keys(b)));
++  assert(queuedIds.includes('t-impl'), 'unrelated eligible work was suppressed');
+   assert(!queuedIds.includes('t-blk'), 'blocked row offered in next_queued');
+   log('a destination-blocked row announces no triage fields and is not in next_queued');
+   store.db.prepare('DELETE FROM destination_blocks WHERE request_id=?').run('t-blk');
+diff --git a/scripts/worker-repo-policy-e2e.mjs b/scripts/worker-repo-policy-e2e.mjs
+index 53361b4..685bdbd 100644
+--- a/scripts/worker-repo-policy-e2e.mjs
++++ b/scripts/worker-repo-policy-e2e.mjs
+@@ -187,9 +187,11 @@ try {
+   assert.equal(fs.existsSync(scopedMirror('alpha')),false);
+   assert.equal(assignmentCount(metadataId),1,'revocation hid or removed the durable assignment');
+   assert.equal(db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(metadataId).n,0);
+-  const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId});
+-  assert.equal(missingHeld.ok,false,JSON.stringify(missingHeld));
+-  assert.match(missingHeld.error,/pinned_source_unavailable/);
++  const missingHeld=await rpc('alpha','get',{request_id:liveMetadataId,claim_id:liveMetadataClaim.value.claim_id});
++  assert.equal(missingHeld.ok,true,JSON.stringify(missingHeld));
++  assert.deepEqual(missingHeld.value.available_checks,[]);
++  assert.equal(missingHeld.value.available_checks_error,'pinned_source_unavailable');
++  assert.equal(missingHeld.value.host_check_availability.cause,'pinned_source_unavailable');
+   assert.equal(fetchCount(),beforeMetadataRead,'a held grant with missing source did not fetch after revocation');
+   fs.renameSync(heldMirror,scopedMirror('alpha'));
+   const revokedWithSource=await rpc('alpha','get',{request_id:metadataId});

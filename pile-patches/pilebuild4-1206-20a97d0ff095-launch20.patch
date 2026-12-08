@@ -1,0 +1,391 @@
+diff --git a/scripts/acp-question-failure-regression-test.mjs b/scripts/acp-question-failure-regression-test.mjs
+index cdce1db..94c637f 100644
+--- a/scripts/acp-question-failure-regression-test.mjs
++++ b/scripts/acp-question-failure-regression-test.mjs
+@@ -33,3 +33,59 @@ test('a question whose first request failed remains askable, a returned decline
+   await invoke();
+   assert.equal(calls, 2, 'a returned decline must not be asked again');
+ });
++
++test('a human decision is announced against its durable work identity without asking the parent model', async () => {
++  const { mkdtempSync, rmSync } = await import('node:fs');
++  const { tmpdir } = await import('node:os');
++  const { default: path } = await import('node:path');
++  const { answerThroughJournal, journalPath, readJournal } = await import('../src/answer-journal.mjs');
++  const stateDir = mkdtempSync(path.join(tmpdir(), 'dalan-human-question-'));
++  try {
++    const rid = 'fixture-human-work', receiptsDir = path.join(stateDir, 'answers');
++    const common = {epoch:2, claim_id:'fixture-current'};
++    const human = {...common, question_id:'human-decision', purpose:'human_decision', text:'Confirm the fixture'};
++    const scalar = {...common, question_id:'scalar-clarification', purpose:'clarification', text:'Choose the fixture label'};
++    const row = {status:'claimed', protocol_revision:9, claim:{...common, state:'active',lease_expires_at:'2099-01-01T00:00:00.000Z'}};
++    const calls = [], notices = [], asked = [];
++    const source = readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
++    const start = source.indexOf('async function handleQuestions(');
++    const end = source.indexOf('\nasync function readRowOrThrow(', start);
++    assert.ok(start >= 0 && end > start);
++    const handle = new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal',
++      source.slice(start,end) + '\nreturn handleQuestions;')(
++      path, {stateDir}, async (route,id,options) => {
++        assert.equal(id,rid);
++        if (route.startsWith('/questions?')) return {questions:[human,scalar]};
++        assert.equal(route,'/answer');
++        assert.equal(options.payload.question_id,scalar.question_id);
++        assert.equal(options.payload.expected_revision,9);
++        calls.push(options.payload.text);
++        scalar.answer = options.payload.text;
++        scalar.answered_at = '2026-01-01T00:00:00.000Z';
++        return {recorded:true};
++      }, async () => row, readJournal, journalPath,
++      {methods:{client:{elicitation:{create:'fixture-elicitation'}}}}, answerThroughJournal,
++    );
++    const ctl = {pending:{rid}};
++    const client = {request: async (_method,request) => {
++      const question = request.requestedSchema.properties.answer.title;
++      asked.push(question);
++      assert.equal(question,scalar.question_id,'a human decision must never be relayed as model elicitation');
++      return {action:'accept',content:{answer:'fixture-label'}};
++    }};
++    const say = async (_kind,text) => notices.push(text);
++    await handle({id:'fixture-session'},ctl,say,client,{});
++    await handle({id:'fixture-session'},ctl,say,client,{});
++    assert.deepEqual(asked,[scalar.question_id]);
++    assert.deepEqual(calls,['fixture-label']);
++    const humanNotice = notices.filter(text => text.includes('requires the human owner'));
++    assert.equal(humanNotice.length,1);
++    assert.deepEqual(JSON.parse(humanNotice[0].slice(0,humanNotice[0].indexOf('}:')+1)), {
++      work_id:rid, question_id:human.question_id, purpose:'human_decision', expected_respondent:'human_owner',
++    });
++    assert.equal(readJournal(journalPath(receiptsDir,rid,human.question_id),rid,human.question_id),null);
++    assert.equal(readJournal(journalPath(receiptsDir,rid,scalar.question_id),rid,scalar.question_id).state,'committed');
++  } finally {
++    rmSync(stateDir,{recursive:true,force:true});
++  }
++});
+diff --git a/scripts/claim-binding-followups-e2e.mjs b/scripts/claim-binding-followups-e2e.mjs
+index 38f1ab8..7945b6f 100644
+--- a/scripts/claim-binding-followups-e2e.mjs
++++ b/scripts/claim-binding-followups-e2e.mjs
+@@ -631,7 +631,11 @@ for(const native of [true]) {
+ }
+ 
+ // The get note-seen cursor: only the live holding connection moves it. Anyone else still reads, and nothing changes.
++// The live initial holder's get also proves activity: legacy refreshes the durable idle-activity
++// fields (last_claim_activity_at and the lease deadline), native only last_claim_activity_at.
+ const CURSOR_ACTIVITY=['last_seen_note_seq','last_tool','last_tool_at','tool_calls'];
++const cursorActivity=native=>[...CURSOR_ACTIVITY,'last_claim_activity_at',
++  ...(native?[]:['lease_deadline_at','lease_deadline_monotonic_ms'])].sort();
+ for(const native of [false,true]) {
+   const mode=native?'native':'legacy';
+   async function cursorFixture(t,tag) {
+@@ -652,10 +656,24 @@ for(const native of [false,true]) {
+     const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
+     const after=f.snapshot(id);
+     assert.equal(after.tables.claims[0].last_seen_note_seq,1);
+-    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),CURSOR_ACTIVITY);
++    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),cursorActivity(native));
++    assert.notEqual(after.tables.claims[0].last_claim_activity_at,before.tables.claims[0].last_claim_activity_at);
+     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
+     assert.deepEqual(after.files,before.files);
+   });
++  test('later bare get at a stale epoch advances the cursor but renews no activity ('+mode+')',{timeout:60000},async t=>{
++    const {f,a,id}=await cursorFixture(t,'epoch2');
++    const writable=new DatabaseSync(path.join(f.home,'.local/share/dalan/bridge.db'));
++    try { writable.prepare('UPDATE claims SET epoch=2 WHERE request_id=?').run(id); } finally { writable.close(); }
++    const before=f.snapshot(id);
++    const got=await f.rpc(a,'get',{request_id:id});assert.equal(got.error,undefined,JSON.stringify(got));
++    const after=f.snapshot(id);
++    assert.equal(after.tables.claims[0].last_seen_note_seq,1,'the holder cursor still advances');
++    assert.deepEqual(changedColumns(before.tables.claims[0],after.tables.claims[0]).sort(),[...CURSOR_ACTIVITY].sort(),
++      'a bare get after reclaim must not renew durable idle activity');
++    assert.equal(after.tables.claims[0].last_claim_activity_at,before.tables.claims[0].last_claim_activity_at);
++    assert.equal(after.tables.claims[0].lease_deadline_at,before.tables.claims[0].lease_deadline_at);
++  });
+   for(const change of ['revoke','replace']) test('held get after '+change+' reads but leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{
+     const {f,a,id}=await cursorFixture(t,change),complete=await f.heldRpc(a,'get',{request_id:id}),before=f.snapshot(id);
+     if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('cursor-b','dot',true);
+diff --git a/scripts/fault-submit-crash-e2e.mjs b/scripts/fault-submit-crash-e2e.mjs
+index c4a96a7..4e04277 100644
+--- a/scripts/fault-submit-crash-e2e.mjs
++++ b/scripts/fault-submit-crash-e2e.mjs
+@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
+ import http from 'node:http';
+ import { spawn } from 'node:child_process';
+ import { DatabaseSync } from 'node:sqlite';
+-import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
++import { cp, mkdir, mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
+ import { join } from 'node:path';
+ import { tmpdir } from 'node:os';
+ import { fileURLToPath } from 'node:url';
+@@ -27,6 +27,8 @@ let service, startup, webhook, home, env, port, secret;
+ let attempt = 0;
+ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+ const summary = { kills: 0, acknowledged: 0, committedLostResponses: 0, absentLostResponses: 0 };
++const observedKills = [];
++const roundHomes = new Set();
+ process.once('exit', () => { service?.kill('SIGKILL'); });
+ async function stop(signal = 'SIGTERM') {
+   if (!startup) return;
+@@ -119,12 +121,19 @@ try {
+     else res.writeHead(204).end();
+   });
+   await new Promise(resolve => webhook.listen(0, '127.0.0.1', resolve));
++  // Only these two immutable inputs are shared. No database, runtime config,
++  // socket, credential or output from a service is copied to any round.
++  const template = join(root, 'immutable-inputs');
++  await mkdir(join(template, 'bin'), { recursive: true });
++  await mkdir(join(template, '.config/dot-bridge'), { recursive: true });
++    await writeFile(join(template, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
++    await writeFile(join(template, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
+   for (const { round, delay, burst } of schedule) {
+     home = join(root, String(round));
+-    await mkdir(join(home, 'bin'), { recursive: true });
+-    await mkdir(join(home, '.config/dot-bridge'), { recursive: true });
+-    await writeFile(join(home, '.config/dot-bridge/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 1, assignment_reannounce_max_count: 0 }), { mode: 0o600 });
+-    await writeFile(join(home, 'bin/t3code'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fake-environment"},thread:{id:"' + thread + '",status:"active",deletedAt:null}}}));\n', { mode: 0o755 });
++    await cp(template, home, { recursive: true, force: false, errorOnExist: true });
++    const {dev,ino}=await stat(home);
++    assert(!roundHomes.has(`${dev}:${ino}`), 'a crash round reused its mutable home');
++    roundHomes.add(`${dev}:${ino}`);
+     env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0',
+       DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ENABLE_WORKSPACE: '0',
+       DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
+@@ -171,6 +180,7 @@ try {
+     await stop('SIGKILL');
+     assert.equal(child.signalCode, 'SIGKILL', 'service was not killed');
+     summary.kills++;
++    observedKills.push({ round, delay, burst });
+     await Promise.all(pending);
+     const before = inspect(expected, acknowledged, subscriptions);
+     assert(before.has(unread.request_id), 'committed unread response lost');
+@@ -199,6 +209,7 @@ try {
+     await stop();
+   }
+   assert.equal(summary.kills, 30);
++  assert.deepEqual(observedKills, schedule, 'every scheduled kill point must observe an actual exit');
+   assert(summary.committedLostResponses >= 30, 'no committed lost-response coverage');
+   assert(summary.absentLostResponses > 0, 'no pre-commit loss coverage; retry this seed and investigate timing');
+   console.log('PASS submit crash durability/outbox ' + JSON.stringify(summary));
+diff --git a/scripts/owner-report-artifact-e2e.mjs b/scripts/owner-report-artifact-e2e.mjs
+index 32661c6..57fbce7 100644
+--- a/scripts/owner-report-artifact-e2e.mjs
++++ b/scripts/owner-report-artifact-e2e.mjs
+@@ -196,7 +196,12 @@ try {
+     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
+     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
+     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker archive exclusion after finish');
+-    const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
++    const consumption=(id=httpId)=>{
++      const reader=new Store(join(data,'bridge.db'));
++      try { return reader.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='consumed' ORDER BY id").all(id).map(row=>row.reason); }
++      finally { reader.db.close(); }
++    };
++    const ownerGet=async(peek=true)=>{const response=await admin(`/get?id=${httpId}${peek?'&peek=1':''}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
+     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
+     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
+     const download=(token=httpOwner)=>admin(`/artifact?id=${archiveRef.id}`,token);
+@@ -206,6 +211,9 @@ try {
+     assert.equal(document.summary,'Short investigation summary');assert.equal(document.result,'Short final result');
+     assert.deepEqual(document.progress.map(note=>note.text),[part1,part2.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]')]);
+     assert(!bytes.toString().includes(canaryToken),'secret canary leaked');
++    assert.deepEqual(consumption(),[],'passive owner read and exact download cannot record consumption');
++    assert.notEqual((await admin(`/get?id=${httpId}`,'wrong-owner')).status,200);
++    assert.deepEqual(consumption(),[],'wrong owner cannot consume');
+     await stop();await start();
+     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
+     assert.equal(replay.receipt_id,done.receipt_id);const afterRestart=await ownerGet();
+@@ -242,6 +250,30 @@ try {
+     assert(!archived.includes(longOpen)&&!archived.includes(longClose),`split armor fragments kept: ${JSON.stringify(archived)}`);
+     assert.equal(archived.length,5);
+     assert(splitDoc.progress.every(row=>!row.text.includes(nestedArmorBody)),'archived nested armor body must be absent');
++    assert.deepEqual(consumption(splitId),['get'],'unrelated owner receipt reached the consuming path');
++    assert.deepEqual(consumption(),[],'unrelated use cannot establish original use or route activation');
++    assert.equal((await ownerGet(false)).report.receipt_id,done.receipt_id);
++    assert.deepEqual(consumption(),['get'],'explicit exact owner read counts once');
++    await stop();await start();
++    assert.equal((await ownerGet(false)).report.receipt_id,done.receipt_id);
++    assert.deepEqual(consumption(),['get'],'restart retry cannot add a second consumption');
++    // Test-only control: passive read, intact receipt/archive recovery and the
++    // explicit consuming read each prove only their own effect. None of them,
++    // and no wrong-route read, stands in for activation.
++    const recovered=await ownerGet();
++    assert.equal(recovered.report.receipt_id,done.receipt_id,'receipt recovery stays intact');
++    const recoveredArchive=recovered.artifacts.find(item=>item.kind==='owner-report');
++    assert.equal(recoveredArchive.sha256,archiveRef.sha256,'archive recovery stays intact');
++    assert.notEqual((await admin(`/artifact?id=${splitRef.id}`,'wrong-owner')).status,200,
++      'exact wrong-route negative: another result archive does not open for this owner route');
++    assert.deepEqual(consumption(splitId),['get'],'the other route consumption stays on its own result');
++    assert.notEqual((await admin(`/get?id=${splitId}&peek=1`,'wrong-owner')).status,200);
++    assert.deepEqual(consumption(),['get'],'passive and wrong-route reads add no consumption');
++    const events=new Store(join(data,'bridge.db'));
++    const kinds=events.db.prepare('SELECT type,reason FROM lifecycle_events WHERE request_id=?').all(httpId);
++    events.db.close();
++    assert(!kinds.some(row=>/activat/i.test(`${row.type} ${row.reason}`)),
++      'owner reads and receipt recovery never record activation');
+     console.log('PASS HTTP read-only finish, owner-only archive/download, worker exclusion and restart replay');
+   } finally {await stop();await new Promise(resolve=>jwks.close(resolve));}
+   console.log('PASS owner report archive bytes, ordering, digest, metadata and single-row storage');
+diff --git a/scripts/t3-result-delivery-test.mjs b/scripts/t3-result-delivery-test.mjs
+index 0037335..3fbd3e1 100644
+--- a/scripts/t3-result-delivery-test.mjs
++++ b/scripts/t3-result-delivery-test.mjs
+@@ -1,5 +1,9 @@
+ #!/usr/bin/env node
+ import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { AckLedger } from '../src/ack-ledger.mjs';
+ import { createT3Destination } from '../src/destinations/t3.mjs';
+ import { resultDeliveryIds } from '../src/t3-transport.mjs';
+ 
+@@ -47,6 +51,89 @@ assert.equal([...runs.values()][0].effects,1);
+ assert.ok(targetReads.every(([thread,environment])=>thread===threadId&&environment===environmentId),'target binding checked on each attempt');
+ assert.notEqual(resultDeliveryIds(jobId,effectId).commandId,resultDeliveryIds('other-job',effectId).commandId);
+ assert.notEqual(resultDeliveryIds(jobId,effectId).commandId,resultDeliveryIds(jobId,'other-effect').commandId);
++// Reopen durable driver state after the destination accepts a result but before
++// Dalan records its delivery receipt. The fixture directory holds both the fake
++// destination's receipts and the acknowledgment ledger; nothing leaves it.
++{
++  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 't3-result-reopen-'));
++  try {
++    const receiptFile = path.join(fixtureDir, 'destination-receipts.json');
++    const ledgerFile = path.join(fixtureDir, 'ack-ledger.db');
++    const reopenJob = 'job-result-reopen', reopenEffect = 'evt_durable_reopen';
++    const reopenRow = { request_id: reopenJob, delivery_mode: `t3:${threadId}`, thread_id: threadId,
++      environment_id: environmentId, target_worker: 'dot', status: 'finished',
++      report: { outcome: 'completed', summary: 'reopen fixture result' }, t3_muted: false };
++    const reopenItem = { id: reopenEffect, kind: 't3', request_id: reopenJob };
++    const loadReceipts = () => fs.existsSync(receiptFile)
++      ? new Map(Object.entries(JSON.parse(fs.readFileSync(receiptFile, 'utf8')))) : new Map();
++    let effects = 0, transportUp = true, dropResponse = true;
++    const makeDestination = (ledger, job = reopenJob, effect = reopenEffect, row = reopenRow) => createT3Destination({
++      store: { get: id => { assert.equal(id, job); return row; },
++        paused: () => false, deliveryAttemptIsCurrent: () => true },
++      inspectThread: async (thread, environment) => {
++        if (!transportUp) return { state: 'uncertain_lifecycle' };
++        return thread === threadId && environment === environmentId
++          ? { state: 'active' } : { state: 'unavailable' };
++      },
++      quiet: () => null, mainThreadIds: () => [], env: {}, ackLedger: ledger,
++      callT3: async (_argv, message, options) => {
++        const bound = options.resultDelivery;
++        assert.deepEqual([bound.threadId, bound.environmentId, bound.jobId, bound.effectId],
++          [threadId, environmentId, job, effect], 'requester identity is preserved');
++        assert.ok(message.includes(row.report.summary), 'original result is preserved');
++        const ids = resultDeliveryIds(bound.jobId, bound.effectId);
++        const receipts = loadReceipts();
++        if (!receipts.has(ids.commandId)) {
++          receipts.set(ids.commandId, { messageId: ids.messageId, text: message });
++          fs.writeFileSync(receiptFile, JSON.stringify(Object.fromEntries(receipts)));
++          effects++;
++          if (dropResponse) { dropResponse = false; throw new Error('response lost after destination accept'); }
++        }
++        return { accepted: true, receipt: receipts.get(ids.commandId) };
++      },
++    });
++    let ledger = new AckLedger(ledgerFile);
++    const firstSend = await makeDestination(ledger)
++      .send(reopenItem, { started: { attempts: 0, attempt_id: 'attempt-reopen-first' } });
++    assert.equal(firstSend.state, 'uncertain', 'accept without a recorded receipt stays uncertain');
++    assert.equal(effects, 1, 'the destination accepted exactly one delivery');
++    ledger.close();
++    // Reopen both durable stores: the exact destination receipt is on disk, but
++    // Dalan has no acknowledgment for it yet.
++    ledger = new AckLedger(ledgerFile);
++    const reopened = makeDestination(ledger);
++    const beforeRetry = await reopened.reconcilePositiveAck(reopenItem, reopenRow);
++    assert.equal(beforeRetry.state, 'ambiguous', 'no recorded receipt means no positive reconciliation yet');
++    const reconciled = await reopened
++      .send(reopenItem, { started: { attempts: 1, attempt_id: 'attempt-reopen-retry' } });
++    assert.equal(reconciled.state, 'delivered', 'the exact destination receipt reconciles after reopen');
++    assert.equal(effects, 1, 'reconciliation does not deliver a second time');
++    assert.equal(loadReceipts().size, 1, 'one destination receipt survives reopen');
++    const afterRetry = await reopened.reconcilePositiveAck(reopenItem, reopenRow);
++    assert.equal(afterRetry.state, 'confirmed', 'the reconciled receipt is now recorded durably');
++    ledger.close();
++    // Second scenario: no matching remote receipt and no reachable destination
++    // must remain visibly uncertain, with no new effect.
++    transportUp = false;
++    ledger = new AckLedger(ledgerFile);
++    const orphanJob = 'job-result-no-receipt', orphanEffect = 'evt_no_remote_receipt';
++    const orphanRow = { ...reopenRow, request_id: orphanJob,
++      report: { outcome: 'completed', summary: 'orphan fixture result' } };
++    const orphanItem = { id: orphanEffect, kind: 't3', request_id: orphanJob };
++    const orphanDestination = makeDestination(ledger, orphanJob, orphanEffect, orphanRow);
++    assert.equal((await orphanDestination.reconcilePositiveAck(orphanItem, orphanRow)).state, 'ambiguous',
++      'no matching remote receipt cannot reconcile positively');
++    const uncertain = await orphanDestination
++      .send(orphanItem, { started: { attempts: 0, attempt_id: 'attempt-orphan-offline' } });
++    assert.equal(uncertain.state, 'uncertain', 'no matching receipt remains visibly uncertain');
++    assert.equal(effects, 1, 'the uncertain scenario adds no delivery effect');
++    assert.ok(!loadReceipts().has(resultDeliveryIds(orphanJob, orphanEffect).commandId),
++      'the uncertain scenario creates no destination receipt');
++    ledger.close();
++  } finally {
++    fs.rmSync(fixtureDir, { recursive: true, force: true });
++  }
++}
+ // Epoch is deliberately absent from the identity API: every epoch for this effect gets the same IDs.
+ for(const epoch of [1,2,99]) {
+   void epoch;
+diff --git a/scripts/t3-wake-fence-e2e.mjs b/scripts/t3-wake-fence-e2e.mjs
+index 70278e4..b05e80f 100644
+--- a/scripts/t3-wake-fence-e2e.mjs
++++ b/scripts/t3-wake-fence-e2e.mjs
+@@ -173,6 +173,55 @@ if(sub==='inspect'||sub==='read') {
+   assert((await marked(lostNotice.id)).length === 1 && !(await transcript()).includes('resend after the crash'), 'resend after the crash dispatched a second time');
+   log('lost ack: crash after send, restart, resend of the same commandId: one dispatch');
+ 
++  for (const keepAck of [true, false]) {
++    const refusal = `req_${randomUUID()}`;
++    await stop(); await start('after_t3_send', refusal);
++    await submit(refusal);
++    const claim = await tool('claim', { request_id: refusal, claimant: 'dot' });
++    assert(claim.claim_id);
++    const beforeRefusal = tickets;
++    const registration = (await tool('list_tools', {})).tools?.find(entry => entry.name === 'finish_provider_refusal');
++    assert(registration?.schema_hash, 'synthetic worker did not receive the authorized refusal tool');
++    let reply, transportError;
++    const finished = tool('call_tool_write', {
++      tool: registration.name, schema_hash: registration.schema_hash,
++      idempotency_key: 'synthetic-refusal-' + refusal,
++      arguments: { request_id: refusal, claim_id: claim.claim_id, result: 'Synthetic test refusal; no provider called.' },
++    }).then(value => { reply = value; }, error => { transportError = error; });
++    await waitFor(() => {
++      assert(!reply?.error, 'fixture refusal was rejected: ' + JSON.stringify(reply));
++      return Boolean(reply?.receipt_id) || service.exitCode !== null;
++    }, 'typed refusal receipt or fixture crash');
++    await waitFor(() => service.exitCode !== null, 'refusal crash after fake send');
++    await finished;
++    assert(!reply?.error, 'fixture refusal was rejected: ' + JSON.stringify(reply));
++    const stored = query('SELECT outcome,receipt_id FROM reports WHERE request_id=?',refusal)[0];
++    assert(stored?.outcome === 'refused_by_provider' && stored.receipt_id,
++      'no accepted refusal persisted before wake observation' + (transportError ? ': ' + transportError.message : ''));
++    if (reply?.receipt_id) assert(reply.receipt_id === stored.receipt_id, 'receipt changed');
++    const wake = notices(refusal).find(n => n.kind === 't3');
++    assert(wake && wake.state !== 'delivered', 'the bridge must lose its local delivery status');
++    assert((await marked(wake.id)).length === 1 && tickets === beforeRefusal + 1, 'one actual fake delivery');
++    const binding = query('SELECT thread_id,environment_id FROM assignments WHERE request_id=?', refusal)[0];
++    assert(binding.thread_id === thread && binding.environment_id === environmentId, 'wrong destination');
++    const ledger = new DatabaseSync(join(home,'.local/share/dalan/delivery-acks.db'));
++    try {
++      const receipt = ledger.prepare('SELECT binding_sha256 FROM acknowledgments WHERE event_id=?').all(wake.id);
++      assert(receipt.length === 1 && receipt[0].binding_sha256, 'no durable destination receipt');
++      // Remove only this synthetic event's evidence to test unresolved recovery.
++      if (!keepAck) assert(ledger.prepare('DELETE FROM acknowledgments WHERE event_id=?').run(wake.id).changes === 1);
++    } finally { ledger.close(); }
++    const atCrash = tickets;
++    await start();
++    const expected = keepAck ? 'delivered' : 'uncertain';
++    await waitFor(() => notices(refusal).find(row => row.id === wake.id)?.state === expected, 'reconcile fixture refusal');
++    await sleep(250);
++    const noticesAfter = notices(refusal).filter(row => row.kind === 't3');
++    assert(noticesAfter.length === 1 && noticesAfter[0].id === wake.id &&
++      noticesAfter[0].state === expected && noticesAfter[0].attempts === wake.attempts, 'stable event without resend');
++    assert(tickets === atCrash && (await marked(wake.id)).length === 1, 'restart sent the refusal again');
++  }
++
+   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
+   let heldJobs = 0;
+   for (const state of ['interrupted', 'stopped']) {

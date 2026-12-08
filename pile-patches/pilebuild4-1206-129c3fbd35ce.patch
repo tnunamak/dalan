@@ -1,0 +1,175 @@
+diff --git a/scripts/service-update-runtime-test.mjs b/scripts/service-update-runtime-test.mjs
+index bc702a6..dc15d76 100644
+--- a/scripts/service-update-runtime-test.mjs
++++ b/scripts/service-update-runtime-test.mjs
+@@ -155,6 +155,94 @@ try {
+     }), { message: expected });
+   }
+ 
++  // A probe child that will not stop is reported, not ignored: the updater's
++  // result carries the typed cleanup failure instead of a clean pass.
++  const fakeProbeChild = ({ pid, closesOnTerm = false } = {}) => {
++    const child = new EventEmitter();
++    child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
++    child.pid = pid; child.exitCode = null; child.signalCode = null; child.spawned = true;
++    child.signals = [];
++    child.kill = signal => {
++      child.signals.push(signal);
++      if (closesOnTerm && signal === 'SIGTERM') {
++        child.signalCode = 'SIGTERM';
++        child.emit('close', null, 'SIGTERM');
++      }
++      return true;
++    };
++    return child;
++  };
++  const fakeProbeSpawn = ({ candidatePid = 456, candidateClosesOnTerm = false, guardCloses = true } = {}) => {
++    let calls = 0;
++    const children = [];
++    const spawnFn = () => {
++      calls += 1;
++      if (calls === 1) {
++        const child = fakeProbeChild({ pid: 455 });
++        if (guardCloses) queueMicrotask(() => {
++          child.stderr.emit('data', Buffer.from('service catalog guard mismatch'));
++          child.exitCode = 1;
++          child.emit('close');
++        });
++        else queueMicrotask(() => { child.stderr.emit('data', Buffer.from('service catalog guard mismatch')); });
++        children.push(child);
++        return child;
++      }
++      const child = fakeProbeChild({ pid: candidatePid, closesOnTerm: candidateClosesOnTerm });
++      children.push(child);
++      return child;
++    };
++    spawnFn.children = children;
++    return spawnFn;
++  };
++  const validProbe = { version: '0.6.0', update_protocol: 1, port: 65535, self_check: true, catalogs: { codex: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' } }] } };
++  const stopTimeouts = { stopChildTimeouts: { termTimeoutMs: 10, killTimeoutMs: 10 } };
++
++  {
++    const spawnFn = fakeProbeSpawn();
++    const result = await probeCandidate(home, receipt, candidate, {
++      spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
++      probeService: async () => validProbe,
++    });
++    assert.equal(result.self_check, true);
++    assert.deepEqual(result.cleanupFailure, { code: 'probe_child_not_stopped', pid: 456 });
++    assert.deepEqual(spawnFn.children[1].signals, ['SIGTERM', 'SIGKILL']);
++  }
++  {
++    const spawnFn = fakeProbeSpawn();
++    let caught;
++    try {
++      await probeCandidate(home, receipt, candidate, {
++        spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
++        probeService: async () => { throw new Error('service self-check version does not match selected package'); },
++      });
++    } catch (error) { caught = error; }
++    assert.match(caught.message, /candidate service did not pass its self-check: service self-check version does not match selected package/);
++    assert.deepEqual(caught.cleanupFailure, { code: 'probe_child_not_stopped', pid: 456 });
++  }
++  {
++    const spawnFn = fakeProbeSpawn({ candidateClosesOnTerm: true });
++    const result = await probeCandidate(home, receipt, candidate, {
++      spawn: spawnFn, startupTimeoutMs: 100, ...stopTimeouts,
++      probeService: async () => validProbe,
++    });
++    assert.equal(result.self_check, true);
++    assert.equal(result.cleanupFailure, undefined);
++    assert.deepEqual(spawnFn.children[1].signals, ['SIGTERM']);
++  }
++  {
++    const spawnFn = fakeProbeSpawn({ guardCloses: false });
++    let caught;
++    try {
++      await probeCandidate(home, receipt, candidate, {
++        spawn: spawnFn, startupTimeoutMs: 100, guardTimeoutMs: 100, ...stopTimeouts,
++        probeService: async () => validProbe,
++      });
++    } catch (error) { caught = error; }
++    assert.match(caught.message, /candidate did not enforce the service catalog pin before timeout/);
++    assert.deepEqual(caught.cleanupFailure, { code: 'probe_child_not_stopped', pid: 455 });
++  }
++
+   const socketDir = path.join(home, '.local', 'share', 'dot-bridge'); fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+   const socketPath = path.join(socketDir, 'admin.sock');
+   const admin = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ version: '0.6.0', catalogs: { codex: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' } }] }, port: 65535, self_check: false })); });
+diff --git a/src/service-update-runtime.mjs b/src/service-update-runtime.mjs
+index bdcd3b2..a612d67 100644
+--- a/src/service-update-runtime.mjs
++++ b/src/service-update-runtime.mjs
+@@ -257,6 +257,7 @@ async function requireCatalogGuard(repo, env, receipt, options) {
+   child.once('close', () => { closed = true; });
+   child.stdout?.on('data', chunk => { if (stdout.length < 8192) stdout += chunk.toString().slice(0, 8192 - stdout.length); });
+   child.stderr?.on('data', chunk => { if (stderr.length < 8192) stderr += chunk.toString().slice(0, 8192 - stderr.length); });
++  let guardError;
+   try {
+     const deadline = performance.now() + (options.guardTimeoutMs ?? 10_000);
+     while (performance.now() < deadline) {
+@@ -268,7 +269,16 @@ async function requireCatalogGuard(repo, env, receipt, options) {
+     if (!closed) fail('candidate did not enforce the service catalog pin before timeout');
+     if (/MCP listening|admin socket/.test(stdout)) fail('candidate announced a listener before enforcing the service catalog pin');
+     if (child.exitCode === 0 || !stderr.includes('service catalog guard mismatch')) fail('candidate did not reject the mismatched service catalog pin');
+-  } finally { await stopChild(child); }
++  } catch (error) { guardError = error; }
++  // A guard child that will not stop is reported, not ignored: the bounded
++  // stop already ran, so a live child is a cleanup failure, never a pass.
++  const stopped = await stopChild(child, options.stopChildTimeouts ?? {});
++  if (!stopped && child.pid !== undefined) {
++    const cleanupFailure = { code: 'probe_child_not_stopped', pid: child.pid };
++    if (guardError) { guardError.cleanupFailure = cleanupFailure; throw guardError; }
++    throw Object.assign(new Error('catalog guard probe child did not stop'), { cleanupFailure });
++  }
++  if (guardError) throw guardError;
+ }
+ 
+ // Only fixed diagnostics authored by this module; never propagate socket or filesystem data.
+@@ -289,6 +299,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
+   const scratch = fs.mkdtempSync(path.join(scratchBase, 'dalan-candidate-'));
+   fs.chmodSync(scratch, 0o700);
+   let child;
++  let result, failure;
+   try {
+     prepareProbeConfig(home, scratch);
+     const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratch, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: receipt.enable_workspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: receipt.enable_t3 ? '1' : '0' };
+@@ -303,7 +314,7 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
+     child.on('error', error => { spawnError = error; });
+     child.once('close', () => { closed = true; });
+     const deadline = performance.now() + (options.startupTimeoutMs ?? 20_000);
+-    let result, lastSafeProbeFailure;
++    let lastSafeProbeFailure;
+     const probe = options.probeService ?? probeService;
+     while (performance.now() < deadline) {
+       if (spawnError) fail(`candidate service could not start: ${spawnError.message}`);
+@@ -315,14 +326,23 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
+         await new Promise(resolve => setTimeout(resolve, 150));
+       }
+     }
+-    if (!result) fail(lastSafeProbeFailure
++    if (!result) failure = new Error(lastSafeProbeFailure
+       ? `candidate service did not pass its self-check: ${lastSafeProbeFailure}`
+       : 'candidate service did not pass its self-check before timeout');
+-    return result;
+-  } finally {
+-    await stopChild(child);
+-    fs.rmSync(scratch, { recursive: true, force: true });
++  } catch (error) { failure = error; }
++  // The candidate child is stopped after the probe either way. A child that
++  // will not stop is a typed cleanup failure on the result: the probe result
++  // stands, but the caller can see the child is still alive. A failed probe
++  // keeps its original error as the primary reason, with the cleanup failure
++  // attached, so a failed probe never becomes a pass.
++  const stopped = await stopChild(child, options.stopChildTimeouts ?? {});
++  const cleanupFailure = !stopped && child?.pid !== undefined ? { code: 'probe_child_not_stopped', pid: child.pid } : undefined;
++  fs.rmSync(scratch, { recursive: true, force: true });
++  if (failure) {
++    if (cleanupFailure) failure.cleanupFailure = cleanupFailure;
++    throw failure;
+   }
++  return cleanupFailure ? { ...result, cleanupFailure } : result;
+ }
+ 
+ export async function controlService(receipt, action, options = {}) {

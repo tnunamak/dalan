@@ -1,0 +1,274 @@
+diff --git a/bin/dalan.mjs b/bin/dalan.mjs
+index db7e846..6f8eead 100755
+--- a/bin/dalan.mjs
++++ b/bin/dalan.mjs
+@@ -66,8 +66,8 @@ if (help) {
+     }
+     process.argv.splice(2, 2, 'submit', '--revises', id);
+   }
+-  if (command === 'offer' || command === 'follow') {
+-    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow'});
++  if (command === 'offer' || command === 'follow' || command === 'correct-active') {
++    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow',correct:command==='correct-active'});
+   } else if (READ_API_COMMANDS.includes(command)) {
+     (await import('../src/read-api.mjs')).readMain(command, process.argv.slice(3), os.homedir());
+   } else await import('./dot-worker.mjs');
+diff --git a/docs/design/target-architecture-v2.md b/docs/design/target-architecture-v2.md
+index e6f9be3..85edf01 100644
+--- a/docs/design/target-architecture-v2.md
++++ b/docs/design/target-architecture-v2.md
+@@ -400,6 +400,8 @@ Persist the complete original native answer attempt before send: command key, ex
+ 
+ ### B7 parity walk and pass conditions
+ 
++For active continuing work, use `dalan_work_correct` (or CLI `dalan correct-active`) with its original subagent ID, prior request ID, and a new assignment with a stable request ID. The bridge queues a linked replacement and atomically revokes the prior grant. Use the same IDs and assignment to reconcile an uncertain reply. Ordinary `dalan_correct` remains a revision without withdrawal. Active correction alone does not confirm physical stop or immediate same-session pickup.
++
+ Record references below as fields of a **new per-route** compatibility record (CR); the packet template is not a pass. The historical qualification ledger remains unchanged until evidence is evaluated against its actual rubric. Live admission, permissions and renewal for actual `dot`/Muse remain separate observations under R33 D07/D08 and BUILD_SPEC §9.
+ 
+ | Step | Pass condition | Packet evidence/record obligation |
+diff --git a/scripts/dalan-mcp-test.mjs b/scripts/dalan-mcp-test.mjs
+index a01fb4a..5b0ae7a 100644
+--- a/scripts/dalan-mcp-test.mjs
++++ b/scripts/dalan-mcp-test.mjs
+@@ -272,7 +272,7 @@ try {
+ 
+   // tools/list: exact names, schemas and annotations.
+   const tools = (await rpc('tools/list', {})).result.tools;
+-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
++  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
+   for (const tool of tools) {
+     assert.equal(tool.inputSchema.type, 'object', tool.name);
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 1eb8aec..df02fb4 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -55,6 +55,9 @@ export const COMMANDS = [
+   { name: 'offer', group: 'everyday', summary: 'Offer work with one selected local text file',
+     usage: 'dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json',
+     detail: ['Uses the current bridge and the local operator-configured requester root. The owner route validates the selected evidence. JSON output contains work IDs or a typed refusal, never the attachment.'] },
++  { name: 'correct-active', group: 'everyday', summary: 'Replace active work and revoke its earlier grant',
++    usage: 'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json',
++    detail: ['Use the same subagent and give the correction a new stable request ID. The bridge revokes the earlier grant when it queues the replacement. It does not confirm that the old process stopped or that the replacement started.'] },
+   { name: 'follow', group: 'everyday', summary: 'Follow up with the same Dalan subagent',
+     usage: 'dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json',
+     detail: ['Use the subagent and request IDs printed by the earlier offer.', 'Choose a distinct request ID for the follow-up. It keeps the selected worker and can include one selected local text file.', 'If a reply is uncertain, look up that exact request ID before retrying.'] },
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index a078d40..a786e55 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -154,6 +154,9 @@ const workTools = [
+     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
+   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
+     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
++  workTool('dalan_work_correct','Replace active continuing work','Atomically revoke the prior queued or claimed work and queue its linked correction on the same handle. Does not promise physical stop or an immediate worker handoff.',
++    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy},
++    ['assignment','subagent_id','prior_request_id'],false,true),
+   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
+     workIdProps,['subagent_id','request_id'],true),
+   workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
+@@ -451,11 +454,12 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+   }
+   return async (name,args) => {
+     let mutationSent=false;
++    const correcting=name==='dalan_work_correct';
+     try {
+       let a=args.assignment===undefined?null:normalizedAssignment(args);
+       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
+-      if(name==='dalan_work_offer'||name==='dalan_work_follow'){
++      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
+         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
+         const nonblank=v=>typeof v==='string'&&v.trim().length>0;
+         const structured=a.objective!==undefined||a.stop_rule!==undefined;
+@@ -492,9 +496,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+       const root=a?.request_id;
+       const handle=args.subagent_id??'sg_'+createHash('sha256').update(root).digest('base64url');
+       const token=credential(handle);
+-      if(name==='dalan_work_offer'||name==='dalan_work_follow') {
++      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
+         const prior=args.prior_request_id;
+-        if(prior===a.request_id) throw fail('follow-up requires a distinct request_id');
++        if(prior===a.request_id) throw fail('replacement or follow-up requires a distinct request_id');
++        if(correcting) {
++          if(!prior||!args.subagent_id)throw fail('active correction requires the original work and handle');
++          const capabilities=await send('/status');
++          if(capabilities?.owner_features?.active_correction!==1) throw unavailable('active_correction_unavailable',
++            'This bridge does not advertise active correction. No replacement was submitted.');
++        }
+         // On an older /submit, an unknown field might be ignored and work would
+         // still be queued. Prove the owner endpoint first; do not fall back.
+         await history(handle,token,0,prior===undefined);
+@@ -503,13 +513,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+           ...(args.priority_class==='background'?{background:true}:{}),
+           ...(args.requirements?{required_capabilities:args.requirements}:{}),
+           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
+-          ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
++          ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}
++            :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+         mutationSent=true;
+         const reply=await send('/submit',token,'POST',payload);
+-        if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
++        if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
++          (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
+           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
+         }
+-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...receiptStatus(a.request_id,token)}});
++        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
+       }
+       if(name==='dalan_work_recover'&&args.request_id===undefined) {
+         const result=await history(handle,token,args.after);
+@@ -570,7 +582,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
+         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
+       if(e instanceof SafeError)throw e;
+-      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined})}});
++      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'||correcting?'submit':undefined})}});
+     }
+   };
+ }
+diff --git a/src/requester-evidence-offer.mjs b/src/requester-evidence-offer.mjs
+index 6ccca6c..689c5a6 100644
+--- a/src/requester-evidence-offer.mjs
++++ b/src/requester-evidence-offer.mjs
+@@ -67,21 +67,23 @@ export async function requesterEvidenceOffer(argv, {
+   work=async (name,args)=>(await import('./mcp-stdio.mjs')).localRequesterWork(name,args),
+   read=readAssignment,
+   follow=false,
++  correct=false,
+ }={}) {
+-  const flags=follow?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
+-  if(!flags)return {exitCode:2,value:{code:follow?'invalid_follow_arguments':'invalid_offer_arguments',error:follow?followUsage:usage,request_certainty:'not_sent'}};
++  const linked=follow||correct;
++  const flags=linked?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
++  if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
+   let assignment;
+   try {
+     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
+-    if(follow&&assignment.request_id===flags.prior)throw new Error('same request');
++    if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
+   } catch {
+     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
+   }
+   let result;
+   try {
+-    result=await work(follow?'dalan_work_follow':'dalan_work_offer',{
+-      assignment,execution:flags.execution,
+-      ...(follow?{
++    result=await work(correct?'dalan_work_correct':follow?'dalan_work_follow':'dalan_work_offer',{
++      assignment,...(correct?{}:{execution:flags.execution}),
++      ...(linked?{
+         subagent_id:flags.handle,prior_request_id:flags.prior,
+         ...(flags.local_context_file?{local_context_file:flags.local_context_file,require_local_context:true}:{}),
+       }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
+@@ -99,13 +101,15 @@ export async function requesterEvidenceOffer(argv, {
+       'The offer was refused. No new work was created.';
+     return {exitCode:1,value:{code,request_certainty,error}};
+   }
+-  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(follow&&reply.subagent_id!==flags.handle)){
++  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(linked&&reply.subagent_id!==flags.handle)||
++    (correct&&(reply.withdraw_prior!==true||reply.require_active_prior!==true||reply.prior_request_id!==flags.prior))){
+     return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
+   }
+   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
+     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
+     ...(workerName.test(reply.selected_worker??'')?{selected_worker:reply.selected_worker}:{}),
+     ...(['saved','unavailable'].includes(reply.cli_receipt)?{cli_receipt:reply.cli_receipt}:{}),
++    ...(correct?{prior_request_id:flags.prior,withdraw_prior:true,require_active_prior:true}:{}),
+     ...(reply.duplicate===true?{duplicate:true}:{})}};
+ }
+ 
+diff --git a/src/server.mjs b/src/server.mjs
+index dea1dd9..6ce2432 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2548,7 +2548,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/scripts/mcp-active-correction.test.mjs b/scripts/mcp-active-correction.test.mjs
+new file mode 100644
+index 0000000..6fbe652
+--- /dev/null
++++ b/scripts/mcp-active-correction.test.mjs
+@@ -0,0 +1,75 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
++import {Store} from '../src/store.mjs';
++import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
++
++const handle='sg_'+ 'a'.repeat(43), old='fixture-active-prior', next='fixture-active-next';
++const owner='fixture-owner-token', worker='dot', delivery={mode:'none'};
++const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
++const fixture=(t,{authorized=true,supported=true}={})=>{
++  const store=new Store(':memory:');
++  t.after(()=>store.db.close());
++  const initial=assignment(old,'Choose Cedar.');
++  store.submit(initial,delivery,null,owner,false,null,'normal',null,initial,null,worker,null,'none',...Array(11).fill(undefined),{id:handle});
++  const held=store.claim(old,'fixture-worker');
++  assert.ok(held.claim_id);
++  let writes=0;
++  const route=createRequesterWorkRoute({credential:()=>authorized?owner:'foreign-fixture-token',call:async(path,o)=>{
++    if(path==='/status') return {owner_features:{continuing_subagents:1,...(supported?{active_correction:1}:{})}};
++    if(path.startsWith('/subagent?'))return store.subagentHistory(handle,o.token,0);
++    assert.equal(path,'/submit');
++    ++writes;
++    const p=o.payload;
++    assert.equal(p.continuing_worker_selection,true);
++    assert.equal(p.subagent_id,handle);
++    assert.equal(p.follows,undefined);
++    const scope={id:p.subagent_id};
++    const grant=store.checkSubagentSubmission(p.assignment.request_id,p.owner_token,scope,[p.revises?.prior_id]);
++    assert.equal(grant.binding.target_worker,worker);
++    const r=store.submit(p.assignment,delivery,null,p.owner_token,false,null,'normal',null,p.assignment,null,
++      grant.binding.target_worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,null,undefined,scope);
++    return {...r,...store.continuingAttribution(p.assignment.request_id)};
++  }});
++  const dispatch=(brief,id=next)=>handleFrame({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'dalan_work_correct',
++    arguments:{subagent_id:handle,prior_request_id:old,assignment:assignment(id,brief)}}},{requesterWork:route});
++  return {store,held,dispatch,route,writes:()=>writes};
++};
++test('active MCP correction fences stale finish, retains handle and worker, and is idempotent',async t=>{
++  const f=fixture(t);
++  const first=(await f.dispatch('Choose Birch.')).result;
++  assert.equal(first.isError,undefined);
++  assert.equal(first.structuredContent.withdraw_prior,true);
++  assert.equal(first.structuredContent.selected_worker,worker);
++  assert.equal(f.store.get(old).authority_revoked,true);
++  assert.equal(f.store.get(old).revised_by.request_id,next);
++  assert.equal(f.store.get(next).revises.request_id,old);
++  assert.throws(()=>f.store.finish(old,f.held.claim_id,'completed','Stale','Stale result.'),/assignment_cancelled/);
++  assert.equal(f.store.get(old).report,null);
++  assert.equal((await f.dispatch('Choose Birch.')).result.structuredContent.duplicate,true);
++  assert.equal((await f.dispatch('Choose Oak.')).result.isError,true);
++  assert.equal((await f.dispatch('Choose Oak.','fixture-active-other')).result.isError,true);
++  assert.equal(f.store.hasAssignment('fixture-active-other'),false);
++  assert.equal(f.store.subagentHistory(handle,owner,0).work.length,2);
++});
++test('unauthorized or unsupported active correction does not submit or alter prior grant',async t=>{
++  for(const options of [{authorized:false},{supported:false}]){
++    const f=fixture(t,options);
++    assert.equal((await f.dispatch('Choose Birch.')).result.isError,true);
++    assert.equal(f.writes(),0);
++    assert.equal(f.store.get(old).authority_revoked,false);
++    assert.equal(f.store.hasAssignment(next),false);
++  }
++});
++
++test('CLI correct-active wrapper uses the same running MCP route and returns withdrawal evidence',async t=>{
++  const f=fixture(t);
++  const args=[handle,old,'--request-id',next,'--brief','Choose Birch.','--json'];
++  const first=await requesterEvidenceOffer(args,{correct:true,work:f.route});
++  assert.equal(first.exitCode,0);
++  assert.equal(first.value.prior_request_id,old);
++  assert.equal(first.value.withdraw_prior,true);
++  assert.equal(first.value.selected_worker,worker);
++  assert.equal(f.store.get(old).authority_revoked,true);
++  assert.equal((await requesterEvidenceOffer(args,{correct:true,work:f.route})).value.duplicate,true);
++});

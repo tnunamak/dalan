@@ -1,0 +1,133 @@
+diff --git a/docs/design/target-architecture-v2.md b/docs/design/target-architecture-v2.md
+index 85edf01..91df4bf 100644
+--- a/docs/design/target-architecture-v2.md
++++ b/docs/design/target-architecture-v2.md
+@@ -187,6 +187,9 @@ Dalan reports facts about its own work. Fleet-level measures (delegation share p
+ | Uncertain deliveries | Deliveries with no observed host receipt | Delivery records (new) |
+ | Route share | Work and deliveries per requester route (T3 child, MCP, CLI) and per wake path | `requester_route` and delivery adapter columns (new) |
+ 
++The requester forecast exposes `track_record.could_not_check` for build cohorts. Its denominator is one finished, non-late build report per request for the selected worker, kind, and report-time window. It uses persisted check outcomes from the final claim (or claimless bridge outcomes) and explicit worker run receipts on that report, never commands or claims made solely in prose. The existing report format does not type each attested command further, so this aggregate does not independently verify that a worker's command tested the change. Any passing evidence excludes the build from the count, regardless of conflicting failures. Without a pass, a completed check failure outranks unavailable evidence; setup errors, interruptions, skips and worker limits count as unavailable. A legacy bare bridge failure is still failure evidence, but a row with no retained evidence means no **recorded** check, not proof that no one ran one. `no_changes` and duplicate automatic attempts alone supply no outcome. Passing buckets separate bridge-only, worker-only and both; label totals are evidence presence per build and may overlap. The overall track record is unchanged.
++
++
+ ## 9. Workaround ledger
+ 
+ Each workaround names the missing capability it supplies and what removes it.
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index a786e55..20193cf 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -281,6 +281,12 @@ const claimDurationProjection = value => pick(value, ['source', 'n', 'min_sample
+ const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
+ const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
+   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
++  ...(record.could_not_check ? { could_not_check: {
++    ...pick(record.could_not_check,['n','window_days','count']),
++    outcomes:pick(record.could_not_check.outcomes,['no_check_run','check_failed','check_unavailable']),
++    passing:pick(record.could_not_check.passing,['bridge_verified_only','worker_attested_only','both']),
++    evidence:pick(record.could_not_check.evidence,['bridge_verified','worker_attested']),
++  } } : {}),
+   ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
+   ...(isRecord(record.unable_to_run_reasons) ? { unable_to_run_reasons: pick(record.unable_to_run_reasons, failureTypes) } : {}),
+   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
+diff --git a/src/store.mjs b/src/store.mjs
+index 77344ee..4a70a0a 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1605,7 +1605,51 @@ export class Store {
+     const min_samples=QUEUE_WINDOW.minSamples;
+     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
+       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
+-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days)};
++    const couldNotCheck=this.couldNotCheckRecord(worker,kind,days);
++    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
++      ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {})};
++  }
++  // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
++  couldNotCheckRecord(worker,kind,days=7) {
++    const since=iso(this.nowMs()-days*86400000);
++    const rows=this.db.prepare(`SELECT
++      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
++        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_passed') bridge_pass,
++      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
++        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_failed'
++        AND (e.reason IS NULL OR (e.reason NOT LIKE '%;blocker=%' AND e.reason NOT LIKE '%;error%'
++          AND e.reason NOT LIKE '%;interrupted%' AND e.reason NOT LIKE '%;timed_out%'
++          AND e.reason NOT LIKE '%;cancelled%' AND (e.reason NOT LIKE '%;phase=%' OR e.reason LIKE '%;phase=check;%')))) bridge_fail,
++      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
++        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL)
++        AND ((e.type='check_failed' AND (e.reason LIKE '%;blocker=%' OR e.reason LIKE '%;error%'
++          OR e.reason LIKE '%;interrupted%' OR e.reason LIKE '%;timed_out%' OR e.reason LIKE '%;cancelled%'
++          OR (e.reason LIKE '%;phase=%' AND e.reason NOT LIKE '%;phase=check;%')))
++        OR (e.type='check_skipped' AND e.reason NOT IN ('no_changes','auto_check_already_attempted')))) bridge_unavailable,
++      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=0) worker_pass,
++      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code NOT IN (0,77)) worker_fail,
++      (EXISTS(SELECT 1 FROM worker_run_limits w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id) OR
++       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.exit_code=77)) worker_unavailable
++      FROM assignments a JOIN reports r USING(request_id)
++      WHERE a.status='finished' AND r.late=0 AND r.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
++        AND json_extract(a.payload,'$.execution_scope')='implementation'`).all(since,worker,kind);
++    const outcomes={no_check_run:0,check_failed:0,check_unavailable:0};
++    const passing={bridge_verified_only:0,worker_attested_only:0,both:0};
++    const evidence={[TRUST.bridge]:0,[TRUST.worker]:0};
++    let count=0;
++    for(const row of rows) {
++      if(row.bridge_pass||row.bridge_fail||row.bridge_unavailable) evidence[TRUST.bridge]++;
++      if(row.worker_pass||row.worker_fail||row.worker_unavailable) evidence[TRUST.worker]++;
++      if(row.bridge_pass||row.worker_pass) {
++        passing[row.bridge_pass?(row.worker_pass?'both':'bridge_verified_only'):'worker_attested_only']++;
++      } else {
++        count++;
++        if(row.bridge_fail||row.worker_fail) outcomes.check_failed++;
++        else if(row.bridge_unavailable||row.worker_unavailable) outcomes.check_unavailable++;
++        else outcomes.no_check_run++;
++      }
++    }
++    return {n:rows.length,window_days:days,count,outcomes,passing,evidence};
+   }
+   queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
+   defaultValidUntil(worker,kind,days=7) {
+diff --git a/src/could-not-check.test.mjs b/src/could-not-check.test.mjs
+new file mode 100644
+index 0000000..6f296fd
+--- /dev/null
++++ b/src/could-not-check.test.mjs
+@@ -0,0 +1,39 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from './store.mjs';
++import {projectAdmission} from './mcp-stdio.mjs';
++
++test('build check history uses one result per work and retains evidence provenance',()=>{
++  const store=new Store(':memory:',{now:()=>Date.parse('2030-01-02T00:00:00Z')});
++  try {
++    function build(id,{worker='dot',scope='implementation',runs=[],limit=null,events=[],stale=false}={}) {
++      store.submit({schema_version:1,request_id:id,execution_scope:scope,brief:'Synthetic',inputs:[],expected_output:'Result'}, {mode:'none'},null,worker);
++      const c=store.claim(id,'fixture',undefined,worker);
++      for (const [type,reason] of events) store.lifecycle(id,type,'system',reason,{claim_id:c.claim_id});
++      if(stale) store.lifecycle(id,'check_passed','system',null,{claim_id:'old-claim'});
++      store.recordWorkerRuns(id,c.claim_id,{runs:runs.map(exit_code=>({command:'fixture check',exit_code,output_tail:'private output'})),run_limit:limit});
++      store.finish(id,c.claim_id,'completed','fixture','private report','local-principal',null,worker);
++      return c.claim_id;
++    }
++    build('worker_pass',{runs:[1,0,0],events:[['check_failed','check_id=default;phase=check;exit=1']]});
++    build('bridge_pass',{runs:[1],events:[['check_passed','check_id=default'],['check_passed','check_id=default']]});
++    build('both_pass',{runs:[0],events:[['check_passed','check_id=default']]});
++    build('failed',{runs:[1],limit:'partial runner limits',events:[['check_failed','check_id=default;blocker=dependencies_unprepared']]});
++    build('unavailable',{events:[['check_failed','check_id=default;phase=install;exit=1']],stale:true});
++    build('legacy_no_evidence');
++    build('legacy_failed',{events:[['check_failed',null]]});
++    build('worker_limit',{limit:'no runner'});
++    build('worker_skip',{runs:[77]});
++    build('not_a_build',{scope:'read-only',runs:[0]});
++    const record=store.trackRecord('dot','implementation');
++    const report=record.could_not_check;
++    assert.deepEqual(report,{
++      n:9, window_days:7, count:6,
++      outcomes:{no_check_run:1,check_failed:2,check_unavailable:3},
++      passing:{bridge_verified_only:1,worker_attested_only:1,both:1},
++      evidence:{bridge_verified:6,worker_attested:6},
++    });
++    assert.deepEqual(projectAdmission({track_record:record}).track_record.could_not_check,report);
++    assert.doesNotMatch(JSON.stringify(report),/private|fixture check/);
++  } finally {store.db.close();}
++});

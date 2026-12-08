@@ -1,0 +1,227 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index c8b37af..38b125f 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -127,6 +127,8 @@ Each window also reports `pickup_wait` (p50/p90 of queued-to-claimed time for as
+ 
+ Lifecycle history starts at the first recorded event (including any verified backfill): time before that is unknown, so it leaves the denominator and the shares, and `window.covered_fraction` reports how much of the window the history covers. The `status --explain` line reads `util24h=PCT%(of N lanes) util7d=...(of N lanes,covered PCT%) idle_while_queued24h=... iwq_waiting24h=... idle_while_queued7d=... iwq_waiting7d=...` (`iwq_waiting` is `idle_while_waiting_queued`); `working/claimed` is the share of claimed time spent working, not of lane capacity.
+ 
++**Result delivery** uses retained terminal delivery records in the selected report window. In `dalan metrics --json`, `uncertain_deliveries` groups counts by destination route type and returns up to 100 detail rows, oldest unresolved first. A persisted, bound host acknowledgment counts as `receipt_observed`; transport acceptance, retry, or an ordinary result read alone does not. An existing delivery without an acknowledgment is `uncertain`, not necessarily lost. A legacy result missing its terminal delivery record is `evidence_missing`. Repeated legacy notifications for the same result and route count once; separate durable waiter deliveries count independently. Report text and destination addresses are omitted. These are retained delivery records, not reconstructed history for pruned jobs.
++
+ ### Older requests and local access
+ 
+ A request made before owner receipts existed has no owner receipt; an operator may explicitly adopt one with `dalan reconcile ID --adopt --json` before owner controls work. The mode 0600 socket and receipts prevent accidents, but processes under the same Unix UID can access them.
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index dd6b3cf..eac9888 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -88,7 +88,11 @@ try {
+   const metrics=await cli('metrics','--json');
+   assert.equal(metrics.code,0,metrics.err);
+   const m=metrics.value, n=x=>({value:x,unit:'count'});
+-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
++  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window']);
++  assert.deepEqual(m.uncertain_deliveries.counts,{receipt_observed:0,uncertain:1,evidence_missing:0});
++  assert.equal(m.uncertain_deliveries.rows[0].work_id,id);
++  assert.equal(m.uncertain_deliveries.rows[0].route,'inbox');
++  assert.doesNotMatch(JSON.stringify(m.uncertain_deliveries),/changed hello.txt|patch attached/);
+   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
+   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
+   assert.ok(m.time.claimed.value>0&&m.time.working.value===m.time.claimed.value,'a short claim with steady activity should be all working time');
+diff --git a/scripts/result-delivery-evidence.test.mjs b/scripts/result-delivery-evidence.test.mjs
+index 145aa50..b29c72c 100644
+--- a/scripts/result-delivery-evidence.test.mjs
++++ b/scripts/result-delivery-evidence.test.mjs
+@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+ import {test} from 'node:test';
+ import {Store} from '../src/store.mjs';
++import {lifecycleMetrics,explainMetrics} from '../src/lifecycle.mjs';
+ 
+ test('result delivery identity survives reopen and never invents an attempt or explicit acknowledgment',async()=>{
+   const dir=await mkdtemp(join(tmpdir(),'dalan-result-delivery-fixture-'));
+@@ -32,3 +33,73 @@ test('result delivery identity survives reopen and never invents an attempt or e
+     store.db.close();await rm(dir,{recursive:true,force:true});
+   }
+ });
++
++const at='2026-12-06T18:00:00.000Z';
++const since='2026-12-06T17:00:00Z';
++const report=(store,id,route='t3:thread-fixture',timestamp=at)=>{
++  store.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,delivery,delivery_adapter)
++    VALUES (?, '{}', 'fixture', 'thread-fixture', 'environment-fixture', 'finished', ?, ?, ?)`)
++    .run(id,timestamp,route,route.startsWith('t3:')?'t3':'none');
++  store.db.prepare(`INSERT INTO reports(request_id,claim_id,result,summary,outcome,created_at,late,receipt_id)
++    VALUES (?, 'fixture', 'private report content', 'private summary', 'completed', ?, 0, ?)`).run(id,timestamp,'report-'+id);
++};
++const notice=(store,work,id,state='delivered',attempts=1,body=null)=>store.db.prepare(
++  'INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,body) VALUES (?,?,?,?,?,?,?)')
++  .run(id,'t3',work,at,state,attempts,body);
++const legacyAck=(store,work,id,receipt='report-'+work)=>store.db.prepare(
++  'INSERT INTO legacy_result_acks VALUES (?,?,?,?,?,?)').run(work,id,receipt,'thread-fixture','environment-fixture',at);
++const native=(store,job)=>{
++  store.db.prepare('INSERT INTO protocol_jobs VALUES (?, ?)').run(job,JSON.stringify({destination:'t3:thread-fixture'}));
++  store.db.prepare("INSERT INTO protocol_events VALUES (?,1,'finished',?,1,1,'finished','{}')").run(job,at);
++  store.db.prepare("INSERT INTO protocol_events VALUES (?,2,'questioned',?,1,1,'finished','{}')").run(job,at);
++  for(const [waiter,event,seq] of [['one','1',1],['two','1',1],['two','2',2]]) {
++    store.db.prepare("INSERT OR IGNORE INTO durable_waiters(job,owner,waiter,command_key,predicate,after_seq,expires_at) VALUES (?,'owner',?,?,'any',0,2000000000000)").run(job,waiter,waiter);
++    const add=store.db.prepare("INSERT OR IGNORE INTO durable_waiter_deliveries(delivery_id,job,owner,waiter,event_id,event_seq,fact) VALUES (?,?,'owner',?,?,?,'{}')");
++    assert.equal(add.run('delivery-'+waiter+event,job,waiter,job+':'+event,seq).changes,1);
++    // Duplicate event for this waiter cannot create a second logical delivery.
++    assert.equal(add.run('replay-'+waiter+event,job,waiter,job+':'+event,seq).changes,0);
++  }
++};
++
++test('operator metrics bind terminal receipt evidence and never equate transport acceptance with a host receipt',()=>{
++  const store=new Store(':memory:',{now:()=>Date.parse(at)+60000});
++  try {
++    report(store,'accepted'); notice(store,'accepted','evt-accepted');
++    report(store,'retried'); notice(store,'retried','evt-retry','delivered',2);
++    notice(store,'retried','evt-redundant','delivered',1);
++    report(store,'observed'); notice(store,'observed','evt-observed','uncertain',1); legacyAck(store,'observed','evt-observed');
++    report(store,'wrong'); notice(store,'wrong','evt-wrong'); legacyAck(store,'wrong','evt-wrong','different-report');
++    report(store,'missing'); notice(store,'missing','evt-question','delivered',1,'{"question":"not a result"}');
++    report(store,'old','t3:thread-fixture','2026-12-05T18:00:00.000Z'); notice(store,'old','evt-old');
++    const metrics=lifecycleMetrics(store,{since});
++    const delivery=metrics.uncertain_deliveries;
++    assert.equal(delivery.n,5);
++    assert.deepEqual(delivery.by_route.t3,{receipt_observed:1,uncertain:3,evidence_missing:1});
++    const byId=Object.fromEntries(delivery.rows.map(x=>[x.work_id,x]));
++    assert.deepEqual(byId.retried.delivery_ids,['evt-redundant','evt-retry']);
++    assert.equal(byId.retried.state,'uncertain');
++    assert.equal(byId.accepted.state,'uncertain');
++    assert.equal(byId.observed.evidence,'bound_legacy_host_ack');
++    assert.equal(byId.wrong.state,'uncertain');
++    assert.equal(byId.missing.state,'evidence_missing');
++    assert.equal(byId.old,undefined);
++    assert.doesNotMatch(JSON.stringify(delivery),/private report content|private summary|thread-fixture|not a result/);
++    assert.match(explainMetrics(metrics),/result_delivery=receipt:1,uncertain:3,missing:1/);
++  } finally { store.db.close(); }
++});
++
++test('durable waiters use persisted work/event/delivery binding and retain independently acknowledged waiters',()=>{
++  const store=new Store(':memory:',{now:()=>Date.parse(at)+60000});
++  try {
++    report(store,'native'); native(store,'native');
++    notice(store,'native','native-shadow');
++    store.db.prepare("INSERT INTO protocol_delivery_attempts VALUES ('delivery-one1','{}','pending','second-attempt')").run();
++    store.db.prepare("UPDATE durable_waiter_deliveries SET acknowledged_at=? WHERE delivery_id='delivery-two1'").run(Date.parse(at)+500);
++    const d=lifecycleMetrics(store,{since}).uncertain_deliveries;
++    assert.equal(d.n,2);
++    assert.deepEqual(d.by_route.t3,{receipt_observed:1,uncertain:1,evidence_missing:0});
++    assert.deepEqual(d.rows.map(x=>[x.delivery_ids[0],x.event_id,x.state]),[
++      ['delivery-one1','native:1','uncertain'],['delivery-two1','native:1','receipt_observed'],
++    ]);
++  } finally { store.db.close(); }
++});
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+index a4e03f1..6b9d695 100644
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -1,6 +1,7 @@
+ // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
+ // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
+ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
++import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
+ // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
+ // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
+ // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
+@@ -353,6 +354,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
+     throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
+     rework:repeated('rework'),
+     duplicates:repeated('duplicates'),
++    uncertain_deliveries:resultDeliveryMetrics(db,sinceText,new Date(nowMs).toISOString()),
+     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
+     // Pre-migration late reports and current late evidence are separate storage paths.
+     late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at>=?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at>=?) n').get(sinceText,sinceText).n,'count'),
+@@ -377,8 +379,10 @@ const show=(m,format=x=>x)=>m?.value==null?'unknown':format(m.value);
+ const minutes=ms=>ms<60000?`${Math.round(ms/1000)}s`:`${Math.round(ms/6000)/10}m`, percent=x=>`${Math.round(x*1000)/10}%`;
+ const laneText=l=>['24h','7d'].map(w=>{ const x=l[`last_${w}`], cover=x.window.covered_fraction<1?`,covered ${percent(x.window.covered_fraction)}`:''; return `util${w}=${show(x.utilization,percent)}(of ${l.lanes.value} lanes${cover}) idle_while_queued${w}=${show(x.idle_while_queued,percent)} iwq_waiting${w}=${show(x.idle_while_waiting_queued,percent)}(break:${show(x.idle_while_waiting_by_cause.owner_break,percent)},worker_inactive:${show(x.idle_while_waiting_by_cause.worker_inactive,percent)},worker_active:${show(x.idle_while_waiting_by_cause.worker_active,percent)}) idle_no_queue${w}=${show(x.queue_empty,percent)}`; }).join(' ');
+ export function explainMetrics(m) {
++  const delivery=m.uncertain_deliveries?.counts;
+   return `metrics(since=${m.window.since}) queue_latency=p50:${show(m.queue_latency.p50,minutes)},p90:${show(m.queue_latency.p90,minutes)},n=${show(m.queue_latency.n)} claim_to_activity=p50:${show(m.claim_to_first_activity.p50,minutes)} `+
+     `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
+     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
++    `result_delivery=${delivery?`receipt:${delivery.receipt_observed},uncertain:${delivery.uncertain},missing:${delivery.evidence_missing}`:'unknown'} `+
+     `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`;
+ }
+diff --git a/src/result-delivery-metrics.mjs b/src/result-delivery-metrics.mjs
+new file mode 100644
+index 0000000..6c4b581
+--- /dev/null
++++ b/src/result-delivery-metrics.mjs
+@@ -0,0 +1,74 @@
++// Operator projection of persisted terminal delivery identities. A report or
++// transport response establishes no host receipt. Expose neither content nor
++// destination addresses, and do not consult adapters or attempt delivery.
++const categories=()=>({receipt_observed:0,uncertain:0,evidence_missing:0});
++const detailLimit=100;
++const routeKind=(route,fallback)=>{
++  const kind=route?.split(':',1)[0];
++  return ['t3','mcp','a2a','cli'].includes(kind)?kind:kind==='none'?'inbox':fallback;
++};
++
++export function resultDeliveryMetrics(db,since,until) {
++  // A legacy report has one terminal result obligation on the original route.
++  // Deduplicate any repeated notification for it, but only accept an ACK bound
++  // to an actual terminal notification and that exact report and destination.
++  const legacy=db.prepare(`SELECT r.request_id,r.receipt_id,r.created_at,a.delivery,n.id,n.state,n.attempts,
++      ack.acknowledged_at
++    FROM reports r JOIN assignments a USING(request_id)
++    LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL
++    LEFT JOIN legacy_result_acks ack ON ack.request_id=r.request_id AND ack.event_id=n.id
++      AND ack.report_receipt_id=r.receipt_id AND ack.thread_id=a.thread_id AND ack.environment_id=a.environment_id
++      AND a.delivery_adapter='t3'
++    WHERE r.late=0 AND r.created_at BETWEEN ? AND ? AND a.status='finished'
++      AND NOT EXISTS (SELECT 1 FROM protocol_jobs p WHERE p.request_id=r.request_id)
++    ORDER BY r.request_id,n.id`).iterate(since,until);
++  const legacyWorks=new Map();
++  for(const row of legacy) {
++    const item=legacyWorks.get(row.request_id)??{
++      work_id:row.request_id,event_id:row.receipt_id,route:routeKind(row.delivery,'legacy_unknown'),at:row.created_at,
++      delivery_ids:[],state:'evidence_missing',evidence:'no_terminal_delivery_record',transport:[],
++    };
++    if(row.id!==null) {
++      item.delivery_ids.push(row.id);
++      item.transport.push({delivery_id:row.id,state:row.state,attempts:row.attempts});
++      if(row.acknowledged_at!==null&&row.acknowledged_at<=until) {
++        item.state='receipt_observed';
++        item.evidence='bound_legacy_host_ack';
++        item.receipt_delivery_id=row.id;
++      } else if(item.state!=='receipt_observed') {
++        item.state='uncertain';
++        item.evidence='no_bound_legacy_host_ack';
++      }
++    }
++    legacyWorks.set(row.request_id,item);
++  }
++  // Protocol waiters may represent distinct receivers even on the same route.
++  // Use their durable delivery IDs, not attempts or repeat event observations.
++  // Only finished result events, not questions, progress or cancellation.
++  const native=db.prepare(`SELECT d.job,d.delivery_id,d.event_id,d.acknowledged_at,e.at,
++      json_extract(p.settings,'$.destination') destination,t.state transport_state
++    FROM protocol_events e JOIN durable_waiter_deliveries d ON d.job=e.request_id AND d.event_seq=e.seq
++      AND d.event_id=e.request_id||':'||e.seq
++    JOIN protocol_jobs p ON p.request_id=d.job
++    LEFT JOIN protocol_delivery_attempts t ON t.delivery_id=d.delivery_id
++    WHERE e.event_type='finished' AND e.at BETWEEN ? AND ?`).all(since,until)
++    .map(row=>{
++      const observed=row.acknowledged_at!==null&&row.acknowledged_at<=Date.parse(until);
++      return {
++        work_id:row.job,event_id:row.event_id,route:routeKind(row.destination,'protocol'),at:row.at,
++        delivery_ids:[row.delivery_id],state:observed?'receipt_observed':'uncertain',
++        evidence:observed?'bound_durable_ack':'no_bound_durable_ack',
++        ...(observed?{receipt_delivery_id:row.delivery_id}:{}),
++        transport:[{delivery_id:row.delivery_id,state:row.transport_state??'pending'}],
++      };
++    });
++  const rows=[...legacyWorks.values(),...native];
++  const counts=categories(), by_route={};
++  for(const item of rows) {
++    counts[item.state]++;
++    (by_route[item.route]??=categories())[item.state]++;
++  }
++  rows.sort((a,b)=>Number(a.state==='receipt_observed')-Number(b.state==='receipt_observed')||
++    a.at.localeCompare(b.at)||a.work_id.localeCompare(b.work_id)||(a.delivery_ids[0]??'').localeCompare(b.delivery_ids[0]??''));
++  return {n:rows.length,counts,by_route,detail_limit:detailLimit,rows_omitted:Math.max(0,rows.length-detailLimit),rows:rows.slice(0,detailLimit)};
++}

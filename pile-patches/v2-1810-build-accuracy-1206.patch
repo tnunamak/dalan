@@ -1,0 +1,349 @@
+diff --git a/docs/operations.md b/docs/operations.md
+index 869ac97..974c66c 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -27,6 +27,14 @@ Both responses carry `schema_version: 1`, an array (`jobs` or `events`), and `ne
+ 
+ Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types are listed under **Lifecycle events** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
+ 
++### Admission accuracy
++
++Run `dalan admission-accuracy --json [--worker W] [--since T]` on the bridge host. It reads retained data without changing jobs or retrieving results. The default is seven days by assignment creation; use `--since all` for the retained history. The response gives one cohort size and one outcome per admission, not per claim or retry.
++
++The report uses the admission answer stored on the first accepted submit, and the first substantive start tied to a matching live claim attempt. A reservation, claim or heartbeat alone is not a start. Preview, exact submit retries and processing a result never rewrite the original answer. Rows without a stored submit-time answer, including legacy rows, count as missing; they are not given today's forecast.
++
++For `start_now`, the five-minute denominator includes observed timely and late starts plus jobs without an observed start after a full five-minute observation window. Early cancellation is separately censored, unfinished windows are pending, and completed jobs without recorded starts are unknown. For `queued`, the historical submitted p50 is only compared against a verified start for the same job. The three paired medians summarize predicted p50, actual start delay, and actual minus predicted; a positive error means slower than forecast. A missing prediction due to insufficient history is separate from the total with censored, pending or unknown starts. The report contains only aggregate evidence, not briefs, result bodies or identities.
++
+ ### Job fields
+ 
+ | Fields | Meaning |
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 97ce0b6..4417df7 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -484,6 +484,7 @@
+   "node --test scripts/continuing-checkpoint-journey.test.mjs",
+   "node --test scripts/continuing-requester-cli.test.mjs",
+   "node --test scripts/cli-forecast-preview.test.mjs",
++  "node --test src/admission-accuracy.test.mjs",
+   "node --test src/owner-recovery-pin.test.mjs",
+   "node --test scripts/mcp-work-artifact.test.mjs",
+   "node --test scripts/requester-evidence-offer.test.mjs",
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index df02fb4..c8467c4 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -8,6 +8,7 @@ import { docsUrl } from './docs-url.mjs';
+ export const COMMANDS = [
+   { name:'attachment', summary:'Preview selected unpublished text locally', usage:'dalan attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--dir DIR] [--json]',
+     detail:['Shows changed and omitted paths for the specified published base. Nothing is sent. Local attachment sending requires a future compatible bridge route.'] },
++  { name: 'admission-accuracy', summary: 'Compare admission forecasts with observed starts', usage: 'dalan admission-accuracy --json [--worker W] [--since T]', detail: ['Reads local state without changing it. The default cohort covers jobs submitted in the last seven days.'] },
+   { name: 'jobs', summary: 'Read a versioned page of jobs', usage: 'dalan jobs --json [--worker W] [--status S] [--since T] [--kind K] [--source S] [--limit N] [--cursor C]', detail: ['Reads local state without changing it. Default page size 100, maximum 1000. Pass next_cursor to --cursor for the next page. --since filters creation time (Nh, Nd, RFC3339, or all). See docs/operations.md#stable-read-interface for fields and compatibility.'] },
+   { name: 'events', summary: 'Read a versioned page of lifecycle events', usage: 'dalan events --json [--since T] [--worker W] [--type TYPE] [--limit N] [--cursor C]', detail: ['Reads retained lifecycle events in ID order without changing state. Default page size 100, maximum 1000. --since takes Nh, Nd, RFC3339, or all. Pass next_cursor to --cursor for the next page. See docs/operations.md#stable-read-interface.'] },
+   { name: 'relationships', group: 'operator', summary: 'Manage relationships and their publication grants', usage: 'dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke [--json]', detail: ['Use publish RELATIONSHIP_ID --revoke to withdraw permission to publish results. Ending a relationship blocks new work. Existing jobs and read grants retain their own lifetimes.'] },
+diff --git a/src/read-api.mjs b/src/read-api.mjs
+index fad2ab6..b49490a 100644
+--- a/src/read-api.mjs
++++ b/src/read-api.mjs
+@@ -1,3 +1,4 @@
++import { readAdmissionAccuracy } from './admission-accuracy.mjs';
+ // Local operator reads. Keep SQL and storage names behind this versioned CLI interface.
+ import { DatabaseSync } from 'node:sqlite';
+ import { defaultPath } from './paths.mjs';
+@@ -6,7 +7,7 @@ import { parseWhen } from './inbox.mjs';
+ import { lifecycleTypes } from './lifecycle.mjs';
+ 
+ export const READ_API_SCHEMA_VERSION = 1;
+-export const READ_API_COMMANDS = ['jobs', 'events'];
++export const READ_API_COMMANDS = ['jobs', 'events', 'admission-accuracy'];
+ const jobStatuses = ['queued', 'claimed', 'finished', 'cancelled'];
+ const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
+ const defaultKinds = ['build', 'fix-loop', 'review'];
+@@ -19,7 +20,8 @@ function requireAllowed(flag, value, allowed) {
+ }
+ 
+ function optionsFor(command, args) {
+-  const allowed = new Set(['worker', 'since', 'cursor', 'limit', ...(command === 'jobs' ? ['status', 'kind', 'source'] : ['type'])]);
++  const allowed = new Set(command === 'admission-accuracy' ? ['worker', 'since'] :
++    ['worker', 'since', 'cursor', 'limit', ...(command === 'jobs' ? ['status', 'kind', 'source'] : ['type'])]);
+   const options = {};
+   for (let i = 0; i < args.length; i++) {
+     if (args[i] === '--json') continue;
+@@ -34,7 +36,7 @@ function optionsFor(command, args) {
+   requireAllowed('type', options.type, eventTypes);
+   const limit = options.limit === undefined ? 100 : Number(options.limit);
+   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('--limit must be an integer from 1 to 1000');
+-  const since = options.since === undefined ? null : parseWhen(options.since);
++  const since = options.since === undefined ? (command === 'admission-accuracy' ? parseWhen('7d') : null) : parseWhen(options.since);
+   return { ...options, limit, since: since === null ? null : new Date(since).toISOString() };
+ }
+ 
+@@ -54,6 +56,13 @@ function positionFor(cursor, command) {
+ }
+ 
+ export function readPage(file, command, options) {
++  if(command === 'admission-accuracy') {
++    const db = new DatabaseSync(file, { readOnly: true });
++    try {
++      db.exec('PRAGMA busy_timeout=5000; BEGIN');
++      return { schema_version: READ_API_SCHEMA_VERSION, admission_accuracy:readAdmissionAccuracy(db,options) };
++    } finally { db.close(); }
++  }
+   const position = positionFor(options.cursor, command);
+   const where = [], params = [];
+   const filter = (sql, value) => { if (value !== undefined && value !== null) { where.push(sql); params.push(value); } };
+diff --git a/src/server.mjs b/src/server.mjs
+index e8ee74e..25bb49e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2421,7 +2421,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         commitTarget=store.get(payload.request_id).target_worker;
+       }
+       mutationMayHaveCommitted=true;
+-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
++      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true);
+       // Only a committed first replacement wakes the TARGET's already-attached waiter.
+       if(supersedes&&!result.duplicate) {
+         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
+@@ -2431,7 +2431,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
+       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
+       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
+-      const observedAdmission=store.admissionForQueuedRequest(payload.request_id)??admission();
++      const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
+       return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+     }
+     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+diff --git a/src/store.mjs b/src/store.mjs
+index 77344ee..a302418 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+ import {checkFinishResult} from './finish-result.mjs';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+@@ -1217,6 +1218,7 @@ export class Store {
+         due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, kept INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY(request_id,owner_hash)
+       ) WITHOUT ROWID;`);
++      setupAdmissionAccuracy(this.db);
+       migrateWorkRecovery(this.db);
+       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
+       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
+@@ -1894,7 +1896,7 @@ export class Store {
+       throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+   }
+   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
+-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined) {
++  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false) {
+     if(!this.db.isTransaction) throw new Error('transaction_required');
+     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
+     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
+@@ -2022,6 +2024,14 @@ export class Store {
+       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
+       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(receipt),ownerHash);
+     }
++    // Only submissions that return an admission answer participate. Persist the exact first
++    // decision in this transaction, never the current forecast calculated for a replay.
++    if(captureAdmission) {
++      const admission=this.admissionForQueuedRequest(id)??this.admissionAnswer(targetWorker??'dot',
++        m.task_kind??(review?'review':payload.execution_scope??'unknown'),priority,{excludeIds:[id],callerWaiting});
++      recordSubmitAdmission(this.db,id,admission);
++      return {...receipt,admission};
++    }
+     return receipt;
+   }
+   // Fills objective columns of rows that have none, only with tuples verifyObjective proves against the stored payload.
+diff --git a/src/admission-accuracy.mjs b/src/admission-accuracy.mjs
+new file mode 100644
+index 0000000..bd9aa51
+--- /dev/null
++++ b/src/admission-accuracy.mjs
+@@ -0,0 +1,76 @@
++import { collectWorkTiming, WORK_TIMING_TYPES } from './work-timing.mjs';
++
++const FIVE_MINUTES_MS = 5 * 60_000;
++const median = times => times.length ? [...times].sort((a,b) => a-b)[Math.ceil(times.length/2)-1] : null;
++const atMs = value => Date.parse(value ?? '');
++const elapsed = (from, to) => Number.isFinite(to) && to >= from ? to - from : null;
++
++export function setupAdmissionAccuracy(db) {
++  db.exec(`CREATE TABLE IF NOT EXISTS submit_admission_evidence(
++    request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
++    at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
++    queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0)
++  )`);
++}
++
++export function recordSubmitAdmission(db, requestId, forecast) {
++  const p50 = forecast.latency?.started?.p50_ms;
++  db.prepare('INSERT INTO submit_admission_evidence VALUES(?,?,?,?)')
++    .run(requestId,forecast.at,forecast.start,
++      forecast.start==='queued' && forecast.latency?.started?.insufficient_history===false &&
++      Number.isSafeInteger(p50) && p50>=0 ? p50 : null);
++}
++
++export function readAdmissionAccuracy(db, {worker=null, since, now=Date.now()}) {
++  const until = new Date(now).toISOString();
++  // The read-only CLI also runs against pre-upgrade homes. Missing evidence is not reconstructed.
++  const hasForecasts = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
++  const filter = "a.created_at >= COALESCE(?, '') AND a.created_at <= ? AND (? IS NULL OR a.target_worker=?)";
++  const params = [since,until,worker,worker];
++  const rows = db.prepare(`SELECT a.request_id,a.created_at,a.status,a.cancelled_at,
++    ${hasForecasts?'f.at,f.start,f.queued_start_p50_ms':'NULL at,NULL start,NULL queued_start_p50_ms'}
++    FROM assignments a ${hasForecasts?'LEFT JOIN submit_admission_evidence f USING(request_id)':''}
++    WHERE ${filter}`).all(...params);
++  // Same source, actor and attempt checks as the individual job timeline. One row per job.
++  const events = db.prepare(`SELECT e.request_id,e.claim_id,e.epoch,e.worker,e.type,e.at,e.outcome,e.source
++    FROM assignments a JOIN lifecycle_events e USING(request_id)
++    WHERE ${filter} AND e.type IN (${WORK_TIMING_TYPES}) AND e.at<=?`).all(...params,until);
++  const timing = collectWorkTiming(events);
++  const starts = {jobs:0,within_five_minutes:0,late_started:0,deadline_elapsed_without_observed_start:0,denominator:0,
++    observation_pending:0,censored_before_five_minutes:0,unknown_start:0,fraction_within_five_minutes:null};
++  const queues = {jobs:0,insufficient_forecast:0,observed_start:0,censored_start:0,unknown_start:0,observation_pending:0,
++    paired_n:0,median_predicted_start_p50_ms:null,median_observed_start_ms:null,median_signed_error_ms:null};
++  const predicted=[], actual=[];
++  let missing = 0;
++  for (const row of rows) {
++    const from = atMs(row.at);
++    if (!row.start || !Number.isFinite(from) || from > now) { missing++; continue; }
++    const started = Math.min(...(timing.byJob.get(row.request_id)??[]).map(a=>a.started));
++    const actualMs = elapsed(from,started);
++    const cancellation = elapsed(from,atMs(row.cancelled_at));
++    if (row.start==='now') {
++      starts.jobs++;
++      if(actualMs!==null) {
++        if(actualMs<=FIVE_MINUTES_MS) starts.within_five_minutes++;
++        else starts.late_started++;
++      } else if(row.status==='finished' || (row.status==='cancelled' && cancellation===null)) starts.unknown_start++;
++      else if(row.status==='cancelled' && cancellation<FIVE_MINUTES_MS) starts.censored_before_five_minutes++;
++      else if(now-from>=FIVE_MINUTES_MS) starts.deadline_elapsed_without_observed_start++;
++      else starts.observation_pending++;
++    } else {
++      queues.jobs++;
++      if(row.queued_start_p50_ms===null) queues.insufficient_forecast++;
++      if(actualMs!==null) {
++        queues.observed_start++;
++        if(row.queued_start_p50_ms!==null) { predicted.push(row.queued_start_p50_ms); actual.push(actualMs); }
++      } else if(row.status==='cancelled' && cancellation!==null) queues.censored_start++;
++      else if(row.status==='finished' || row.status==='cancelled') queues.unknown_start++;
++      else queues.observation_pending++;
++    }
++  }
++  starts.denominator = starts.within_five_minutes + starts.late_started + starts.deadline_elapsed_without_observed_start;
++  if(starts.denominator) starts.fraction_within_five_minutes = starts.within_five_minutes/starts.denominator;
++  Object.assign(queues,{paired_n:predicted.length,median_predicted_start_p50_ms:median(predicted),
++    median_observed_start_ms:median(actual),median_signed_error_ms:median(actual.map((n,i)=>n-predicted[i]))});
++  return {cohort:{since,until,worker,n:rows.length},missing_forecast:missing,start_now:starts,queued:queues};
++}
+diff --git a/src/admission-accuracy.test.mjs b/src/admission-accuracy.test.mjs
+new file mode 100644
+index 0000000..674d57c
+--- /dev/null
++++ b/src/admission-accuracy.test.mjs
+@@ -0,0 +1,104 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { execFileSync } from 'node:child_process';
++import { Store } from './store.mjs';
++import { defaultPath } from './paths.mjs';
++import { readPage } from './read-api.mjs';
++
++test('operator sees exact first admission versus attempt-fenced starts, not replay forecasts or heartbeat', () => {
++  const home=mkdtempSync(join(tmpdir(),'dalan-admission-'));
++  const dir=defaultPath(home,'.local/share/dot-bridge');
++  mkdirSync(dir,{recursive:true});
++  const dbPath=join(dir,'bridge.db');
++  let now=Date.now()-20*60_000;
++  const nowISO=()=>new Date(now).toISOString();
++  const store=new Store(dbPath,{now:()=>now});
++  const owner='synthetic-owner', subject='synthetic-worker', none={mode:'none'};
++  const storeForecast=store.admissionForQueuedRequest.bind(store);
++  let suppliedForecast, calls=0;
++  store.admissionForQueuedRequest=id=>{
++    calls++;
++    // Isolate the forecast inputs; the real submit transaction, claim/start events and CLI remain under test.
++    return {...storeForecast(id),...suppliedForecast,at:nowISO()};
++  };
++  const input=request_id=>({schema_version:1,request_id,brief:'Synthetic private product brief',inputs:[],expected_output:'A test result',execution_scope:'read-only'});
++  const submit=(id, capture=true)=>{const p=input(id); return store.submit(p,none,null,owner,false,null,'normal',null,p,null,undefined,null,
++    'host',null,null,null,null,null,null,null,null,null,null,undefined,undefined,capture);};
++  const forecast=(start,p50)=>{suppliedForecast={start,latency:{started:{p50_ms:p50,insufficient_history:p50===null}}};};
++  const grant=id=>store.claim(id,'test',subject,8);
++  const mark=(id,c)=>store.recordToolActivity(id,subject,'dot','read_file',{workspace:true,claimId:c.claim_id});
++  const project=()=>readPage(dbPath,'admission-accuracy',{since:null,now}).admission_accuracy;
++  try {
++    forecast('now',null);
++    submit('fixture_now_on_time');
++    const a=grant('fixture_now_on_time');
++    now+=5*60_000;
++    mark('fixture_now_on_time',a);
++    // An on-time label is inclusive at exactly five minutes; retries cannot rewrite it.
++    const before=calls;
++    forecast('queued',9999);
++    assert.equal(submit('fixture_now_on_time').duplicate,true);
++    assert.equal(calls,before);
++
++    forecast('now',null);
++    submit('fixture_now_late');
++    now+=5*60_000+1;
++    mark('fixture_now_late',grant('fixture_now_late'));
++
++    submit('fixture_now_expired');
++    now+=20_000;
++    store.cancel('fixture_now_expired','expired');
++
++    submit('fixture_now_no_start');
++    const heartbeat=grant('fixture_now_no_start');
++    now+=6*60_000;
++    store.recordToolActivity('fixture_now_no_start',subject,'dot','heartbeat',{claimId:heartbeat.claim_id});
++
++    forecast('queued',100);
++    const q='fixture_queued_pair';
++    assert.equal(submit(q).admission.latency.started.p50_ms,100);
++    const old=store.claim(q,'test',subject,8,undefined,'dot',undefined,5);
++    now+=40;
++    store.abandon(q,{actor:'system',reason:'lease_expired'});
++    now+=20;
++    const live=grant(q);
++    // A stale start after abandonment cannot establish the job's true first start.
++    store.lifecycle(q,'work_started','system',null,old);
++    now+=140;
++    mark(q,live);
++    mark(q,live);
++    forecast('queued',900);
++    assert.equal(submit(q).duplicate,true);
++
++    forecast('queued',null);
++    submit('fixture_queued_no_history');
++    mark('fixture_queued_no_history',grant('fixture_queued_no_history'));
++    submit('fixture_queued_censored');
++    now+=20_000;
++    store.cancel('fixture_queued_censored','expired');
++    submit('fixture_queued_unknown');
++    const unknown=grant('fixture_queued_unknown');
++    store.finish('fixture_queued_unknown',unknown.claim_id,'completed','Synthetic report','Synthetic report',subject);
++    submit('fixture_legacy',false);
++
++    const r=project();
++    assert.equal(r.cohort.n,9);
++    assert.equal(r.missing_forecast,1);
++    assert.deepEqual(r.start_now,{jobs:4,within_five_minutes:1,late_started:1,deadline_elapsed_without_observed_start:1,
++      denominator:3,observation_pending:0,censored_before_five_minutes:1,unknown_start:0,fraction_within_five_minutes:1/3});
++    assert.deepEqual(r.queued,{jobs:4,insufficient_forecast:3,observed_start:2,censored_start:1,unknown_start:1,observation_pending:0,
++      paired_n:1,median_predicted_start_p50_ms:100,median_observed_start_ms:200,median_signed_error_ms:100});
++
++    const result=execFileSync(process.execPath,['bin/dalan.mjs','admission-accuracy','--json','--since','all','--worker','dot'],
++      {env:{...process.env,HOME:home,DALAN_HOME:home},encoding:'utf8'});
++    assert.equal(JSON.parse(result).admission_accuracy.queued.paired_n,1);
++    assert(!result.includes('Synthetic private product brief'));
++    // A pre-upgrade read neither creates the missing table nor invents retrospective forecasts.
++    store.db.exec('DROP TABLE submit_admission_evidence');
++    assert.equal(project().missing_forecast,9);
++    assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence'").get().n,0);
++  } finally { store.db.close(); rmSync(home,{recursive:true,force:true}); }
++});
