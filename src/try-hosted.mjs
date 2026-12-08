@@ -23,6 +23,11 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
+export function isTrialRevocationAbsent(error) {
+  if (error?.code === 'no_active_connection' && (error.worker === undefined || error.worker === HOSTED_WORKER)) return true;
+  return /^(?:dalan connect revoke failed: )?(?:dalan: )?(?:worker )?(?:hosted|"hosted"|'hosted') has no active connection\.?$/i
+    .test(String(error?.message ?? '').trim());
+}
 const PUBLIC_READY_MS = 60_000;
 export const CONNECTOR_NAME = 'Dalan Trial';
 const STEPS = [
@@ -226,6 +231,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const earlyStop = Symbol('hosted trial stopped');
   let cleanupError, cleanupStep, trialError, trialFailed = false, handoffAnnounced = false;
   const stopResult = { workerAccessRevocationWarning: null };
+  let approvedConnection = null, revocationUnconfirmed = false;
   const referenceFile = path.join(home, '.route-reference.json');
   let routeRef, dispatchedHere = false;
   const remember = ref => {
@@ -425,7 +431,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
     const showPrompt = () => say(`Finish sign-in in its browser tab, then enable "${CONNECTOR_NAME}" in a chat. Paste this into the chat:\n${hostedPrompt(requestId, phrase)}`);
     const seen = new Set();
-    let approvedConnection = null, reminded = 0, retryNow = false, stage = 'signin';
+    let reminded = 0, retryNow = false, stage = 'signin';
     let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
     const stageNote = () => ({
       signin: `No sign-in request yet. Add ${CONNECTOR_NAME} in your MCP client and start sign-in. Type help here to see the steps again.`,
@@ -544,17 +550,15 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         ignoredHandoffCleanup = true;
       }
     });
-    if (errorContext.started) {
-      if (exited) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
-      else {
-        try {
-          const revoke = deps.revokeWorkerAccess ?? (() => dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }));
-          await revoke();
-        } catch {
-          stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
-        }
+    if (errorContext.started && !exited) {
+      try {
+        const revoke = deps.revokeWorkerAccess ?? (() => dalan(['connect', 'revoke', HOSTED_WORKER], { abortable: false }));
+        await revoke();
+      } catch (error) {
+        if (!isTrialRevocationAbsent(error)) revocationUnconfirmed = true;
       }
-    }
+    } else if (approvedConnection !== null) revocationUnconfirmed = true;
+    if (revocationUnconfirmed) stopResult.workerAccessRevocationWarning = 'worker access revocation not confirmed';
     errorContext.stopResult = stopResult;
     if (route || (dispatchedHere && routeRef && !routeNotDispatched(routeRef))) {
       await cleanup('route cleanup', async () => {
@@ -574,7 +578,10 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     // A failed handoff can also leave a private resource file when its removal was already attempted.
     await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress, skipHandoff: ignoredHandoffCleanup }));
     await cleanup('trial home release', releaseHome);
-    if (stopResult.workerAccessRevocationWarning) say(`${stopResult.workerAccessRevocationWarning}.`);
+    if (revocationUnconfirmed) {
+      const id = typeof approvedConnection === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(approvedConnection) ? ` (connection ${approvedConnection})` : '';
+      say(`Credential revocation is unconfirmed for worker ${HOSTED_WORKER}${id}.`);
+    }
     cleaned = routeStopped ? routeStopped.removed : true;
     if (!cleaned) out.write(`dalan: Bridge stopped; public-route cleanup is unconfirmed: ${terminalSafe(routeStopped.detail)}\n`);
     if (cleanupError) {
@@ -595,6 +602,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   if (stopResult.cleanupWarning) {
     throw Object.assign(cleanupError, { tryKind: 'unexpected' });
   }
+  if (revocationUnconfirmed) throw new RouteError('cleanup_debt', `Credential revocation is unconfirmed for worker ${HOSTED_WORKER}.`);
   if (route) say(durable ? 'Bridge stopped. The saved route remains.' : 'Public route removed. Bridge stopped.');
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
   else say('No public route was started. Bridge stopped.');

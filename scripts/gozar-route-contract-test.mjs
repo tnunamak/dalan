@@ -15,6 +15,9 @@ import { FROZEN_CODES, FakeGozarError, createFakeGozar, requestChecks } from '..
 import { parseTryArgs } from '../src/try.mjs';
 import { runSetup } from '../src/setup.mjs';
 import { installService } from '../src/service.mjs';
+import { connectCommand, PostApprovalCallbackError } from '../src/connect-cli.mjs';
+import * as hostedTry from '../src/try-hosted.mjs';
+const { isTrialRevocationAbsent } = hostedTry;
 
 const FIXTURE = new URL('../src/test-support/gozar-contract.json', import.meta.url);
 const fixture = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
@@ -99,7 +102,8 @@ test('a route observed from its operation but already gone when closed counts as
   const gozar = createFakeGozar();
   const handle = { id: 'fixture-route', owner: 'dalan', generation: 1 };
   const ref = { home: '/fixture-home', operationId: 'fixture-operation' };
-  gozar.listRoutes = async () => ({ routes: [{ operationId: 'fixture-operation', handle, state: 'published', published: 'https://fixture.invalid', cleanup: { state: 'none' } }] });
+  let lists = 0;
+  gozar.listRoutes = async () => ({ routes: lists++ ? [] : [{ operationId: 'fixture-operation', handle, state: 'published', published: 'https://fixture.invalid', cleanup: { state: 'none' } }] });
   gozar.closeRoute = async args => {
     assert.equal(args.handle, handle, 'the observed handle is the one closed');
     throw Object.assign(new Error('synthetic absent'), { code: 'route_not_found' });
@@ -428,4 +432,66 @@ test('approval displays typed cost, including paid zero and known free or unknow
     const candidate = { disclosure: { text: 'Terms', links: [] }, consent: { disclosures: { cost } } };
     assert.equal(describeDisclosure(candidate)[0], `Cost for this approval: ${text}`);
   }
+});
+
+test('not-found cleanup requires a successful same-home list and retains a conflicting route', async () => {
+  const handle = { kind: 'session', id: 'fixture-route', owner: 'dalan', generation: 1 };
+  const ref = { home: '/fixture-home', operationId: 'fixture-operation', handle };
+  let lists = 0;
+  const gozar = {
+    closeRoute: async () => { throw Object.assign(new Error('synthetic not found'), { code: 'route_not_found' }); },
+    listRoutes: async ({ home, owner }) => {
+      assert.equal(home, ref.home);
+      assert.equal(owner, 'dalan');
+      lists++;
+      return { routes: [{ handle: { ...handle, generation: 2 }, operationId: ref.operationId, state: 'ready' }] };
+    },
+  };
+  assert.equal((await closeExactRoute(gozar, ref)).removed, false);
+  assert.equal(lists, 1);
+  gozar.listRoutes = async () => { throw new Error('synthetic inventory unavailable'); };
+  assert.equal((await closeExactRoute(gozar, ref)).removed, false);
+  gozar.listRoutes = async () => ({ routes: [] });
+  assert.deepEqual(await closeExactRoute(gozar, ref), { removed: true });
+});
+
+test('cleanup only accepts exact hosted credential absence, not an embedded phrase', () => {
+  assert.equal(isTrialRevocationAbsent(new Error('Worker hosted has no active connection')), true);
+  assert.equal(isTrialRevocationAbsent(new Error('dalan connect revoke failed: dalan: worker hosted has no active connection')), true);
+  assert.equal(isTrialRevocationAbsent(new Error('worker hosted has no active connection; storage write failed')), false);
+  assert.equal(isTrialRevocationAbsent(new Error('worker another has no active connection')), false);
+});
+
+test('a committed approval with no callback reports its connection without approving again', async t => {
+  const issuer = 'https://bridge.example.invalid/fixture';
+  const uid = 'fixture-interaction';
+  const interaction = issuer + '/interaction/' + uid;
+  const callback = 'http://127.0.0.1:45678/callback';
+  const auth = new URL(issuer + '/auth');
+  auth.searchParams.set('redirect_uri', callback);
+  auth.searchParams.set('state', 'fixture-state');
+  let approved = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url) === auth.href) return new Response(null, { status: 302, headers: { location: interaction } });
+    assert.equal(String(url), interaction);
+    return new Response(null, { status: 200 }); // No callback redirect when already approved.
+  });
+  const request = async route => {
+    if (route === '/connect/approve') {
+      approved++;
+      return { connection_id: 'fixture-connection' };
+    }
+    assert.equal(route, '/connect/pending');
+    const digest = value => createHash('sha256').update(value).digest('base64url');
+    return {
+      window: { worker: 'hosted' },
+      authorization_endpoint_fingerprint: digest(issuer + '/auth'),
+      pending: [{ worker: 'hosted', interaction_fingerprint: digest(uid), native: true, redirect_uri: callback, code: 'fixture-code' }],
+    };
+  };
+  await assert.rejects(connectCommand(['complete', auth.href, '--worker', 'hosted'], {
+    request, operator: () => 'fixture-only', option: name => name === '--worker' ? 'hosted' : null,
+  }), error => error instanceof PostApprovalCallbackError && error.code === 'post_approval_callback_failed' &&
+    error.connection_id === 'fixture-connection' && /do not approve again/.test(error.message));
+  assert.equal(approved, 1);
 });
