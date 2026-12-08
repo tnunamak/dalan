@@ -4,9 +4,9 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.57
 
-- Asking a large bridge for its metrics no longer stops it from serving workers. The report is computed on its own thread, so workers keep claiming and the public address keeps answering while it runs. `dalan metrics` waits up to five minutes for the report.
+- Asking a large bridge for its metrics no longer stops it from serving workers. The expensive part of the report is computed on its own thread, so workers keep claiming and the public address keeps answering while it runs. `dalan metrics` gives up only after the bridge has sent nothing for five minutes.
 - The owner can turn metrics off with `DALAN_METRICS_DISABLED=1`; a request for them is then refused at once.
-- Turn metrics off before `dalan service update` on a large bridge: a slow report can still delay the update's drain (#579).
+- On a large bridge, set `DALAN_METRICS_DISABLED=1` on the running bridge (0.9.57 or later) before `dalan service update`: a slow report can still delay the update's drain (#579). When updating from 0.9.56 or earlier, do not ask for metrics during the update.
 
 ## 0.9.56
 
