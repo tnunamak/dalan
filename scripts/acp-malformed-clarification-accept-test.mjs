@@ -27,7 +27,7 @@ try {
     question.answered_at = new Date().toISOString();
     return { ok: true };
   };
-  const handler = compileFunction(src.slice(start, end) + '\nreturn handleQuestions;',
+  const handler = compileFunction('let elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
     ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
     { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions);

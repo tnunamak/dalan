@@ -584,7 +584,7 @@ registerCase(18, async () => fixture(async f => {
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
-const questionFixture = (f, rid, questions, { onAnswer, onSubmit, waitStatus = 'question' } = {}) => {
+const questionFixture = (f, rid, questions, { onAnswer, onSubmit, onWait, waitStatus = 'question' } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
@@ -593,7 +593,8 @@ const questionFixture = (f, rid, questions, { onAnswer, onSubmit, waitStatus = '
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
     if (url.pathname === '/wait' && row && row.status !== 'finished') {
       if (row.status === 'queued') Object.assign(row, { status: 'claimed', claim: activeQuestionClaim });
-      await sleep(20); json(res, { status: waitStatus }); return true;
+      const status = onWait ? await onWait() : (await sleep(20), waitStatus);
+      json(res, { status: row.status === 'finished' ? 'finished' : status }); return true;
     }
     return false;
   });
@@ -863,7 +864,17 @@ registerCase(34, async () => fixture(async f => {
 // A client without this optional request may answer with JSON-RPC method-not-found.
 const unsupportedQuestion = (rid, code, label) => async () => fixture(async f => {
   const qid = 'manual', qtext = 'Which format?';
-  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
+  const laterWait=deferred(), finishWait=deferred();
+  let waits=0;
+  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }], {
+    onWait: code === -32601 ? undefined : async () => {
+      if (++waits === 1) return 'question';
+      if (waits === 2) return 'timeout';
+      laterWait.resolve();
+      await finishWait.promise;
+      return 'timeout';
+    },
+  });
   const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
     env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
       DOT_ACP_SECRET_FILE: join(f.home,'secret'), DOT_ACP_STATE_DIR: join(f.home,'state'),
@@ -903,13 +914,17 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     if (code === -32601) assert.match(wording, /this client cannot ask question/);
     else assert.match(wording, /asking failed \(Internal error\)/);
     assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
-    await sleep(150);
-    assert.equal(questions.length, 1);
+    if (code === -32601) await sleep(150);
+    else await bounded(laterWait.promise);
+    assert.equal(questions.length, code === -32601 ? 1 : 2);
+    assert.equal(hint().length, 1, 'retry does not repeat fallback advice');
     assert.equal(answers.length, 0);
     f.finish(rid, 'FALLBACK RESULT');
+    finishWait.resolve();
     await waitFor(() => result(12), 'terminal prompt result');
     assert.equal(result(12).result?.stopReason, 'end_turn');
   } finally {
+    finishWait.resolve();
     child.kill('SIGKILL');
     await bounded(exited);
   }

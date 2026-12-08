@@ -21,7 +21,7 @@ const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdt
 let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
-const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DALAN_CATALOG_PROFILE: 'questions-v1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
 // startAdapter merges process.env; an undefined override removes an inherited key.
 const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
@@ -288,6 +288,68 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(lifecycle(root1).length, 1, 'a normal owner read still records consumption');
   assert.deepEqual(a.errors, []);
   console.log('PASS round trip without adapter consumption, peek and normal reads, free session/new, 0600 state and secret, token line stripped, heartbeats, clean stdout');
+
+  for (const unsupported of [true, false]) {
+    const rid = unsupported ? 'dec_question_unsupported' : 'dec_question_retry';
+    const question_id = 'format';
+    const client = adapter();
+    await client.init();
+    const { sessionId } = await client.newSession(noGit);
+    const prompt = client.prompt(sessionId, '[dot-decision:' + rid + ']\nClarify the format');
+    await waitFor(() => status(rid) === 'queued', 'request for the worker');
+    const grant = { request_id: rid, claim_id: await claim(rid) };
+    assert.equal((await rpc('ask_question', { ...grant, question_id, text: 'Which format?' })).question_id, question_id);
+
+    const questions = () => client.requests.filter(request => request.method === 'elicitation/create');
+    const reject = (index, code, message) => client.child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: questions()[index].id, error: { code, message },
+    }) + '\n');
+    const messages = () => client.rawText('agent_message_chunk');
+    const hints = () => client.updates.filter(update =>
+      update.content?.text.includes('To answer it:') && update.content.text.includes(rid));
+    const rounds = () => client.updates.filter(update => update.sessionUpdate === 'agent_thought_chunk' &&
+      update.content.text.startsWith('worker claimed,')).length;
+    const token = ownerToken(readOrCreateSecret(secretFile), rid);
+    const storedQuestion = async () => (await adminRequest(socket, '/questions?id=' + rid, { token })).questions[0];
+
+    await waitFor(() => questions().length === 1, 'first elicitation');
+    const delivery = (await adminRequest(socket, '/get?id=' + rid + '&peek=1', { token })).delivery;
+    assert.deepEqual(delivery.map(event => event.state), ['delivered'], 'the bridge consumed the original question notification');
+    const before = rounds();
+    reject(0, unsupported ? -32601 : -32603, unsupported ? 'Method not found' : 'Internal error');
+    if (unsupported) {
+      await waitFor(() => hints().length === 1, 'manual-answer hint');
+      assert.match(hints()[0].content.text, /this client cannot ask question/);
+      // Give the wait loop another attention event, then let two follow-up waits time out.
+      await rpc('progress', { ...grant, note: 'BLOCKED: awaiting format', blocker: true });
+      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'later waits with elicitation unavailable');
+      assert.equal(questions().length, 1, 'method not found permits only one attempt');
+      assert.equal(hints().length, 1, 'show the manual-answer hint once');
+      assert.equal((await storedQuestion()).answered_at, null);
+      await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
+    } else {
+      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'first retry or two later completed waits');
+      assert.equal(questions().length, 2, 'retry the same open question on a later wait');
+      assert.match(questions()[1].params.message, /Which format/);
+      assert.equal(rounds(), before, 'the first retry precedes the first later wait heartbeat');
+      reject(1, -32603, 'Internal error');
+      await waitFor(() => questions().length === 3, 'retry again on the second later wait');
+      assert.equal(rounds(), before + 1, 'one completed wait separates the retry attempts');
+      client.respond(questions()[2].id, { action: 'accept', content: { answer: 'Markdown' } });
+      await waitFor(() => messages().includes('Answer recorded'), 'accepted answer');
+      assert.equal(hints().length, 1, 'retries do not repeat the manual-answer hint');
+      const answered = rounds();
+      await waitFor(() => rounds() > answered, 'wait after the question is answered');
+      assert.equal(questions().length, 3, 'an answered question is not shown again');
+    }
+    assert.equal((await storedQuestion()).answer, 'Markdown');
+    await rpc('consume_answer', { ...grant, question_id });
+    await finish(rid, grant.claim_id, 'FORMAT RESULT');
+    assert.equal((await prompt).result?.stopReason, 'end_turn');
+    console.log(unsupported
+      ? 'PASS method-not-found keeps the question open and shows one manual-answer hint across later waits'
+      : 'PASS a failed clarification retries on two later waits and stops once answered');
+  }
 
   // T3 wraps the brief in <t3_code_instructions> and <user_request>; the adapter unwraps it before reading the token line
   const wrapped = envelope('[dot-decision:dec_wrapped_1]\nwrapped brief');
