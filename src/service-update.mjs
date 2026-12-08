@@ -78,7 +78,7 @@ function readFailed(home, active) {
     if (typeof v?.version !== 'string' || typeof v.integrity !== 'string') return null;
     // A cleanup failure may leave the marker for the very bytes now selected.
     // Do not infer integrity from the version alone or rewrite the marker here.
-    if (active?.repo && active.receipt.repo === active.repo && active.receipt.version === active.version &&
+    if (active?.repo && sameHome(active.receipt.repo, active.repo) && active.receipt.version === active.version &&
         v.version === active.version && v.integrity === active.receipt.release_integrity) return null;
     return v;
   } catch { return null; }

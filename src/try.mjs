@@ -434,7 +434,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   try {
     if (!await cleanupTrial()) {
       startupCleanupFailed = true;
-      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above, then retry ${cli} try --home ${shellHome}.`);
+      throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
     }
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
@@ -451,7 +451,11 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
       const logged = fs.readFileSync(logFile, 'utf8').trim();
       const tail = logged.split('\n').slice(-5).join('\n');
       await stop();
-      if (attempt < 3 && freshHome && !options.port && /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(logged)) { fs.rmSync(configDir, { recursive: true, force: true }); continue; }
+      if (attempt < 3 && freshHome && !options.port && /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(logged)) {
+        fs.rmSync(configDir, { recursive: true, force: true });
+        storedPort = null;
+        continue;
+      }
       const error = new Error(`the bridge did not start; last log lines:\n${tail}`);
       error.tryKind = 'startup';
       throw error;

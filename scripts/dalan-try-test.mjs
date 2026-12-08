@@ -53,6 +53,17 @@ test('startup and watcher share bounded public identity metadata validation', as
 test('failed leftover cleanup does not start another trial', async () => {
   const parent=fs.mkdtempSync(path.join(os.homedir(),'.trial-cleanup-test-'));
   const home=path.join(parent,'trial');
+  // A previous trial's own files: the marker, plus a real log and configuration file.
+  fs.mkdirSync(home,{recursive:true});
+  fs.writeFileSync(path.join(home,'.dalan-trial'),'created by `dalan try`\n');
+  const log=path.join(home,'server.log');
+  const logText='previous trial log\n';
+  fs.writeFileSync(log,logText);
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  fs.mkdirSync(configDir,{recursive:true});
+  const config=path.join(configDir,'workers.json');
+  const configText='{"workers":{}}\n';
+  fs.writeFileSync(config,configText);
   const input=new PassThrough(),out=new PassThrough();
   input.end();out.resume();
   const remove=fs.rmSync, exitCode=process.exitCode;
@@ -62,9 +73,26 @@ test('failed leftover cleanup does not start another trial', async () => {
     return remove(target,options);
   };
   try {
-    await assert.rejects(runTry({argv:['--home',home],input,out,pickPort:async()=>9876,
-      spawnServer(){starts++;throw new Error('unexpected fixture start');}}),/Previous trial cleanup failed/);
+    let refusal;
+    try {
+      await runTry({argv:['--home',home],input,out,pickPort:async()=>9876,
+        spawnServer(){starts++;throw new Error('unexpected fixture start');}});
+      assert.fail('try should have refused');
+    } catch (error) { refusal=error; }
+    assert.match(refusal.message,/Previous trial cleanup failed/);
     assert.equal(starts,0);
+    // The retry command sits alone on its own line, and pasted as printed it names this home exactly.
+    const [retry, ...others] = commandLines(refusal.message);
+    assert.ok(retry, 'the retry line is present');
+    assert.equal(others.length, 0, `one command, on its own line: ${refusal.message}`);
+    assert.deepEqual(argvOf(retry), ['node', path.resolve(dalanBin), 'try', '--home', home], 'the retry command, as the shell reads it');
+    // The refusal leaves the previous trial's files intact and creates no new demo state.
+    assert.equal(fs.readFileSync(log,'utf8'),logText,'the previous log is left intact');
+    assert.equal(fs.readFileSync(config,'utf8'),configText,'the previous configuration is left intact');
+    assert.deepEqual(fs.readdirSync(home).sort(),['.config','.dalan-trial','server.log']);
+    assert.ok(!fs.existsSync(path.join(home,'demo')));
+    assert.ok(!fs.existsSync(path.join(home,'resource-url')));
+    assert.deepEqual(fs.readdirSync(home).filter(name=>/^req_[0-9a-f-]+\.json$/.test(name)),[]);
     assert.equal(demoRemovals,1,'closing cleanup does not retry the failed startup cleanup');
   } finally { fs.rmSync=remove;process.exitCode=exitCode;remove(parent,{recursive:true,force:true}); }
 });
@@ -548,6 +576,27 @@ test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_
     spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('previous diagnostic mentioned EADDRINUSE'); process.exitCode = 1;"], options),
   }), error => error.tryKind === 'startup' && error.message.includes('previous diagnostic mentioned EADDRINUSE'));
   assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
+});
+
+test('a trial retry forgets the saved port when it discards partial setup', async () => {
+  const home = path.join(tmp, 'partial-config-bind-error');
+  const configDir = path.join(home, '.config/dalan');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  const port = await reservedPort();
+  fs.writeFileSync(path.join(configDir, 'as.json'), JSON.stringify({ version: 1, callbacks: [], public_url: `http://127.0.0.1:${port}` }), { mode: 0o600 });
+  const retryReached = new Error('retry reached');
+  const picks = [];
+  await assert.rejects(runTry({
+    argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
+    pickPort: async ({ stored, skip }) => {
+      picks.push({ stored, skip: [...skip] });
+      if (picks.length === 2) throw retryReached;
+      return port;
+    },
+    spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('Error: listen EADDRINUSE'); process.exitCode = 1;"], options),
+  }), error => error === retryReached);
+  assert.deepEqual(picks, [{ stored: port, skip: [] }, { stored: null, skip: [port] }]);
 });
 
 test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
