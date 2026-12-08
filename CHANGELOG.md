@@ -2,6 +2,12 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.57
+
+- Asking a large bridge for its metrics no longer stops it from serving workers. The expensive part of the report is computed on its own thread, so workers keep claiming and the public address keeps answering while it runs. `dalan metrics` gives up only after the bridge has sent nothing for five minutes.
+- The owner can turn metrics off with `DALAN_METRICS_DISABLED=1`; a request for them is then refused at once.
+- On a large bridge, set `DALAN_METRICS_DISABLED=1` on the running bridge (0.9.57 or later) before `dalan service update`: a slow report can still delay the update's drain (#579). When updating from 0.9.56 or earlier, do not ask for metrics during the update.
+
 ## 0.9.56
 
 - An agent in Claude Code or Codex can hand a change in a GitHub repository to a worker in one plain sentence. Dalan fills in the latest commit and the whole repository (secret files withheld). For a job that runs on the owner's machine, Dalan tries the owner's set-up checks before the result comes back. The finished result says which checks actually ran and whether they passed, or that none ran.
