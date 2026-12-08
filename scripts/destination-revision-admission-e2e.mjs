@@ -95,6 +95,30 @@ try {
   secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   db=new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
 
+  // Exercise the private continuing-offer eligibility path before any worker connects.
+  const refusalDetails={
+    alpha:'The worker destination is not approved for this request.',
+    legacy:'No active worker connection is available.',
+  };
+  for(const worker of ['alpha','legacy',undefined]) {
+    const intent=assignment('req_http_continuing_refusal_'+(worker??'auto'));
+    const owner='owner-'+intent.request_id;
+    const denied=await admin('/submit',{
+      assignment:intent,execution:'none',delivery:'none',owner_token:owner,
+      subagent_id:'sg_'+randomUUID().replaceAll('-',''),continuing_worker_selection:true,
+      ...(worker===undefined?{}:{worker}),
+    },owner);
+    assert.equal(denied.status,400,JSON.stringify(denied));
+    assert.equal(denied.body.code,'no_eligible_worker');
+    assert.equal(denied.body.selected_worker,null);
+    if(worker===undefined) {
+      assert.deepEqual(denied.body.detail?.split('; ').sort(),
+        Object.entries(refusalDetails).map(([name,detail])=>name+': '+detail).sort());
+    } else assert.equal(denied.body.detail,refusalDetails[worker]);
+    assert.equal(count('assignments',intent.request_id),0);
+    assert.equal(count('notifications',intent.request_id),0);
+  }
+
   const positive=assignment('req_http_destination_positive'),A=await accepted(positive);
   const assertNoActor=value=>{
     if(!value||typeof value!=='object')return;

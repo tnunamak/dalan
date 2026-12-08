@@ -2314,7 +2314,10 @@ const adminServer=http.createServer(async(req,res)=>{
           assertTarget(repoPolicyFor(payload),name);
           assertRepoAllowed(name,payload);
           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
-          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
+          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
+            refusals.set(name,'The worker destination is not approved for this request.');
+            return null;
+          }
           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
           const adapter=workers.workers.get(name)?.adapter;
           admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
@@ -2326,7 +2329,10 @@ const adminServer=http.createServer(async(req,res)=>{
             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
           // A no-OAuth single local worker needs no remote OAuth registration.
           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
-          if(!principals.length)return null;
+          if(!principals.length) {
+            refusals.set(name,'No active worker connection is available.');
+            return null;
+          }
           if(!rank)return {worker:name};
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
