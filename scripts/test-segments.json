@@ -508,5 +508,7 @@
   "node --test src/uploaded-apply-patch.test.mjs",
   "node scripts/cancel-own-jobs-test.mjs",
   "node --test src/requester-defaults.test.mjs",
-  "node --test src/paged-read-scope.test.mjs"
+  "node --test src/paged-read-scope.test.mjs",
+  "node --test scripts/test-segments-unreadable-report.test.mjs",
+  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
 ]
