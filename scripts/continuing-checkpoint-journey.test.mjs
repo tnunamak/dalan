@@ -69,9 +69,27 @@ test('expired-host recovery carries only the accepted checkpoint and keeps origi
   assert.deepEqual(fresh(),recovery);
   store.db.prepare('DELETE FROM artifacts WHERE id=?').run(artifact_id);
   assert.equal(fresh().checkpoint.artifacts[0].availability,'retained_artifact_unavailable');
-  const finished=store.finish(work,again.claim_id,'completed','actual result','durable result','fixture subject');
-  assert.deepEqual(fresh(),{kind:'completed_result',receipt_id:finished.receipt_id,outcome:'completed'});
+  now=Date.parse(store.get(work).claim.lease_expires_at);
+  assert.equal(fresh(),null,'the second expired claim no longer has recovery authority');
+  store.db.close();
+  store=open();
+  const final=store.claim(work,'third host','fixture subject',8);
+  const latest=()=>store.workerRecovery(work,final.claim_id,'fixture subject','dot');
+  assert.equal(final.epoch,again.epoch+1);
+  assert.equal(store.get(work).assignment.request_id,work);
+  assert.equal(latest().checkpoint.sequence,accepted.checkpoint.sequence);
+  assert.equal(latest().checkpoint.artifacts[0].availability,'retained_artifact_unavailable');
+  assert.equal(fresh(),null);
+  assert.throws(()=>store.finish(work,again.claim_id,'completed','stale result','discarded output','fixture subject'),/claim_superseded|invalid claim/);
+  const finish=()=>store.finish(work,final.claim_id,'completed','actual result','durable result','fixture subject');
+  const finished=finish();
+  const replay=finish();
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.receipt_id,finished.receipt_id);
+  assert.deepEqual(latest(),{kind:'completed_result',receipt_id:finished.receipt_id,outcome:'completed'});
   assert.equal(store.get(work).report.result,'durable result');
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM reports WHERE request_id=?').get(work).n,1);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM assignments').get().n,1);
 });
 
 test('only a current same-recipient claim can read the authoritative prior result',t=>{
