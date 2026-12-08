@@ -4,6 +4,12 @@
 // fsmonitor, or an external diff. The host user's own <home>/.gitconfig (git-lfs installs a filter there) and the system config must not apply.
 // Each hostile entry writes a marker file when git runs it; no marker may appear across the whole workspace lifecycle.
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import {spawnSync} from 'node:child_process';import {randomUUID} from 'node:crypto';
+import {gitEnv} from '../src/git-env.mjs';
+
+// Inspect only the sanitized environment; no fixture pager or editor is executed.
+const pagerEditor = gitEnv({GIT_PAGER:'fixture-pager',GIT_EDITOR:'fixture-editor',GIT_SEQUENCE_EDITOR:'fixture-sequence'});
+if(pagerEditor.GIT_PAGER!=='cat'||pagerEditor.GIT_EDITOR!=='false'||pagerEditor.GIT_SEQUENCE_EDITOR!=='false')
+  throw new Error('bridge git must not inherit a caller pager, editor or sequence editor');
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-gitiso-'));process.env.HOME=home;process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs');
 const run=(cmd,args,cwd,env=process.env)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8',env});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
