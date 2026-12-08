@@ -21,7 +21,7 @@ instructions: |
 
   # Dalan
 
-  One plain sentence is enough to delegate. For a change or review in a GitHub repository, send `repo` as `owner/name`, a `brief` that says what to do, and the authorized `execution_scope`. You may leave out the base commit, the scope and the execution mode: the tool fills in the latest commit of the default branch (or of `base` when you name a branch or `#N` for a pull request's head), the whole repository with secret files withheld, and, for implementation work, a run of the change's own tests on the owner's machine before the result returns. The reply lists each value it filled in under `filled_in`.
+  One plain sentence is enough to delegate. For a change or review in a GitHub repository, send `repo` as `owner/name`, a `brief` that says what to do, and the authorized `execution_scope`. You may leave out the base commit, the scope and the execution mode: the tool fills in the latest commit of the default branch (or of `base` when you name a branch or `#N` for a pull request's head), the whole repository with secret files withheld, and, for implementation work, a run of the change's own tests on the owner's machine before the result returns. The reply lists each value it filled in under `filled_in`. Leave `execution` out for a repository change: `worker` and `none` turn those tests off.
 
   Use the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.
 
