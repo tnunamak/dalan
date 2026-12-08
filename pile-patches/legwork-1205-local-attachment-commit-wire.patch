@@ -1,0 +1,250 @@
+diff --git a/scripts/publication-grant-test.mjs b/scripts/publication-grant-test.mjs
+index 147f298..2b288d2 100644
+--- a/scripts/publication-grant-test.mjs
++++ b/scripts/publication-grant-test.mjs
+@@ -116,6 +116,21 @@ try {
+     {published:false,reason:'no_work_grant'}), /git apply[\s\S]*dalan apply/);
+ 
+ 
++  // The real owner-side effect path must respect the server's lineage restriction even with a standing grant.
++  const attachmentReason='attachment_standing_publication_forbidden';
++  for (const id of ['pubgrant_attachment_original','pubgrant_attachment_followup']) {
++    const row=makeRow(id,{publication_authority:{...grantedAuthority,publish_restriction:attachmentReason}});
++    await nothing(row,attachmentReason,'local context '+id);
++    const text=buildResultText(row,'Changed a.txt',patch);
++    assert.match(text,/owner attachment verification path/);
++    assert.doesNotMatch(text,/git apply|dalan apply|dalan accept/);
++  }
++  const beforeAttachmentRefresh=[pushes(),drafts()];
++  const refresh=makeRow('pubgrant_attachment_refresh');
++  await assert.rejects(publish(refresh,async()=>({...refresh,publication_authority:{
++    ...grantedAuthority,publish_restriction:attachmentReason}})), /authority changed before publication.*nothing pushed/);
++  assert.deepEqual([pushes(),drafts()],beforeAttachmentRefresh);
++
+   // The install file alone is not authority.
+   await nothing(makeRow('pubgrant_none_1', { publication_authority: null }), 'no_work_grant', 'no relationship');
+   await nothing(makeRow('pubgrant_none_2', { publication_authority: { ...grantedAuthority, publish_grant: null } }), 'no_work_grant', 'relationship without a publish grant');
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index f0912ec..8937544 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -795,6 +795,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
+     lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
+     return lines.join('\n');
+   }
++  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(row.publication_authority?.publish_restriction)) {
++    lines.push('Next: use the owner attachment verification path. No automatic publish, plain-base apply, or ordinary acceptance is available.');
++    return lines.join('\n');
++  }
+   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
+   lines.push(`Or apply it for you: dalan apply ${rid} [--dir <checkout>] (checks the digest and base, then records applied). ${decideHint(rid)}`);
+   return lines.join('\n');
+diff --git a/src/h0397-defect.test.mjs b/src/h0397-defect.test.mjs
+index 9c8e45b..3c78714 100644
+--- a/src/h0397-defect.test.mjs
++++ b/src/h0397-defect.test.mjs
+@@ -13,6 +13,7 @@ test('ordinary finish defers and returns an unseen owner note before evidence or
+     finishPatchOutcome: (_id, _claimId, outcome, summary) => ({outcome,summary}),
+     isProtocolJob: () => false,
+     db: { prepare(sql) {
++      if (sql.startsWith('SELECT 1 FROM local_attachment_bindings')) return {get:() => null};
+       if (sql.startsWith('SELECT * FROM reports')) return {get:() => null};
+       if (sql.startsWith('SELECT status,cancelled_reason')) return {get:() => ({status:'claimed'})};
+       if (sql.includes('FROM owner_notes')) return {all:(_id, seq) => seq < 5 ? [note] : []};
+diff --git a/src/publication-authority.mjs b/src/publication-authority.mjs
+index 11a14a4..7de8047 100644
+--- a/src/publication-authority.mjs
++++ b/src/publication-authority.mjs
+@@ -13,6 +13,7 @@ export function parsePublishGrant(value) {
+ 
+ // authority is the bridge's current answer for the job: {relationship_id, ended, publish_grant} or null.
+ export function workGrantProblem(authority, repo) {
++  if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(authority?.publish_restriction)) return authority.publish_restriction;
+   if (!authority?.relationship_id) return 'no_work_grant';
+   if (authority.ended) return 'relationship_ended';
+   const [org] = String(repo).toLowerCase().split('/');
+diff --git a/src/store.mjs b/src/store.mjs
+index 65fcd23..2ddf824 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -18,6 +18,8 @@ import fs from 'node:fs';
+ import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
+ import {migrateArtifactJournal} from './artifact-journal.mjs';
+ import {migrateResultBindings} from './result-binding.mjs';
++import {migrateLocalAttachments} from './local-attachment-authority.mjs';
++import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary} from './local-attachment-result.mjs';
+ import {migrateJobRetention} from './job-retention.mjs';
+ import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
+ import {finishProtocol} from './protocol-finish.mjs';
+@@ -68,7 +70,7 @@ function waiterOwnerGone(attemptId) {
+   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
+ }
+ 
+-const SUPPORTED_SCHEMA_VERSION = 75;
++const SUPPORTED_SCHEMA_VERSION = 76;
+ const ADMISSION_RESERVATION_MS = 15_000;
+ const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
+ function systemBootId() {
+@@ -1136,6 +1138,7 @@ export class Store {
+         prior_id TEXT NOT NULL REFERENCES assignments(request_id),
+         at TEXT NOT NULL
+       ); PRAGMA user_version=75;`);
++      if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
+         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
+       // Older bridges read every open row of worker_breaks as a primary-worker hold.
+@@ -2756,6 +2759,8 @@ export class Store {
+   }
+   // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
+   publicationAuthority(id) {
++    const restriction=localAttachmentPublicationRestriction(this.db,id);
++    if(restriction) return {publish_restriction:restriction};
+     const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
+     return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
+   }
+@@ -3728,6 +3733,7 @@ export class Store {
+   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
+     const claim=this.assertFinishClaim(id,claimId,subject,worker);
+     this.assertMutationConnection(id,claim,connectionId);
++    assertOrdinaryLocalAttachmentBoundary(this.db,id);
+     const submittedOutcome=outcome;
+     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
+     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+@@ -4187,6 +4193,7 @@ export class Store {
+   // revised job's result is never recorded accepted or applied. A refused takeover of an open reservation records nothing.
+   reserveApply(id) {
+     const result=this.transaction(() => {
++      assertOrdinaryLocalAttachmentBoundary(this.db,id);
+       const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
+       if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
+       const open=this.db.prepare("SELECT reserved_at FROM apply_reservations WHERE request_id=? AND state='applying'").get(id);
+@@ -4226,6 +4233,7 @@ export class Store {
+     return {request_id:id,state:'released'};
+   }); }
+   recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false}={}) {
++    if(actor==='owner'&&(decision==='accepted'||decision==='applied'))assertOrdinaryLocalAttachmentBoundary(this.db,id);
+     if(!decisionTypes.includes(decision)) throw new Error(`decision must be one of ${decisionTypes.join(', ')}`);
+     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
+     if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
+diff --git a/scripts/local-attachment-result.test.mjs b/scripts/local-attachment-result.test.mjs
+new file mode 100644
+index 0000000..723ecbd
+--- /dev/null
++++ b/scripts/local-attachment-result.test.mjs
+@@ -0,0 +1,48 @@
++import assert from 'node:assert/strict';
++import { Store } from '../src/store.mjs';
++import { localAttachmentAuthority } from '../src/local-attachment-authority.mjs';
++import { makeLocalAttachmentResultConsumer, localAttachmentPublicationRestriction } from '../src/local-attachment-result.mjs';
++import { createHash } from 'node:crypto';
++import { test } from 'node:test';
++const bytes=Buffer.from('ordinary fixture source');
++const digest=createHash('sha256').update(bytes).digest('hex');
++const user='fixture owner', input='a'.repeat(40), output='b'.repeat(40);
++const recipient={relationship_side:'fixture side',principal:'fixture principal',route:'fixture route',adapter_binding:'fixture adapter',address:'fixture destination'};
++test('registered and linked work cannot publish; verified envelopes settle once, including after expiry',t=>{
++  let ms=10;
++  const s=new Store(':memory:',{now:()=>ms});
++  t.after(()=>s.db.close());const tx=f=>s.transaction(f);
++  const job='req_attachment_base',successor='req_attachment_later',other='req_published_only';
++  for(const id of [job,successor,other])s.submit({schema_version:1,request_id:id,brief:'fixture',inputs:[],expected_output:'fixture',execution_scope:'read-only'},{mode:'none'},'','owner');
++  const outId='art_output_fixture';
++  const authority=localAttachmentAuthority({db:s.db,now:()=>ms,retentionMs:100,ownerHasAuthority:(_,value)=>value===user,
++    workerHasAuthority:({claim_id,epoch})=>claim_id==='claim_fixture'&&epoch===1,
++    findSealedArtifact:({work})=>({work,sealed:true,patch_sha256:digest,expires_at:40,bytes}),
++    verifyOwnerResult:()=>true,parentsForWork:()=>[]});
++  const binding=tx(()=>authority.seal({work:job,capability:user,recipient,repo:'fixture/repo',published_base:'c'.repeat(40),published_tree:'d'.repeat(40),
++    input_tree:input,manifest_sha256:'e'.repeat(64),artifact_id:'art_input_fixture',patch_sha256:digest,expires_at:30}));
++  s.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run(successor,job,new Date(ms).toISOString());
++  assert.equal(localAttachmentPublicationRestriction(s.db,other),null);
++  assert.equal(s.publicationAuthority(job).publish_restriction,'attachment_standing_publication_forbidden');
++  assert.deepEqual(s.publicationAuthority(job),s.publicationAuthority(successor));
++  assert.throws(()=>s.reserveApply(job),{code:'attachment_requires_verified_result_path'});
++  let verified;
++  const consumer=makeLocalAttachmentResultConsumer({db:s.db,authority,
++    lookupSealedOutput:({work,id})=>({work,id,origin_claim:'claim_fixture',origin_epoch:1,sealed:true,sha256:digest}),
++    readVerifiedReceipt:()=>verified});
++  const envelope={binding_sha256:binding.binding_sha256,input_tree:input,output_tree:output,delta_artifact_id:outId,delta_sha256:digest};
++  const context={work:job,recipient,claim_id:'claim_fixture',epoch:1,key:'finish once'};
++  assert.throws(()=>tx(()=>consumer.finish(context,undefined)),{code:'attachment_result_envelope_invalid'});
++  assert.equal(tx(()=>consumer.finish({work:other},undefined)),null);
++  assert.throws(()=>tx(()=>consumer.finish(context,{...envelope,delta_sha256:'f'.repeat(64)})),{code:'attachment_output_artifact_not_bound'});
++  assert.throws(()=>tx(()=>consumer.finish(context,{...envelope,input_tree:output})),{code:'attachment_result_envelope_invalid'});
++  const finished=tx(()=>consumer.finish(context,envelope));assert.equal(finished.authoritative,true);
++  const accept={work:job,capability:user,key:'accept once'};
++  assert.throws(()=>tx(()=>consumer.accept(accept,'fixture check')),{code:'attachment_verification_not_bound'});
++  verified={work:job,binding_sha256:binding.binding_sha256,result_sha256:finished.result_sha256};
++  const accepted=tx(()=>consumer.accept(accept,'fixture check'));assert.equal(accepted.accepted,true);
++  ms=31;
++  assert.deepEqual(tx(()=>consumer.finish(context,envelope)),finished);
++  assert.deepEqual(tx(()=>consumer.accept(accept,'fixture check')),accepted);
++  assert.throws(()=>tx(()=>consumer.finish({...context,key:'second'},envelope)),{code:'attachment_receipt_conflict'});
++});
+diff --git a/src/local-attachment-result.mjs b/src/local-attachment-result.mjs
+new file mode 100644
+index 0000000..bbb6097
+--- /dev/null
++++ b/src/local-attachment-result.mjs
+@@ -0,0 +1,62 @@
++import { createHash } from 'node:crypto';
++import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
++const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
++const tree=v=>typeof v==='string'&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
++const fail=code=>{throw Object.assign(new Error(code),{code});};
++const dispositionKey='attachment_standing_publication_forbidden';
++
++// Uses only durable server-owned ancestry and binding rows. Treat an unwalkable ancestry as restricted.
++export function localAttachmentPublicationRestriction(db,id) {
++  const pending=[id],seen=new Set();
++  const attachment=db.prepare('SELECT 1 FROM local_attachment_bindings WHERE work=?');
++  const parents=db.prepare(`SELECT prior_id AS prior FROM job_revisions WHERE request_id=?
++    UNION SELECT prior_id FROM job_follows WHERE request_id=?
++    UNION SELECT target_id FROM submit_supersedes WHERE request_id=?`);
++  while(pending.length) {
++    const next=pending.pop();
++    if(seen.has(next))continue;
++    if(seen.size>=1024||typeof next!=='string')return 'attachment_lineage_unverified';
++    if(attachment.get(next))return dispositionKey;
++    seen.add(next);
++    for(const {prior} of parents.all(next,next,next))pending.push(prior);
++  }
++  return null;
++}
++export function hasLocalAttachment(db,id) {
++  return !!db.prepare('SELECT 1 FROM local_attachment_bindings WHERE work=?').get(id);
++}
++export function assertOrdinaryLocalAttachmentBoundary(db,id) {
++  if(hasLocalAttachment(db,id)) fail('attachment_requires_verified_result_path');
++}
++
++// Owner-side consumer adapter. The caller supplies existing trusted Store and workspace adapters;
++// neither an unverified worker string nor an arbitrary artifact reference is accepted as evidence.
++export function makeLocalAttachmentResultConsumer({db,authority,lookupSealedOutput,readVerifiedReceipt}) {
++  if([lookupSealedOutput,readVerifiedReceipt].some(f=>typeof f!=='function'))fail('attachment_result_adapters_required');
++  const binding=work=>db.prepare('SELECT identity,binding FROM local_attachment_bindings WHERE work=?').get(work);
++  function finish(context,envelope) {
++    if(!db.isTransaction)fail('transaction_required');
++    const prior=binding(context.work);
++    if(!prior){if(envelope!==undefined)fail('attachment_result_without_binding');return null;}
++    if(!envelope||Object.keys(envelope).sort().join(',')!=='binding_sha256,delta_artifact_id,delta_sha256,input_tree,output_tree'||
++       !digest(envelope.binding_sha256)||envelope.binding_sha256!==prior.identity||
++       !digest(envelope.delta_sha256)||!tree(envelope.input_tree)||!tree(envelope.output_tree)||
++       envelope.input_tree!==JSON.parse(prior.binding).input_tree||
++       typeof envelope.delta_artifact_id!=='string'||!/^art_[A-Za-z0-9_-]{8,128}$/.test(envelope.delta_artifact_id))fail('attachment_result_envelope_invalid');
++    const art=lookupSealedOutput({work:context.work,id:envelope.delta_artifact_id});
++    if(art?.work!==context.work||art?.id!==envelope.delta_artifact_id||art?.sha256!==envelope.delta_sha256||
++       art?.origin_claim!==context.claim_id||art?.origin_epoch!==context.epoch||art?.sealed!==true)
++      fail('attachment_output_artifact_not_bound');
++    const result_sha256=createHash('sha256').update(canonicalJson(envelope)).digest('hex');
++    return authority.finish({...context,input_tree:envelope.input_tree,output_tree:envelope.output_tree,result_sha256});
++  }
++  function accept(context,verificationId) {
++    if(!db.isTransaction)fail('transaction_required');
++    const prior=binding(context.work);
++    if(!prior)fail('attachment_result_without_binding');
++    const receipt=readVerifiedReceipt({work:context.work,id:verificationId});
++    if(receipt?.work!==context.work||receipt.binding_sha256!==prior.identity||!digest(receipt.result_sha256))fail('attachment_verification_not_bound');
++    return authority.accept({...context,verification_id:verificationId,result_sha256:receipt.result_sha256});
++  }
++  return {finish,accept};
++}

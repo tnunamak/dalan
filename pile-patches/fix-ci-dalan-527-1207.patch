@@ -1,0 +1,334 @@
+diff --git a/scripts/admission-measure-test.mjs b/scripts/admission-measure-test.mjs
+index 7087edf..3273181 100644
+--- a/scripts/admission-measure-test.mjs
++++ b/scripts/admission-measure-test.mjs
+@@ -37,7 +37,7 @@ try {
+   const expired=put();s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,expired);s.lifecycle(expired,'cancelled','system','expired',null);
+   const cancelled=put();s.cancel(cancelled,'expired');assert.equal(s.get(cancelled).failure_type,'owner_cancelled');assert.equal(s.get(cancelled).expired,undefined);
+   const leaseThenCancel=put(),claim=s.claim(leaseThenCancel,'fixture','local-principal',20);s.abandon(leaseThenCancel,{actor:'system',reason:'lease_expired'});s.cancel(leaseThenCancel,'owner stopped after requeue');
+-  const blocked=put(),c=s.claim(blocked,'fixture','local-principal',20);s.lifecycle(blocked,'check_failed','system','prior independent check failure',{claim_id:c.claim_id,epoch:1,worker:'dot'});s.finish(blocked,c.claim_id,'blocked','BLOCKED: opaque explanation','');
++  const blocked=put(),c=s.claim(blocked,'fixture','local-principal',20);s.lifecycle(blocked,'check_failed','system','prior independent check failure',{claim_id:c.claim_id,epoch:1,worker:'dot'});s.finish(blocked,c.claim_id,'blocked','reason: other, opaque explanation','');
+   const failure=s.get(blocked);assert.equal(failure.failure_type,'worker_blocked');assert.equal(failure.check_failed_observed,true);
+   const recoveredLease=put(),first=s.claim(recoveredLease,'fixture','local-principal',20);s.abandon(recoveredLease,{actor:'system',reason:'lease_expired'});
+   const firstRow=s.db.prepare('SELECT * FROM claims WHERE request_id=?').get(recoveredLease);
+diff --git a/scripts/catalog-switch-inventory-test.mjs b/scripts/catalog-switch-inventory-test.mjs
+index 5696908..ef9ad14 100644
+--- a/scripts/catalog-switch-inventory-test.mjs
++++ b/scripts/catalog-switch-inventory-test.mjs
+@@ -107,7 +107,7 @@ try {
+   store.submit({ ...payload, request_id: blockedId }, { mode: 'none' }, null, 'owner');
+   const blockedGrant = store.claim(blockedId, 'W1', 'subject-1', 60000);
+   store.askQuestion(blockedId, blockedGrant.claim_id, 'Q', 'choose', 'subject-1');
+-  store.finish(blockedId, blockedGrant.claim_id, 'blocked', 'cannot proceed', 'audit', 'subject-1');
++  store.finish(blockedId, blockedGrant.claim_id, 'blocked', 'reason: other, cannot proceed', 'audit', 'subject-1');
+   assert.deepEqual(snapshot().open_jobs, []);
+   assert.deepEqual(snapshot().open_questions, [{ job: blockedId, question_id: 'Q' }]);
+   assert.equal(snapshot().safe_to_switch, false, 'terminal unanswered audit question is retained');
+diff --git a/scripts/d8-scoped-artifact-e2e.mjs b/scripts/d8-scoped-artifact-e2e.mjs
+index fc0409b..2fcb7d9 100644
+--- a/scripts/d8-scoped-artifact-e2e.mjs
++++ b/scripts/d8-scoped-artifact-e2e.mjs
+@@ -240,7 +240,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
+     assert.equal(scopeUnavailable.pinned_input_error,'scope_not_exact');
+     assert.equal(scopeUnavailable.pinned_input_bundle,undefined);
+     writePolicy(exceptions,ownerPaths);
+-    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'Fixture cannot read a large bundle.',result:'No source bytes returned.'}));
++    ok(await call('finish',{...largeBinding,outcome:'blocked',summary:'reason: scope_denied, fixture cannot read a large bundle.',result:'No source bytes returned.'}));
+     assert.equal((await ownerGet(largeId)).status,'finished');
+     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
+ 
+diff --git a/scripts/dalan-try-hosted-test.mjs b/scripts/dalan-try-hosted-test.mjs
+index e7d9e73..5e94406 100644
+--- a/scripts/dalan-try-hosted-test.mjs
++++ b/scripts/dalan-try-hosted-test.mjs
+@@ -314,7 +314,7 @@ test('a blocked report with the right phrase is not a completed demo', async ()
+     const { requestId, phrase } = await run.prompt();
+     const call = await openSession(url, token);
+     const { claim_id } = await call('claim', { request_id: requestId, claimant: 'x' });
+-    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase });
++    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: `reason: other, ${phrase}`, result: phrase });
+     await run.until(/not as the demo asked \(outcome blocked\)/);
+     assert.doesNotMatch(run.out, /Hosted worker completed the demo/);
+   } finally { await run.close(); }
+diff --git a/scripts/durability-e2e.mjs b/scripts/durability-e2e.mjs
+index a77f654..2abafa9 100644
+--- a/scripts/durability-e2e.mjs
++++ b/scripts/durability-e2e.mjs
+@@ -141,7 +141,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
+ 
+   const reportId=`req_${randomUUID()}`;await submit(reportId);const rc=await tool(secret,'claim',{request_id:reportId,claimant:'dot'});
+   await stop();await start('after_report_persistence',reportId);
+-  await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'missing tool',result:'Need tool'}).catch(()=>{});
++  await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, missing tool',result:'Need tool'}).catch(()=>{});
+   await waitFor(()=>service.exitCode!==null,'report crash');await start();
+   await waitFor(async()=>{const x=(await cli('get',reportId)).value;return x.report&&x.delivery.some(n=>n.kind==='t3'&&n.state==='delivered');},'report recovery');
+   log('T7 report survives crash before response');
+diff --git a/scripts/host-check-allowlist-http-test.mjs b/scripts/host-check-allowlist-http-test.mjs
+index a87dd52..02524b0 100644
+--- a/scripts/host-check-allowlist-http-test.mjs
++++ b/scripts/host-check-allowlist-http-test.mjs
+@@ -86,7 +86,7 @@ try {
+   assert.equal(fs.existsSync(path.join(home, 'SHOULD_NOT_RUN')), false);
+   console.log('PASS authenticated HTTP unallowlisted run_check: no runnable advertisement, process, row or artifact');
+   if(process.platform==='linux') {
+-    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'Owner authorization is required',result:'The unallowlisted check was refused.'});
++    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'reason: scope_denied, owner authorization is required',result:'The unallowlisted check was refused.'});
+     const budget={cpu_ms:10000,wall_ms:15000,memory_bytes:256*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
+     const check={argv:['/runtime/node','-e','const fs=require("fs");try{fs.writeFileSync("node_modules/new-file","bad");process.exit(9)}catch(e){if(!["EROFS","EACCES"].includes(e.code))throw e}console.log("HTTP_PREPARED_VERIFIED")'],host_budget:budget,timeout_ms:15000,output_bytes:8192};
+     fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:check}}}),{mode:0o600});
+diff --git a/scripts/host-check-withheld-claim-test.mjs b/scripts/host-check-withheld-claim-test.mjs
+index e5f0b3d..146e4f4 100755
+--- a/scripts/host-check-withheld-claim-test.mjs
++++ b/scripts/host-check-withheld-claim-test.mjs
+@@ -132,7 +132,7 @@ try {
+   assert.ok(!checked.output_preview.includes('SECRET_A'));
+   const explicitlyForbidden=await sendOwner({...filteredAssignment,request_id:`req_${randomUUID()}`,scope_paths:['.','.env']},'/submit-preview');
+   assert.notEqual(explicitlyForbidden.body.verdict,'admissible');
+-  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',result:'Fixture is done.'});
++  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',summary:'reason: other, fixture is done',result:'Fixture is done.'});
+ 
+   // 1. Admission withholds the one sensitive file; claim and get report the checks as available.
+   const one = open(baseOne);
+@@ -168,7 +168,7 @@ try {
+   } finally {
+     fs.unlinkSync(generated);
+   }
+-  const finish = (id, claim_id) => call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'Fixture is done', result: 'Fixture is done.' });
++  const finish = (id, claim_id) => call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'reason: other, fixture is done', result: 'Fixture is done.' });
+   await finish(one.id, claim.claim_id);
+   console.log('PASS withheld host job: claim and get advertise the check from the persisted exclusions; the check runs only while the checkout has no sensitive files');
+ 
+diff --git a/scripts/ideal-c-test.mjs b/scripts/ideal-c-test.mjs
+index c22a159..2860681 100644
+--- a/scripts/ideal-c-test.mjs
++++ b/scripts/ideal-c-test.mjs
+@@ -102,7 +102,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
+     if(row.value.status!=='claimed') return;
+     // A failed assertion must not strand this fixture's shared worker lane.
+     // Normal assertions still observe the original exact worker receipt.
+-    receipt(await tool('finish',{request_id,claim_id,outcome:'blocked',result:'Test fixture stopped before it completed.'}));
++    receipt(await tool('finish',{request_id,claim_id,outcome:'blocked',summary:'reason: other, fixture stopped',result:'Test fixture stopped before it completed.'}));
+   };
+   const submit=(request_id,route='/submit',extra={})=>admin(route,{owner_token:owner,delivery:'none',...extra,assignment:{
+     schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',
+@@ -130,7 +130,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
+     const bare='ideal_c_noshell';
+     assert.equal((await submit(bare)).status,200);
+     const bareClaim=receipt(await tool('claim',{request_id:bare,claimant:'fixture'}));
+-    receipt(await tool('finish',{request_id:bare,claim_id:bareClaim.claim_id,outcome:'blocked',result:'no shell',run_limit:'provider withholds shell and network'}));
++    receipt(await tool('finish',{request_id:bare,claim_id:bareClaim.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, no shell',result:'no shell',run_limit:'provider withholds shell and network'}));
+     const none=(await admin(`/get?id=${bare}&peek=1`)).value;
+     assert.deepEqual(none.worker_runs,[]);
+     assert.equal(none.worker_run_limit,'provider withholds shell and network');
+@@ -233,7 +233,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
+     const missingClaim=receipt(await tool('claim',{request_id:missing,claimant:'fixture-pin-missing'}));
+     pinGrants.push([missing,missingClaim.claim_id]);
+     receipt(await tool('finish',{request_id:missing,claim_id:missingClaim.claim_id,outcome:'blocked',
+-      result:'approved source unavailable',run_limit:'worker_pin_missing'}));
++      summary:'reason: pin_unavailable, approved source unavailable',result:'approved source unavailable',run_limit:'worker_pin_missing'}));
+     const withheld=(await admin(`/get?id=${missing}&peek=1`)).value;
+     assert.equal(withheld.worker_run_limit,'worker_pin_missing');
+     assert.equal(withheld.report.workspace_evidence?.worker_pin_checks,undefined);
+diff --git a/scripts/inbox-e2e.mjs b/scripts/inbox-e2e.mjs
+index 7bd356d..8a0dcc6 100644
+--- a/scripts/inbox-e2e.mjs
++++ b/scripts/inbox-e2e.mjs
+@@ -50,7 +50,7 @@ try {
+   async function rpc(name,args) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
+   async function submit(who=producer,brief='inbox test\nsecond line',extra={}) { const request_id=`req_${randomUUID()}`;const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--producer-thread',who,'--stdin','--json'],JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only',...extra}));assert.equal(r.code,0,r.stderr);return request_id; }
+   const claim=async request_id=>({request_id,claim_id:(await rpc('claim',{request_id,claimant:'inbox-test'})).claim_id});
+-  const finish=(item,outcome='completed')=>rpc('finish',{...item,outcome,summary:'done',result:'done'});
++  const finish=(item,outcome='completed')=>rpc('finish',{...item,outcome,summary:outcome==='blocked'?'reason: other, fixture blocked':'done',result:'done'});
+   const json=r=>JSON.parse(r.stdout.trim());
+   const rawInbox=async(...a)=>{ const r=await cli('inbox','--json',...(a.length?a:['--producer',producer])); assert.equal(r.code,0,r.stderr); return json(r); };
+   // Sections 0-9 are about unread work; results the owner read and has not decided yet are the 'undecided' group (section 10).
+diff --git a/scripts/lifecycle-events-test.mjs b/scripts/lifecycle-events-test.mjs
+index c5f50df..c6042c3 100644
+--- a/scripts/lifecycle-events-test.mjs
++++ b/scripts/lifecycle-events-test.mjs
+@@ -54,10 +54,10 @@ try {
+     now+=LEASE+MIN;
+     const c4=s.claim('req_a','rival','subject_c',6);
+     assert.deepEqual(events(s,'req_a').slice(-2),[{type:'abandoned',actor:'system',source:'live',reason:'lease_expired: 0 calls, no workspace tool',claim_id:c3.claim_id,epoch:3},{type:'claimed',actor:'worker:subject_c',source:'live',reason:'takeover',claim_id:c4.claim_id,epoch:4}]);
+-    s.finish('req_a',c4.claim_id,'blocked','could not finish','details','subject_c');
++    s.finish('req_a',c4.claim_id,'blocked','reason: other, could not finish','details','subject_c');
+     assert.deepEqual(events(s,'req_a').slice(-2).map(e=>[e.type,e.reason,e.epoch]),[['completed','outcome=blocked',4],['blocked',null,4]]);
+     const before=total(s);
+-    s.finish('req_a',c4.claim_id,'blocked','could not finish','details','subject_c');
++    s.finish('req_a',c4.claim_id,'blocked','reason: other, could not finish','details','subject_c');
+     assert.equal(total(s),before,'a duplicate finish wrote an event');
+ 
+     // cancel, then a late report
+@@ -191,7 +191,7 @@ try {
+     now+=MIN;
+     const blocker=s.db.prepare("SELECT id FROM notifications WHERE request_id='req_b1' AND kind='blocker'").get().id;
+     const inFlight=s.startAttempt(blocker,null);
+-    s.finish('req_b1',c1.claim_id,'blocked','stuck','r','subject_a');
++    s.finish('req_b1',c1.claim_id,'blocked','reason: other, stuck','r','subject_a');
+     const result=s.db.prepare("SELECT id FROM notifications WHERE request_id='req_b1' AND kind='t3'").get().id;
+     s.finishAttempt(blocker,inFlight.attempt_id,'uncertain','x'); s.reconciled(blocker,'delivered','marker',deliveryFence(s,blocker));
+     s.finishAttempt(result,s.startAttempt(result,null).attempt_id,'delivered');
+diff --git a/scripts/malformed-metadata-oauth-e2e.mjs b/scripts/malformed-metadata-oauth-e2e.mjs
+index d269af2..6c475ee 100644
+--- a/scripts/malformed-metadata-oauth-e2e.mjs
++++ b/scripts/malformed-metadata-oauth-e2e.mjs
+@@ -338,7 +338,7 @@ async function runHost(bridge, access, baseSha) {
+     request_id: requestId,
+     claim_id: claim.value.claim_id,
+     outcome: 'blocked',
+-    summary: 'Host check metadata is invalid.',
++    summary: 'reason: other, host check metadata is invalid.',
+     result: 'No host check ran; the report records the blocker.',
+   });
+   must(finish.ok, 'host blocked finish failed');
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index 1e26f56..93fc6e2 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -90,7 +90,7 @@ try {
+   const metrics=await cli('metrics','--json');
+   assert.equal(metrics.code,0,metrics.err);
+   const m=metrics.value, n=x=>({value:x,unit:'count'});
+-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window']);
++  assert.deepEqual(Object.keys(m).sort(),['acceptance','blocked_reports_by_reason','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window']);
+   assert.deepEqual(m.uncertain_deliveries.counts,{receipt_observed:0,uncertain:1,evidence_missing:0});
+   assert.equal(m.uncertain_deliveries.rows[0].work_id,id);
+   assert.equal(m.uncertain_deliveries.rows[0].route,'inbox');
+@@ -132,9 +132,10 @@ try {
+   const submittedSecond=await cli('submit','--file',file,'--execution','none','--json');
+   assert.equal(submittedSecond.code,0,submittedSecond.err);
+   const claimedSecond=await tool('claim',{request_id:second,claimant:'dot'});
+-  await tool('finish',{request_id:second,claim_id:claimedSecond.claim_id,outcome:'blocked',summary:'review blocked',result:'cannot finish review'});
++  await tool('finish',{request_id:second,claim_id:claimedSecond.claim_id,outcome:'blocked',summary:'reason: other, review blocked',result:'cannot finish review'});
+   const two=await cli('metrics','--json'); assert.equal(two.code,0,two.err);
+   const grouped=two.value.by_kind;
++  assert.deepEqual(two.value.blocked_reports_by_reason,{other:n(1)});
+   assert.equal(grouped['read-only/normal'].outcomes.blocked.value,1);
+   assert.equal(grouped['read-only/normal'].acceptance.unknown.value,1);
+   const kinds=Object.values(grouped);
+diff --git a/scripts/owner-report-artifact-e2e.mjs b/scripts/owner-report-artifact-e2e.mjs
+index 8794be7..e160f88 100644
+--- a/scripts/owner-report-artifact-e2e.mjs
++++ b/scripts/owner-report-artifact-e2e.mjs
+@@ -122,8 +122,8 @@ try {
+   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(capped).n,0);
+   const blocked='owner-report-blocked';store.submit({...assignment,request_id:blocked},{mode:'none'},null,'owner-capability',false);
+   const bc=store.claim(blocked,'offline-claimant',subject,20);
+-  store.finish(blocked,bc.claim_id,'blocked','blocked','blocked text',subject,null,'dot',null,
+-    onRollback=>captureOwnerReportArtifact(store,workspace,{requestId:blocked,claimId:bc.claim_id,outcome:'blocked',summary:'blocked',result:'blocked text',onRollback}));
++  store.finish(blocked,bc.claim_id,'blocked','reason: scope_denied, fixture blocked','blocked text',subject,null,'dot',null,
++    onRollback=>captureOwnerReportArtifact(store,workspace,{requestId:blocked,claimId:bc.claim_id,outcome:'blocked',summary:'reason: scope_denied, fixture blocked',result:'blocked text',onRollback}));
+   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(blocked).n,0);
+   const failedOutcome='owner-report-failed';store.submit({...assignment,request_id:failedOutcome},{mode:'none'},null,'owner-capability',false);
+   const fc2=store.claim(failedOutcome,'offline-claimant',subject,20);
+diff --git a/scripts/protocol-finish-test.mjs b/scripts/protocol-finish-test.mjs
+index 76811e3..9f91784 100644
+--- a/scripts/protocol-finish-test.mjs
++++ b/scripts/protocol-finish-test.mjs
+@@ -35,7 +35,7 @@ function snapshot(id) {
+ }
+ function unchanged(id,fn,pattern){const before=snapshot(id);assert.throws(fn,pattern);assert.equal(snapshot(id),before);}
+ function finish(id,c,ctx,result=body,outcome='completed',who=subject,worker='dot') {
+-  return finishProtocol(store,id,c.claim_id,outcome,'Summary',result,who,null,worker,ctx);
++  return finishProtocol(store,id,c.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, Summary':'Summary',result,who,null,worker,ctx);
+ }
+ try {
+   store=open();
+diff --git a/scripts/question-lifecycle-http-e2e.mjs b/scripts/question-lifecycle-http-e2e.mjs
+index 2519903..7df89b1 100644
+--- a/scripts/question-lifecycle-http-e2e.mjs
++++ b/scripts/question-lifecycle-http-e2e.mjs
+@@ -62,7 +62,7 @@ try {
+   console.log('PASS cancelled HTTP job cannot receive or consume an answer');
+   for(const outcome of ['blocked','failed']) {
+     const open=await job('open_'+outcome);await tool('W1','ask_question',open.id,open.grant,{question_id:'Q',text:'missing input'});
+-    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:'cannot proceed',result:'missing answer'});assert(result.value);
++    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed',result:'missing answer'});assert.ok(result.value?.receipt_id,JSON.stringify(result.value));
+     const audit=(await adapter.admin('GET','/questions?id='+open.id,undefined,open.cap)).value.questions[0];
+     assert.equal(audit.answer,null);assert.equal(audit.answered_at,null);assert.equal(audit.consumed_at,null);
+     const before=noMutation(open.id);result=await tool('W1','consume_answer',open.id,open.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(open.id),before);
+diff --git a/scripts/question-lifecycle-test.mjs b/scripts/question-lifecycle-test.mjs
+index 780e3ae..e2331cb 100644
+--- a/scripts/question-lifecycle-test.mjs
++++ b/scripts/question-lifecycle-test.mjs
+@@ -60,14 +60,14 @@ if(process.argv[2]==='--answer-racer') {
+     console.log('PASS absent and terminal answer refusals preserve state and cancelled late evidence');
+     for(const outcome of ['blocked','failed']) {
+       const id='unanswered_'+outcome,grant=job(id);ask(id,grant);
+-      const receipt=store.finish(id,grant.claim_id,outcome,'cannot proceed','question remains unanswered','subject-1');
++      const receipt=store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed','question remains unanswered','subject-1');
+       assert(receipt.receipt_id);const question=store.questions(id)[0];
+       assert.equal(question.answer,null);assert.equal(question.answered_at,null);assert.equal(question.consumed_at,null);
+       assert.equal(store.get(id).status,'finished');assert.equal(store.get(id).report.outcome,outcome);
+       refused('TERMINAL',()=>store.consumeAnswer(id,grant.claim_id,'Q','subject-1'));
+       refused('TERMINAL',()=>store.answerQuestion(id,'Q','late answer'));
+       assert.throws(()=>store.claim(id,'new holder','subject-2',100),/finished|terminal/);
+-      assert.equal(store.finish(id,grant.claim_id,outcome,'cannot proceed','question remains unanswered','subject-1').receipt_id,receipt.receipt_id);
++      assert.equal(store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed','question remains unanswered','subject-1').receipt_id,receipt.receipt_id);
+     }
+     console.log('PASS blocked/failed finish preserves open owner audit question without consumption or further authority');
+ 
+@@ -114,13 +114,13 @@ if(process.argv[2]==='--answer-racer') {
+       const id='terminal_wake_'+outcome+'_'+state,grant=job(id);ask(id,grant);store.answerQuestion(id,'Q','saved answer');
+       const event=store.db.prepare("SELECT * FROM notifications WHERE request_id=? AND wake_kind='owner_note'").get(id);
+       store.db.prepare('UPDATE notifications SET state=? WHERE id=?').run(state,event.id);
+-      const receipt=store.finish(id,grant.claim_id,outcome,'cannot continue','unconsumed answer retained','subject-1');
++      const receipt=store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot continue':'cannot continue','unconsumed answer retained','subject-1');
+       const question=JSON.stringify(store.questions(id)),history=JSON.stringify(events(id));
+       assert.equal(store.startAttempt(event.id),null,'terminal answer wake must not dispatch');
+       assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(event.id).state,'suppressed');
+       assert.equal(JSON.stringify(store.questions(id)),question);assert.equal(JSON.stringify(events(id)),history);
+       assert.equal(store.questions(id)[0].answer,'saved answer');assert.equal(store.questions(id)[0].consumed_at,null);
+-      assert.equal(store.finish(id,grant.claim_id,outcome,'cannot continue','unconsumed answer retained','subject-1').receipt_id,receipt.receipt_id);
++      assert.equal(store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot continue':'cannot continue','unconsumed answer retained','subject-1').receipt_id,receipt.receipt_id);
+     }
+     console.log('PASS pending/failed answer wakes suppressed after blocked/failed finish with audit facts and finish retry intact');
+ 
+diff --git a/scripts/t3-wake-fence-e2e.mjs b/scripts/t3-wake-fence-e2e.mjs
+index 9d235d8..1caf476 100644
+--- a/scripts/t3-wake-fence-e2e.mjs
++++ b/scripts/t3-wake-fence-e2e.mjs
+@@ -195,7 +195,7 @@ if(sub==='inspect'||sub==='read') {
+     assert(reopened.kind === 'wait' && reopened.state === 'pending' && tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: restart sent or lost the held wake`);
+     assert(JSON.stringify(JSON.parse(query('SELECT parent_generation g FROM assignments WHERE request_id=?', held)[0].g)) === JSON.stringify({ threadId: thread, environmentId, runId: r4ThreadStates.finished.latestRun.runId, ordinal: 1 }), `${state}: generation lost across restart`);
+     // F21: the result of this job also reaches an ended parent only as retained evidence.
+-    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'stopped parent', result: 'result for an ended parent' });
++    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
+     assert(!finished.error, `finish: ${JSON.stringify(finished)}`);
+     await waitFor(() => notices(held).some(n => n.kind === 'wait' && n.body === null && n.last_error === 'thread held: latest run interrupted'), `${state}: result held`);
+     await sleep(300);
+diff --git a/scripts/work-order-test.mjs b/scripts/work-order-test.mjs
+index 0f80c16..2a64ee3 100644
+--- a/scripts/work-order-test.mjs
++++ b/scripts/work-order-test.mjs
+@@ -128,7 +128,7 @@ try {
+   const ownerEnded=put();store.cancel(ownerEnded,'owner stopped');assert.deepEqual([store.get(ownerEnded).failure_type,store.get(ownerEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
+   const leaseEnded=put(),leaseClaim=claim(leaseEnded);store.abandon(leaseEnded,{actor:'system',reason:'lease_expired'});store.cancel(leaseEnded,'owner stopped later');assert.deepEqual([store.get(leaseEnded).failure_type,store.get(leaseEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
+   assert.deepEqual(observeTransition({leaseExpired:true}),{type:'lease_expired',source:'bridge_observed_transition'});
+-  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','BLOCKED: opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
++  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','reason: other, opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
+   const recovered=put(),recoveredClaim=claim(recovered);
+   store.lifecycle(recovered,'check_failed','system','earlier failed check',{claim_id:recoveredClaim.claim_id,epoch:1,worker:'dot'});
+   store.finish(recovered,recoveredClaim.claim_id,'completed','fixed and verified','result');
+@@ -336,7 +336,7 @@ try {
+       const g=record.claim(id,'fixture','local-principal',20,null,worker);
+       assert.ok(g.claim_id);
+       nowTrack+=duration;
+-      record.finish(id,g.claim_id,outcome,message,message,'local-principal',null,worker);
++      record.finish(id,g.claim_id,outcome,outcome==='blocked'?`reason: other, ${message}`:message,message,'local-principal',null,worker);
+     }
+     try {
+       const at=nowTrack, day=86400000;
+diff --git a/scripts/worker-isolation-test.mjs b/scripts/worker-isolation-test.mjs
+index 1a4add5..881fe93 100644
+--- a/scripts/worker-isolation-test.mjs
++++ b/scripts/worker-isolation-test.mjs
+@@ -331,7 +331,7 @@ await check('denials and capacity holds come only from the target worker: a non-
+   // lark names the worker's request, plain and with a capacity claim: nothing is recorded, nothing is held
+   store.progress(m1, held.claim_id, `Claim ${a} was denied by the reviewer.`, 'owner', false, 'lark');
+   store.progress(m1, held.claim_id, `Claim ${a} was denied: capacity exceeded.`, 'owner', false, 'lark');
+-  store.finish(m1, held.claim_id, 'blocked', `Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
++  store.finish(m1, held.claim_id, 'blocked', `reason: other, Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
+   assert.equal(snapshot(), before, 'a non-target report changed a denial or hold');
+   assert.equal(store.claimDenial(a), null);
+   // the target worker can still report about its own queued work, and the hold stays its own

@@ -1,0 +1,255 @@
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -20,6 +20,7 @@
+ import { withCheckCoverage } from './check-coverage.mjs';
+ import { runHostBudget, parseHostBudget } from './host-budget.mjs';
+ import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
++import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
+ import { reverifyHostStop } from './host-stop-reverify.mjs';
+ 
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+@@ -1539,7 +1540,7 @@
+     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
+     if(!row) {
+       if(offset!==0) throw new Error('wrong upload offset');
+-      const globalId='art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,id]))).slice(0,48);
++      const globalId=uploadedArtifactId(requestId,claimId,id);
+       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
+       const file=path.join(artifacts,globalId);
+       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
+diff --git a/src/patch-apply.mjs b/src/patch-apply.mjs
+--- a/src/patch-apply.mjs
++++ b/src/patch-apply.mjs
+@@ -7,6 +7,7 @@
+ import os from 'node:os';
+ import { workGrantProblem } from './publication-authority.mjs';
+ import { writableScope } from './workspace.mjs';
++import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
+ 
+ const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
+   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
+@@ -413,6 +414,11 @@
+   return [...new Set([...patchPaths(dir, body, env, [], runGit), ...patchPaths(dir, body, env, ['--reverse'], runGit)])];
+ }
+ 
++export function resolveUploadedApplyPatch(got, inspectionDir, fetch) {
++  const allowsPath=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null;
++  return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath});
++}
++
+ // Checks the digest, the base and `git apply --check`, then applies. Preflight failures touch nothing; a failed apply
+ // process restores the files it touched (a restore that itself fails is named in the error). Returns the list of touched file names. With checkOnly, it stops after
+ // the checks and the file list and writes nothing, so a caller can take an authorization between the check and the write.
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -39,7 +39,7 @@
+ import { stoppedTrialFix } from '../src/try-command.mjs';
+ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+ import { cliCommand } from '../src/cli-name.mjs';
+-import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot } from '../src/patch-apply.mjs';
++import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
+ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
+ import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+ import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
+@@ -912,15 +912,27 @@
+       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
+       // reservation is not trusted from this read: it may have been released or taken over since, so every run reserves.
+       if(got.revised_by&&!open) throw Object.assign(new Error(`${id} was revised by ${got.revised_by.request_id}; its patch is not applied. Apply the patch of ${got.revised_by.request_id} instead (dalan get ${got.revised_by.request_id}).`),{local_code:'stale_revision'});
+-      const ev=got.report?.workspace_evidence, art=ev?.patch_artifact;
+-      if(!art?.artifact_id||!art.size) throw new Error('this result has no patch artifact (nothing to apply)');
+-      const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'dot-apply-')), file=path.join(tmp,'patch.diff');
+-      const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
+-      const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.http_status===400&&/^stale_revision/.test(e.message)) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
+-      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
+-      try {
+-        await download(art.artifact_id,file);
+-        const patch=fs.readFileSync(file), patchArgs={dir,patch,sha256:art.sha256,baseSha:ev.base_sha??got.assignment?.inputs?.[0]?.base_sha};
++      const ev=got.report?.workspace_evidence;
++      let art=ev?.patch_artifact;
++      const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'dot-apply-')), file=path.join(tmp,'patch.diff');
++      const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
++      const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.http_status===400&&/^stale_revision/.test(e.message)) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
++      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
++      try {
++        let patch;
++        if(art?.artifact_id&&art.size) {
++          await download(art.artifact_id,file,headers);
++          patch=fs.readFileSync(file);
++        } else {
++          const selected=await resolveUploadedApplyPatch(got,tmp,async candidate=>{
++            const target=path.join(tmp,`${candidate.artifact_id}.diff`);
++            await download(candidate.artifact_id,target,headers);
++            return fs.readFileSync(target);
++          });
++          if(!selected) throw new Error('this result has no patch artifact (nothing to apply)');
++          ({artifact:art,patch}=selected);
++        }
++        const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
+         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
+         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
+         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The
+diff --git a/docs/usage.md b/docs/usage.md
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -346,6 +346,8 @@
+ 
+ **`dalan apply ID [--dir PATH]`** (default the current directory) downloads the patch artifact and checks its sha256 against the build evidence, then checks that the job's base commit is an ancestor of the checkout's HEAD (or HEAD itself), then runs `git apply --check`. It then works in two phases, so that the bridge never records an apply that did not happen. (1) The bridge reserves the apply and returns an attempt token. Every run reserves, a first run and a resumed one alike, and the stale check is made in the same transaction: the bridge refuses with `stale_revision` if a correction of the job (`--revises`) exists, including one that landed while the patch was downloading or after an earlier run's reservation, and the directory is untouched. A reserve on an open reservation takes it over with a new token, and the earlier run's token is then refused. A correction that lands after this run's reservation is new work and does not stop this apply: the stale fence is at the reservation. (2) The CLI writes the patch, only with a token from this run. If the write fails part-way, it puts every touched file back and attempts to release the reservation, then prints `apply_failed`; the tree is as it was and the job is not applied. If the release reply fails or is lost, the reservation state is unknown: it may already have been released, may still be open, or may now belong to another attempt. Use `dalan get ID` to inspect the current apply state before retrying or releasing the reservation explicitly. (3) The CLI asks the bridge to record `applied`, with its token. If the process dies or the answer is lost between the write and the confirm, `dalan get` shows `apply.state: applying` with `uncertain: true`. Run `dalan apply ID` again: when the tree already holds the patch (a reverse `git apply --check` passes), it reserves again (the stale check still runs) and confirms without writing; otherwise it writes the patch and confirms. A process killed during the write itself can leave a partly changed tree that the CLI cannot restore. With an open reservation and a tree that matches neither the patch nor its base, the CLI changes nothing, keeps the reservation, and prints that the checkout may be partly changed, the request, the files the patch touches and the recovery steps: inspect them with `git diff -- FILES`, restore them with `git checkout -- FILES` (this discards edits to those files only; delete any of them that the patch created), then run `dalan apply ID` again. If the tree already holds the patch and a correction landed after the crash, the re-run is refused with `stale_revision` and records nothing: it prints that the working tree contains the superseded patch, names the correction, and gives the undo command (`git apply -R` of the saved patch) or `dalan apply ID --release` and a revert by hand. **`dalan apply ID --release`** gives up an uncertain apply on purpose: the reservation is released, the job stays not applied, and no file is touched.
+ 
++If the captured patch is empty or absent, manual `dalan apply` can use a single sealed unified diff uploaded by the finishing claim and named on a line beginning `Complete unified patch attached as art_<name>` in its result. Dalan checks the digest, base and allowed paths before applying; more than one named usable diff is refused with the candidate names. This fallback does not publish or change `dalan materialize`.
++
+ **`dalan materialize ID --dry-run [--json]`** lists the repository, base, and touched files of a current finished patch and previews the grant decision. It reads the owner's `materialize.json` beside `checks.json`: `{"mode":"standing","grant":["org:example-owner","repo:another-owner/example-repo"]}`. Use `per_pr` to require per-PR approval for a matching repository. Matches are exact and case-insensitive; no file means no standing grant. Invalid, symlinked, or non-private grants are refused. The preview does not claim the result, apply the patch, open a PR, or push.
+ 
+ **`dalan materialize ID [--dir PATH] [--approve] [--json]`** uses the same grant. `--approve` authorizes a matching per-PR grant for this invocation, not an unlisted repository. On an eligible result it creates a temporary detached worktree, commits with the local Git identity, and pushes only `dalan/ID` to the exact GitHub repository before opening a draft PR. It refuses to overwrite an existing branch with different content. If the draft cannot be confirmed after the push, the command reports the remaining branch. It does not merge or mark the job applied.
+diff --git a/src/uploaded-apply-patch.mjs b/src/uploaded-apply-patch.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/uploaded-apply-patch.mjs
+@@ -0,0 +1,58 @@
++import { createHash } from 'node:crypto';
++
++const artifactName=/^art_[-\w]{8,128}$/;
++const sha=b=>createHash('sha256').update(b).digest('hex');
++
++// One derivation for legacy client upload aliases and the owner's global download ID.
++export const uploadedArtifactId=(requestId,claimId,name)=>
++  'art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,name]))).slice(0,48);
++
++function reportedUploads(got) {
++  const report=got?.report,claim=got?.claim,assignment=got?.assignment;
++  if(got?.status!=='finished'||got.review||assignment?.execution_scope!=='implementation'||
++    assignment.paged_read_scope===true||report?.late||report?.request_id!==got.request_id||
++    !report?.claim_id||report.claim_id!==claim?.claim_id||!Number.isSafeInteger(claim?.epoch)||
++    !Array.isArray(assignment.inputs)||assignment.inputs.length!==1||
++    !/^[a-f0-9]{40}$/.test(report.workspace_evidence?.base_sha??assignment.inputs[0]?.base_sha??'')) return [];
++  const names=[...new Set(Array.from(String(report.result??'').matchAll(
++    /^Complete unified patch attached as (art_[-\w]{8,128})(?=[ \t(.,;:\r\n]|$)/gm
++  ),found=>found[1]))];
++  if(names.length>8) throw new Error('too many uploaded patch references in this report; inspect the attachments manually');
++  const rows=Array.isArray(got.artifacts)?got.artifacts:[];
++  const seen=new Set();
++  return names.flatMap(name=>{
++    const aliasId=uploadedArtifactId(got.request_id,report.claim_id,name);
++    // Owner /get lists sealed uploads by global ID; legacy upload rows omit kind.
++    const row=rows.find(item=>artifactName.test(item?.id??'')&&(item.id===aliasId||item.id===name)&&
++      (item.kind===undefined||item.kind==='upload')&&item.sealed!==false&&!item.inherited&&
++      item.origin_claim_id===report.claim_id&&item.origin_epoch===claim.epoch&&
++      Number.isSafeInteger(item.size)&&item.size>0&&item.size<=8*1024*1024&&/^[a-f0-9]{64}$/.test(item.sha256??''));
++    if(!row||seen.has(row.id)) return [];
++    seen.add(row.id);
++    return [{artifact_id:row.id,sha256:row.sha256,size:row.size,name}];
++  });
++}
++
++// Owner-initiated apply only. This never reserves, writes the checkout or publishes.
++export async function selectUploadedPatch(got,{fetch,parseFiles,allowsPath}) {
++  const candidates=reportedUploads(got), valid=[];
++  for(const artifact of candidates) {
++    const patch=Buffer.from(await fetch(artifact));
++    if(patch.length!==artifact.size||sha(patch)!==artifact.sha256)
++      throw new Error(`upload ${artifact.name} does not match the sealed report digest or size; not applied`);
++    let text;
++    try { text=new TextDecoder('utf-8',{fatal:true}).decode(patch); }
++    catch { continue; }
++    if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
++    let files;
++    try { files=parseFiles(patch); }
++    catch { continue; }
++    if(!Array.isArray(files)||!files.length) continue;
++    if(allowsPath&&files.some(file=>!allowsPath(file)))
++      throw new Error(`upload ${artifact.name} touches paths outside the assignment; not applied`);
++    valid.push({artifact,patch});
++  }
++  if(valid.length>1) throw new Error('more than one uploaded patch; not applied: '+valid.map(({artifact})=>artifact.name).join(', '));
++  if(!valid.length&&candidates.length) throw new Error('no named sealed upload is a usable unified diff; inspect '+candidates.map(a=>a.name).join(', '));
++  return valid[0]??null;
++}
+diff --git a/src/uploaded-apply-patch.test.mjs b/src/uploaded-apply-patch.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/uploaded-apply-patch.test.mjs
+@@ -0,0 +1,63 @@
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++import { test } from 'node:test';
++import { selectUploadedPatch, uploadedArtifactId } from './uploaded-apply-patch.mjs';
++
++const first='art_finish_upload_test_first',second='art_finish_upload_test_other';
++const patch=Buffer.from('diff --git a/docs/fixture.txt b/docs/fixture.txt\n--- a/docs/fixture.txt\n+++ b/docs/fixture.txt\n@@ -1 +1 @@\n-before\n+after\n');
++const notes=Buffer.from('fixture observations, not a patch');
++const requestId='fixture_uploaded_patch',claimId='fixture_claim';
++const marker=name=>`Complete unified patch attached as ${name} (test evidence). No publication.`;
++const mockRow=(name,body,extra={})=>({
++  id:uploadedArtifactId(requestId,claimId,name),
++  origin_claim_id:claimId,origin_epoch:3,size:body.length,
++  sha256:createHash('sha256').update(body).digest('hex'),
++  ...extra
++});
++const got=(names,artifacts)=>({
++  request_id:requestId,status:'finished',claim:{claim_id:claimId,epoch:3},
++  assignment:{execution_scope:'implementation',inputs:[{base_sha:'a'.repeat(40)}]},
++  report:{request_id:requestId,claim_id:claimId,outcome:'blocked',result:names.map(marker).join('\n'),
++    workspace_evidence:{patch_artifact:{size:0}}},artifacts
++});
++const parser=bytes=>{
++  const out=spawnSync('git',['apply','--numstat','-z','-'],{input:bytes});
++  if(out.status!==0) throw new Error('not a diff');
++  return out.stdout.toString().split('\0').filter(Boolean).map(line=>line.split('\t')[2]);
++};
++const opts=(bodies, extra={})=>({fetch:art=>bodies[art.name],parseFiles:parser,allowsPath:p=>p.startsWith('docs/'),...extra});
++
++test('manual apply resolves the named sealed alias even when its native patch is empty', async()=>{
++  const row=mockRow(first,patch);
++  const result=await selectUploadedPatch(got([first],[row]),opts({[first]:patch}));
++  assert.equal(result.artifact.artifact_id,row.id);
++  assert.deepEqual(result.patch,patch);
++  const canonical=await selectUploadedPatch(got([row.id],[row]),opts({[row.id]:patch}));
++  assert.equal(canonical.artifact.artifact_id,row.id);
++});
++
++test('two named unified diffs are ambiguous, while a named non-patch does not displace one valid patch', async()=>{
++  const row=mockRow(first,patch),other=mockRow(second,patch);
++  await assert.rejects(selectUploadedPatch(got([first,second],[row,other]),opts({[first]:patch,[second]:patch})),
++    /more than one uploaded patch.*art_finish_upload_test_first.*art_finish_upload_test_other/);
++  const result=await selectUploadedPatch(got([first,second],[row,mockRow(second,notes)]),opts({[first]:patch,[second]:notes}));
++  assert.equal(result.artifact.artifact_id,row.id);
++});
++
++test('an inherited or unsealed item, an unused attachment and an ordinary mention cannot be selected', async()=>{
++  for(const altered of [
++    got([first],[mockRow(first,patch,{origin_epoch:2,inherited:true})]),
++    got([first],[mockRow(first,patch,{origin_claim_id:'previous_claim'})]),
++    got([first],[mockRow(first,patch,{sealed:false})]),
++    got([second],[mockRow(first,patch)]),
++    {...got([first],[mockRow(first,patch)]),report:{request_id:requestId,claim_id:claimId,result:`More notes about ${first}.`}}
++  ]) assert.equal(await selectUploadedPatch(altered,opts({[first]:patch},{fetch:()=>assert.fail('must not fetch')})),null);
++});
++
++test('bad digest, unavailable writable scope and invalid diff do not select an upload', async()=>{
++  const row=mockRow(first,patch);
++  await assert.rejects(selectUploadedPatch(got([first],[{...row,sha256:'b'.repeat(64)}]),opts({[first]:patch})),/sealed report digest/);
++  await assert.rejects(selectUploadedPatch(got([first],[row]),opts({[first]:patch},{allowsPath:()=>false})),/outside the assignment/);
++  await assert.rejects(selectUploadedPatch(got([first],[mockRow(first,notes)]),opts({[first]:notes})),/no named sealed upload is a usable unified diff/);
++});
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -504,4 +504,5 @@
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test src/uploaded-apply-patch.test.mjs"
+ ]
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "f8397d754badfe1bf58f3e7fd5bd947b3a37dcdc2c8b652fd7ef03099c19ad58",
+   "local_lanes": 3,
+   "host": [
+     85,

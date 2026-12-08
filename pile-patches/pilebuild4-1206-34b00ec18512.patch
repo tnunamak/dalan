@@ -1,0 +1,94 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -552,13 +552,17 @@
+       if (briefGiven&&(briefText===undefined||briefText===null||SUBMIT_OPTIONS.includes(briefText)||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
++      const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
+       let input;
+       if (briefGiven) {
+         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.
+         input = JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: briefText, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' });
+       } else {
+-        try { input = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8'); }
++        let bytes;
++        try { bytes = file ? fs.readFileSync(file) : fs.readFileSync(0); }
+         catch(e) { if(!file) throw e; throw jobFix(`cannot read the job file ${JSON.stringify(file)}: ${e.code==='ENOENT'?'no such file':e.code==='EISDIR'?'it is a directory':e.message}`, 'check the path, then run the same dalan submit command again'); }
++        // Do not silently replace malformed input with a different assignment.
++        try { input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
++        catch { throw jobFix(`${source} is not valid UTF-8`, 'save the JSON as UTF-8, then run the same dalan submit command again'); }
+       }
+-      const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
+       let body;
+       try { body=JSON.parse(input); }
+       catch(e) { throw jobFix(`${source} is not valid JSON: ${e.message}`, 'correct the JSON, then run the same dalan submit command again', `a valid example: ${JOB_EXAMPLE_URL}`); }
+diff --git a/scripts/submit-command-key-test.mjs b/scripts/submit-command-key-test.mjs
+--- a/scripts/submit-command-key-test.mjs
++++ b/scripts/submit-command-key-test.mjs
+@@ -5,4 +5,7 @@
+ import path from 'node:path';
+ import { spawn } from 'node:child_process';
++import http from 'node:http';
++import { fileURLToPath } from 'node:url';
++import { adminSocketPath } from '../src/admin-socket.mjs';
+ import { Store } from '../src/store.mjs';
+ 
+@@ -139,5 +142,59 @@
+       console.log('PASS continuing subagent history: callers isolated; exact replay and original result survive restart');
+     }
+ 
++    // Exercise the CLI against an owned fake Unix socket; never contact the real bridge.
++    const home=path.join(root,'cli'), data=path.join(home,'.local/share/dalan');
++    fs.mkdirSync(data,{recursive:true});
++    const requests=[];
++    const server=http.createServer(async (req,res)=>{
++      const chunks=[];
++      for await(const chunk of req) chunks.push(chunk);
++      requests.push({method:req.method,url:req.url,body:Buffer.concat(chunks).toString('utf8')});
++      if(requests.length===1) { req.socket.destroy(); return; }
++      res.setHeader('content-type','application/json');
++      res.end(JSON.stringify({request_id:'req_unicode_fixture',duplicate:true}));
++    });
++    const socket=adminSocketPath(data);
++    await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(socket,resolve);});
++    async function cli(flags,input) {
++      const child=spawn(process.execPath,[fileURLToPath(new URL('../bin/dot-worker.mjs',import.meta.url)),'submit',...flags,'--json'],{
++        env:{HOME:home,DALAN_HOME:home,DALAN_WORKERS_FILE:path.join(home,'no-worker-policy.json')},
++        stdio:['pipe','pipe','pipe'],timeout:5000,
++      });
++      let out='',err='';
++      child.stdout.setEncoding('utf8').on('data',b=>out+=b);
++      child.stderr.setEncoding('utf8').on('data',b=>err+=b);
++      child.stdin.on('error',()=>{});
++      const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>resolve({code,out,err}));});
++      child.stdin.end(input);
++      return done;
++    }
++    try {
++      const job={...assignment('req_unicode_fixture'),brief:'سلام 🌱'};
++      const raw=Buffer.from(JSON.stringify(job));
++      const offset=raw.indexOf(Buffer.from(job.brief));
++      const malformed=Buffer.concat([raw.subarray(0,offset),Buffer.from([0xc3,0x28]),raw.subarray(offset)]);
++      const inputFile=path.join(home,'fixture.json');
++      fs.writeFileSync(inputFile,malformed);
++      for(const [flags,input] of [[['--file',inputFile],undefined],[['--stdin'],malformed]]) {
++        const rejected=await cli(flags,input);
++        assert.notEqual(rejected.code,0);
++        assert.equal(requests.length,0,'invalid UTF-8 never makes an admin request');
++        assert.match(rejected.err,/UTF-8/);
++        assert(!fs.existsSync(path.join(data,'receipts',job.request_id+'.json')));
++      }
++      const cut=await cli(['--stdin'],raw);
++      assert.notEqual(cut.code,0,'the first response was lost');
++      assert.equal(requests.length,1);
++      const retried=await cli(['--stdin'],raw);
++      assert.equal(retried.code,0,retried.err);
++      assert.equal(requests.length,2);
++      assert.deepEqual(requests[1],requests[0],'retry preserves complete admission identity');
++      assert.equal(requests[1].method,'POST');
++      assert.equal(requests[1].url,'/submit');
++      assert.equal(JSON.parse(requests[1].body).assignment.brief,job.brief);
++    } finally {
++      await new Promise(resolve=>server.close(resolve));
++    }
+     assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
+     console.log('submit-command-key-test ok: exact durable receipt, intent and owner binding, legacy compatibility, atomic rollback, 12 concurrent SQLite writers');
