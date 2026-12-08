@@ -24,6 +24,14 @@ export function readOrCreateSecret(file) {
 
 export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
 
+// Fingerprint the exact wire offer before the server rewrites it for admission.
+// The owner key prevents the fingerprint from exposing the contents of the offer.
+export function workOfferFingerprint(offer, token) {
+  const wire=JSON.stringify(offer,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)?
+    Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
+  return createHmac('sha256',token).update('dalan:work-offer:v1\0').update(wire).digest('hex');
+}
+
 // Read an existing secret without creating one; null when absent or unsafe.
 export function readOwnerSecret(file) {
   try {

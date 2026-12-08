@@ -84,7 +84,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
-            ['unknown_request','owner_unattributable'].includes(value.code)?{code:value.code}:{},
+            (['unknown_request','owner_unattributable'].includes(value.code)||
+              url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code))?{code:value.code}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

@@ -28,8 +28,6 @@ The table lists the common commands. Run `dalan help --all` to see every command
 | Command | Result |
 |---|---|
 | `dalan status --explain` | Explains queue depth and active claims. |
-| `dalan claims` | Lists active worker claims and shows when each lease expires. |
-| `dalan admission-accuracy --json` | Compares admission forecasts with observed starts for jobs submitted in the last seven days. |
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
 | `dalan submit --worker NAME --execution none --deliver none --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. |
 | `dalan wait REQUEST_ID` | Waits for completion, a question, a blocker, cancellation or timeout. The default timeout is 300 seconds. |
@@ -47,6 +45,13 @@ The table lists the common commands. Run `dalan help --all` to see every command
 Wait exits with 0 for a finished job, 1 for a command or transport error, 3 for a question or blocker, 4 for cancellation, 5 for a usage break, or 124 for timeout. Its summary need not contain the full report; use get before deciding.
 
 A fresh shell with no session ID lists receipts across this bridge home. A resumed requester may have a different session label: use `dalan inbox --producer SAVED_ID --json` for the saved label, or `--all` to recover without it.
+
+## Operator diagnostics
+
+| Command | Result |
+|---|---|
+| `dalan claims [--json]` | Requires the operator key. See [Claims and leases](operations.md#claims-and-leases) for the active-claim details. |
+| `dalan admission-accuracy --json [--worker W] [--since T]` | Run on the bridge host. See [Admission accuracy](operations.md#admission-accuracy) for the cohort and evidence rules. |
 
 <a id="callback-patterns"></a>
 

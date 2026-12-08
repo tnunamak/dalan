@@ -847,7 +847,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
 // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
 // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
 const maxNarrowedEntries=200;
-// Large monorepos list thousands of files: 6,000 paths is about 390 KB. 1 MiB matches the other stored-assignment ceiling.
+// This 1 MiB cap measures one approved path array as UTF-8 JSON, not a full assignment or response.
+// The same array can also appear under read_list and read_paths.
 const pagedReadListLimit=1024*1024;
 function pagedReadFiles(regularFiles,scope,dropped) {
   const key=path=>path.normalize('NFC').toLowerCase();
