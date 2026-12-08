@@ -1,0 +1,30 @@
+diff --git a/docs/workers/muse.md b/docs/workers/muse.md
+--- a/docs/workers/muse.md
++++ b/docs/workers/muse.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Proposed offer default: **3**. Across 85 qualifying hours, measured p50 was 1.17, p90 was 2.63, and max was 4.95.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles the Muse account sign-in and vendor trigger. The authorized bridge operator manages Dalan profile, approved connection, grants and limits; bridge configuration cannot enable vendor wake.
+diff --git a/docs/workers/dot.md b/docs/workers/dot.md
+--- a/docs/workers/dot.md
++++ b/docs/workers/dot.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Proposed offer default: **5**. Across 74 qualifying hours, measured p50 was 2.42, p90 was 4.53, and max was 7.41.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles the worker's ChatGPT sign-in and vendor settings; the authorized bridge operator controls the Dalan profile, connection approval, grants and configured limits.
+diff --git a/docs/workers/strata.md b/docs/workers/strata.md
+--- a/docs/workers/strata.md
++++ b/docs/workers/strata.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Proposed offer default: **1**, retaining the configured slot because 14 qualifying hours are too few. Measured p50 was 0.00 and max was 0.17.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles Strata sign-in and any owner-side approval; the authorized bridge operator manages Dalan profile, grants and limits. unknown: who owns the timer or remote worker service.

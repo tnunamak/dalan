@@ -1,0 +1,215 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..08b2468 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "4959bdd85f458d16f7666054b7e137969dadcba98632d298b98319024ac7eb0f",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..04b7e2e 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -337,7 +337,7 @@
+   "node scripts/sandbox-init-identity-test.mjs",
+   "node scripts/pinned-metadata-kind-test.mjs",
+   "node scripts/builtin-as-exposure-test.mjs",
+-  "node scripts/signal-endpoint-test.mjs",
++  "node scripts/signal-endpoint-test.mjs && node --test scripts/owner-worker-pickup-release.test.mjs",
+   "node scripts/builtin-as-static-client-test.mjs",
+   "node scripts/malformed-metadata-oauth-e2e.mjs",
+   "node scripts/persistent-setup-test.mjs",
+diff --git a/scripts/owner-worker-pickup-release.test.mjs b/scripts/owner-worker-pickup-release.test.mjs
+new file mode 100644
+index 0000000..c9b89cf
+--- /dev/null
++++ b/scripts/owner-worker-pickup-release.test.mjs
+@@ -0,0 +1,185 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { spawn, spawnSync } from 'node:child_process';
++import { randomUUID } from 'node:crypto';
++import { CALLBACK, Vendor } from './live-trial/fake-vendor.mjs';
++import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
++
++const repo = new URL('..', import.meta.url);
++const clockSource = `
++const fs = require('node:fs');
++const file = process.env.DALAN_PICKUP_FIXTURE_CLOCK;
++const RealDate = Date;
++const now = () => Number(fs.readFileSync(file, 'utf8'));
++globalThis.Date = class FixtureDate extends RealDate {
++  constructor(...args) { super(...(args.length ? args : [now()])); }
++  static now() { return now(); }
++};
++`;
++
++async function bridge(t) {
++  const root = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
++  fs.mkdirSync(root, { recursive: true });
++  const home = fs.mkdtempSync(path.join(root, 'pickup-'));
++  let child;
++  t.after(async () => {
++    if (child && child.exitCode === null && child.signalCode === null) {
++      const stopped = new Promise(resolve => child.once('exit', resolve));
++      child.kill('SIGTERM');
++      const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
++      try { await stopped; } finally { clearTimeout(timer); }
++    }
++    fs.rmSync(home, { recursive: true, force: true });
++  });
++  const config = path.join(home, '.config/dot-bridge');
++  fs.mkdirSync(config, { recursive: true, mode: 0o700 });
++  fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { dot: {}, muse: {} } }), { mode: 0o600 });
++  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ worker_max_claims: { dot: 2, muse: 2 } }), { mode: 0o600 });
++  const clock = path.join(home, 'clock');
++  const preload = path.join(home, 'clock.cjs');
++  fs.writeFileSync(preload, clockSource, { mode: 0o600 });
++  let now = Date.now(), port;
++  const advance = ms => {
++    now += ms;
++    fs.writeFileSync(clock + '.next', String(now), { mode: 0o600 });
++    fs.renameSync(clock + '.next', clock);
++  };
++  advance(0);
++  const env = () => ({
++    ...process.env, HOME: home, DALAN_HOME: home, DALAN_PICKUP_FIXTURE_CLOCK: clock, NODE_ENV: 'test',
++    DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_AUTH_MODE: 'builtin',
++    DALAN_CATALOG_PROFILE: 'batch-claim-v1', DOT_BRIDGE_TEST_OAUTH: '1',
++    DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
++  });
++  const cli = (args, input) => {
++    const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], {
++      cwd: repo, env: env(), input, encoding: 'utf8', timeout: 10000,
++    });
++    assert.ifError(r.error);
++    assert.equal(r.status, 0, 'fixture owner command failed');
++    return r.stdout;
++  };
++  const { port: started } = await reservedPort({ start: async candidate => {
++    port = candidate;
++    const pub = `http://127.0.0.1:${port}`;
++    const asFile = path.join(config, 'as.json');
++    if (!fs.existsSync(asFile)) cli(['as-init', '--public-url', pub]);
++    const as = JSON.parse(fs.readFileSync(asFile, 'utf8'));
++    fs.writeFileSync(asFile, JSON.stringify({ ...as, public_url: pub }), { mode: 0o600 });
++    await new Promise((resolve, reject) => {
++      let output = '', error = '';
++      child = spawn(process.execPath, ['--require', preload, 'src/server.mjs'], {
++        cwd: repo, env: env(), stdio: ['ignore', 'pipe', 'pipe'],
++      });
++      const timer = setTimeout(() => reject(new Error('fixture bridge did not start')), 15000);
++      child.stdout.on('data', chunk => {
++        output += chunk;
++        if (portFromListeningBanner(output)) { clearTimeout(timer); resolve(); }
++      });
++      child.stderr.on('data', chunk => { error += chunk; });
++      child.once('error', cause => { clearTimeout(timer); reject(cause); });
++      child.once('exit', () => {
++        clearTimeout(timer);
++        const code = /EADDRINUSE/u.test(error) ? 'EADDRINUSE' : 'fixture_start_failed';
++        reject(Object.assign(new Error('fixture bridge exited before startup'), { code }));
++      });
++    });
++    return {};
++  } });
++  const pub = `http://127.0.0.1:${started}`;
++  const envText = fs.readFileSync(path.join(config, 'env'), 'utf8');
++  const resourceKey = /^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/mu.exec(envText)?.[1];
++  assert.ok(resourceKey);
++  const resource = `${pub}/${resourceKey}/mcp`;
++  const request = fetch;
++  return {
++    resource, advance, cli,
++    start_window(worker) {
++      cli(['connect', 'stop', '--json']);
++      cli(['connect', 'start', '--worker', worker, '--json']);
++    },
++    approve(code, worker, replace = true) {
++      const result = cli(['connect', 'approve', code, '--worker', worker, ...(replace ? ['--replace'] : []), '--json']);
++      return { code: 0, json: () => JSON.parse(result) };
++    },
++    async tool(bearer, name, args) {
++      const r = await request(resource, { method: 'POST',
++        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + bearer },
++        body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
++          params: { name, arguments: args } }), signal: AbortSignal.timeout(10000) });
++      assert.equal(r.status, 200);
++      const packet = await r.json();
++      assert.equal(packet.error, undefined);
++      assert.equal(packet.result.isError, false, `fixture tool failed: ${name}`);
++      return JSON.parse(packet.result.content[0].text);
++    },
++    async wake(worker) {
++      advance(10_001); // expire the signal cache and refill the per-IP limiter without a wall-clock sleep
++      const file = path.join(config, `signal-url.${worker}`);
++      const url = fs.readFileSync(file, 'utf8').trim();
++      assert.equal(new URL(url).origin, pub);
++      const result = await request(url, { signal: AbortSignal.timeout(10000) });
++      assert.equal(result.status, 200);
++      // This public signal is only a boolean; it must not expose queue IDs or counts.
++      const value = await result.json();
++      assert.deepEqual(Object.keys(value), ['work']);
++      return value.work;
++    },
++  };
++}
++
++test('an isolated owner signal, scoped list hint and exact claim observe the same ready queue', { timeout: 90_000 }, async t => {
++  const fixture = await bridge(t);
++  fixture.cli(['connect', 'allow-callback', CALLBACK]);
++  for (const worker of ['dot', 'muse']) fixture.cli(['connect', 'signal-token', '--worker', worker, '--json']);
++  const vendor = new Vendor(fixture);
++  assert.equal((await vendor.register()).status, 201);
++  fixture.start_window('dot');
++  const dot = await vendor.connect('dot', { windowOpen: true });
++  const list = free_slots => fixture.tool(dot.access, 'list_pending', { free_slots });
++  const empty = await list(2);
++  assert.equal(empty.ready_queued, 0);
++  assert.equal(empty.recommended_claims, 0);
++  assert.equal(empty.free_lanes, 2);
++  assert.equal(await fixture.wake('dot'), false);
++
++  const submit = (request_id, worker) => fixture.cli(['submit', '--deliver', 'none', '--stdin', '--json', '--worker', worker],
++    JSON.stringify({ schema_version: 1, request_id, brief: 'Synthetic pickup fixture', inputs: [],
++      expected_output: 'One synthetic result', execution_scope: 'read-only' }));
++  const id = 'req_pickup_dot_original';
++  const foreign = 'req_pickup_muse_foreign';
++  submit(foreign, 'muse');
++  assert.equal(await fixture.wake('dot'), false);
++  assert.equal(await fixture.wake('muse'), true);
++  submit(id, 'dot');
++  assert.equal(await fixture.wake('dot'), true);
++  const offered = await list(2);
++  assert.equal(offered.ready_queued, 1);
++  assert.equal(offered.recommended_claims, 1);
++  assert.equal(offered.next_action, 'claim with next=1 now');
++  assert.deepEqual(offered.assignments.map(row => row.request_id), [id]);
++  assert.equal(offered.claim_offer.ready_jobs, 1);
++  assert.equal(offered.claim_offer.declared_worker_free_slots, 2);
++  assert.equal(offered.claim_offer.service_free_lanes, empty.free_lanes);
++  assert.equal(offered.claim_offer.service_claimable_lanes, offered.claimable_lanes);
++  const zero = await list(0);
++  assert.equal(zero.ready_queued, 1);
++  assert.equal(zero.recommended_claims, 0);
++  assert.equal(zero.dispatch_reason, 'no_worker_slots');
++
++  const claimed = await fixture.tool(dot.access, 'claim', {
++    next: offered.recommended_claims, claimant: 'fixture-pickup-worker', acquisition_id: 'fixture-pickup-acquisition',
++  });
++  assert.deepEqual(claimed.claims.map(row => row.request_id), [id]);
++  assert.ok(claimed.claims[0].claim_id);
++  assert.equal(claimed.free_lanes, empty.free_lanes - 1);
++  const after = await list(1);
++  assert.equal(after.ready_queued, 0);
++  assert.equal(after.recommended_claims, 0);
++  assert.equal(after.claim_offer.service_free_lanes, empty.free_lanes - 1);
++  assert.equal(await fixture.wake('dot'), false);
++  assert.equal(await fixture.wake('muse'), true);
++});

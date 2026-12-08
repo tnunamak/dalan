@@ -1,0 +1,170 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..a9ea1ba 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "22d6216cb1c82088a7579a2369295360279cc167dbd32619b533bec55f11d068",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -473,6 +473,7 @@
+     475,
+     476,
+     477,
+-    478
++    478,
++    488
+   ]
+ }
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..d98db92 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/native-factory-release-journey.test.mjs"
+ ]
+diff --git a/scripts/native-factory-release-journey.test.mjs b/scripts/native-factory-release-journey.test.mjs
+new file mode 100644
+index 0000000..70363cc
+--- /dev/null
++++ b/scripts/native-factory-release-journey.test.mjs
+@@ -0,0 +1,132 @@
++import assert from 'node:assert/strict';
++import { execFile, spawn } from 'node:child_process';
++import { randomUUID } from 'node:crypto';
++import { once } from 'node:events';
++import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
++import { isAbsolute, join, resolve } from 'node:path';
++import { test } from 'node:test';
++import { promisify } from 'node:util';
++import { harness } from './fault-cancel-finish-e2e.mjs';
++
++const run=promisify(execFile);
++const repo=resolve(import.meta.dirname,'..');
++const asset='integrations/harnesses';
++const native=process.env.DALAN_TEST_FACTORY_BINARY;
++const tools=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions',
++  'dalan_work_answer','dalan_wait'];
++
++// No published package lookup: exercise the exact packed bytes with the checkout's lockfile-installed
++// dependencies. Factory Droid discovery is a separate opt-in smoke; neither step invokes a model.
++test('packed Factory Droid route preserves handles and the exact result across reconnect', {timeout:120_000}, async t=>{
++  const h=await harness('factory-release',{legacyHome:true,isolatedServiceHome:true});
++  t.after(()=>h.close());
++  const install=join(h.home,'install');
++  const xdg=join(h.home,'xdg');
++  const configDir=join(install,'.factory');
++  const ownerFile=join(h.home,'fixture-owner');
++  await mkdir(install);
++  const {stdout}=await run('npm',['pack','--json','--ignore-scripts','--offline','--pack-destination',install],{
++    cwd:repo,encoding:'utf8',timeout:30_000,
++    env:{PATH:process.env.PATH,HOME:h.home,npm_config_cache:join(h.home,'npm-cache')},
++  });
++  const [pack]=JSON.parse(stdout);
++  assert.equal(pack.name,'@tnunamak/dalan');
++  assert.match(pack.filename,/^[a-zA-Z0-9._-]+\.tgz$/);
++  const listed=new Set(pack.files.map(file=>file.path));
++  for(const name of [`${asset}/factory/README.md`,`${asset}/factory/.factory/droids/dalan.md`,
++    `${asset}/factory/.factory/mcp.json`,`${asset}/shared/SKILL.md`,`${asset}/shared/contract.json`])
++    assert.ok(listed.has(name),name);
++  assert.ok(!listed.has('scripts/native-factory-release-journey.test.mjs'));
++  await run('tar',['-xzf',join(install,pack.filename),'-C',install],{timeout:20_000});
++  await symlink(join(repo,'node_modules'),join(install,'node_modules'),'junction');
++  const root=join(install,'package');
++  const pkg=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
++  assert.equal(pkg.version,pack.version);
++  assert.equal(pkg.bin.dalan,'bin/dalan.mjs');
++  t.diagnostic('Packed Dalan version: '+pkg.version+'; npm pack integrity: '+pack.integrity);
++  const cli=join(root,pkg.bin.dalan);
++  const route=JSON.parse(await readFile(join(root,asset,'factory/.factory/mcp.json'),'utf8')).mcpServers;
++  assert.deepEqual(Object.keys(route),['dalan']);
++  const server=route.dalan;
++  const shared=JSON.parse(await readFile(join(root,asset,'shared/contract.json'),'utf8'));
++  assert.equal(server.type,'stdio');
++  assert.equal(server.command,'dalan');
++  assert.deepEqual(server.args,['mcp']);
++  assert.deepEqual(server.enabledTools,shared.tools);
++  assert.deepEqual(server.enabledTools,tools);
++  assert.equal(server.url,undefined);
++  const agent=await readFile(join(root,asset,'factory/.factory/droids/dalan.md'),'utf8');
++  assert.match(agent,/^model: inherit$/m);
++  assert.match(agent,/^tools: mcp$/m);
++  assert.match(agent,/^mcpServers: \["dalan"\]$/m);
++  assert.match(agent,/Task\.resume/);
++  assert.match(agent,/report\.result/);
++  for(const path of ['droids','skills/dalan']) await mkdir(join(configDir,path),{recursive:true});
++  await writeFile(join(configDir,'droids/dalan.md'),agent);
++  await writeFile(join(configDir,'skills/dalan/SKILL.md'),await readFile(join(root,asset,'shared/SKILL.md')));
++  const command=[process.execPath,cli,...server.args];
++  await writeFile(join(configDir,'mcp.json'),JSON.stringify({mcpServers:{
++    dalan:{...server,command:command[0],args:command.slice(1)},
++  }}));
++  const env={PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SECRET_FILE:ownerFile,
++    XDG_CONFIG_HOME:xdg,XDG_DATA_HOME:join(h.home,'data'),XDG_CACHE_HOME:join(h.home,'cache'),
++    XDG_STATE_HOME:join(h.home,'state'),NO_COLOR:'1'};
++  const rpc=async(method,params)=>{
++    // One process per call: recovery cannot depend on the original MCP stdio connection.
++    const child=spawn(command[0],command.slice(1),{cwd:install,env,stdio:['pipe','pipe','pipe']});
++    const timer=setTimeout(()=>child.kill('SIGKILL'),12_000);
++    try{
++      let out='',err='';
++      child.stdout.setEncoding('utf8').on('data',v=>out+=v);
++      child.stderr.setEncoding('utf8').on('data',v=>err+=v);
++      child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method,params})+'\n');
++      const [status]=await once(child,'close');
++      assert.equal(status,0,err);
++      const reply=JSON.parse(out);
++      assert.equal(reply.error,undefined);
++      assert.notEqual(reply.result.isError,true,JSON.stringify(reply.result.structuredContent));
++      return reply.result;
++    } finally {clearTimeout(timer);}
++  };
++
++  await h.start();
++  const listedTools=(await rpc('tools/list')).tools.map(tool=>tool.name);
++  for(const name of tools) assert.ok(listedTools.includes(name),name);
++  const call=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).structuredContent;
++  const assignment={schema_version:1,request_id:`req_${randomUUID()}`,brief:'Summarize the release fixture.',
++    inputs:[],expected_output:'One result.',execution_scope:'read-only'};
++  const offered=await call('dalan_work_offer',{assignment});
++  assert.equal(offered.request_id,assignment.request_id);
++  assert.match(offered.subagent_id,/^sg_/);
++  const exact='Fixture result ☕\nsecond line.';
++  const receipt=h.inspect(s=>{
++    const lease=s.claim(assignment.request_id,'fixture local worker');
++    return s.finish(assignment.request_id,lease.claim_id,'completed','Fixture finished.',exact).receipt_id;
++  });
++  const identity={subagent_id:offered.subagent_id,request_id:offered.request_id};
++  const recovered=await call('dalan_work_recover',identity);
++  assert.equal(recovered.report.receipt_id,receipt);
++  assert.equal(recovered.report.result,exact);
++  const follow={subagent_id:offered.subagent_id,prior_request_id:offered.request_id,
++    assignment:{...assignment,request_id:`req_${randomUUID()}`,brief:'Follow up on the release fixture.'}};
++  const successor=await call('dalan_work_follow',follow);
++  assert.equal(successor.subagent_id,identity.subagent_id);
++  assert.equal(successor.request_id,follow.assignment.request_id);
++  assert.equal(successor.selected_worker,offered.selected_worker);
++  assert.equal((await call('dalan_work_follow',follow)).duplicate,true);
++  assert.equal((await call('dalan_work_recover',identity)).report.receipt_id,receipt);
++
++  await t.test('installed Factory Droid connects to the same packaged MCP command (no model)', {
++    skip:native?false:'native host unqualified: set DALAN_TEST_FACTORY_BINARY to the absolute path of an installed droid binary',
++  },async nt=>{
++    assert.ok(isAbsolute(native),'supply an already-installed Factory Droid executable by absolute path');
++    const {stdout:version}=await run(native,['--version'],{cwd:install,env,timeout:10_000});
++    assert.match(version.trim(),/\d+\.\d+\.\d+/);
++    nt.diagnostic('Factory Droid version: '+version.trim());
++    const result=await run(native,['mcp','list'],{cwd:install,env,timeout:25_000});
++    const row=(result.stdout+'\n'+result.stderr).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'')
++      .split(/\r?\n/).find(line=>/\bdalan\b/i.test(line)&&/(?<![\w-])connected\b/i.test(line)&&!/(?:disconnected|not connected|failed)\b/i.test(line));
++    assert.ok(row,'installed Factory Droid did not report Dalan connected');
++    nt.diagnostic('Connected only: native Task/Task.resume, background delivery and exact assistant rendering are unqualified.');
++  });
++});

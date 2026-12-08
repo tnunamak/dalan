@@ -1,0 +1,161 @@
+diff --git a/docs/api/owner-wake-v1.asyncapi.json b/docs/api/owner-wake-v1.asyncapi.json
+new file mode 100644
+index 0000000..7a0d70b
+--- /dev/null
++++ b/docs/api/owner-wake-v1.asyncapi.json
+@@ -0,0 +1,60 @@
++{
++  "asyncapi": "3.0.0",
++  "info": {
++    "title": "Dalan authorized owner wake notification",
++    "version": "1.0.0",
++    "description": "Explicitly selected owner-cloudevents-v1 callback profile. A wake is an advisory notification, not authorization or a result. Fetch with the separate original owner capability. Existing subscribers keep legacy callback bytes."
++  },
++  "defaultContentType": "application/cloudevents+json",
++  "channels": {
++    "ownerWake": {
++      "address": null,
++      "description": "POST to the callback already authorized for this owner and event. The callback URL is not included in the event.",
++      "messages": {"wake": {"$ref": "#/components/messages/Wake"}}
++    }
++  },
++  "operations": {
++    "sendWake": {
++      "action": "send",
++      "channel": {"$ref": "#/channels/ownerWake"},
++      "bindings": {"http": {"method": "POST", "bindingVersion": "0.3.0"}},
++      "messages": [{"$ref": "#/channels/ownerWake/messages/wake"}]
++    }
++  },
++  "components": {
++    "messages": {
++      "Wake": {
++        "contentType": "application/cloudevents+json",
++        "description": "CloudEvents 1.0 structured event. Standard Webhooks signs its exact transmitted UTF-8 body. Deduplicate by stable webhook-id; on replay the ID and body are the same and the signed timestamp can change.",
++        "headers": {
++          "type": "object",
++          "required": ["webhook-id", "webhook-timestamp", "webhook-signature"],
++          "properties": {
++            "webhook-id": {"type":"string","pattern":"^evt_[a-f0-9]{64}$"},
++            "webhook-timestamp": {"type":"string","pattern":"^[0-9]+$"},
++            "webhook-signature": {"type":"string"}
++          }
++        },
++        "payload": {
++          "type": "object",
++          "additionalProperties": false,
++          "required": ["specversion", "id", "source", "type", "time", "datacontenttype", "data"],
++          "properties": {
++            "specversion": {"const": "1.0"},
++            "id": {"type":"string","pattern":"^evt_[a-f0-9]{64}$"},
++            "source": {"type":"string","pattern":"^urn:dalan:bridge:[A-Za-z0-9][A-Za-z0-9_-]{7,127}$"},
++            "type": {"type":"string","enum":["dev.dalan.owner.job.queued","dev.dalan.owner.job.reserved","dev.dalan.owner.job.accepted","dev.dalan.owner.job.started","dev.dalan.owner.job.progress","dev.dalan.owner.job.blocked","dev.dalan.owner.job.completed","dev.dalan.owner.job.abandoned","dev.dalan.owner.job.cancelled","dev.dalan.owner.question.open","dev.dalan.owner.question.answered","dev.dalan.owner.question.declined","dev.dalan.owner.question.consumed"]},
++            "time": {"type":"string","format":"date-time"},
++            "datacontenttype": {"const": "application/json"},
++            "data": {
++              "type": "object",
++              "additionalProperties": false,
++              "required": ["job_id","sequence"],
++              "properties": {"job_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{8,128}$"},"sequence":{"type":"integer","minimum":1,"maximum":9007199254740991}}
++            }
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/src/owner-wake-envelope.mjs b/src/owner-wake-envelope.mjs
+new file mode 100644
+index 0000000..4f5463d
+--- /dev/null
++++ b/src/owner-wake-envelope.mjs
+@@ -0,0 +1,39 @@
++import {createHash} from 'node:crypto';
++
++export const cloudEventWakeProfile='owner-cloudevents-v1';
++const types=Object.freeze({
++  queued:'dev.dalan.owner.job.queued',reserved:'dev.dalan.owner.job.reserved',
++  accepted:'dev.dalan.owner.job.accepted',started:'dev.dalan.owner.job.started',
++  progress:'dev.dalan.owner.job.progress',blocked:'dev.dalan.owner.job.blocked',
++  completed:'dev.dalan.owner.job.completed',abandoned:'dev.dalan.owner.job.abandoned',
++  cancelled:'dev.dalan.owner.job.cancelled',question_open:'dev.dalan.owner.question.open',
++  question_answered:'dev.dalan.owner.question.answered',question_declined:'dev.dalan.owner.question.declined',
++  question_consumed:'dev.dalan.owner.question.consumed',
++});
++const names=/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
++const jobName=/^[A-Za-z0-9_-]{8,128}$/;
++
++export function ownerWakeEnvelope({bridge_scope,event}){
++  // bridge_scope is an opaque, stable non-secret installation namespace. It
++  // must not be a private host name, URL, owner token, or destination.
++  if(typeof bridge_scope!=='string'||!names.test(bridge_scope))throw Error('invalid_event_bridge_scope');
++  const {seq,job_id,kind,at}=event??{},type=typeof kind==='string'&&Object.hasOwn(types,kind)?types[kind]:null;
++  if(!Number.isSafeInteger(seq)||seq<1||typeof job_id!=='string'||!jobName.test(job_id)||!type)
++    throw Error('invalid_authorized_event_identity');
++  if(typeof at!=='string'||!Number.isFinite(Date.parse(at))||new Date(Date.parse(at)).toISOString()!==at)
++    throw Error('invalid_authorized_event_time');
++  const source='urn:dalan:bridge:'+bridge_scope,
++    id='evt_'+createHash('sha256').update(JSON.stringify([source,seq,job_id])).digest('hex');
++  // Deliberately select fields rather than spread any caller/Store payload.
++  return {specversion:'1.0',id,source,type,time:at,datacontenttype:'application/json',data:{job_id,sequence:seq}};
++}
++
++export function serializeOwnerWake({profile,legacyBody,bridge_scope,event}){
++  if(profile==='legacy'){
++    if(typeof legacyBody!=='string')throw Error('legacy_wake_requires_exact_stored_utf8_text');
++    return {contentType:'application/json',body:legacyBody};
++  }
++  if(profile!==cloudEventWakeProfile)throw Error('unsupported_owner_wake_profile');
++  const envelope=ownerWakeEnvelope({bridge_scope,event});
++  return {contentType:'application/cloudevents+json',body:JSON.stringify(envelope),deliveryId:envelope.id};
++}
+diff --git a/src/owner-wake-envelope.test.mjs b/src/owner-wake-envelope.test.mjs
+new file mode 100644
+index 0000000..c500787
+--- /dev/null
++++ b/src/owner-wake-envelope.test.mjs
+@@ -0,0 +1,44 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++import Ajv from 'ajv';
++import addFormats from 'ajv-formats';
++import {signature} from './webhooks.mjs';
++import {ownerWakeEnvelope,serializeOwnerWake,cloudEventWakeProfile} from './owner-wake-envelope.mjs';
++
++const bridge_scope='fixture_installation',time='2026-12-05T10:20:30.000Z';
++const row={seq:37,job_id:'fixture_job_a',kind:'completed',at:time};
++const render=event=>serializeOwnerWake({profile:cloudEventWakeProfile,bridge_scope,event});
++const docs=JSON.parse(readFileSync(new URL('../docs/api/owner-wake-v1.asyncapi.json',import.meta.url)));
++const ajv=new Ajv({strict:false});addFormats(ajv);
++const validate=ajv.compile(docs.components.messages.Wake.payload);
++test('structured wire validates against AsyncAPI; same authorized event on different pages is byte-identical',()=>{
++  const first=render({...row,title:'secret-inert-title',prompt:'secret-inert-prompt',artifact:{bytes:'inert-sensitive'}});
++  const repaged=render({kind:row.kind,at:time,job_id:row.job_id,seq:37,owner_token:'never expose',attempt_id:'internal ref'});
++  assert.deepEqual(first,repaged);
++  const parsed=JSON.parse(first.body);
++  assert(validate(parsed),JSON.stringify(validate.errors));
++  assert.equal(first.contentType,'application/cloudevents+json');
++  assert.equal(first.deliveryId,parsed.id);
++  const fixture='whsec_'+Buffer.alloc(32,8).toString('base64'), sent=1700000000;
++  assert.equal(signature(fixture,first.deliveryId,sent,first.body),signature(fixture,repaged.deliveryId,sent,repaged.body));
++  assert.notEqual(signature(fixture,first.deliveryId,sent,first.body),signature(fixture,first.deliveryId,sent,first.body+'\n'));
++  assert.deepEqual(parsed.data,{job_id:'fixture_job_a',sequence:37});
++  assert.doesNotMatch(first.body,/secret-inert|never expose|internal ref|artifact|prompt/);
++  assert.notEqual(render({...row,seq:38}).deliveryId,first.deliveryId);
++  assert.notEqual(ownerWakeEnvelope({bridge_scope:'different_scope',event:row}).id,parsed.id);
++});
++test('all event kinds admitted by schema are explicit and unsupported inputs fail closed',()=>{
++  const kinds=['queued','reserved','accepted','started','progress','blocked','completed','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
++  for(const kind of kinds)assert(validate(JSON.parse(render({...row,kind}).body)));
++  assert.throws(()=>render({...row,seq:0}),/invalid_authorized_event_identity/);
++  assert.throws(()=>render({...row,kind:'arbitrary_event'}),/invalid_authorized_event_identity/);
++  assert.throws(()=>render({...row,at:'local time'}),/invalid_authorized_event_time/);
++  assert.throws(()=>ownerWakeEnvelope({bridge_scope:'https://hidden.invalid/',event:row}),/invalid_event_bridge_scope/);
++});
++test('stored legacy bytes are returned as-is, not transformed or re-signed here',()=>{
++  const legacyBody='{ "diagnostic": "Café" }\r\n';
++  const item=serializeOwnerWake({profile:'legacy',legacyBody,event:row});
++  assert.deepEqual(item,{contentType:'application/json',body:legacyBody});
++  assert.throws(()=>serializeOwnerWake({profile:'other',legacyBody,event:row}),/unsupported_owner_wake_profile/);
++});

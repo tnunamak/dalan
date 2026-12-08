@@ -1,0 +1,303 @@
+diff --git a/package-lock.json b/package-lock.json
+index 0fc6094..1ff47c8 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,6 +10,7 @@
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@agentclientprotocol/sdk": "1.8.0",
++        "@opentelemetry/api": "1.9.0",
+         "@tnunamak/gozar": "0.5.11",
+         "oidc-provider": "9.13.0"
+       },
+@@ -41,6 +42,15 @@
+         "zod": "^3.25.0 || ^4.0.0"
+       }
+     },
++    "node_modules/@opentelemetry/api": {
++      "version": "1.9.0",
++      "resolved": "https://registry.npmjs.org/@opentelemetry/api/-/api-1.9.0.tgz",
++      "integrity": "sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=8.0.0"
++      }
++    },
+     "node_modules/@tnunamak/gozar": {
+       "version": "0.5.11",
+       "resolved": "https://registry.npmjs.org/@tnunamak/gozar/-/gozar-0.5.11.tgz",
+diff --git a/package.json b/package.json
+index c82f9bc..e3b9774 100644
+--- a/package.json
++++ b/package.json
+@@ -57,6 +57,7 @@
+   },
+   "dependencies": {
+     "@agentclientprotocol/sdk": "1.8.0",
++    "@opentelemetry/api": "1.9.0",
+     "@tnunamak/gozar": "0.5.11",
+     "oidc-provider": "9.13.0"
+   },
+diff --git a/src/phase-trace.mjs b/src/phase-trace.mjs
+index d795f06..3770e90 100644
+--- a/src/phase-trace.mjs
++++ b/src/phase-trace.mjs
+@@ -11,9 +11,10 @@ const OFFER_ALERT_INTERVAL_MS=30*60_000;
+ const HANDOFF_BACKOFF_MS=5*60_000;
+ const iso=ms=>new Date(ms).toISOString();
+ const gap=(from,to)=>from==null||to==null?null:Math.round(to-from);
+-export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
++export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null}) {
+   // Telemetry only: a failing log write (full disk, missing directory) must never change a tool result or a wake delivery.
+   const log=entry=>{try{write(entry);}catch{}};
++  const trace=(event,...fields)=>{try{telemetry?.[event]?.(...fields);}catch{}};
+   const listed=new Map(),woke=new Map(),fresh=new Map(),active=new Map(),offers=new Map(),lastOfferAlert=new Map(),handoffBackoff=new Map();
+   const remember=(map,key,value)=>{map.set(key,value);while(map.size>max)map.delete(map.keys().next().value);};
+   // Measurement only: how long a claim goes quiet between the holder's calls. A claim that ends by cancel or lease expiry
+@@ -78,6 +79,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
+     // One wake webhook attempt. `attemptAt` is when the send began; `ackMs` is how long the receiver took to answer (null on a transport error).
+     wake({item,worker,attemptAt,ackMs,status,state}) {
+       const created=Date.parse(item.created_at);
++      trace('delivery',{requestId:item.request_id,eventId:item.id,attemptAt,endAt:now(),outcome:state==='delivered'?'delivered':'failed'});
+       log({kind:'wake_delivery',event_id:item.id,request_id:item.request_id??null,worker,wake_kind:item.wake_kind??null,state,http_status:status??null,
+         enqueued_at:item.created_at,attempt_at:iso(attemptAt),queued_to_attempt_ms:gap(created,attemptAt),ack_ms:ackMs==null?null:Math.round(ackMs)});
+       if(item.request_id&&state==='delivered'&&!woke.has(item.request_id)) remember(woke,item.request_id,{attemptAt,ackAt:ackMs==null?null:attemptAt+ackMs});
+@@ -87,6 +89,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
+       // A handoff claim has no wake and no listing of its own: whatever an earlier failed or lapsed attempt left behind is not its timing.
+       const at=now(),seen=handoff?null:listed.get(requestId)??null,wake=handoff?null:woke.get(requestId)??null,created=Date.parse(createdAt);
+       listed.delete(requestId);woke.delete(requestId);
++      trace('claim',{requestId,claimId,createdAt});
+       // Send, answer and listing are separate stamps. A row listed before the answer came back (or before the send) has no known order: null, never a negative gap.
+       const wakeToListed=wake&&wake.ackAt!=null&&seen!=null&&seen>=wake.ackAt?gap(wake.ackAt,seen):null;
+       remember(fresh,requestId,{claimId,subject,worker,at,handoff});
+@@ -98,6 +101,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000}) {
+     },
+     handoffBackingOff(worker) { return now()<(handoffBackoff.get(worker)??0); },
+     expired(requestId) {
++      trace('expire',requestId);
+       const claim=fresh.get(requestId);
+       if(claim) {
+         fresh.delete(requestId);
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..b2971b9 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -6,6 +6,7 @@ import { loopbackRequestAllowed } from './loopback.mjs';
+ import { normalizeRequestHost } from './gozar-routes.mjs';
+ import { watchServicePublication } from './route-publication.mjs';
+ import { createPhaseTrace } from './phase-trace.mjs';
++import { createBridgeTelemetry } from './bridge-telemetry.mjs';
+ import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
+ import { readEnv } from './env.mjs';
+ import http from 'node:http';
+@@ -244,7 +245,9 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
+     return {};
+   }
+ }
+-const phaseTrace = createPhaseTrace({ log });
++const bridgeTelemetry=createBridgeTelemetry();
++const traceBridge=(event,...args)=>{try{bridgeTelemetry[event](...args);}catch{}};
++const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry});
+ logShutdownSignals(log);
+ // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
+ // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
+@@ -1174,8 +1177,10 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
+ // hourly sweep retries. A repeated finish finds no row and does nothing.
+ function cleanupFinishedWorkspace(requestId) {
+   if(!workspace) return;
++  const startedAt=Date.now();
+   void workspace.removeTerminalWorkspace(requestId)
+-    .catch(error=>log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message}));
++    .then(changed=>{if(changed)traceBridge('cleanup',{requestId,startedAt,outcome:'cleaned'});})
++    .catch(error=>{traceBridge('cleanup',{requestId,startedAt,outcome:'cleanup_failed'});log({kind:'artifact_cleanup_error',request_id:requestId,reason:error.message});});
+ }
+ // A loader failure carries host paths or quotes the file. Every caller of this policy gets the Store's fixed error instead.
+ function repoPolicyFor(assignment) {
+@@ -1586,6 +1591,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+           };
+         }
+         const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,commandContext('finish',{artifact_ids:a.artifact_ids??[]}),captureEvidence,connectionId);
++        traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
+         if(receipt.deferred) return {...receipt,...repaired.marks};
+         if(batchClaimProfile&&!receipt.duplicate&&!receipt.late) {
+           if(a.outcome==='completed') pullPacing.observe(principal,'completed');
+@@ -1666,7 +1672,7 @@ async function dispatch(message,principal,signal,callId,onOffer) {
+     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
+     // legacy-v46 keeps its pinned per-worker surface for compatibility.
+     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
+-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
++    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { traceBridge('refuse',p.arguments?.request_id,p.name); const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
+     case 'events/list': return {events:[event]};
+     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
+     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
+diff --git a/docs/bridge-telemetry.md b/docs/bridge-telemetry.md
+new file mode 100644
+index 0000000..579f4bf
+--- /dev/null
++++ b/docs/bridge-telemetry.md
+@@ -0,0 +1,7 @@
++# Opt-in bridge telemetry
++
++Dalan uses the OpenTelemetry API only. It starts no collector, opens no network exporter, and does nothing unless the approved Node environment has registered a tracer provider. The bridge starts from an empty tracing context, not caller baggage. Dalan's emitted identifiers are one-way job/attempt/delivery correlations; they are not owner capabilities. Phases and outcomes use closed labels; attributes contain neither data, input/output, command, file, destination, secret, nor message or exception strings.
++
++A job span parents attempt, callback delivery and cleanup spans. A worker session explicitly reported in an authoritative finish is an invoke_agent child of the corresponding attempt; it is marked worker-reported, not a provider trace. Accepting a claim proves an attempt, not execution. A late finish cannot close a replacement attempt, and a release/expiry doesn't prove process stop. Missing/evicted state is not reconstructed into invented parentage. Delivery and cleanup are separate from the result's authority. Exporter exceptions are isolated from bridge outcomes.
++
++Run node --test src/bridge-telemetry.test.mjs, then the standard node scripts/phase-trace-test.mjs on an authorized host. [OpenTelemetry GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai).
+diff --git a/src/bridge-telemetry.mjs b/src/bridge-telemetry.mjs
+new file mode 100644
+index 0000000..7b15327
+--- /dev/null
++++ b/src/bridge-telemetry.mjs
+@@ -0,0 +1,91 @@
++import {createHash} from 'node:crypto';
++import {ROOT_CONTEXT,SpanKind,SpanStatusCode,trace} from '@opentelemetry/api';
++const id=/^[-\w:.]{1,160}$/;
++const allowedOutcomes=new Set(['completed','blocked','failed','refused','finished','delivered','uncertain','expired','late','cleaned','cleanup_failed','evicted']);
++const hash=(type,value)=>typeof value==='string'&&id.test(value)?createHash('sha256').update(type+'\0'+value).digest('hex').slice(0,32):null;
++const phaseKinds={job:SpanKind.INTERNAL,attempt:SpanKind.INTERNAL,run:SpanKind.CLIENT,delivery:SpanKind.PRODUCER,refusal:SpanKind.INTERNAL,cleanup:SpanKind.INTERNAL};
++export function createBridgeTelemetry({tracer=trace.getTracer('dalan.bridge'),spanContext=trace,now=Date.now,max=2000}={}){
++  const jobs=new Map(),attempts=new Map();
++  const protect=fn=>{try{return fn();}catch{return undefined;}};
++  function close(span,outcome,at=now()){
++    if(!span)return;
++    const name=allowedOutcomes.has(outcome)?outcome:'uncertain';
++    protect(()=>span.setAttribute('dalan.phase.outcome',name));
++    if(['failed','refused','cleanup_failed'].includes(name))protect(()=>span.setStatus({code:SpanStatusCode.ERROR}));
++    protect(()=>span.end(at));
++  }
++  function create(phase,jobId,{attempt,run,delivery,at,parent,source}={}){
++    const key=hash('job',jobId);
++    if(!key)return null;
++    const attributes={'dalan.job.correlation':key,'dalan.phase.kind':phase};
++    for(const [k,v] of Object.entries({attempt,run,delivery})){
++      const correlation=hash(k,v);if(correlation)attributes['dalan.'+k+'.correlation']=correlation;
++    }
++    if(phase==='run'){
++      attributes['gen_ai.operation.name']='invoke_agent';
++      attributes['dalan.evidence.source']=source==='worker_reported'?'worker_reported':'unobserved';
++    }
++    if(phase==='refusal')attributes['error.type']='bridge_refusal';
++    const opts={kind:phaseKinds[phase],attributes,startTime:Number.isFinite(at)?Math.min(at,now()):now()};
++    return protect(()=>tracer.startSpan(phase==='run'?'invoke_agent dalan worker':'dalan '+phase,opts,
++      parent?spanContext.setSpan(ROOT_CONTEXT,parent):ROOT_CONTEXT))??null;
++  }
++  function remember(map,key,value){
++    map.set(key,value);
++    while(map.size>max){
++      const [first,r]=map.entries().next().value;
++      map.delete(first);if(!r.closed)close(r.span,'evicted');
++    }
++  }
++  function job(key,createdAt){
++    if(!hash('job',key))return null;
++    const found=jobs.get(key);
++    if(found)return found.span;
++    const entry={span:create('job',key,{at:Date.parse(createdAt)}),closed:false};
++    remember(jobs,key,entry);
++    return entry.span;
++  }
++  return {
++    claim({requestId,claimId,createdAt}){
++      const old=attempts.get(requestId);
++      if(old?.claimId===claimId)return;
++      if(old)close(old.span,'expired');
++      const parent=job(requestId,createdAt);
++      remember(attempts,requestId,{claimId,span:create('attempt',requestId,{attempt:claimId,parent})});
++    },
++    expire(requestId){
++      const old=attempts.get(requestId);
++      if(old){close(old.span,'expired');attempts.delete(requestId);}
++    },
++    refuse(requestId,tool){
++      if(tool!=='claim'&&tool!=='finish')return;
++      const parent=tool==='finish'?attempts.get(requestId)?.span??job(requestId):job(requestId);
++      close(create('refusal',requestId,{parent}),'refused');
++    },
++    finish({requestId,claimId,receipt,outcome,session}){
++      if(!receipt||receipt.duplicate||receipt.deferred)return;
++      const old=attempts.get(requestId),target=old?.claimId===claimId?old.span:null;
++      const root=job(requestId);
++      if(receipt.late){
++        close(create('attempt',requestId,{attempt:claimId,parent:root}),'late');
++        return; // A late result cannot end a newer attempt.
++      }
++      if(!receipt.result_authority)return;
++      if(session){
++        const start=Date.parse(session.started_at),end=Date.parse(session.ended_at);
++        if(Number.isFinite(start)&&Number.isFinite(end)&&start<=end)
++          close(create('run',requestId,{attempt:claimId,run:claimId,at:start,parent:target??root,source:'worker_reported'}),outcome,Math.min(end,now()));
++      }
++      if(target){close(target,outcome);attempts.delete(requestId);}
++      const info=jobs.get(requestId);
++      if(info&&!info.closed){info.closed=true;close(root,outcome);}
++    },
++    delivery({requestId,eventId,attemptAt,endAt,outcome}){
++      const span=create('delivery',requestId,{delivery:eventId,at:attemptAt,parent:job(requestId)});
++      close(span,outcome,endAt);
++    },
++    cleanup({requestId,startedAt,outcome}){
++      close(create('cleanup',requestId,{at:startedAt,parent:jobs.get(requestId)?.span}),outcome);
++    }
++  };
++}
+diff --git a/src/bridge-telemetry.test.mjs b/src/bridge-telemetry.test.mjs
+new file mode 100644
+index 0000000..73f161d
+--- /dev/null
++++ b/src/bridge-telemetry.test.mjs
+@@ -0,0 +1,55 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {ROOT_CONTEXT,trace} from '@opentelemetry/api';
++import {createBridgeTelemetry} from './bridge-telemetry.mjs';
++import {createPhaseTrace} from './phase-trace.mjs';
++
++test('exact trace parentage and allowlisted attributes through refusal, late finish, delivery and cleanup',()=>{
++  const rows=[];
++  let now=2000;
++  const tracer={startSpan(name,options,context){
++    const line={name,options,parent:trace.getSpan(context)?.index??null,end:null,attrs:{},index:rows.length};
++    assert(context===ROOT_CONTEXT||line.parent!==null);
++    rows.push(line);
++    return {...line,setAttribute:(k,v)=>line.attrs[k]=v,setStatus:s=>line.status=s,end:time=>line.end=time};
++  }};
++  const x=createBridgeTelemetry({tracer,now:()=>now}),p=createPhaseTrace({log:()=>{},now:()=>now,telemetry:x});
++  const marker='UNIQUE_FORBIDDEN_FIXTURE';
++  const requestId='fixture_request',a='fixture_attempt_one',b='fixture_attempt_two';
++  p.wake({item:{id:'fixture_notice',request_id:requestId,created_at:new Date(1800).toISOString(),body:marker,url:marker},worker:'dot',attemptAt:1900,ackMs:100,status:200,state:'delivered'});
++  p.claimed({requestId,worker:'dot',subject:marker,claimId:a,handoff:false,createdAt:new Date(1800).toISOString()});
++  x.refuse(requestId,'finish');
++  p.expired(requestId);
++  now+=200;
++  p.claimed({requestId,worker:'dot',subject:marker,claimId:b,handoff:false,createdAt:new Date(1800).toISOString()});
++  x.finish({requestId,claimId:a,receipt:{late:true},outcome:'completed',result:marker});
++  assert.equal(rows[4].end,null,'late old finish cannot end newer attempt');
++  now+=300;
++  x.finish({requestId,claimId:b,receipt:{result_authority:true},outcome:'completed',
++    session:{started_at:new Date(2250).toISOString(),ended_at:new Date(2450).toISOString(),prompt:marker}});
++  x.cleanup({requestId,startedAt:2490,outcome:'cleaned',path:marker});
++  assert.deepEqual(rows.map(r=>[r.name,r.parent,r.attrs['dalan.phase.outcome']]),[
++    ['dalan job',null,'completed'],['dalan delivery',0,'delivered'],['dalan attempt',0,'expired'],
++    ['dalan refusal',2,'refused'],['dalan attempt',0,'completed'],['dalan attempt',0,'late'],
++    ['invoke_agent dalan worker',4,'completed'],['dalan cleanup',0,'cleaned'],
++  ]);
++  assert.equal(rows[6].options.attributes['gen_ai.operation.name'],'invoke_agent');
++  assert.equal(rows[6].options.attributes['dalan.evidence.source'],'worker_reported');
++  assert.equal(rows[6].end-rows[6].options.startTime,200);
++  const exported=JSON.stringify(rows);
++  assert.doesNotMatch(exported,new RegExp(marker+'|fixture_request|fixture_attempt_one|fixture_notice'));
++});
++test('broken exporter and privacy adapter cannot change phase outcome',()=>{
++  const logs=[];
++  const fail=()=>{throw Error('exporter failure');};
++  const tracer={startSpan(name){
++    if(name==='dalan job')return {setAttribute:fail,setStatus:fail,end:fail};
++    return fail();
++  }};
++  const x=createBridgeTelemetry({tracer,now:()=>2000,max:2});
++  const p=createPhaseTrace({log:item=>logs.push(item.kind),now:()=>2000,telemetry:x});
++  assert.doesNotThrow(()=>p.claimed({requestId:'fixture1',worker:'dot',subject:'a',claimId:'fixture_a',handoff:false,createdAt:new Date(1900).toISOString()}));
++  assert.doesNotThrow(()=>x.finish({requestId:'fixture1',claimId:'fixture_a',receipt:{result_authority:true},outcome:'completed'}));
++  assert.doesNotThrow(()=>p.expired('fixture1'));
++  assert(logs.includes('claim_phase'));
++});

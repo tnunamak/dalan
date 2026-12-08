@@ -1,0 +1,98 @@
+diff --git a/src/mcp-sdk-http.mjs b/src/mcp-sdk-http.mjs
+index 6423928..1493c74 100644
+--- a/src/mcp-sdk-http.mjs
++++ b/src/mcp-sdk-http.mjs
+@@ -1,14 +1,29 @@
+ import { once } from 'node:events';
+ import {PerRequestHTTPServerTransport,WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/server';
+ 
++export function isModernWorkerHttp(rpc,headers){
++  return rpc.method!=='initialize'&&(rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion']==='2026-07-28'||
++    headers?.['mcp-protocol-version']==='2026-07-28');
++}
++
++// The old public worker HTTP surface shipped an envelope and fixed
++// serialized discovery order before SDK adoption. Keep that wire stable
++// without touching the local stdio dialect or modern SDK discovery.
++export function workerHttpResult(rpc,headers,result) {
++  if(rpc.method==='server/discover'&&!isModernWorkerHttp(rpc,headers)){
++    const {ttlMs,cacheScope,supportedVersions,capabilities,_meta}=result;
++    return {resultType:'complete',ttlMs,cacheScope,supportedVersions,capabilities,_meta};
++  }
++  return {resultType:'complete',...result};
++}
++
+ // The caller has already bounded the body, validated the route, and resolved the
+ // authenticated principal. Do not pass its bearer/route secret into the transport.
+ export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,onFrame=()=>{}}){
+   // The SDK's legacy streamable transport will reject the 2026 header by
+   // design. The per-request transport is its modern binding.
+-  const version=rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+   const header=headers?.['mcp-protocol-version'];
+-  const modern=rpc.method!=='initialize'&&(version==='2026-07-28'||header==='2026-07-28');
++  const modern=isModernWorkerHttp(rpc,headers);
+   const sdk=modern?new PerRequestHTTPServerTransport({classification:{era:'modern',revision:'2026-07-28'},
+     responseMode:stream?'sse':'auto',keepAliveMs:0}):new WebStandardStreamableHTTPServerTransport({enableJsonResponse:!stream});
+   const normalized=new Headers({accept:'application/json, text/event-stream','content-type':'application/json'});
+diff --git a/src/server.mjs b/src/server.mjs
+index 65e1254..a9894ef 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -68,7 +68,7 @@ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-r
+ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+ import { createServiceVerifier } from '@tnunamak/gozar';
+ import { acceptsMcpEventStream } from './mcp-sse.mjs';
+-import { sdkHttpExchange, writeSdkHttpExchange } from './mcp-sdk-http.mjs';
++import { sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+ import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
+ 
+ export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
+@@ -1843,7 +1843,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+       dispatch:async message=>{
+         try {
+           const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}));
+-          return {jsonrpc:'2.0',id:message.id,result:message.method==='initialize'?result:{resultType:'complete',...result}};
++          return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
+         } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+       }});
+     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:bytes=>recordMcpResponse(res,terminal,bytes)});
+diff --git a/src/worker-http-golden.test.mjs b/src/worker-http-golden.test.mjs
+new file mode 100644
+index 0000000..0f41409
+--- /dev/null
++++ b/src/worker-http-golden.test.mjs
+@@ -0,0 +1,34 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
++import {sdkHttpExchange,workerHttpResult} from './mcp-sdk-http.mjs';
++const frozen=JSON.parse(readFileSync(new URL('../scripts/fixtures/catalog.golden.json',import.meta.url),'utf8'));
++const identity=frozen.initialize.serverInfo;
++async function exchange(method,params,headers,index){
++  const rpc={jsonrpc:'2.0',id:1,method,params};
++  const q=await sdkHttpExchange({rpc,headers,dispatch:async()=>{
++    if(index==='error')return {jsonrpc:'2.0',id:1,error:{code:-32602,message:'Safe fixture refusal'}};
++    let payload={...frozen[index]};
++    delete payload.resultType;
++    if(index==='discover')payload=await sdkDiscovery({identity,capabilities:frozen.discover.capabilities,params});
++    return {jsonrpc:'2.0',id:1,result:workerHttpResult(rpc,headers,payload)};
++  }});
++  try{assert.equal(q.response.status,200);return await q.response.json();}finally{await q.close();}
++}
++test('published legacy worker HTTP result is byte-equivalent to the frozen definitions',async()=>{
++  for(const [method,params,index] of [
++    ['server/discover',{},'discover'],['initialize',{protocolVersion:'2025-11-25'},'initialize'],
++    ['tools/list',{},'tools'],['events/list',{},'events'],
++  ]){
++    const wire=await exchange(method,params,{},index);
++    assert.equal(JSON.stringify(wire.result),JSON.stringify(frozen[index]),method);
++  }
++});
++test('modern discovery remains SDK-driven and the error never enters a success envelope',async()=>{
++  const headers={'mcp-protocol-version':'2026-07-28'};
++  const payload=await exchange('server/discover',{},headers,'discover');
++  assert.deepEqual(payload.result.supportedVersions,['2026-07-28']);
++  const error=await exchange('tools/call',{}, {},'error');
++  assert.deepEqual(error,{jsonrpc:'2.0',id:1,error:{code:-32602,message:'Safe fixture refusal'}});
++});

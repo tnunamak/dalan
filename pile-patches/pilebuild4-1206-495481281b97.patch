@@ -1,0 +1,177 @@
+diff --git a/scripts/conformance/runner.mjs b/scripts/conformance/runner.mjs
+index f0cb9d3..d7f7a5c 100644
+--- a/scripts/conformance/runner.mjs
++++ b/scripts/conformance/runner.mjs
+@@ -4,6 +4,7 @@
+ // Exit status: 0 only if every trace passes and every required fault and race variant passes or holds safety; 1 otherwise.
+ import fs from 'node:fs';
+ import path from 'node:path';
++import { pathToFileURL } from 'node:url';
+ import { execFileSync } from 'node:child_process';
+ import { DotBridgeAdapter, ERROR_MAP } from './adapter-dot-bridge.mjs';
+ import { ADAPTER_CONTRACT_VERSION, EXPECTED_TRACE_IDS, FIXTURE_PROFILE_VERSION, NATIVE_CONTRACT_VERSION, validateProfileCorpus } from './profile-version.mjs';
+@@ -142,4 +143,4 @@ async function main() {
+ }
+ import { createHash } from 'node:crypto';
+ function sha(b) { return createHash('sha256').update(b).digest('hex'); }
+-if (import.meta.url === `file://${process.argv[1]}`) main().catch(e => { console.error(e); process.exit(3); });
++if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });
+diff --git a/scripts/finish-handoff-test.mjs b/scripts/finish-handoff-test.mjs
+index 5ffe88f..b15f415 100644
+--- a/scripts/finish-handoff-test.mjs
++++ b/scripts/finish-handoff-test.mjs
+@@ -198,7 +198,8 @@ try {
+     const emptyFirst = await empty.claimNew('req_profile_empty_first');
+     const emptyReply = await empty.finish(emptyFirst);
+     assert.equal(emptyReply.next_job, undefined, JSON.stringify(emptyReply));
+-    pass('empty queue returns no next_job');
++    assert.equal(emptyReply.queue_empty, true, JSON.stringify(emptyReply));
++    pass('empty queue returns no next_job and queue_empty');
+   }
+ 
+   const b = await start('on', { finish_handoff: { wait_ms: WAIT_MS } });
+diff --git a/scripts/service-update-runtime-test.mjs b/scripts/service-update-runtime-test.mjs
+index bc702a6..b4f7c26 100644
+--- a/scripts/service-update-runtime-test.mjs
++++ b/scripts/service-update-runtime-test.mjs
+@@ -10,32 +10,74 @@ import { spawn, spawnSync } from 'node:child_process';
+ import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
+ import { initAsFiles } from '../src/as-files.mjs';
+ 
+-const unresponsiveChild = new EventEmitter();
+-Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
+-unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
+-let stopRaceTimer;
+-const stopStarted = Date.now();
+-const stopOutcome = await Promise.race([
+-  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
+-  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
+-]);
+-clearTimeout(stopRaceTimer);
+-assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+-assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+-assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+-assert.ok(Date.now() - stopStarted < 100);
+-
+-const termResponsiveChild = new EventEmitter();
+-Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
+-termResponsiveChild.kill = signal => {
+-  termResponsiveChild.signals.push(signal);
+-  termResponsiveChild.signalCode = 'SIGTERM';
+-  termResponsiveChild.emit('close', null, 'SIGTERM');
+-  return true;
++// stopChild's two shutdown phases are driven by a fake clock, never by real elapsed time: a slow runner used to
++// let the 100 ms race timer win. The clock replaces the global timers only for this section and is restored after it.
++const realSetTimeout = globalThis.setTimeout;
++const realClearTimeout = globalThis.clearTimeout;
++let fakeNow = 0;
++let nextTimerId = 1;
++const fakeTimers = new Map();
++globalThis.setTimeout = (callback, ms = 0, ...args) => {
++  const id = nextTimerId++;
++  fakeTimers.set(id, { due: fakeNow + Math.max(0, ms), run: () => callback(...args) });
++  return id;
++};
++globalThis.clearTimeout = id => { fakeTimers.delete(id); };
++const advanceFakeClock = ms => {
++  const target = fakeNow + ms;
++  for (;;) {
++    let earliest = null;
++    for (const [id, timer] of fakeTimers) if (timer.due <= target && (earliest === null || timer.due < earliest[1].due)) earliest = [id, timer];
++    if (!earliest) break;
++    fakeNow = earliest[1].due;
++    fakeTimers.delete(earliest[0]);
++    earliest[1].run();
++  }
++  fakeNow = target;
++};
++// Drive a stopChild promise to settlement on the fake clock: each step fires the next due timer, then yields so the
++// promise continuations that arm the next phase run before the clock moves again.
++const driveStopChild = async promise => {
++  let settled = false;
++  let outcome;
++  let failure;
++  promise.then(value => { settled = true; outcome = value; }, error => { settled = true; failure = error; });
++  for (let steps = 0; !settled && steps < 10; steps++) {
++    let nextDue = Infinity;
++    for (const timer of fakeTimers.values()) nextDue = Math.min(nextDue, timer.due);
++    if (nextDue !== Infinity) advanceFakeClock(nextDue - fakeNow);
++    await Promise.resolve();
++    await Promise.resolve();
++  }
++  assert.ok(settled, 'stopChild must settle on the fake clock without real time passing');
++  if (failure) throw failure;
++  return outcome;
+ };
+-assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
+-assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
+-assert.equal(termResponsiveChild.listenerCount('close'), 0);
++try {
++  const unresponsiveChild = new EventEmitter();
++  Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
++  unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
++  const stopOutcome = await driveStopChild(stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }));
++  assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
++  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
++  assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
++  assert.equal(fakeNow, 20, 'both shutdown phases ran on the fake clock: 10 ms TERM wait + 10 ms KILL wait');
++
++  const termResponsiveChild = new EventEmitter();
++  Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
++  termResponsiveChild.kill = signal => {
++    termResponsiveChild.signals.push(signal);
++    termResponsiveChild.signalCode = 'SIGTERM';
++    termResponsiveChild.emit('close', null, 'SIGTERM');
++    return true;
++  };
++  assert.equal(await stopChild(termResponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }), true);
++  assert.deepEqual(termResponsiveChild.signals, ['SIGTERM'], 'a child that closes on SIGTERM must not receive SIGKILL');
++  assert.equal(termResponsiveChild.listenerCount('close'), 0);
++} finally {
++  globalThis.setTimeout = realSetTimeout;
++  globalThis.clearTimeout = realClearTimeout;
++}
+ 
+ // BEGIN isolated registry redirect check
+ {
+diff --git a/src/nr-4e9f9225.test.mjs b/src/nr-4e9f9225.test.mjs
+new file mode 100644
+index 0000000..5f607a5
+--- /dev/null
++++ b/src/nr-4e9f9225.test.mjs
+@@ -0,0 +1,35 @@
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { fileURLToPath } from 'node:url';
++
++// F-4435db94: the runner's entry-point guard compared import.meta.url
++// (canonical file URL: symlinks resolved, characters percent-encoded)
++// against a raw `file://` + process.argv[1]. Invoked through a symlinked
++// directory, the spellings differ, main() never runs, and the process
++// exits 0 silently -- a false success with no checks run.
++const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++
++test('runner runs when invoked through a symlinked path', () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nr-4e9f9225-'));
++  try {
++    const link = path.join(dir, 'repo');
++    fs.symlinkSync(repo, link, 'dir');
++    const cli = spawnSync(process.execPath, [
++      path.join(link, 'scripts', 'conformance', 'runner.mjs'),
++      '--traces', 'T01', '--no-diagnostic',
++    ], { cwd: repo, encoding: 'utf8', timeout: 120_000 });
++    assert.match(
++      cli.stdout,
++      /GATE FAILURE: incomplete trace selection: expected all 42 manifest traces/,
++      cli.stderr || cli.stdout,
++    );
++    assert.match(cli.stdout, /variant evidence missing/);
++    assert.equal(cli.status, 1, cli.stderr || cli.stdout);
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});

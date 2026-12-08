@@ -1,0 +1,271 @@
+diff --git a/docs/a2a-owner-worker.md b/docs/a2a-owner-worker.md
+index ab6c48f..15aab24 100644
+--- a/docs/a2a-owner-worker.md
++++ b/docs/a2a-owner-worker.md
+@@ -1,7 +1,7 @@
+ # Explicit local A2A worker step
+ 
+ No route runs unless the bridge operator explicitly configures one new worker,
+-outside the existing Dot and Muse workers, with the bridge's built-in auth,
++outside the existing built-in workers, with the bridge's built-in auth,
+ normal worker connection/claim and a destination disclosure whose provider is
+ the exact approved HTTPS endpoint. The requester approves the destination
+ revision on normal submission. The worker still acquires its ordinary lane.
+@@ -22,7 +22,7 @@ Actions: `offer`, `inspect`, `recover` (original `operation_id`),
+ original lease is live. After a lost reply, recover the same operation; without
+ a provider-specific qualified proof it may remain unresolved. A new claim
+ must not resend the offer. Remote cancel acknowledgment is not physical stop
+-or automatic local cancellation. Existing Dot/Muse lanes are unchanged.
++or automatic local cancellation. Existing built-in worker lanes are unchanged.
+ 
+ Host fixture: `node --test src/a2a-owner-worker.test.mjs src/a2a-worker-adapter.test.mjs`.
+ It uses a fake SDK transport and a disposable Store; it sends no live work.
+diff --git a/docs/a2a-worker-adapter.md b/docs/a2a-worker-adapter.md
+index 112ab26..5df8601 100644
+--- a/docs/a2a-worker-adapter.md
++++ b/docs/a2a-worker-adapter.md
+@@ -1,6 +1,6 @@
+ # Outbound worker adapter
+ 
+-Use `createApprovedA2aClient` with the owner-approved HTTPS interface and a destination-scoped authenticated fetch from existing configuration. The negotiated official SDK transport is A2A 1.0 JSON-RPC/HTTP, not an arbitrary URL or an alternate authentication flow. `bindStoreA2aWorker` is the integration entry for a qualified host lane holding the current Dalan claim. Bind the exact worker, connection, approved destination and deadline before use. No existing Dot/Muse adapter is replaced or opted in.
++Use `createApprovedA2aClient` with the owner-approved HTTPS interface and a destination-scoped authenticated fetch from existing configuration. The negotiated official SDK transport is A2A 1.0 JSON-RPC/HTTP, not an arbitrary URL or an alternate authentication flow. `bindStoreA2aWorker` is the integration entry for a qualified host lane holding the current Dalan claim. Bind the exact worker, connection, approved destination and deadline before use. No existing built-in worker adapter is replaced or opted in.
+ 
+ Offer a bounded already-authorized text assignment; this adapter never follows file paths or loads file URLs. Acceptance results carry remote task/context IDs. After a lost response, preserve the original operation ID and query qualified independent reconciliation evidence. Generic A2A does not promise lookup by message ID, so an unknown stays unknown and no new key/claim can silently start another remote task. Declaring a client qualified is not itself evidence of acceptance or remote deduplication.
+ 
+diff --git a/docs/design/target-architecture-v3.md b/docs/design/target-architecture-v3.md
+index 582d600..ac4049b 100644
+--- a/docs/design/target-architecture-v3.md
++++ b/docs/design/target-architecture-v3.md
+@@ -159,11 +159,11 @@ Prior art checked against the Divan remote-delegation taxonomy and December 5 re
+ | Register extension and taxonomy | Release choice and assumption | Reject or hold on this evidence |
+ |---|---|---|
+ | Rv3-A: Native requester boundary (D4, D8, D15, D17, D18; P1/P5/P6) | Ship one Dalan type per target host, generated from one shared skill and contract. Claude Code uses Agent/SendMessage and Codex uses native spawn/follow-up; T3 stays native ACP. Gemini CLI's remote-agent candidate uses the A2A requester face below; Pi, OpenCode, Goose, Amp, Kiro, Factory, Cursor, and GitHub Copilot CLI use their documented native extension or plain MCP, with the actual host mapping named in its record. No redirect hook, duplicate harness or separate work identity. Plain MCP remains an explicit choice when native Tasks is not required. | Per host, schema/package fixture followed by one exact installed execution: native activation if claimed, selected bytes, pending wait/reconnect, original report digest/receipt, actually applied decision and distinct follow-up on the same handle. Fail on a second native child or new logical work after an unresolved offer. A fixture pass cannot validate host inheritance. |
+-| Rv3-B: Private context and answers (D0/D1, D7, D12/D19; P1/P7) | Support at least 64 KiB of explicit selected Markdown/text, keeping its digest, even when it mentions a plausible filename or local path. File selection is still rooted, explicit and policy checked; real credential files and recognized sensitive content are withheld, and text is not authorization. Preserve the exact admitted Dot/Muse answer and notes only on the original-owner path, including recovery and sealed archive. Other views retain their prior disclosure controls. Describe refusals with a closed cause, remedy and whether work could have been accepted. | Prove exact boundary bytes and plus-one typed refusal; rooted mention can't read disk; forbidden file yields zero bytes and no job when context is required. Compare owner result/digest before and after restart and archive download; wrong-owner, worker, shared destination and ordinary artifact must not get the exact owner view. Fail if a refusal presents unsafe retry as actionable. |
++| Rv3-B: Private context and answers (D0/D1, D7, D12/D19; P1/P7) | Support at least 64 KiB of explicit selected Markdown/text, keeping its digest, even when it mentions a plausible filename or local path. File selection is still rooted, explicit and policy checked; real credential files and recognized sensitive content are withheld, and text is not authorization. Preserve the exact admitted worker answer and notes only on the original-owner path, including recovery and sealed archive. Other views retain their prior disclosure controls. Describe refusals with a closed cause, remedy and whether work could have been accepted. | Prove exact boundary bytes and plus-one typed refusal; rooted mention can't read disk; forbidden file yields zero bytes and no job when context is required. Compare owner result/digest before and after restart and archive download; wrong-owner, worker, shared destination and ordinary artifact must not get the exact owner view. Fail if a refusal presents unsafe retry as actionable. |
+ | Rv3-C: MCP serving (D8, D11, D18; P3/P6/P8) | Replace stdio and HTTP transport framing with the maintained SDK while preserving the existing Dalan dispatch, repertoire, authentication, deadlines and durable receipts. Validate exact discovery for both, preserve legacy initialize and keep the Tasks projection on 2026-07-28 only with its negotiated extension. Use protocol-provided refresh notifications where actually supported; a product web event is not protocol list-change proof. | Validate against pinned schemas; strict legacy and modern client reconnects must recover one job. Require exact route proof for Codex 0.174.0 discovery and MCP schema refresh, plus networked SSE/ACP regression. Fail if required-but-unsupported Tasks creates work or HTTP/catalog auth changes. |
+ | Rv3-D: Identity, catch-up and interaction (D4/D5, D9/D11, D12; P1–P5/P8) | Logical job survives attempt/run identity. Keep owner-scoped monotonically sequenced catch-up, with a progressing cursor when a filtered page is empty or short and has_more. Backfill legacy history without granting authority. Use closed clarification and decision outcomes, including decline and timeout; replays and expired writers remain fenced. | Old DB restart recovers the same job/attempt and misses no event; foreign owner's read denied; duplicate answer returns original disposition; expired writer refused; accepted-but-unstarted loss never counted as work. Test empty-page cursor progression, lost reply and withdrawal races. |
+ | Rv3-E: Public contracts and delivery (D8, D11, D16/D18; P3/P6/P8) | HTTP uses [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html) machine-readable errors and [OpenAPI](https://spec.openapis.org/oas/latest.html) for its negotiated face. Notifications use [Standard Webhooks](https://www.standardwebhooks.com/) signatures and [CloudEvents](https://cloudevents.io/) with [AsyncAPI](https://www.asyncapi.com/) event contracts. Do not promote acceptance of a callback to consumption. Preserve historical receipts and compatibility routes. | Exact problem type/status/receipt from no-op versus uncertain mutation fixtures. Verify signature, freshness, deduplication, destination and restart on a fixture, then one actual delivery. An old connector's trusted envelope does not make a new destination authorized. |
+-| Rv3-F: Adapters and A2A (D4, D8, D12/D14/D17/D18; P1/P3/P6/P7) | One worker-adapter contract for offer, accept, questions, result, cancel and recover; preserve existing Dot/Muse behavior. Outbound A2A consumes a remote worker; inbound A2A lets a requester recover Dalan work. Use [A2A](https://a2a-protocol.org/latest/specification/) SDK at the negotiated version. A remote Task maps to a job/attempt, a context to authorized continuation, and a follow-up to a distinct Task with a stable operation key. | Two directions separately: lost reply, exact replay, cross-owner context refusal, question→answer→terminal and explicit stop request without observed stop. Restart evidence must join original receipt, remote identity, and owner. Gemini CLI remote schema/runtime proof remains separate from the package fixture. |
++| Rv3-F: Adapters and A2A (D4, D8, D12/D14/D17/D18; P1/P3/P6/P7) | One worker-adapter contract for offer, accept, questions, result, cancel and recover; preserve existing built-in worker behavior. Outbound A2A consumes a remote worker; inbound A2A lets a requester recover Dalan work. Use [A2A](https://a2a-protocol.org/latest/specification/) SDK at the negotiated version. A remote Task maps to a job/attempt, a context to authorized continuation, and a follow-up to a distinct Task with a stable operation key. | Two directions separately: lost reply, exact replay, cross-owner context refusal, question→answer→terminal and explicit stop request without observed stop. Restart evidence must join original receipt, remote identity, and owner. Gemini CLI remote schema/runtime proof remains separate from the package fixture. |
+ | Rv3-G: Diagnostics without private content (D7, D11, D15/D16/D19; P4/P7/P8) | Use [OpenTelemetry GenAI](https://opentelemetry.io/docs/specs/semconv/gen-ai/) with versioned metadata and no prompts, report prose, file contents, tokens, or user-owned paths. Operator evidence names current receipt/state and known cause, not inferred failure. DPoP, token exchange, new runtime attestations and new policy authority are deferred; no prerequisite is smuggled into this release. | Telemetry payload allow-list plus recognizable inert leak controls; same outcome recoverable when telemetry is absent. A metric is not an authority, execution receipt, or external stop observation. |
+ 
+ | Rv3-H: Worker release instructions (D8/D11/D16/D18; P3/P6/P8) | The bridge serves the current instructions and release identity to authenticated workers on claim and get. A sent refresh notification and a worker's observed use of a release are separate facts. A stale schema has a typed recovery action. Remove dependence on instructions copied to provider settings after each connector proves the bridge path. | On the same route and connection, compare old and new list metadata across a refresh notification. If the connector requires a manual refresh, record the working action. After each switch require one probe per enabled worker to report the exact release. Missing evidence leaves the worker's reported release unknown. |
+diff --git a/docs/ordinary-worker-release-canary.md b/docs/ordinary-worker-release-canary.md
+index 0cc2e63..0c7f640 100644
+--- a/docs/ordinary-worker-release-canary.md
++++ b/docs/ordinary-worker-release-canary.md
+@@ -1,8 +1,8 @@
+ # Post-cutover receipt probes without optional connector metadata
+ 
+-Use after an explicitly authorized release activation only. Do not let the installer automatically create work. Both Dot and Muse must remain enabled for this two-worker release gate. A single healthy route, an old release, an unclaimed probe, or timeout is not qualified.
++Use after an explicitly authorized release activation only. Do not let the installer automatically create work. Both built-in workers must remain enabled for this two-worker release gate. A single healthy route, an old release, an unclaimed probe, or timeout is not qualified.
+ 
+-Put the exact current serving release ID from trusted private owner status and the independently recorded activation UTC time in a private local JSON file. Provide principals.dot.subject and principals.muse.subject from each worker's verified authenticated registration, and connection_id where known. These are identity references, not credentials. Never substitute the local principal or copy an expected subject from an untrusted result.
++Put the exact current serving release ID from trusted private owner status and the independently recorded activation UTC time in a private local JSON file. Under `principals`, use the exact built-in keys `dot` and `muse`; each entry takes `subject` from that worker's verified authenticated registration and `connection_id` where known. These are identity references, not credentials. Never substitute the local principal or copy an expected subject from an untrusted result.
+ 
+     node scripts/worker-probe-canary.mjs submit-authorized PRIVATE_PLAN.json
+     node scripts/worker-probe-canary.mjs verify PRIVATE_PLAN.json
+diff --git a/docs/worker-catalog-listen.md b/docs/worker-catalog-listen.md
+index 1c3223c..9232f7a 100644
+--- a/docs/worker-catalog-listen.md
++++ b/docs/worker-catalog-listen.md
+@@ -2,6 +2,6 @@
+ 
+ A worker that explicitly negotiates MCP 2026-07-28 and is authenticated with the existing read scope can POST `subscriptions/listen` on its existing MCP endpoint. Opt in to `notifications.toolsListChanged` in the standard filter. The maintained SDK emits the acknowledgement first, then matching `notifications/tools/list_changed` with the same subscription ID and a stable Dalan activation event ID. The listener is short-lived (up to a minute) and bounded. Reconnect and relist using the normal SDK path. No new OAuth, URL, webhook destination, or job is required. Replays from the same activation keep their event ID; acknowledgement of the subscription does not confirm catalog refresh.
+ 
+-Legacy initialize and request-only clients do not receive a new listener capability. On ChatGPT web, use Plugins, open the existing custom MCP connection, select Refresh, and open a fresh chat before verifying advertised tools. One-shot Muse must explicitly relist and update any configured tool-name allowlist. No automatic receipt is claimed for Dot or Muse. The release canary remains independent of this notification.
++Legacy initialize and request-only clients do not receive a new listener capability. On ChatGPT web, use Plugins, open the existing custom MCP connection, select Refresh, and open a fresh chat before verifying advertised tools. One-shot Muse must explicitly relist and update any configured tool-name allowlist. No automatic receipt is claimed for either built-in client. The release canary remains independent of this notification.
+ 
+ Protocol: MCP 2026-07-28 subscriptions/listen and the maintained [SDK subscription guide](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/clients/subscriptions.md).
+diff --git a/docs/worker-release-canary.md b/docs/worker-release-canary.md
+index 5a89fc4..938b532 100644
+--- a/docs/worker-release-canary.md
++++ b/docs/worker-release-canary.md
+@@ -4,12 +4,12 @@ A worker gets the installed instruction body and release/digest pair with an aut
+ 
+ At authorized cutover, establish one opaque unique release activation ID in the bridge service environment as DALAN_RELEASE_ACTIVATION_ID. Reuse it across service restart on that same cutover and rotate it on a new deployment, even with identical package bytes. Record the installed package and the bridge's worker_instruction_release.release_id from the private owner status at cutover. Without the activation ID, canary verification deliberately fails.
+ 
+-For Dot and Muse independently, let their already approved client fetch an ordinary existing claim/get state; a canary only needs a later successful read-only get or list_pending with the exact dev.dalan/worker-release metadata. Do not submit new work, start a model session, run code on behalf of the worker, echo for the worker, or fabricate a receipt from the owner. If a client strips or can't echo metadata, keep that worker unverified. Capture owner status JSON privately and run:
++For each built-in worker independently, let their already approved client fetch an ordinary existing claim/get state; a canary only needs a later successful read-only get or list_pending with the exact dev.dalan/worker-release metadata. Do not submit new work, start a model session, run code on behalf of the worker, echo for the worker, or fabricate a receipt from the owner. If a client strips or can't echo metadata, keep that worker unverified. Capture owner status JSON privately and run:
+ 
+     node scripts/verify-worker-instruction-canary.mjs SERVING_RELEASE_ID OWNER_STATUS.json
+ 
+ Require both authenticated later echoes for that exact serving activation; a socket write alone fails. The status separates sent_at, acknowledged_at and work_observed_at; the latter is only an authenticated successful scoped workspace operation, not a guarantee of the worker's internal reasoning. Never treat notification delivery, an old release, or local fixtures as a canary pass.
+ 
+-For current Dot, automatic MCP relisting is unobserved. The documented manual web path is ChatGPT Plugins, open the existing custom MCP connection, Refresh, then a new chat; this does not prove an existing Dot binding updated. For the observed one-shot Muse client, explicitly list tools on its next connection and update its client-side name allowlist if new tool names are expected. It doesn't have a continuous notification listener. Both routes need the new serving evidence above.
++For the hosted ChatGPT worker, automatic MCP relisting is unobserved. The documented manual web path is ChatGPT Plugins, open the existing custom MCP connection, Refresh, then a new chat; this does not prove an existing hosted worker binding updated. For the observed one-shot worker client, explicitly list tools on its next connection and update its client-side name allowlist if new tool names are expected. It doesn't have a continuous notification listener. Both routes need the new serving evidence above.
+ 
+ For the SDK integration lane, replayCatalogEvent is the session hook: pass the authenticated principal, transport session ID, negotiated listChanged eligibility, and SDK notification sender. The same release produces a stable event ID across reconnect and is deduplicated for each verified session, but an uncertain send can replay the same event. Do not advertise listChanged on the current one-request worker methods solely because this hook exists. A transport that does not hold an eligible session uses the manual path.
+diff --git a/src/worker-push-status.test.mjs b/src/worker-push-status.test.mjs
+index f269def..058d263 100644
+--- a/src/worker-push-status.test.mjs
++++ b/src/worker-push-status.test.mjs
+@@ -14,14 +14,14 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
+   const dir=mkdtempSync(join(tmpdir(),'dalan-push-status-fixture-'));
+   let now=Date.parse('2026-12-05T00:00:00.000Z');
+   const connections=worker=>({issuer:'inert',subject:worker+'_subject',client_id:'fixture'});
+-  const names=['dot','muse','poller','quiet','revoked','untouched'];
++  const names=['ready','expired','poller','quiet','revoked','untouched'];
+   const workers=parseWorkers({workers:Object.fromEntries(names.map(w=>[w,{connections:[connections(w)]}])),default_execution:'none'});
+   const store=new Store(join(dir,'bridge.db'),{workers,now:()=>now});
+   const submit=(id,w)=>store.submit(assignment(id),{mode:'none'},null,'fixture owner',false,null,'normal',null,assignment(id),null,w);
+   const sub=(w,expiry)=>store.subscribe('sub_'+w,'https://fixture.invalid/hook','inert fixture secret',at(expiry),connections(w).subject,w,connections(w));
+   try{
+     for(const w of names.filter(w=>w!=='untouched'))submit('fixture_'+w,w);
+-    sub('dot',now+60_000);sub('muse',now+1_000);sub('revoked',now+60_000);
++    sub('ready',now+60_000);sub('expired',now+1_000);sub('revoked',now+60_000);
+     store.unsubscribe('sub_revoked');
+     store.recordWorkerCall(connections('poller').subject,'list_pending','poller');
+     store.claim('fixture_quiet','claimer',connections('quiet').subject,8,undefined,'quiet');
+@@ -29,11 +29,11 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
+     store.db.prepare("INSERT INTO pr_claim_blocks VALUES(?,?,?,?)").run('fixture_blocked','pinned','observed',at(now));
+     now+=2_000;
+     const by=store.status().by_worker;
+-    assert.equal(by.dot.event_subscription.state,'live_verified');
+-    assert.equal(by.dot.queued_without_active_subscription,false);
+-    assert.equal(by.muse.event_subscription.state,'expired');
+-    assert.equal(by.muse.event_subscription.last_expired_at,at(now-1000));
+-    assert.equal(by.muse.event_subscription.alert,'queued_without_previously_verified_push');
++    assert.equal(by.ready.event_subscription.state,'live_verified');
++    assert.equal(by.ready.queued_without_active_subscription,false);
++    assert.equal(by.expired.event_subscription.state,'expired');
++    assert.equal(by.expired.event_subscription.last_expired_at,at(now-1000));
++    assert.equal(by.expired.event_subscription.alert,'queued_without_previously_verified_push');
+     assert.equal(by.revoked.event_subscription.state,'revoked');
+     assert.equal(by.poller.event_subscription.state,'polling_observed_push_unverified');
+     assert.ok(by.poller.event_subscription.last_poll_at);
+@@ -41,12 +41,12 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
+     assert.equal(by.quiet.event_subscription.eligible_queued,0);
+     assert.equal(by.quiet.event_subscription.alert,null);
+     assert.equal(by.untouched.event_subscription.alert,null);
+-    assert(!JSON.stringify(by.muse.event_subscription).includes('fixture.invalid'));
++    assert(!JSON.stringify(by.expired.event_subscription).includes('fixture.invalid'));
+     const printed=formatStatusSummary(store.status(),{home:dir,now});
+-    assert.match(printed,/Worker muse: .*no verified push \(last subscription expired\)/);
++    assert.match(printed,/Worker expired: .*no verified push \(last subscription expired\)/);
+     assert.match(printed,/Worker poller: .*no verified push \(polling observed\)/);
+     assert.doesNotMatch(printed,/Worker quiet: .*no verified push/);
+-    assert.equal(store.get('fixture_muse').status,'queued');
++    assert.equal(store.get('fixture_expired').status,'queued');
+   }finally{store.db.close();rmSync(dir,{recursive:true,force:true});}
+ });
+ test('unmanaged route labels the observation without naming a provider failure',()=>{
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+index f6658d9..554035d 100644
+--- a/src/worker-release-instructions.test.mjs
++++ b/src/worker-release-instructions.test.mjs
+@@ -7,29 +7,29 @@ import {DatabaseSync} from 'node:sqlite';
+ import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply} from './worker-release-instructions.mjs';
+ import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
+ const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
+-const dot={subject:'observed-dot',client_id:'client-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
+-  muse={subject:'observed-muse',client_id:'client-muse',issuer:'fixture-issuer',worker:'muse',connection_id:'muse-original'};
++const firstWorker={subject:'observed-first',client_id:'client-first',issuer:'fixture-issuer',worker:'dot',connection_id:'first-original'},
++  secondWorker={subject:'observed-second',client_id:'client-second',issuer:'fixture-issuer',worker:'muse',connection_id:'second-original'};
+ const create=(db,extra={})=>createWorkerInstructionRelease(db,{version:'0.9.12',activation:'install-fixture-a',tools,...extra});
+ test('same release restarts; receipt and later work are different evidence',()=>{
+   const root=mkdtempSync(join(tmpdir(),'worker-release-fixture-')),file=join(root,'status.db');
+   let db=new DatabaseSync(file),old=create(db);
+   try{
+-    assert(old.pending(dot).instructions);
+-    assert.equal(old.observed(dot,old.metadata),false);
+-    assert.equal(old.sent(dot),true);
+-    assert.equal(old.observed({...dot,connection_id:'other'},old.metadata),false);
+-    assert.equal(old.observed(dot,old.metadata),true);
+-    assert.equal(old.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].work_observed_at,null);
++    assert(old.pending(firstWorker).instructions);
++    assert.equal(old.observed(firstWorker,old.metadata),false);
++    assert.equal(old.sent(firstWorker),true);
++    assert.equal(old.observed({...firstWorker,connection_id:'other'},old.metadata),false);
++    assert.equal(old.observed(firstWorker,old.metadata),true);
++    assert.equal(old.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).workers[0].work_observed_at,null);
+     db.close();db=new DatabaseSync(file);
+     const restored=create(db);
+     assert.deepEqual(restored.metadata,old.metadata);
+-    assert.equal(restored.observed(dot,restored.metadata,{worked:true}),true);
+-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,false);
+-    restored.sent(muse);restored.observed(muse,restored.metadata);
+-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,true);
++    assert.equal(restored.observed(firstWorker,restored.metadata,{worked:true}),true);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]})},restored.metadata.release_id).pass,false);
++    restored.sent(secondWorker);restored.observed(secondWorker,restored.metadata);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]})},restored.metadata.release_id).pass,true);
+     const fresh=create(db,{activation:'install-fixture-b'});
+     assert.notEqual(fresh.metadata.release_id,restored.metadata.release_id);
+-    assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[dot,muse]}).canary_pass,false);
++    assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).canary_pass,false);
+   }finally{db.close();rmSync(root,{recursive:true,force:true});}
+ });
+ test('only a known incompatible exact schema is refused; absent/unknown legacy metadata still works',()=>{
+@@ -37,12 +37,12 @@ test('only a known incompatible exact schema is refused; absent/unknown legacy m
+   try{
+     const old=create(db);
+     const next=create(db,{tools:[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]]});
+-    assert.equal(next.refusal(dot,undefined,'claim'),null);
+-    assert.equal(next.refusal(dot,{release_id:'0'.repeat(64)},'claim'),null);
+-    assert.equal(next.refusal(dot,old.metadata,'finish'),null);
+-    assert.equal(next.refusal(dot,old.metadata,'claim').code,'refresh_your_tools');
+-    assert.equal(next.refusal(dot,old.metadata,'claim').accepted,false);
+-    assert.equal(next.pending({...dot,local:true}),null);
++    assert.equal(next.refusal(firstWorker,undefined,'claim'),null);
++    assert.equal(next.refusal(firstWorker,{release_id:'0'.repeat(64)},'claim'),null);
++    assert.equal(next.refusal(firstWorker,old.metadata,'finish'),null);
++    assert.equal(next.refusal(firstWorker,old.metadata,'claim').code,'refresh_your_tools');
++    assert.equal(next.refusal(firstWorker,old.metadata,'claim').accepted,false);
++    assert.equal(next.pending({...firstWorker,local:true}),null);
+   }finally{db.close();}
+ });
+ test('notification replay yields stable ID, is not receipt proof, and needs a live capable session',async()=>{
+@@ -50,14 +50,14 @@ test('notification replay yields stable ID, is not receipt proof, and needs a li
+   try {
+     const a=create(db),seen=[];
+     const send=async frame=>{seen.push(frame);};
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001'},send),false);
+-    await assert.rejects(a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},async()=>{throw Error('closed');}));
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),true);
+-    assert.equal(await create(db).replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),false);
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session002',toolsListChanged:true},send),true);
++    assert.equal(await a.replayCatalogEvent(firstWorker,{sessionId:'session001'},send),false);
++    await assert.rejects(a.replayCatalogEvent(firstWorker,{sessionId:'session001',toolsListChanged:true},async()=>{throw Error('closed');}));
++    assert.equal(await a.replayCatalogEvent(firstWorker,{sessionId:'session001',toolsListChanged:true},send),true);
++    assert.equal(await create(db).replayCatalogEvent(firstWorker,{sessionId:'session001',toolsListChanged:true},send),false);
++    assert.equal(await a.replayCatalogEvent(firstWorker,{sessionId:'session002',toolsListChanged:true},send),true);
+     assert.deepEqual(seen[0],seen[1]);
+     assert.equal(seen[0].method,'notifications/tools/list_changed');
+-    assert.equal(a.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].acknowledged_at,null);
++    assert.equal(a.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).workers[0].acknowledged_at,null);
+   }finally{db.close();}
+ });
+ 
+@@ -65,21 +65,21 @@ test('rotated/revoked connection loses credit; stale/wrong or ambiguous identiti
+   const db=new DatabaseSync(':memory:');
+   try{
+     const release=create(db);
+-    for(const p of [dot,muse]){release.sent(p);assert.equal(release.observed(p,release.metadata),true);}
++    for(const p of [firstWorker,secondWorker]){release.sent(p);assert.equal(release.observed(p,release.metadata),true);}
+     const status=targets=>release.status(['dot','muse'],{currentPrincipals:targets});
+-    assert.equal(status([dot,muse]).canary_pass,true);
+-    const rotated={...dot,connection_id:'dot-rotated'};
+-    assert.equal(status([rotated,muse]).workers[0].identity_binding,'current');
+-    assert.equal(status([rotated,muse]).workers[0].historical_receipt_count,1);
+-    assert.equal(status([rotated,muse]).workers[0].acknowledged_at,null);
+-    assert.equal(status([rotated,muse]).canary_pass,false);
+-    assert.equal(status([dot,rotated,muse]).workers[0].identity_binding,'unknown');
+-    assert.equal(status([{...dot,connection_id:null},muse]).canary_pass,false);
++    assert.equal(status([firstWorker,secondWorker]).canary_pass,true);
++    const rotated={...firstWorker,connection_id:'first-rotated'};
++    assert.equal(status([rotated,secondWorker]).workers[0].identity_binding,'current');
++    assert.equal(status([rotated,secondWorker]).workers[0].historical_receipt_count,1);
++    assert.equal(status([rotated,secondWorker]).workers[0].acknowledged_at,null);
++    assert.equal(status([rotated,secondWorker]).canary_pass,false);
++    assert.equal(status([firstWorker,rotated,secondWorker]).workers[0].identity_binding,'unknown');
++    assert.equal(status([{...firstWorker,connection_id:null},secondWorker]).canary_pass,false);
+     assert.equal(release.observed(rotated,release.metadata),false);
+     release.sent(rotated);
+     assert.equal(release.observed({...rotated,client_id:'wrong'},release.metadata),false);
+     assert.equal(release.observed(rotated,release.metadata),true);
+-    assert.equal(status([rotated,muse]).canary_pass,true);
++    assert.equal(status([rotated,secondWorker]).canary_pass,true);
+   }finally{db.close();}
+ });
+ test('builtin binding source excludes revoked, expired and other-resource grants; tool refusal is not uptake',()=>{

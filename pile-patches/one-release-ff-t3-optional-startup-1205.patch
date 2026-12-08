@@ -1,0 +1,234 @@
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index 0bbaa9f..ca83a4e 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -20,6 +20,8 @@ import { readablePath } from './path-syntax.mjs';
+ import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
+ import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
+ import { adminSocketPathError, adminSocketPath } from './admin-socket.mjs';
++import { adminRequest, BridgeError } from './admin-request.mjs';
++export { adminRequest, BridgeError, transient } from './admin-request.mjs';
+ 
+ // Shared with external ACP adapters: integrations/t3/acp-kit.
+ export { readOrCreateSecret, ownerToken, CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock };
+@@ -36,95 +38,6 @@ export function paths(env = process.env) {
+   };
+ }
+ 
+-// ---------------------------------------------------------------- admin socket
+-export class BridgeError extends Error {
+-  constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
+-}
+-export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
+-
+-const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+-function validAdminVerdict(value) {
+-  return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
+-    Array.isArray(value.reasons) && value.reasons.every(reason =>
+-      isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
+-      (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
+-        reason.candidates.every(candidate => typeof candidate === 'string'))));
+-}
+-
+-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
+-  const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+-  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
+-  const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
+-  const url = new URL(route, 'http://localhost');
+-  const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
+-  const deadlineMs = timeoutMs ?? (pollMs ? pollMs + graceMs : baseMs);
+-  return new Promise((resolve, reject) => {
+-    const socketPathError = adminSocketPathError(socket);
+-    if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
+-    const bytes = payload ? JSON.stringify(payload) : '';
+-    let timer;
+-    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
+-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
+-    // A response intrinsically over the cap will be over it on every retry, so it is a
+-    // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
+-    // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
+-    // An interrupted response (error/aborted/deadline) remains transport and retryable.
+-    const capBytes = positive(maxResponseBytes ?? process.env.DOT_ACP_ADMIN_RESPONSE_CAP_BYTES, 16 * 1024 * 1024);
+-    const tooLarge = status => Object.assign(
+-      new BridgeError(`admin response too large: ${method} ${url.pathname} exceeds the ${capBytes}-byte response cap (HTTP ${status}); not retrying`, 'local', status),
+-      { code: 'admin_response_too_large', retryable: false, cap_bytes: capBytes });
+-    const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
+-      const chunks = [];
+-      let received = 0, capped = false;
+-      const declared = Number(res.headers['content-length']);
+-      if (Number.isFinite(declared) && declared > capBytes) {
+-        capped = true;
+-        res.destroy();
+-        req.destroy();
+-        return fail(tooLarge(res.statusCode));
+-      }
+-      res.on('data', b => {
+-        if (capped) return;
+-        received += b.length;
+-        if (received > capBytes) {
+-          capped = true;
+-          chunks.length = 0;
+-          res.destroy();
+-          req.destroy();
+-          fail(tooLarge(res.statusCode));
+-          return;
+-        }
+-        chunks.push(b);
+-      });
+-      res.on('error', error => { if (!capped) fail(error); });
+-      res.on('aborted', () => { if (!capped) fail(new Error('admin response aborted')); });
+-      res.on('end', () => {
+-        if (capped) return;
+-        clearTimeout(timer);
+-        const out = Buffer.concat(chunks).toString('utf8');
+-        let value;
+-        try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+-        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
+-        const previewSuccess = url.pathname === '/submit-preview' && res.statusCode >= 200 && res.statusCode < 300;
+-        if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
+-          return fail(new Error('invalid admin response'));
+-        }
+-        if (res.statusCode < 200 || res.statusCode >= 300) {
+-          const advice=safeRequesterAdvice(value.requester_advice);
+-          reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+-            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+-            ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+-            advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+-        }
+-        else resolve(value);
+-      });
+-    });
+-    req.on('error', fail);
+-    timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
+-    req.end(bytes);
+-  });
+-}
+-
+ // A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
+ // Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
+ // listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 29df562..f638f7b 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -19,7 +19,7 @@ import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
+ import { failureTypes } from './failure-type.mjs';
+ import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+ import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+-import { adminRequest } from './acp-bridge.mjs';
++import { adminRequest } from './admin-request.mjs';
+ import { adminSocketPath } from './admin-socket.mjs';
+ import { defaultPath, ownerReceiptFile } from './paths.mjs';
+ import { writeAtomic } from './as-files.mjs';
+diff --git a/src/server.mjs b/src/server.mjs
+index 96fb7b7..9e9df16 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -6,7 +6,7 @@ import { ACCOUNT as builtinAccount } from './as.mjs';
+ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+ import { createA2aRequester } from './a2a-requester.mjs';
+-import { adminRequest } from './acp-bridge.mjs';
++import { adminRequest } from './admin-request.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+diff --git a/src/admin-request.mjs b/src/admin-request.mjs
+new file mode 100644
+index 0000000..9296439
+--- /dev/null
++++ b/src/admin-request.mjs
+@@ -0,0 +1,93 @@
++import http from 'node:http';
++import { safeRequesterAdvice } from './requester-advice.mjs';
++import { adminSocketPathError } from './admin-socket.mjs';
++
++// ---------------------------------------------------------------- admin socket
++export class BridgeError extends Error {
++  constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
++}
++export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
++
++const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
++function validAdminVerdict(value) {
++  return ['admissible', 'clarify', 'reject', 'defer'].includes(value.verdict) &&
++    Array.isArray(value.reasons) && value.reasons.every(reason =>
++      isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
++      (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
++        reason.candidates.every(candidate => typeof candidate === 'string'))));
++}
++
++export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
++  const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
++  const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
++  const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
++  const url = new URL(route, 'http://localhost');
++  const pollMs = url.pathname === '/wait' ? positive(url.searchParams.get('timeout'), 30) * 1000 : 0;
++  const deadlineMs = timeoutMs ?? (pollMs ? pollMs + graceMs : baseMs);
++  return new Promise((resolve, reject) => {
++    const socketPathError = adminSocketPathError(socket);
++    if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
++    const bytes = payload ? JSON.stringify(payload) : '';
++    let timer;
++    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
++    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
++    // A response intrinsically over the cap will be over it on every retry, so it is a
++    // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
++    // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
++    // An interrupted response (error/aborted/deadline) remains transport and retryable.
++    const capBytes = positive(maxResponseBytes ?? process.env.DOT_ACP_ADMIN_RESPONSE_CAP_BYTES, 16 * 1024 * 1024);
++    const tooLarge = status => Object.assign(
++      new BridgeError(`admin response too large: ${method} ${url.pathname} exceeds the ${capBytes}-byte response cap (HTTP ${status}); not retrying`, 'local', status),
++      { code: 'admin_response_too_large', retryable: false, cap_bytes: capBytes });
++    const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
++      const chunks = [];
++      let received = 0, capped = false;
++      const declared = Number(res.headers['content-length']);
++      if (Number.isFinite(declared) && declared > capBytes) {
++        capped = true;
++        res.destroy();
++        req.destroy();
++        return fail(tooLarge(res.statusCode));
++      }
++      res.on('data', b => {
++        if (capped) return;
++        received += b.length;
++        if (received > capBytes) {
++          capped = true;
++          chunks.length = 0;
++          res.destroy();
++          req.destroy();
++          fail(tooLarge(res.statusCode));
++          return;
++        }
++        chunks.push(b);
++      });
++      res.on('error', error => { if (!capped) fail(error); });
++      res.on('aborted', () => { if (!capped) fail(new Error('admin response aborted')); });
++      res.on('end', () => {
++        if (capped) return;
++        clearTimeout(timer);
++        const out = Buffer.concat(chunks).toString('utf8');
++        let value;
++        try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
++        const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
++        const previewSuccess = url.pathname === '/submit-preview' && res.statusCode >= 200 && res.statusCode < 300;
++        if (!isReplyRecord(value) || ((previewSuccess || (admission && Object.hasOwn(value, 'verdict'))) && !validAdminVerdict(value))) {
++          return fail(new Error('invalid admin response'));
++        }
++        if (res.statusCode < 200 || res.statusCode >= 300) {
++          const advice=safeRequesterAdvice(value.requester_advice);
++          reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
++            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
++            ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
++            advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
++        }
++        else resolve(value);
++      });
++    });
++    req.on('error', fail);
++    timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
++    req.end(bytes);
++  });
++}
++

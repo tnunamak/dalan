@@ -1,0 +1,194 @@
+diff --git a/scripts/verify-worker-instruction-canary.mjs b/scripts/verify-worker-instruction-canary.mjs
+index 1d17165..c00f9df 100644
+--- a/scripts/verify-worker-instruction-canary.mjs
++++ b/scripts/verify-worker-instruction-canary.mjs
+@@ -9,7 +9,7 @@ export function verifyCanary(status,expectedRelease){
+   const needed=['dot','muse'],rows=evidence.workers??[];
+   const missing=needed.filter(worker=>{
+     const all=rows.filter(row=>row.worker===worker);
+-    if(all.length!==1)return true;
++    if(all.length!==1||all[0].identity_binding!=='current')return true;
+     const sent=Date.parse(all[0].sent_at),ack=Date.parse(all[0].acknowledged_at);
+     return !Number.isFinite(sent)||!Number.isFinite(ack)||ack<sent;
+   });
+diff --git a/src/server.mjs b/src/server.mjs
+index ee88e13..d10323d 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,4 +1,5 @@
+-import { createWorkerInstructionRelease, releaseMetadataKey } from './worker-release-instructions.mjs';
++import { ACCOUNT as builtinAccount } from './as.mjs';
++import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -1660,6 +1661,12 @@ function publicErrorText(error,what) {
+ }
+ const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
+   activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
++function releaseTargets(){
++  if(as)return builtinReleaseTargets(as.store.db,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,now:store.nowMs()});
++  // External grants without a complete connection pin cannot distinguish
++  // authenticated rotations; do not credit a previous actor by worker label.
++  return [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(pin=>({...pin,worker})));
++}
+ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+   const p=message.params??{};
+   switch(message.method) {
+@@ -1676,7 +1683,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+         if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
+           structuredContent:incompatible,isError:true};
+         const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+-        if(!signal?.aborted){
++        if(compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
+           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
+             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
+           workerRelease.observed(principal,claimed,{worked:work});
+@@ -2055,7 +2062,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse']),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/worker-release-instructions.mjs b/src/worker-release-instructions.mjs
+index 0f5b442..096a25d 100644
+--- a/src/worker-release-instructions.mjs
++++ b/src/worker-release-instructions.mjs
+@@ -13,6 +13,19 @@ export const installedWorkerInstructions=[
+   'If supported, echo this release stamp in dev.dalan/worker-release in the metadata of a later successful tool call.',
+ ].join('\n');
+ 
++// Only successful compatible replies can be evidence of instruction uptake.
++export function compatibleReleaseReply(result,aborted=false) {
++  return !aborted&&result!==null&&typeof result==='object'&&result.isError!==true&&result.error==null&&
++    result.ok!==false&&result.accepted!==false&&result.denied!==true;
++}
++
++export function builtinReleaseTargets(db,{issuer,subject,resource,now}) {
++  return db.prepare(`SELECT c.worker,c.connection_id,c.client_id FROM connections c
++    JOIN oidc o ON o.model='Grant' AND o.id=c.grant_id
++    WHERE c.revoked_at IS NULL AND c.resource=? AND (o.expires_at IS NULL OR o.expires_at>?)`)
++    .all(resource,now).map(row=>({...row,issuer,subject}));
++}
++
+ export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
+   const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
+   const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));
+@@ -79,14 +92,21 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
+       return true;
+     }finally{sending.delete(sendKey);}
+   }
+-  function status(workers){
++  function status(workers,{currentPrincipals=[]}={}){
+     const statusWorkers=[...new Set(workers)].sort().map(worker=>{
+-      const evidence=db.prepare(`SELECT sent_at,acknowledged_at,work_observed_at FROM worker_instruction_receipts
+-        WHERE release_id=? AND worker=? ORDER BY acknowledged_at IS NOT NULL DESC, acknowledged_at DESC, sent_at DESC LIMIT 1`).get(release_id,worker);
+-      return {worker,sent_at:null,acknowledged_at:null,work_observed_at:null,...evidence};
++      const candidates=new Map(currentPrincipals.filter(p=>p.worker===worker&&verified(p)&&
++        [p.issuer,p.client_id,p.connection_id].every(value=>typeof value==='string'&&value.length>0)).map(p=>[key(p),p]));
++      const selected=candidates.size===1?candidates.keys().next().value:null;
++      const query=db.prepare(`SELECT sent_at,acknowledged_at,work_observed_at FROM worker_instruction_receipts
++        WHERE release_id=? AND worker=? AND principal_key=?`);
++      const evidence=selected===null?undefined:query.get(release_id,worker,selected);
++      const historical=db.prepare(`SELECT COUNT(*) n FROM worker_instruction_receipts
++        WHERE release_id=? AND worker=? AND (? IS NULL OR principal_key<>?)`).get(release_id,worker,selected,selected).n;
++      return {worker,identity_binding:selected===null?'unknown':'current',historical_receipt_count:historical,
++        sent_at:null,acknowledged_at:null,work_observed_at:null,...evidence};
+     });
+     return {...metadata,activation_bound:qualifiedActivation,workers:statusWorkers,
+-      canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.acknowledged_at!==null)};
++      canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.identity_binding==='current'&&w.acknowledged_at!==null)};
+   }
+   return {metadata,pending,sent,observed,refusal,replayCatalogEvent,status};
+ }
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+index cfe3afb..f6658d9 100644
+--- a/src/worker-release-instructions.test.mjs
++++ b/src/worker-release-instructions.test.mjs
+@@ -4,11 +4,11 @@ import {mkdtempSync,rmSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+ import {DatabaseSync} from 'node:sqlite';
+-import {createWorkerInstructionRelease} from './worker-release-instructions.mjs';
++import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply} from './worker-release-instructions.mjs';
+ import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
+ const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
+-const dot={subject:'observed-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
+-  muse={subject:'observed-muse',issuer:'fixture-issuer',worker:'muse',connection_id:'muse-original'};
++const dot={subject:'observed-dot',client_id:'client-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
++  muse={subject:'observed-muse',client_id:'client-muse',issuer:'fixture-issuer',worker:'muse',connection_id:'muse-original'};
+ const create=(db,extra={})=>createWorkerInstructionRelease(db,{version:'0.9.12',activation:'install-fixture-a',tools,...extra});
+ test('same release restarts; receipt and later work are different evidence',()=>{
+   const root=mkdtempSync(join(tmpdir(),'worker-release-fixture-')),file=join(root,'status.db');
+@@ -19,17 +19,17 @@ test('same release restarts; receipt and later work are different evidence',()=>
+     assert.equal(old.sent(dot),true);
+     assert.equal(old.observed({...dot,connection_id:'other'},old.metadata),false);
+     assert.equal(old.observed(dot,old.metadata),true);
+-    assert.equal(old.status(['dot','muse']).workers[0].work_observed_at,null);
++    assert.equal(old.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].work_observed_at,null);
+     db.close();db=new DatabaseSync(file);
+     const restored=create(db);
+     assert.deepEqual(restored.metadata,old.metadata);
+     assert.equal(restored.observed(dot,restored.metadata,{worked:true}),true);
+-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'])},restored.metadata.release_id).pass,false);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,false);
+     restored.sent(muse);restored.observed(muse,restored.metadata);
+-    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'])},restored.metadata.release_id).pass,true);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'],{currentPrincipals:[dot,muse]})},restored.metadata.release_id).pass,true);
+     const fresh=create(db,{activation:'install-fixture-b'});
+     assert.notEqual(fresh.metadata.release_id,restored.metadata.release_id);
+-    assert.equal(fresh.status(['dot','muse']).canary_pass,false);
++    assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[dot,muse]}).canary_pass,false);
+   }finally{db.close();rmSync(root,{recursive:true,force:true});}
+ });
+ test('only a known incompatible exact schema is refused; absent/unknown legacy metadata still works',()=>{
+@@ -57,6 +57,45 @@ test('notification replay yields stable ID, is not receipt proof, and needs a li
+     assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session002',toolsListChanged:true},send),true);
+     assert.deepEqual(seen[0],seen[1]);
+     assert.equal(seen[0].method,'notifications/tools/list_changed');
+-    assert.equal(a.status(['dot','muse']).workers[0].acknowledged_at,null);
++    assert.equal(a.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].acknowledged_at,null);
++  }finally{db.close();}
++});
++
++test('rotated/revoked connection loses credit; stale/wrong or ambiguous identities never pass',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    const release=create(db);
++    for(const p of [dot,muse]){release.sent(p);assert.equal(release.observed(p,release.metadata),true);}
++    const status=targets=>release.status(['dot','muse'],{currentPrincipals:targets});
++    assert.equal(status([dot,muse]).canary_pass,true);
++    const rotated={...dot,connection_id:'dot-rotated'};
++    assert.equal(status([rotated,muse]).workers[0].identity_binding,'current');
++    assert.equal(status([rotated,muse]).workers[0].historical_receipt_count,1);
++    assert.equal(status([rotated,muse]).workers[0].acknowledged_at,null);
++    assert.equal(status([rotated,muse]).canary_pass,false);
++    assert.equal(status([dot,rotated,muse]).workers[0].identity_binding,'unknown');
++    assert.equal(status([{...dot,connection_id:null},muse]).canary_pass,false);
++    assert.equal(release.observed(rotated,release.metadata),false);
++    release.sent(rotated);
++    assert.equal(release.observed({...rotated,client_id:'wrong'},release.metadata),false);
++    assert.equal(release.observed(rotated,release.metadata),true);
++    assert.equal(status([rotated,muse]).canary_pass,true);
++  }finally{db.close();}
++});
++test('builtin binding source excludes revoked, expired and other-resource grants; tool refusal is not uptake',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    db.exec(`CREATE TABLE connections(worker,connection_id,client_id,resource,revoked_at,grant_id);
++      CREATE TABLE oidc(model,id,expires_at);
++      INSERT INTO connections VALUES('dot','a','1','fixture',NULL,'ga'),('dot','b','1','fixture',5,'gb'),
++        ('dot','c','1','fixture',NULL,'gc'),('dot','d','1','different',NULL,'gd');
++      INSERT INTO oidc VALUES('Grant','ga',100),('Grant','gb',100),('Grant','gc',5),('Grant','gd',100);`);
++    const rows=builtinReleaseTargets(db,{issuer:'fixture',subject:'owner',resource:'fixture',now:10});
++    assert.deepEqual(rows.map(row=>row.connection_id),['a']);
++    assert.equal(compatibleReleaseReply({error:'denied'}),false);
++    assert.equal(compatibleReleaseReply({accepted:false}),false);
++    assert.equal(compatibleReleaseReply({ok:false}),false);
++    assert.equal(compatibleReleaseReply({ok:true},true),false);
++    assert.equal(compatibleReleaseReply({ok:true}),true);
+   }finally{db.close();}
+ });

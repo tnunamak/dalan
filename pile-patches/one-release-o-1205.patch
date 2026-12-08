@@ -1,0 +1,179 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..4e56e74 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -181,6 +181,7 @@
+   "node scripts/submission-policy-e2e.mjs",
+   "node --test scripts/scanner-stderr-test.mjs",
+   "node scripts/status-evidence-test.mjs",
++  "node --test src/worker-push-status.test.mjs",
+   "node --test scripts/status-running-version-test.mjs",
+   "node scripts/db-read-volume-test.mjs",
+   "node scripts/loopback-probe-test.mjs",
+diff --git a/src/status-summary.mjs b/src/status-summary.mjs
+index 473456c..ea898b7 100644
+--- a/src/status-summary.mjs
++++ b/src/status-summary.mjs
+@@ -25,8 +25,14 @@ function workerLine(name, w, { now, oldestMs }) {
+   const connection = [(w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
+   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
+   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
++  const push=w.event_subscription;
++  const reason={revoked:'last subscription revoked',expired:'last subscription expired',
++    callback_auth_failures:'callback authentication refused',rotation_blocked:'signing-key rotation pending',
++    polling_observed_push_unverified:'polling observed',unmanaged:'unmanaged route'}[push?.state];
++  const alert=push?.queued_without_verified_subscription?
++    `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
+   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
+-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`];
++    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[])];
+   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
+ }
+ 
+diff --git a/src/store.mjs b/src/store.mjs
+index 1accdac..5381f73 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {workerPushStatus} from './worker-push-status.mjs';
+ import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+ import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+ import { defaultPath } from './paths.mjs';
+@@ -4548,7 +4549,8 @@ export class Store {
+     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
+     const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
+     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
+-    const active=this.activeSubscriptions().filter(sub=>sub.worker==='dot');
++    const allActive=this.activeSubscriptions();
++    const active=allActive.filter(sub=>sub.worker==='dot');
+     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
+     const lastClaim=this.db.prepare("SELECT max(claimed_at) last_claim FROM claims WHERE worker='dot'").get().last_claim;
+     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
+@@ -4577,15 +4579,33 @@ export class Store {
+     });
+     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
+     const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims').all().map(r=>r.worker)]);
++    // Queue eligibility here is independent of current lane capacity; it
++    // excludes named/known blockers, not callers merely waiting for a lane.
++    const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
++    for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,
++        EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=a.request_id) destination_blocked
++        FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
++          AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
++          AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
++          AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
++      if(row.destination_blocked&&blocked(row.request_id))continue;
++      eligibleByWorker.set(row.target_worker,(eligibleByWorker.get(row.target_worker)??0)+1);
++    }
++    const history=this.db.prepare('SELECT verified_at,expires_at,state,rotation_blocked,auth_failures,last_event_2xx_at FROM subscriptions WHERE worker=? ORDER BY verified_at DESC,id DESC LIMIT 1');
++    const expiry=this.db.prepare("SELECT max(expires_at) at FROM subscriptions WHERE worker=? AND state='active' AND expires_at<=?");
+     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
+-      const workerSubscriptions=worker==='dot'?active:this.activeSubscriptions().filter(row=>row.worker===worker);
++      const workerSubscriptions=allActive.filter(row=>row.worker===worker);
+       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
+       const requeued=this.queuedExpiredRequeued(worker);
+       const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR ${live(this.nowMs())}) GROUP BY status`).all(worker).filter(row=>row.count>0);
+       const liveQueued=this.queuedRows().filter(row=>row.target_worker===worker);
+       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
+       const hold=this.holdingBreak(worker);
+-      return [worker,{scope:'worker',...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
++      const push=workerPushStatus({eligible:eligibleByWorker.get(worker)??0,
++        liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
++        last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
++        lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker)});
++      return [worker,{scope:'worker',event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+     }));
+     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
+       const evidence=by_worker[worker].capacity;
+diff --git a/src/worker-push-status.mjs b/src/worker-push-status.mjs
+new file mode 100644
+index 0000000..889d3de
+--- /dev/null
++++ b/src/worker-push-status.mjs
+@@ -0,0 +1,23 @@
++const iso=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))&&
++  new Date(Date.parse(value)).toISOString()===value?value:null;
++
++export function workerPushStatus({eligible,liveCount,last,lastPoll,lastExpiry,now,routeManaged}){
++  const hasVerifiedHistory=iso(last?.verified_at)!==null;
++  const pollingAt=iso(lastPoll);
++  let state='never_verified';
++  if(liveCount>0)state='live_verified';
++  else if(!routeManaged)state='unmanaged';
++  else if(last?.state==='revoked')state='revoked';
++  else if(last?.expires_at&&Date.parse(last.expires_at)<=now)state='expired';
++  else if(last?.rotation_blocked)state='rotation_blocked';
++  else if(last?.auth_failures>=3)state='callback_auth_failures';
++  else if(last)state='not_currently_verified';
++  else if(pollingAt)state='polling_observed_push_unverified';
++  const queuedWithout=eligible>0&&liveCount===0;
++  return {state,eligible_queued:eligible,verified_live_subscriptions:liveCount,
++    queued_without_verified_subscription:queuedWithout,
++    alert:queuedWithout?(hasVerifiedHistory&&routeManaged?'queued_without_previously_verified_push':'queued_without_known_live_push'):null,
++    last_subscribed_at:iso(last?.verified_at),last_verified_at:iso(last?.verified_at),
++    last_expired_at:iso(lastExpiry),last_expiry_boundary_at:iso(last?.expires_at),
++    last_callback_2xx_at:iso(last?.last_event_2xx_at),last_poll_at:pollingAt};
++}
+diff --git a/src/worker-push-status.test.mjs b/src/worker-push-status.test.mjs
+new file mode 100644
+index 0000000..f269def
+--- /dev/null
++++ b/src/worker-push-status.test.mjs
+@@ -0,0 +1,57 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {join} from 'node:path';
++import {tmpdir} from 'node:os';
++import {Store} from './store.mjs';
++import {formatStatusSummary} from './status-summary.mjs';
++import {parseWorkers} from './workers.mjs';
++import {workerPushStatus} from './worker-push-status.mjs';
++const assignment=request_id=>({schema_version:1,request_id,brief:'Inert status input',inputs:[],execution_scope:'read-only',expected_output:'one observation'});
++const at=ms=>new Date(ms).toISOString();
++
++test('per-worker push statuses exclude blocked/claimed work and remain observational',()=>{
++  const dir=mkdtempSync(join(tmpdir(),'dalan-push-status-fixture-'));
++  let now=Date.parse('2026-12-05T00:00:00.000Z');
++  const connections=worker=>({issuer:'inert',subject:worker+'_subject',client_id:'fixture'});
++  const names=['dot','muse','poller','quiet','revoked','untouched'];
++  const workers=parseWorkers({workers:Object.fromEntries(names.map(w=>[w,{connections:[connections(w)]}])),default_execution:'none'});
++  const store=new Store(join(dir,'bridge.db'),{workers,now:()=>now});
++  const submit=(id,w)=>store.submit(assignment(id),{mode:'none'},null,'fixture owner',false,null,'normal',null,assignment(id),null,w);
++  const sub=(w,expiry)=>store.subscribe('sub_'+w,'https://fixture.invalid/hook','inert fixture secret',at(expiry),connections(w).subject,w,connections(w));
++  try{
++    for(const w of names.filter(w=>w!=='untouched'))submit('fixture_'+w,w);
++    sub('dot',now+60_000);sub('muse',now+1_000);sub('revoked',now+60_000);
++    store.unsubscribe('sub_revoked');
++    store.recordWorkerCall(connections('poller').subject,'list_pending','poller');
++    store.claim('fixture_quiet','claimer',connections('quiet').subject,8,undefined,'quiet');
++    submit('fixture_blocked','quiet');
++    store.db.prepare("INSERT INTO pr_claim_blocks VALUES(?,?,?,?)").run('fixture_blocked','pinned','observed',at(now));
++    now+=2_000;
++    const by=store.status().by_worker;
++    assert.equal(by.dot.event_subscription.state,'live_verified');
++    assert.equal(by.dot.queued_without_active_subscription,false);
++    assert.equal(by.muse.event_subscription.state,'expired');
++    assert.equal(by.muse.event_subscription.last_expired_at,at(now-1000));
++    assert.equal(by.muse.event_subscription.alert,'queued_without_previously_verified_push');
++    assert.equal(by.revoked.event_subscription.state,'revoked');
++    assert.equal(by.poller.event_subscription.state,'polling_observed_push_unverified');
++    assert.ok(by.poller.event_subscription.last_poll_at);
++    assert.equal(by.poller.event_subscription.alert,'queued_without_known_live_push');
++    assert.equal(by.quiet.event_subscription.eligible_queued,0);
++    assert.equal(by.quiet.event_subscription.alert,null);
++    assert.equal(by.untouched.event_subscription.alert,null);
++    assert(!JSON.stringify(by.muse.event_subscription).includes('fixture.invalid'));
++    const printed=formatStatusSummary(store.status(),{home:dir,now});
++    assert.match(printed,/Worker muse: .*no verified push \(last subscription expired\)/);
++    assert.match(printed,/Worker poller: .*no verified push \(polling observed\)/);
++    assert.doesNotMatch(printed,/Worker quiet: .*no verified push/);
++    assert.equal(store.get('fixture_muse').status,'queued');
++  }finally{store.db.close();rmSync(dir,{recursive:true,force:true});}
++});
++test('unmanaged route labels the observation without naming a provider failure',()=>{
++  const s=workerPushStatus({eligible:1,liveCount:0,last:null,lastPoll:null,lastExpiry:null,now:0,routeManaged:false});
++  assert.equal(s.state,'unmanaged');
++  assert.equal(s.alert,'queued_without_known_live_push');
++  assert.equal(s.last_verified_at,null);
++});

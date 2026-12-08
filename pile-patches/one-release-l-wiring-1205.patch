@@ -1,0 +1,248 @@
+diff --git a/docs/api/owner-wake-v1.asyncapi.json b/docs/api/owner-wake-v1.asyncapi.json
+index 7a0d70b..1c9805b 100644
+--- a/docs/api/owner-wake-v1.asyncapi.json
++++ b/docs/api/owner-wake-v1.asyncapi.json
+@@ -43,7 +43,7 @@
+             "specversion": {"const": "1.0"},
+             "id": {"type":"string","pattern":"^evt_[a-f0-9]{64}$"},
+             "source": {"type":"string","pattern":"^urn:dalan:bridge:[A-Za-z0-9][A-Za-z0-9_-]{7,127}$"},
+-            "type": {"type":"string","enum":["dev.dalan.owner.job.queued","dev.dalan.owner.job.reserved","dev.dalan.owner.job.accepted","dev.dalan.owner.job.started","dev.dalan.owner.job.progress","dev.dalan.owner.job.blocked","dev.dalan.owner.job.completed","dev.dalan.owner.job.abandoned","dev.dalan.owner.job.cancelled","dev.dalan.owner.question.open","dev.dalan.owner.question.answered","dev.dalan.owner.question.declined","dev.dalan.owner.question.consumed"]},
++            "type": {"type":"string","enum":["dev.dalan.owner.job.queued","dev.dalan.owner.job.reserved","dev.dalan.owner.job.accepted","dev.dalan.owner.job.result_accepted","dev.dalan.owner.job.started","dev.dalan.owner.job.progress","dev.dalan.owner.job.blocked","dev.dalan.owner.job.completed","dev.dalan.owner.job.abandoned","dev.dalan.owner.job.cancelled","dev.dalan.owner.question.open","dev.dalan.owner.question.answered","dev.dalan.owner.question.declined","dev.dalan.owner.question.consumed"]},
+             "time": {"type":"string","format":"date-time"},
+             "datacontenttype": {"const": "application/json"},
+             "data": {
+diff --git a/src/owner-wake-envelope.mjs b/src/owner-wake-envelope.mjs
+index 4f5463d..3a6d23d 100644
+--- a/src/owner-wake-envelope.mjs
++++ b/src/owner-wake-envelope.mjs
+@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
+ export const cloudEventWakeProfile='owner-cloudevents-v1';
+ const types=Object.freeze({
+   queued:'dev.dalan.owner.job.queued',reserved:'dev.dalan.owner.job.reserved',
+-  accepted:'dev.dalan.owner.job.accepted',started:'dev.dalan.owner.job.started',
++  accepted:'dev.dalan.owner.job.accepted',result_accepted:'dev.dalan.owner.job.result_accepted',started:'dev.dalan.owner.job.started',
+   progress:'dev.dalan.owner.job.progress',blocked:'dev.dalan.owner.job.blocked',
+   completed:'dev.dalan.owner.job.completed',abandoned:'dev.dalan.owner.job.abandoned',
+   cancelled:'dev.dalan.owner.job.cancelled',question_open:'dev.dalan.owner.question.open',
+@@ -23,7 +23,7 @@ export function ownerWakeEnvelope({bridge_scope,event}){
+   if(typeof at!=='string'||!Number.isFinite(Date.parse(at))||new Date(Date.parse(at)).toISOString()!==at)
+     throw Error('invalid_authorized_event_time');
+   const source='urn:dalan:bridge:'+bridge_scope,
+-    id='evt_'+createHash('sha256').update(JSON.stringify([source,seq,job_id])).digest('hex');
++    id='evt_'+createHash('sha256').update(JSON.stringify([source,seq,job_id,type,at])).digest('hex');
+   // Deliberately select fields rather than spread any caller/Store payload.
+   return {specversion:'1.0',id,source,type,time:at,datacontenttype:'application/json',data:{job_id,sequence:seq}};
+ }
+diff --git a/src/owner-wake-envelope.test.mjs b/src/owner-wake-envelope.test.mjs
+index c500787..85b6abd 100644
+--- a/src/owner-wake-envelope.test.mjs
++++ b/src/owner-wake-envelope.test.mjs
+@@ -42,3 +42,24 @@ test('stored legacy bytes are returned as-is, not transformed or re-signed here'
+   assert.deepEqual(item,{contentType:'application/json',body:legacyBody});
+   assert.throws(()=>serializeOwnerWake({profile:'other',legacyBody,event:row}),/unsupported_owner_wake_profile/);
+ });
++
++test('fixed wire vector and distinct type/time produce distinct delivery identities',()=>{
++  const first=render(row);
++  assert.equal(first.body,'{"specversion":"1.0","id":"evt_6f2a36769a2eaee23891ab5bd288ec27b4ee473bfccce9d70d3c2a3d3c562695","source":"urn:dalan:bridge:fixture_installation","type":"dev.dalan.owner.job.completed","time":"2026-12-05T10:20:30.000Z","datacontenttype":"application/json","data":{"job_id":"fixture_job_a","sequence":37}}');
++  for(const changed of [{...row,kind:'accepted'},{...row,kind:'result_accepted'},{...row,at:'2026-12-05T10:20:31.000Z'}])
++    assert.notEqual(render(changed).deliveryId,first.deliveryId);
++  assert.notEqual(render({...row,kind:'accepted'}).deliveryId,render({...row,kind:'result_accepted'}).deliveryId);
++});
++test('synthetic signing uses exact profile bytes and replay keeps the deduplication identity',()=>{
++  const args={profile:'legacy',legacyBody:'{ "fixture":  "Café" }\n'};
++  const key='whsec_'+Buffer.alloc(32,7).toString('base64');
++  const seen=new Set(), exact=(id,wire,ts)=>({id,body:wire.body,tag:signature(key,id,ts,wire.body)});
++  const old=exact('fixture-legacy-wake',serializeOwnerWake(args),1700000000);
++  assert.equal(old.body,args.legacyBody);
++  const event=render(row), replay=render(row);
++  const first=exact(event.deliveryId,event,1700000000), second=exact(replay.deliveryId,replay,1700000001);
++  for(const delivery of [old,first,second])seen.add(delivery.id);
++  assert.equal(seen.size,2);
++  assert.equal(first.body,second.body);
++  assert.notEqual(first.tag,second.tag);
++});
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..547c950 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -1726,6 +1727,12 @@ const adminServer=http.createServer(async(req,res)=>{
+   try {
+     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
+     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
++    if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
++      return writeOwnerCloudEventsPage({
++        store, res, requestId:id(url.searchParams.get('id')), owner:req.headers['x-owner-capability'],
++        options:{after:Number(url.searchParams.get('after')??0),limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')},
++      });
++    }
+     if(url.pathname.startsWith('/protocol/service/')) {
+       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
+       return json(res,200,await protocolServices.invoke(url.pathname.slice('/protocol/service/'.length),req.headers['x-protocol-service-capability'],body));
+diff --git a/docs/api/owner-feed-cloudevents.md b/docs/api/owner-feed-cloudevents.md
+new file mode 100644
+index 0000000..92f454e
+--- /dev/null
++++ b/docs/api/owner-feed-cloudevents.md
+@@ -0,0 +1,20 @@
++# Owner feed CloudEvents opt-in
++
++After the E continuing-feed integration is present, the original owner can
++request structured CloudEvents from the same `GET /continuing/events` handler
++using `Accept: application/cloudevents-batch+json` and their existing owner
++capability. The JSON array has the same page boundary; use
++`Dalan-Next-Cursor` and `Dalan-Has-More`, including when filtering yields an
++empty page. Without this explicit media type the E response stays unchanged.
++
++`accepted` is worker claim acceptance; `result_accepted` is the later owner's
++acceptance of a result. No grant details, claim IDs, prompts, or results travel
++in these envelopes. The source namespace is local to the existing database and
++contains no URL, credential, or host name. The immutable event identity includes
++sequence, job, type and timestamp.
++
++The existing `assignment.available` webhook is a worker subscription, not an
++owner-authorized callback. It stays untouched. There is no owner receiver path to
++enable here, so no callback is scheduled and the AsyncAPI callback format is
++not a claim that the bridge can send it. Do not retrofit the worker subscription
++to carry these owner-only events.
+diff --git a/src/owner-feed-cloud-events.mjs b/src/owner-feed-cloud-events.mjs
+new file mode 100644
+index 0000000..7b5337f
+--- /dev/null
++++ b/src/owner-feed-cloud-events.mjs
+@@ -0,0 +1,39 @@
++import {randomUUID} from 'node:crypto';
++import {ownerWakeEnvelope} from './owner-wake-envelope.mjs';
++
++export const ownerCloudEventsMediaType='application/cloudevents-batch+json';
++const key='owner-cloudevents-source-v1';
++
++function source(db) {
++  let value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;
++  if(!value){
++    db.prepare('INSERT OR IGNORE INTO bridge_state(key,value) VALUES(?,?)').run(key,randomUUID());
++    value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value;
++  }
++  return value;
++}
++
++export function writeOwnerCloudEventsPage({store,res,requestId,owner,options}) {
++  res.setHeader('Cache-Control','no-store');
++  res.setHeader('Vary','Accept');
++  if(typeof store.continuingEvents!=='function'){
++    // The E owner feed is an integration prerequisite, not another exposure.
++    res.writeHead(503,{'content-type':'application/json'}).end('{"error":"owner event feed unavailable"}');
++    return;
++  }
++  const kind=options.kind;
++  const page=store.continuingEvents(requestId,owner,{...options,kind:kind==='result_accepted'?'accepted':kind});
++  const getKind=store.db.prepare('SELECT kind FROM continuing_events WHERE request_id=? AND seq=?');
++  const envelopes=page.events.flatMap(event=>{
++    // E's compatibility projection maps both claimed and accepted to accepted.
++    // Read only the source kind of an already-authorized event on this page.
++    const rawKind=event.kind==='accepted'?getKind.get(requestId,event.seq)?.kind:null;
++    if(event.kind==='accepted'&&rawKind!=='accepted'&&rawKind!=='claimed')throw Error('owner_feed_source_kind_unavailable');
++    const projected=rawKind==='accepted'?'result_accepted':event.kind;
++    if(kind&&kind!==projected)return [];
++    return [ownerWakeEnvelope({bridge_scope:source(store.db),event:{...event,kind:projected}})];
++  });
++  const body=JSON.stringify(envelopes);
++  res.writeHead(200,{'content-type':ownerCloudEventsMediaType,'content-length':Buffer.byteLength(body),
++    'dalan-next-cursor':String(page.next_cursor),'dalan-has-more':String(page.has_more)}).end(body);
++}
+diff --git a/src/owner-feed-cloud-events.socket.test.mjs b/src/owner-feed-cloud-events.socket.test.mjs
+new file mode 100644
+index 0000000..8594323
+--- /dev/null
++++ b/src/owner-feed-cloud-events.socket.test.mjs
+@@ -0,0 +1,41 @@
++import {createServer,request} from 'node:http';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {writeOwnerCloudEventsPage,ownerCloudEventsMediaType} from './owner-feed-cloud-events.mjs';
++
++test('native isolated socket serves explicit owner projection without changing legacy JSON',async()=>{
++  const dir=mkdtempSync(join(tmpdir(),'dce-')),socketPath=join(dir,'owner.sock');
++  const legacy={events:[{seq:1,job_id:'fixture_job',kind:'accepted',at:'2026-12-05T10:20:30.000Z'}],next_cursor:1,has_more:false};
++  const owner='synthetic-owner-not-live';
++  const store={continuingEvents(_id,token){if(token!==owner)throw Error('denied');return legacy},db:{prepare(sql){
++    return {get(){return sql.includes('bridge_state')?{value:'test_source'}:{kind:'claimed'}}};
++  }}};
++  const server=createServer((req,res)=>{
++    try{
++      if(req.headers.accept===ownerCloudEventsMediaType)return writeOwnerCloudEventsPage({
++        store,res,requestId:'fixture_job',owner:req.headers['x-owner-capability'],options:{},
++      });
++      res.setHeader('content-type','application/json');res.end(JSON.stringify(store.continuingEvents('fixture_job',req.headers['x-owner-capability'])));
++    }catch{res.writeHead(403).end();}
++  });
++  const read=(token,accept)=>new Promise((resolve,reject)=>{
++    const req=request({socketPath,path:'/continuing/events',headers:{'x-owner-capability':token,accept}},res=>{
++      let body='';res.setEncoding('utf8');res.on('data',c=>body+=c);res.on('end',()=>resolve({code:res.statusCode,headers:res.headers,body}));
++    });
++    req.on('error',reject);req.end();
++  });
++  try{
++    await new Promise((ok,no)=>{server.once('error',no);server.listen(socketPath,ok)});
++    assert.equal((await read(owner,'application/json')).body,JSON.stringify(legacy));
++    const value=await read(owner,ownerCloudEventsMediaType);
++    assert.equal(value.headers['content-type'],ownerCloudEventsMediaType);
++    assert.equal(value.headers['dalan-next-cursor'],'1');
++    assert.equal((await read('other',ownerCloudEventsMediaType)).code,403);
++  }finally{
++    if(server.listening)await new Promise(resolve=>server.close(resolve));
++    rmSync(dir,{recursive:true,force:true});
++  }
++});
+diff --git a/src/owner-feed-cloud-events.test.mjs b/src/owner-feed-cloud-events.test.mjs
+new file mode 100644
+index 0000000..259a8cf
+--- /dev/null
++++ b/src/owner-feed-cloud-events.test.mjs
+@@ -0,0 +1,38 @@
++import {DatabaseSync} from 'node:sqlite';
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {ownerCloudEventsMediaType,writeOwnerCloudEventsPage} from './owner-feed-cloud-events.mjs';
++const jobId='fixture_job_a', owner='synthetic-owner', at='2026-12-05T10:20:30.000Z';
++function fixture(){
++  const database=new DatabaseSync(':memory:');
++  database.exec(`CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);
++    CREATE TABLE continuing_events(request_id TEXT,seq INTEGER,kind TEXT);
++    INSERT INTO continuing_events VALUES ('fixture_job_a',21,'claimed'),('fixture_job_a',25,'accepted');`);
++  const events=[21,25].map(seq=>({seq,job_id:jobId,kind:'accepted',at,attempt_id:'INERT-PRIVATE'}));
++  const store={db:database,continuingEvents(id,key,{kind}){
++    if(id!==jobId||key!==owner)throw Error('unauthorized');
++    assert.ok(!kind||kind==='accepted');return {events,next_cursor:25,has_more:true};
++  }};
++  const enclosing=(candidate,options={})=>{
++    const a={headers:{},setHeader(k,v){this.headers[k]=v},writeHead(code,h){this.status=code;Object.assign(this.headers,h);return this},end(v){this.body=v}};
++    writeOwnerCloudEventsPage({store,res:a,requestId:jobId,owner:candidate,options});
++    return a;
++  };
++  return {database,enclosing};
++}
++test('existing owner auth runs before source allocation; only approved projection and original cursor leave the boundary',()=>{
++  const {database,enclosing}=fixture();
++  try {
++    assert.throws(()=>enclosing('other'),/unauthorized/);
++    assert.equal(database.prepare('SELECT count(*) AS n FROM bridge_state').get().n,0);
++    const first=enclosing(owner), second=enclosing(owner);
++    assert.equal(first.body,second.body);
++    assert.equal(first.headers['content-type'],ownerCloudEventsMediaType);
++    assert.equal(first.headers['dalan-next-cursor'],'25'); assert.equal(first.headers['dalan-has-more'],'true');
++    assert.doesNotMatch(first.body,/INERT-PRIVATE|claim_id|attempt_id|epoch/);
++    const parsed=JSON.parse(first.body);
++    assert.deepEqual(parsed.map(x=>x.type),['dev.dalan.owner.job.accepted','dev.dalan.owner.job.result_accepted']);
++    assert.deepEqual(JSON.parse(enclosing(owner,{kind:'result_accepted'}).body),[parsed[1]]);
++    assert.deepEqual(JSON.parse(enclosing(owner,{kind:'accepted'}).body),[parsed[0]]);
++  }finally{database.close()}
++});
