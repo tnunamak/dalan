@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {ownerReceiptFile} from './paths.mjs';
+import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs} from './recent-requester-jobs.mjs';
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
@@ -147,4 +153,68 @@ test('a CLI diagnostic is taken from stderr when stdout is not a wait reply',asy
   const {result}=await pending;
   assert.equal(result.isError,true);
   assert.equal(result.structuredContent.code,'fixture_wait_error');
+});
+
+
+test('recent-jobs parses the bounded CLI options and reads only private local receipt headers', t => {
+  assert.deepEqual(recentJobCliOptions(['--limit','2','--filter',' Notes ','--json']),{limit:2,filter:'notes'});
+  assert.throws(()=>recentJobCliOptions(['--limit','51']),/from 1 to 50/);
+  assert.throws(()=>recentJobCliOptions(['--filter','two\nlines']),/one line/);
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recent-fixture-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const id='request_owned_fixture', proof='a'.repeat(64);
+  // A truncated body makes JSON.parse of the complete receipt fail. Header discovery needs neither the body nor its bytes.
+  fs.writeFileSync(ownerReceiptFile(directory,id), '{"request_id":"'+id+'","token":"'+proof+'","body":', {mode:0o600});
+  fs.writeFileSync(ownerReceiptFile(directory,'request_bad_fixture'), '{}', {mode:0o600});
+  assert.deepEqual(recentReceiptProofs(directory),[{id,capability:proof}]);
+  assert.deepEqual(recentReceiptProofs(path.join(directory,'absent')),[]);
+});
+
+test('owned recent jobs sort by creation, bound the first line and never return the receipt or whole payload', () => {
+  const db=new DatabaseSync(':memory:'), proof='a'.repeat(64);
+  try {
+    db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT,created_at TEXT,payload TEXT);"+
+      "CREATE TABLE claims(request_id TEXT PRIMARY KEY,worker TEXT);"+
+      "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);");
+    const old='request_owned_older', recent='request_owned_recent', long='request_owned_long';
+    const insert=db.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)');
+    insert.run(old,'finished','dot','2026-01-01T00:00:00.000Z',JSON.stringify({brief:'Older notes\nomitted second line'}));
+    insert.run(long,'claimed','dot','2026-01-02T00:00:00.000Z',JSON.stringify({brief:'A'.repeat(700)}));
+    db.prepare('INSERT INTO policy_work_orders VALUES (?, ?, NULL, ?, ?, ?, NULL)').run(recent,'queued','2026-01-03T00:00:00.000Z',
+      JSON.stringify({objective:'Newer notes\u2028omitted second line'}),JSON.stringify({deadline_at:'2026-01-05T00:00:00.000Z'}));
+    const authenticated=new Set();
+    const store={nowMs:()=>Date.parse('2026-01-04T00:00:00.000Z'),owner(id,token){assert.equal(token,proof);authenticated.add(id);},
+      db:{prepare(sql){const statement=db.prepare(sql);return {get(...binds){assert.ok(authenticated.has(binds.at(-1)));return statement.get(...binds);}};}}};
+    const items=[old,recent,long].map(id=>({id,capability:proof}));
+    assert.deepEqual(recentOwnedJobs(store,{items,limit:3}).jobs,[
+      {request_id:recent,status:'queued',worker:null,created_at:'2026-01-03T00:00:00.000Z',summary:'Newer notes'},
+      {request_id:long,status:'claimed',worker:'dot',created_at:'2026-01-02T00:00:00.000Z',summary:null},
+      {request_id:old,status:'finished',worker:'dot',created_at:'2026-01-01T00:00:00.000Z',summary:'Older notes'},
+    ]);
+    assert.equal(recentOwnedJobs(store,{items,limit:1,filter:'OLDER'}).jobs[0]?.request_id,old);
+    assert.deepEqual(recentOwnedJobs(store,{items,filter:'omitted second line'}),{jobs:[]});
+    assert.deepEqual(recentOwnedJobs(store,{items:[]}),{jobs:[]});
+    assert.throws(()=>recentOwnedJobs(store,{items:[{id:recent}]}),/owner receipt proofs/);
+  } finally { db.close(); }
+});
+
+test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery explains how to find a lost ID', async t => {
+  const child=new EventEmitter();
+  child.stdin=new EventEmitter(); child.stdin.end=()=>{};
+  child.stdout=new EventEmitter(); child.stderr=new EventEmitter();
+  const spawn=childProcess.spawn;
+  childProcess.spawn=(_file,args)=>{
+    assert.deepEqual(args.slice(1),['recent-jobs','--limit','2','--filter','notes','--json']);
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
+  const frame=(name,arguments_)=>handleFrame({jsonrpc:'2.0',id:42,method:'tools/call',params:{name,arguments:arguments_}});
+  const pending=frame('dalan_jobs',{limit:2,filter:'notes'});
+  child.stdout.emit('data','{"jobs":[]}\n');
+  child.emit('close',0,null);
+  const reply=await pending;
+  assert.deepEqual(JSON.parse(reply.result.content[0].text),{jobs:[]});
+  const bad=await frame('dalan_work_recover',{subagent_id:'not-a-work-handle'});
+  assert.match(JSON.stringify(bad), /dalan_jobs.*dalan_result/);
 });

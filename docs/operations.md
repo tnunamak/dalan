@@ -12,6 +12,10 @@ The admin socket is mode `0600`, but every process that runs as the bridge's own
 
 Fresh homes use Dalan directories; existing installations retain their populated legacy roots. Use `dalan paths --json` with the service HOME and environment for the effective config, data, state and workspace roots. See [the upgrade guide](dalan-upgrade.md) for settings, catalog retention, local HTTP and explicit path migration.
 
+## Find a request ID across local sessions
+
+Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
+
 ## Stable read interface
 
 Local operator tools should use `dalan jobs --json` and `dalan events --json` instead of opening `bridge.db`. The JSON documented here is a stable interface. The database, its tables, columns and schema version are private implementation details. These commands open the selected home's database read-only; they do not migrate it, create a missing store, mark results read, or change jobs. Use the CLI version installed with the service and set `DALAN_HOME` when selecting another home. This is local operator access to all jobs in that home, not a remote authorization boundary.

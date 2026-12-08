@@ -24,6 +24,7 @@ import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+import { recentJobCliOptions, recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
@@ -801,6 +802,15 @@ async function main() {
       else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
       else throw new Error(usage);
       if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      break;
+    }
+    case 'recent-jobs': {
+      const options=recentJobCliOptions(args), items=recentReceiptProofs(receipts);
+      result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
+      if(!json&&process.stdout.isTTY) {
+        result=result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.';
+        plainOutput=true;
+      }
       break;
     }
     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
