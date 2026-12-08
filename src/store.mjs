@@ -2413,6 +2413,7 @@ export class Store {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(!c)return false;
     authorize?.(c);
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
     const deadline=this.refreshClaimActivity(id,claimId);
     return deadline!==null&&deadline>this.leaseExpiresAt(c);
   }
@@ -3039,6 +3040,9 @@ export class Store {
     return row.status==='claimed'&&!row.cancellation_requested&&c?.state==='active'&&c.worker===worker&&c.subject===subject&&(claimId===undefined||c.claim_id===claimId)&&!this.leaseExpired(c)?this.workerHeartbeatFields(worker,c):{};
   }
   workerGetLease(id,worker,subject,claimId,connectionId=null,renewed=false) {
+    const settled=this.mayAct(worker,id)&&this.db.prepare("SELECT status FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(id);
+    if(settled) return {claim_lease:{mode:'terminal',status:settled.status,renewed:false,
+      guidance:'This assignment is settled. No renewal is needed.'}};
     if(claimId===undefined) return {claim_lease:{mode:'request_only',
       guidance:'Use progress with your current claim ID. After reacquisition, a get without claim_id cannot renew the new claim.'}};
     const c=this.liveHeldClaim(id,claimId,subject,worker);

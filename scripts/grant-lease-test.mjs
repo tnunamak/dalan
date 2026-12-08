@@ -134,6 +134,28 @@ try {
     assert.deepEqual(capped.renewClaim('muse-protocol',native.claim_id,hour,ctx,'local-principal','muse'),renewed);
     assert.throws(()=>capped.renewClaim('muse-protocol',native.claim_id,hour-1,ctx,'local-principal','muse'),/command_conflict/,'cap must not collapse distinct command identities');
   } finally { capped.db.close(); }
+  // Finished rows can retain their exact active claim for report retries. Neither kind of terminal read renews it.
+  const terminal=open(path.join(root,'terminal.db'));
+  try {
+    for(const status of ['finished','cancelled']) {
+      const id=`req_${status}`,subject='local-principal';
+      terminal.submit(payload(id),{mode:'none'},null,'owner');
+      const hold=terminal.claim(id,'tested-worker',subject,6,null,'dot',null,1000);
+      if(status==='finished') terminal.finish(id,hold.claim_id,'completed','done','done');
+      else terminal.cancel(id,'fixture stopped');
+      const before=terminal.db.prepare('SELECT last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get(id);
+      now+=100;
+      for(const claimId of [undefined,hold.claim_id]) {
+        const got=terminal.workerGetLease(id,'dot',subject,claimId).claim_lease;
+        assert.equal(got.mode,'terminal');
+        assert.equal(got.status,status);
+        assert.equal(got.renewed,false);
+        assert.equal(got.lease_expires_at,undefined);
+      }
+      assert.equal(terminal.touchClaim(id,hold.claim_id,subject,'dot'),false);
+      assert.deepEqual(terminal.db.prepare('SELECT last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get(id),before);
+    }
+  } finally { terminal.db.close(); }
   console.log('grant-lease-test ok: defaults, validation, retries, deadline takeover, persistence, schema-52 migration and regrant guard');
 } finally {
   try { store?.db.close(); } catch {}
