@@ -1446,7 +1446,7 @@ try {
     } finally { await bridge.stop(); await receiver.close(); }
   });
 
-  await check('17b', 'replacing a built-in connection prevents the old callback from receiving future assignments', async () => {
+  await check('17b', 'replacing a built-in connection prevents the old callback from receiving future assignments until the new connection re-registers the same receiver', async () => {
     const bridge = await new Bridge('event-replace').init(), receiver = await eventReceiver();
     try {
       assert.equal(await bridge.start(), true, 'isolated bridge did not start');
@@ -1466,6 +1466,18 @@ try {
       assert.equal(receiver.events.length, 0, 'replaced callback received a future assignment event');
       assert.equal(bridge.bridgeDb('SELECT state FROM subscriptions WHERE id=?', subscriptionId)[0].state, 'revoked');
       assert.equal(bridge.bridgeDb("SELECT count(*) n FROM notifications WHERE kind='event' AND subscription_id=? AND request_id=? AND state IN ('pending','failed')", subscriptionId, request)[0].n, 0);
+      // Default poll still sees the queued work, and the replaced connection stays denied.
+      assert.ok(JSON.stringify((await bridge.tool(newConnection.access, 'list_pending')).value).includes(request), 'poll lost queued work after connection replacement');
+      assert.equal((await bridge.rpc(oldConnection.access, 'tools/list')).status, 401, 'replaced connection token still worked');
+      // Provider-neutral recovery: the already-authorized new connection re-registers the same
+      // inert mock receiver (no new destination is invented) with a fresh signing secret.
+      const recovered = await bridge.rpc(newConnection.access, 'events/subscribe', { name: 'assignment.available', arguments: {}, delivery: { mode: 'webhook', url: receiver.url, secret: `whsec_${randomBytes(32).toString('base64')}` } });
+      assert.equal(recovered.status, 200, 'new connection could not re-register the same receiver');
+      assert.equal(recovered.body.result.id, subscriptionId, 're-registration changed the stable subscription ID');
+      assert.equal(bridge.bridgeDb('SELECT state FROM subscriptions WHERE id=?', subscriptionId)[0].state, 'active');
+      for (let i = 0; i < 50 && !receiver.events.includes(request); i++) await sleep(100);
+      assert.ok(receiver.events.includes(request), 're-registered receiver did not receive the queued assignment wake');
+      assert.equal((await bridge.rpc(oldConnection.access, 'tools/list')).status, 401, 're-registration revived the replaced connection');
     } finally { await bridge.stop(); await receiver.close(); }
   });
 
