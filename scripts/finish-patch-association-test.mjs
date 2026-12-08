@@ -10,7 +10,7 @@ try {
   const { Workspace }=await import('../src/workspace.mjs');
   const store=new Store(join(home,'bridge.db'),{capacity:2});
   const workspace=new Workspace(store,false);
-  const subject='fixture-worker', summary='Full gate unavailable', detail='The fixture did not start the gate.';
+  const subject='fixture-worker', summary='reason: other, Full gate unavailable', detail='The fixture did not start the gate.';
   const bytes=Buffer.from('diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-before\n+after\n');
 
   function open(id) {

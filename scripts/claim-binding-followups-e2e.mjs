@@ -807,7 +807,7 @@ test('a free eligible default-worker lane takes its first fixture job without ch
   const f=await fixture(t,{workers:baseWorkers(),native:true});
   const a=f.connect('first-eligible'), id='req_first_eligible_positive';
   const catalog=await f.rpc(a,'list_tools');
-  assert.ok(catalog.tools?.some(tool=>tool.name==='claim'&&tool.schema_hash),JSON.stringify(catalog));
+  assert.ok(catalog.tools?.some(tool=>tool.name==='finish_provider_refusal'&&tool.schema_hash),JSON.stringify(catalog));
   await f.submit(id);
   assert.equal(f.state(id).status,'queued');
   assert.equal(f.state(id).claims.length,0);

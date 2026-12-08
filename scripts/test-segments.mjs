@@ -322,7 +322,7 @@ async function verifyFailureDoesNotShortCircuit() {
   const results = [];
   for (const [index, command] of fixture.entries()) {
     const result = await runSegment(command);
-    if (index === 1) assert.equal(result.error?.message, 'unreadable skip report');
+    if (index === 1) assert.equal(result.error?.message, 'unreadable skip report: EISDIR');
     results.push({ index: index + 1, command, exitCode: exitStatus(result) });
   }
   assert.deepEqual(results.map(result => result.exitCode), [7, 1, 0, 9]);

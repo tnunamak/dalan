@@ -7,7 +7,7 @@ import { Store } from '../src/store.mjs';
 import { handleQuestions, recoverAnswers } from '../integrations/t3/questions.mjs';
 import { journalPath, readJournal, prepare } from '../src/answer-journal.mjs';
 
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'w1-'));
+const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w1-'));
 const file=path.join(root,'store.db'),receiptsDir=path.join(root,'answers');
 const id='w1-question-job',token='fixture-owner',subject='fixture-worker';
 const now=1800000000000;
@@ -99,7 +99,7 @@ try {
   const ctl={pending:{rid:id},abort:new AbortController()};
   const waitLoop=runInNewContext(`(${source.slice(first,last+2)})`,{
     path,P:{stateDir:root},HEARTBEAT_MS:1,sleep:async()=>{},relayProgress:async()=>{},
-    readRowOrThrow:async()=>({}),resultText:async()=> 'done',trackBuild:()=>{},publishPending:()=>{},
+    safeRequesterAdvice:()=>[],readRowOrThrow:async()=>({}),resultText:async()=> 'done',trackBuild:()=>{},publishPending:()=>{},
     recoverAnswers:async()=>recoverAnswers({...resumed,ctl,call:answerCall(false)}),
     handleQuestions:async()=>{
       await prepare(id,'M','JSON',{receiptsDir,readRevision:async()=>store.protocolRevision(id)});

@@ -2861,8 +2861,11 @@ export class Store {
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
   leaseExpired(claim) {
-    // Missing or malformed persisted deadlines carry no authority, even with a same-boot clock.
-    const persistedDeadline=Date.parse(claim.lease_deadline_at);
+    // Malformed persisted deadlines carry no authority, even with a same-boot clock. A missing one (a claim migrated from
+    // before deadlines were stored) is derived from its legacy activity time and lease length, so it is not expired early.
+    const persistedDeadline=claim.lease_deadline_at==null
+      ?Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)
+      :Date.parse(claim.lease_deadline_at);
     if(!Number.isFinite(persistedDeadline)) return true;
     const deadline=this.leaseMonotonicDeadline(claim);
     return deadline===null?this.nowMs()>=persistedDeadline:this.monotonicNow()>=deadline;

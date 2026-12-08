@@ -33,7 +33,7 @@ test('an unreadable skip report fails only its segment and preserves the summary
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stdout, /^later segment really ran$/m, result.stdout + result.stderr);
     assert.match(result.stdout, /^TEST SEGMENTS: 2 total, 1 passed, 1 failed, 0 skipped$/m);
-    assert.match(result.stdout, /^FAIL #1\/2 exit=5: .*\(unreadable skip report\)$/m);
+    assert.match(result.stdout, /^FAIL #1\/2 exit=5: .*\(unreadable skip report: EISDIR\)$/m);
   } finally {
     await rm(fixture, { recursive: true, force: true });
   }
