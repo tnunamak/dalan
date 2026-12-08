@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
-import { statusEvidence } from '../src/status-evidence.mjs';
+import { statusEvidence, EVIDENCE_LOOKBACK } from '../src/status-evidence.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'dalan-read-volume-'));
 let now = Date.parse('2026-11-24T00:00:00.000Z');
@@ -32,7 +32,7 @@ const find = (statements, text) => { const hit = statements.find(s => s.sql.incl
 try {
   const store = open('main');
   const indexes = new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
-  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status']) assert(indexes.has(name), `missing index ${name}`);
+  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status', 'claims_claimed_at']) assert(indexes.has(name), `missing index ${name}`);
   const version = store.db.prepare('PRAGMA user_version').get().user_version;
   store.db.close();
   const reopened = open('main');
@@ -55,6 +55,8 @@ try {
   const status = plansOf(s, () => s.status({ limits, capacity: 6 }));
   assert.deepEqual(fullScans(status.flatMap(x => x.plan)), [], `status() scans no whole table: ${JSON.stringify(fullScans(status.flatMap(x => x.plan)))}`);
   assert(find(status, 'SELECT DISTINCT target_worker').plan.some(p => p.includes('assignments_worker_status')), 'status() reads worker names from the index');
+  assert(find(status, 'SELECT max(claimed_at) last_claim').plan.some(p => p.includes('claims_claimed_at')), 'status() finds the last claim from the claim-time index');
+  for (const q of status.filter(q => /FROM claims c JOIN assignments a/.test(q.sql))) assert(!q.plan.some(p => /^SCAN c\b/.test(p)), `status() must not scan every claim: ${q.sql}`);
   const finish = plansOf(s, () => s.finish('a', claim.claim_id, 'completed', 'done', 'done', 'subject'));
   assert(find(finish, "result superseded question").plan.some(p => p.includes('request_id=?')), 'finish() looks up its own notifications by request_id');
   assert.deepEqual(fullScans(find(finish, 'result superseded question').plan), [], 'finish() scans no whole table');
@@ -96,4 +98,18 @@ try {
   assert(naive().denial_suspected.count > 0, 'the fixture must contain denial evidence');
   e.db.close();
   pass('statusEvidence reads only new rows and still equals a full read after every batch of inserts');
+
+  // A fresh store starts at the newest EVIDENCE_LOOKBACK rows of each source, so a restart does not read all history.
+  const l = open('lookback');
+  l.submit(payload('old'), { mode: 'none' }, null, 'owner');
+  const note = l.db.prepare('INSERT INTO progress(request_id,note,created_at) VALUES(?,?,?)');
+  l.db.exec('BEGIN');
+  note.run('old', 'Auto-review denied the change', l.stamp());
+  for (let i = 0; i < EVIDENCE_LOOKBACK; i++) note.run('old', 'plain progress', l.stamp());
+  l.db.exec('COMMIT');
+  assert.equal(statusEvidence(l).denial_suspected.count, 0, 'a denial older than the lookback is not read on the first call');
+  note.run('old', 'Auto-review denied the change', l.stamp());
+  assert.equal(statusEvidence(l).denial_suspected.count, 1, 'a later denial is read');
+  l.db.close();
+  pass('statusEvidence starts at the newest rows on a fresh store');
 } finally { rmSync(dir, { recursive: true, force: true }); }

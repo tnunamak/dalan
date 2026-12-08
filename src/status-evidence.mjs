@@ -3,17 +3,20 @@ const denial = /auto-?review|guardian|denied|not approved|paused out of precauti
 const waiting = /auto.?stop|paused out of precaution|(?:resume|confirmation|approval).*(?:required|requested|needed)|(?:waiting|wait).*(?:guardian|confirmation|approval)/i;
 
 // progress, reports and late_evidence only ever gain rows, so each status call reads only the rows added since the last one and keeps
-// the ones that look like a denial. The first call on a store reads every row once; reading them on each call cost 100 MB per call.
+// the ones that look like a denial. The first call on a store starts at the newest EVIDENCE_LOOKBACK rows of each source: reading
+// every row once took 6-8 s of disk reads after each restart of a 1.4 GB bridge (8 December 2026).
+export const EVIDENCE_LOOKBACK = 5000;
 const seen = new WeakMap();
 const SOURCES = [
-  ['progress', 'SELECT request_id,id row_id,created_at at,note text FROM progress WHERE id>? ORDER BY id'],
-  ['report', 'SELECT request_id,rowid row_id,created_at at,summary text FROM reports WHERE rowid>? ORDER BY rowid'],
-  ['late_evidence', 'SELECT request_id,rowid row_id,created_at at,summary text FROM late_evidence WHERE rowid>? ORDER BY rowid'],
+  ['progress', 'SELECT request_id,id row_id,created_at at,note text FROM progress WHERE id>? ORDER BY id', 'SELECT max(id) m FROM progress'],
+  ['report', 'SELECT request_id,rowid row_id,created_at at,summary text FROM reports WHERE rowid>? ORDER BY rowid', 'SELECT max(rowid) m FROM reports'],
+  ['late_evidence', 'SELECT request_id,rowid row_id,created_at at,summary text FROM late_evidence WHERE rowid>? ORDER BY rowid', 'SELECT max(rowid) m FROM late_evidence'],
 ];
 
 export function statusEvidence(store) {
   let state = seen.get(store);
-  if (!state) seen.set(store, state = SOURCES.map(([source, sql]) => ({ source, sql, last: 0, matches: [] })));
+  if (!state) seen.set(store, state = SOURCES.map(([source, sql, newest]) =>
+    ({ source, sql, last: Math.max(0, (store.db.prepare(newest).get().m ?? 0) - EVIDENCE_LOOKBACK), matches: [] })));
   for (const part of state) {
     for (const row of store.db.prepare(part.sql).all(part.last)) {
       part.last = row.row_id;
