@@ -154,14 +154,20 @@ try {
   }
   for (const version of [undefined, null, 42, '', '9007199254740992.0.0']) {
     const f = fixture();
-    fs.writeFileSync(path.join(f.repo, 'package.json'), JSON.stringify({ version }));
+    const manifest = path.join(f.repo, 'package.json');
+    const before = JSON.stringify({ version });
+    fs.writeFileSync(manifest, before);
     await assert.rejects(updateService({ home: f.home, check: true }, f.seams), error => {
       assert(!(error instanceof TypeError), `version ${String(version)} must not produce a TypeError`);
       assert.equal(error.message, 'installed service version is not a stable semantic version');
       return true;
     });
-    assert.equal(serviceStatus({ home: f.home }).last_result?.phase, 'check_release');
+    const retained = serviceStatus({ home: f.home }).last_result;
+    assert.equal(retained?.phase, 'check_release');
+    assert.equal(retained?.error, 'installed service version is not a stable semantic version');
     assert.deepEqual(f.events, []);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+    assert.equal(fs.readFileSync(manifest, 'utf8'), before);
   }
   {
     const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });

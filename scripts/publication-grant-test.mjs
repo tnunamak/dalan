@@ -235,6 +235,12 @@ try {
   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'foreign-pr'));
+  const assertSealedPatchReference = (reply, row) => {
+    const { artifact_id, size, sha256 } = row.report.workspace_evidence.patch_artifact;
+    const reference = `patch: ${size} bytes, sha256 ${sha256}, artifact ${artifact_id}`;
+    assert.ok(reply.split('\n').includes(reference), 'sealed patch reference is missing');
+    assert.ok(reply.includes(`dalan artifact ${artifact_id} --output`), 'sealed patch fetch instruction is missing');
+  };
   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
@@ -243,6 +249,11 @@ try {
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
     assert.doesNotMatch(reply,/Verified head SHA:/);
+    assertSealedPatchReference(reply, row);
+    if (mutation === 'head-ref') {
+      const withoutReference = reply.split('\n').filter(line => !line.startsWith('patch: ')).join('\n');
+      assert.throws(() => assertSealedPatchReference(withoutReference, row), /sealed patch reference is missing/);
+    }
   }
   fs.unlinkSync(path.join(root,'pr-mutation'));
 
