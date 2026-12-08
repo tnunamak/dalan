@@ -18,6 +18,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { ownerAccessError } from './requester-advice.mjs';
+import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
@@ -410,6 +411,9 @@ export class Store {
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
     this.onConfigError=options.onConfigError??null;
     this.allowedDotSubjects=options.allowedDotSubjects??null;
+    // The bridge home's owner secret file, when the server knows it: lanes of
+    // the same owner derive different tokens from it (see homeOwnerTokens).
+    this.ownerSecretFile=options.ownerSecretFile??null;
     const wallNow=options.now??Date.now;
     this.monotonicNow=options.elapsedNow??monotonicMs;
     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
@@ -1678,12 +1682,38 @@ export class Store {
     return {valid_until:iso(this.nowMs()+windowMs),source:'queue_p90',window_ms:Math.round(windowMs),p90_ms:p90,samples:waits.length,min_samples:QUEUE_WINDOW.minSamples,
       expired_lower_bounds:evidence.expired_lower_bounds,window_days:days,factor:QUEUE_WINDOW.factor,floor_ms:QUEUE_WINDOW.minMs,cap_ms:QUEUE_WINDOW.maxMs,worker,kind};
   }
+  // Lanes of one owner derive different tokens from the same bridge-home
+  // secret, so the exact stored token is not the only proof of that owner: a
+  // presented home derivation also proves it when the stored hash is itself a
+  // home derivation for this job. A different owner's secret derives neither.
+  homeOwnerProof(id, token, ownerHash) {
+    const secret = readOwnerSecret(this.ownerSecretFile);
+    if (!secret || typeof token !== 'string') return { presented: false, stored: false };
+    let handle;
+    try { handle = this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id)?.subagent_id; }
+    catch { handle = undefined; }
+    const candidates = homeOwnerTokens(secret, id, handle);
+    const presented = candidates.some(candidate => candidate.length === token.length &&
+      timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
+    const stored = candidates.some(candidate => hash(candidate) === ownerHash);
+    return { presented, stored };
+  }
   owner(id, token) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
-    if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw ownerAccessError('invalid owner capability');
+    if (got.length !== expected.length || !timingSafeEqual(got, expected)) {
+      const proof = this.homeOwnerProof(id, token, row.owner_hash);
+      if (!(proof.presented && proof.stored)) {
+        const error = ownerAccessError('invalid owner capability');
+        // The caller proved this home's owner credentials, but the job was
+        // stored under a token this home cannot derive (for example a receipt
+        // token from another home), so the bridge cannot attribute it here.
+        if (proof.presented) error.owner_unattributable = true;
+        throw error;
+      }
+    }
     this.assertProtocolAvailable(id);
   }
   ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
@@ -4470,7 +4500,9 @@ export class Store {
     if(typeof key!=='string'||!key||key.length>128)throw new Error('invalid withdrawal command key');
     if(this.isProtocolJob(id)||this.pullQueue.row(id))throw new Error('keyed offer withdrawal requires an ordinary assignment');
     const prior=this.db.prepare('SELECT * FROM offer_withdraw_receipts WHERE request_id=?').get(id);
-    const keyDigest=hash(key), ownerDigest=hash(owner);
+    // Bind the receipt to the stored owner, not the presented derivation, so a
+    // replay from another lane of the same owner returns the same receipt.
+    const keyDigest=hash(key), ownerDigest=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id).owner_hash;
     if(prior) {
       if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)throw new Error('KEY_CONFLICT: withdrawal key changed');
       return JSON.parse(prior.receipt);

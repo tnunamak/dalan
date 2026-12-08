@@ -180,7 +180,8 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
-  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true
+  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
+  ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
 });
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
 // legacy installations retain their pre-relationship behavior until explicitly enrolled.
@@ -614,6 +615,21 @@ function str(value, name, max = 65536) { if (typeof value !== 'string' || !value
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
 function authorize(received,expected,label) { const a=Buffer.from(received||''),b=Buffer.from(expected); if(a.length!==b.length||!timingSafeEqual(a,b)) throw new Error(`invalid ${label}`); }
 function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-capability']); }
+// Cancel names its two non-owner outcomes instead of the generic denial: an
+// unknown job is unknown_request, and a job this home's owner credentials
+// cannot be attributed to says why in one sentence naming the fix. A foreign
+// owner still gets the generic owner_access_unavailable denial.
+function cancelOwner(req,requestId) {
+  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId))
+    throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
+  try { adminOwner(req,requestId); }
+  catch(e) {
+    if(e.owner_unattributable===true) throw Object.assign(new Error(
+      `This bridge cannot attribute job ${requestId} to this bridge home's owner credentials, so cancel it from the bridge home that submitted it or restore that job's owner receipt in this home.`),
+      {code:'owner_unattributable'});
+    throw e;
+  }
+}
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
   if(value===undefined) return 'clarification';
@@ -2743,13 +2759,13 @@ const adminServer=http.createServer(async(req,res)=>{
       throw new Error('invalid cancellation grace action');
     }
     if(url.pathname==='/cancel') {
-      const requestId=id(body.id); adminOwner(req,requestId);
+      const requestId=id(body.id); cancelOwner(req,requestId);
       // Read before the cancel: the scope text depends on whether a worker held the job.
       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
       const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
-      const requestId=id(body.id); adminOwner(req,requestId);
+      const requestId=id(body.id); cancelOwner(req,requestId);
       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
       return json(res,200,{...result,...(result.cancelled?{scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:{}),...store.continuingAttribution(requestId)});
@@ -2796,6 +2812,8 @@ const adminServer=http.createServer(async(req,res)=>{
     json(res,404,{error:'not found'});
   } catch(e) {
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
+    if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
