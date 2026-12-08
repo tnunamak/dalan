@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
+import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, loadEffectiveOwnerWorkers, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
 
 // Serialization and tamper detection for the grant audit: concurrent writers write one event per real change, a
@@ -133,6 +133,51 @@ try {
     assert.equal(afterRecovery.allowsRepo('acme','octo/c'),true);
     assert.equal(afterRecovery.allowsRepo('acme','octo/a'),false,'recovery cannot make a forged earlier event authoritative again');
     assert.equal(afterRecovery.allowsRepo('acme','octo/b'),false);
+  }
+
+  // Repair discards authority for every worker, including absent ones.
+  {
+    const t=fresh();dirs.push(t.dir);
+    t.save({workers:{alpha:{repos:[]},beta:{repos:[]}}});
+    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/a');
+    updateWorkerRepoPolicy(t.file,'beta','allow','octo/b');
+    const damaged=fs.readFileSync(t.auditFile,'utf8').replace('octo/a','octo/x')+'torn';
+    fs.writeFileSync(t.auditFile,damaged);
+    t.save({workers:{alpha:{repos:['octo/a']}}});
+    assert.ok(inspectGrantAudit(t.file).integrity_error);
+    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/c');
+    const repaired=fs.readFileSync(t.auditFile,'utf8');
+    assert.ok(repaired.startsWith(damaged+'\n'));
+    assert.equal(t.events().filter(event=>event.source==='authority-reset').length,1);
+    t.save({workers:{alpha:{repos:['octo/c']},beta:{repos:['octo/b']}}});
+    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('beta','octo/b'),false);
+    assert.equal(t.load().allowsRepo('beta','octo/b'),false);
+    assert.equal(t.load().allowsRepo('alpha','octo/c'),true);
+    assert.equal(fs.readFileSync(t.auditFile,'utf8'),repaired);
+    assert.equal(inspectGrantAudit(t.file).integrity_error,null);
+  }
+
+  // With an intact checkpoint and malformed tail, only the named grant changes.
+  {
+    const t=fresh();dirs.push(t.dir);
+    t.save({workers:{alpha:{repos:[]}}});
+    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/a');
+    fs.appendFileSync(t.auditFile,'torn');
+    t.save({workers:{alpha:{repos:['octo/a','octo/b']}}});
+    const before=fs.readFileSync(t.auditFile,'utf8');
+    const sidecar=path.join(t.dir,'workers-audit-checkpoint.sqlite');
+    const checkpoint=fs.readFileSync(sidecar);
+    assert.equal(inspectGrantAudit(t.file).integrity_error,null);
+    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),false);
+    assert.equal(fs.readFileSync(t.auditFile,'utf8'),before);
+    assert.deepEqual(fs.readFileSync(sidecar),checkpoint);
+    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/c');
+    assert.deepEqual(t.events().at(-1).after.repos,['octo/a','octo/c']);
+    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.alpha.repos,['octo/a','octo/b','octo/c']);
+    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/b');
+    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),true);
+    assert.ok(fs.readFileSync(t.auditFile,'utf8').startsWith(before+'\n'));
   }
 
   // A pending seed must not overwrite a later audited revocation when the checkpoint becomes untrustworthy.
