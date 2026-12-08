@@ -958,7 +958,17 @@ function notifyAttachedWaiter(requestId) {
     try { store.settleWaiterDelivery(attention.id,waiter.consume); }
     finally { admittedInFlight--; }
   });
-  const respond=()=>{ if(!settled) { store.recordFetched(requestId);json(waiter.res,200,waitSummary(requestId,attention)); } };
+  // Build the reply before anything is marked fetched: a summary that cannot be read releases the delivery for the next wait (#416).
+  const respond=()=>{
+    if(settled)return;
+    let summary;
+    try { summary=waitSummary(requestId,attention); } catch {
+      release();
+      return json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId});
+    }
+    store.recordFetched(requestId);
+    return json(waiter.res,200,summary);
+  };
   const responseDelay=Number(readEnv('DALAN_WAIT_RESPONSE_DELAY_MS')||0);
   if(Number.isInteger(responseDelay)&&responseDelay>0&&responseDelay<=10000) setTimeout(respond,responseDelay);
   else respond();
@@ -1007,6 +1017,13 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
+// A finished job's reply is built first, then marked fetched and consumed: a failed read leaves it for the next wait (#416).
+function terminalWaitReply(res,requestId,consume) {
+  const summary=waitSummary(requestId);
+  store.recordFetched(requestId);
+  if(consume)store.recordConsumed(requestId,'wait');
+  return json(res,200,summary);
+}
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   const count=terminalWaiters.get(requestId)??0;
   if(count>=7)return json(res,429,{error:'too many waits for this job'});
@@ -1028,8 +1045,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     if(['finished','cancelled'].includes(row?.status)) {
       detach();
       try {
-        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-        return json(res,200,waitSummary(requestId));
+        return terminalWaitReply(res,requestId,consume);
       } catch { /* the finished row may no longer be readable */ }
       return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)});
     }
@@ -1048,7 +1064,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
 
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
-  if(['finished','cancelled'].includes(immediate.status)) { store.recordFetched(requestId);if(consume) store.recordConsumed(requestId,'wait'); return json(res,200,waitSummary(requestId)); }
+  if(['finished','cancelled'].includes(immediate.status)) return terminalWaitReply(res,requestId,consume);
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const queueBlocker=queuedRepositoryBlocker(immediate);
   if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,request_id:requestId,...store.continuingAttribution(requestId)});
@@ -1058,8 +1074,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   if(req.aborted||res.destroyed)return;
   const current=store.get(requestId);
   if(['finished','cancelled'].includes(current.status)) {
-    store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-    return json(res,200,waitSummary(requestId));
+    return terminalWaitReply(res,requestId,consume);
   }
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const waiter={res,timer:null,consume,cursor:immediate.delivery_mode==='none'||destination.quietReason(immediate)?0:store.deliveryCursor(requestId)};
@@ -1078,8 +1093,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
     try {
       const row=store.get(requestId);
       if(['finished','cancelled'].includes(row.status)) {
-        store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
-        return json(res,200,waitSummary(requestId));
+        return terminalWaitReply(res,requestId,consume);
       }
       blocker=queuedRepositoryBlocker(row);
       const workerBreak=!blocker&&activeBreakWait(row);
