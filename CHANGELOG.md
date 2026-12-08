@@ -4,14 +4,14 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.56
 
-- An agent in Claude Code or Codex can hand a change in a GitHub repository to a worker in one plain sentence. Dalan fills in the latest commit and the whole repository (secret files withheld). When the owner has a check set up, it runs on the owner's machine before the result comes back. The finished result says which checks ran and whether they passed, or that none ran.
+- An agent in Claude Code or Codex can hand a change in a GitHub repository to a worker in one plain sentence. Dalan fills in the latest commit and the whole repository (secret files withheld). For a job that runs on the owner's machine, Dalan tries the owner's set-up checks before the result comes back. The finished result says which checks actually ran and whether they passed, or that none ran.
 - If the reply to a request is lost, the asking session recovers the same job by the IDs it already has, instead of asking again.
 - The plugins can cancel a job, including one an earlier session asked for, by its request ID.
 - An agent that sends an offer in a shape Dalan cannot take gets a refusal that names the field and how to fix it, and a repeated repository input is accepted.
 - `dalan apply` applies a patch the worker uploaded as a file.
 - `#N` as a base starts work from pull request N's head commit.
 - Large repositories are accepted for read-only work: the list of files is read in pages, and the whole list may be up to 1 MiB.
-- Workers are offered only work they can do. A queued review whose pull request has merged or changed is withdrawn when a worker goes to claim it.
+- Workers are offered only work they can do. A queued review whose pull request has merged or changed can no longer be claimed; it is withdrawn once any unconfirmed delivery of it is settled.
 - A finished result whose reply cannot be built stays available for the next wait instead of being lost.
 - The bridge database moves to schema 78. It adds two columns and deletes nothing, but 0.9.55 cannot open a schema-78 database: keep a copy of the data folder if you may need to go back.
 
