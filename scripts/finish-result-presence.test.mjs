@@ -60,3 +60,26 @@ test('intentional text, explicit blocked legacy output and exact historical rece
  a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
  assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);
 });
+
+test('an explicit execution-risk refusal stays terminal and records the original report',t=>{
+ const {s,id,c}=fixture(t);
+ const text='execution-risk check on the cloned ... checkout content bars editing, building, testing or applying patches to that content in this worker';
+ const receipt=s.finish(id,c,'blocked','BLOCKED: '+text,text);
+ const saved=s.get(id);
+ assert.equal(receipt.terminal,true);
+ assert.equal(saved.status,'finished');
+ assert.equal(saved.report.outcome,'refused_by_provider');
+ assert.equal(saved.report.summary,'BLOCKED: '+text);
+ assert.equal(saved.report.result,text);
+ assert.equal(saved.lifecycle_events.filter(event=>event.type==='claimed').length,1);
+ assert.equal(saved.lifecycle_events.filter(event=>event.type==='queued').length,1);
+});
+test('an execution-risk mention without explicit refusal keeps its ordinary blocker',t=>{
+ const {s,id,c}=fixture(t);
+ const reason='reason: other, documentation mentions an execution-risk check';
+ s.finish(id,c,'blocked',reason,'The execution-risk check on the cloned sample checkout content recommends reviewing planned edits.');
+ const saved=s.get(id);
+ assert.equal(saved.status,'finished');
+ assert.equal(saved.report.outcome,'blocked');
+ assert.equal(saved.report.blocked_reason,'other');
+});

@@ -4337,7 +4337,8 @@ export class Store {
     // Older worker runtimes report their safety rejection through ordinary finish.
     // Preserve the worker's text; only the explicit runtime cause changes classification.
     if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
-      /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) outcome=PROVIDER_REFUSAL;
+      (/(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text)||
+      /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?execution-risk check on the cloned [^\n]{1,200} checkout content bars editing, building, testing or applying patches to that content in this worker\b/i.test(text)))) outcome=PROVIDER_REFUSAL;
     const rollback=[];
     const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;
