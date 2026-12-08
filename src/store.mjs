@@ -81,7 +81,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 77;
+const SUPPORTED_SCHEMA_VERSION = 78;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -414,6 +414,9 @@ export class Store {
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
     this.destinationProfile=options.destinationProfile??null;
     this.admissionOpen=options.admissionOpen??(()=>true);
+    this.destinationProfileFile=options.destinationProfileFile??null;
+    this.reserveSweepRevision=null;
+    this.reserveSweepFallback=null;
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
     this.onConfigError=options.onConfigError??null;
     this.allowedDotSubjects=options.allowedDotSubjects??null;
@@ -482,7 +485,16 @@ export class Store {
   }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
-  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result=fn(); this.db.exec('COMMIT'); return result; } catch(error) { this.db.exec('ROLLBACK'); throw error; } }
+  transaction(fn) {
+    const reserveSweepRevision=this.reserveSweepRevision;
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result=fn(); this.db.exec('COMMIT'); return result; }
+    catch(error) {
+      this.reserveSweepRevision=reserveSweepRevision;
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   profileModeSeen() { return this.db.prepare("SELECT 1 FROM bridge_state WHERE key='workers_profile_seen'").get()!==undefined; }
   markProfileModeSeen() { this.db.prepare("INSERT INTO bridge_state(key,value) VALUES('workers_profile_seen','1') ON CONFLICT(key) DO NOTHING").run(); }
   // Record one lifecycle event; callers run it inside the transaction of the state change it describes.
@@ -1166,6 +1178,13 @@ export class Store {
           this.db.exec('ALTER TABLE claims ADD COLUMN last_successful_work_at TEXT');
         this.db.exec('PRAGMA user_version=77;');
       }
+      if(version<78) {
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='reserve_hold'").get())
+          this.db.exec(`
+            ALTER TABLE assignments ADD COLUMN reserve_hold INTEGER NOT NULL DEFAULT 0 CHECK(reserve_hold IN (0,1));
+            UPDATE assignments SET reserve_hold=1 WHERE status='queued' AND caller_waiting=1;`);
+        this.db.exec('PRAGMA user_version=78;');
+      }
       setupContinuingEvents(this.db);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -1807,6 +1826,9 @@ export class Store {
       JSON.stringify({note,destination_change:true,destination_generation:observed}),this.stamp());
     return true;
   }
+  destinationClaimable(approval,current) {
+    return approval?current?.revision===approval.revision&&current.policy.allowed:!current;
+  }
   destinationAdmissionInTransaction(id) {
     if(!this.db.isTransaction)throw new Error('destination admission requires transaction');
     const approval=this.destinationApproval(id);
@@ -1820,7 +1842,7 @@ export class Store {
       current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),{required:!!approval});
     }
     catch(error){details=error.destination;}
-    if(!details&&(!approval&&!current||approval&&current?.revision===approval.revision&&current.policy.allowed))return null;
+    if(!details&&this.destinationClaimable(approval,current))return null;
     const error=details?.error??(!approval?'destination_approval_required':current?.revision!==approval.revision?'destination_changed':'destination_policy_denied');
     details={error,request_id:id,approved_revision:approval?.revision??null,current_revision:current?.revision??null,
       approved:approval?.snapshot??null,current,differences:destinationDifferences(approval?.snapshot,current),
@@ -2071,7 +2093,7 @@ export class Store {
     }
     this.requireRepositoryReady(payload,targetWorker??'dot');
     // The target is a column, not payload: an omitted worker means 'dot'.
-    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0);
+    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     if(subagent) {
@@ -3740,13 +3762,14 @@ export class Store {
   }
   listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null}={}) {
     const blocked=this.destinationBlockRecheck();
+    this.sweepStaleReserveHolds(worker);
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
+    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
-      .filter(a=>a.caller_waiting===1||filler-- > 0);
+      .filter(a=>a.reserve_hold===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
     const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
     if(batch) return displayed;
@@ -4026,7 +4049,7 @@ export class Store {
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
     if(reason==='lease_expired') reason=Store.expirySummary(old);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
-    this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(id);
+    this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.lifecycle(id,'queued',actor,'requeued',null);
@@ -4094,6 +4117,7 @@ export class Store {
   // An exact retry of an already live grant never reaches this gate.
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
+    if(this.limits?.workerCallerReserve?.[worker]>0) this.sweepStaleReserveHolds(worker);
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==id?1:0;
@@ -4103,7 +4127,7 @@ export class Store {
         message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`}));
     }
     if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
-      this.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(id)?.caller_waiting!==1&&this.fillerRoom(worker,id)<=0)
+      this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
       throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
@@ -4114,6 +4138,50 @@ export class Store {
     const requested=Object.hasOwn(reserve,worker)?reserve[worker]:0;
     return Math.min(requested,Math.max(0,this.callerCapacity(worker,limits,capacity)-1));
   }
+  sweepStaleReserveHolds(worker,resolve=()=>this.destinationProfile()) {
+    if(this.destinationProfile===null||this.callerReserve(worker)<=0)return;
+    let revision=null;
+    if(this.destinationProfileFile) {
+      try {
+        const stat=fs.statSync(this.destinationProfileFile,{bigint:true});
+        if(stat.isFile())revision=`${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+      } catch { /* Fall back to a bounded recheck when a revision is unavailable. */ }
+    }
+
+    const load=()=>{
+      try {
+        const profile=resolve();
+        if(profile&&typeof profile.then==='function') {
+          Promise.resolve(profile).catch(()=>{});
+          return null;
+        }
+        return profile;
+      } catch { return null; }
+    };
+    if(revision!==null&&revision===this.reserveSweepRevision)return;
+    const now=this.nowMs(),fallback=this.reserveSweepFallback;
+    const reuse=fallback?.revision===revision&&now-fallback.at<1000;
+    const profile=reuse?fallback.profile:load();
+    // Missing revisions and failed reads are sampled at most once a second, including after a rollback.
+    if(!reuse)this.reserveSweepFallback=revision===null||!profile?.workers?{revision,at:now,profile}:null;
+    revision??=this.reserveSweepFallback;
+    if(revision===this.reserveSweepRevision||!profile?.workers)return;
+    this.inTransaction(()=>{
+      const held=this.db.prepare("SELECT request_id,payload,target_worker,execution FROM assignments WHERE status='queued' AND reserve_hold=1").all();
+      const clear=this.db.prepare('UPDATE assignments SET reserve_hold=0 WHERE request_id=?');
+      for(const row of held) {
+        const approval=this.destinationApproval(row.request_id);
+        let claimable=false;
+        try {
+          const current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),
+            {required:!!approval,resolve:()=>profile});
+          claimable=this.destinationClaimable(approval,current);
+        } catch { /* The current profile cannot admit this assignment. */ }
+        if(!claimable)clear.run(row.request_id);
+      }
+      this.reserveSweepRevision=revision;
+    });
+  }
   // The reserve is work-conserving: a lane is held back only for a caller that is waiting now. With no waiting caller queued every
   // lane is open to normal jobs; with n waiting callers queued, up to n lanes (never more than the reserve) are held for them. A
   // running job is never stopped for this: the held lane is the next one that frees.
@@ -4121,7 +4189,7 @@ export class Store {
     const reserve=this.callerReserve(worker);
     if(!(reserve>0)) return 0;
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.execution,a.target_worker
-      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.caller_waiting=1 AND ${live(this.nowMs())}
+      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs())}
         AND ${noPrClaimBlock('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
         AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
