@@ -112,10 +112,10 @@ try {
   assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
   assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
-  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
+  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.doesNotMatch(ev, /```diff|\+more/);
   assert.match(ev, /dalan artifact art_x1234567 --output/);
   assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 e+, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
-  assert.match(buildResultText(evRow, 'DONE', Buffer.from(patch + 'x'.repeat(4000))), /preview omitted/);
+  assert.doesNotMatch(buildResultText(evRow, 'DONE', Buffer.from(patch + 'x'.repeat(4000))), /```diff|\+more/);
   assert.match(buildResultText({ ...evRow, report: { workspace_evidence: { patch_artifact: { artifact_id: 'art_e', size: 0 } } } }, 'DONE', null), /patch: none \(empty diff\)/);
 
   {

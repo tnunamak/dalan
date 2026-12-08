@@ -532,7 +532,6 @@ export function buildAssignment({ requestId, brief, inputs, validUntil, build = 
   };
 }
 
-const PREVIEW_BYTES = 3072;
 const CODE_COMMENT = /^(?:\/\/|\/\*|\*|#(?!\s*(?:include\b|!\/))|--|<!--)/;
 function addedProse(patch) {
   const prose = [];
@@ -701,7 +700,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   else {
     const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
-    if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
+    if (body !== null) lines.push(...diffstat(body));
     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
   }
   if (published) {
