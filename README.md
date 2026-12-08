@@ -200,6 +200,7 @@ Replace `REQUEST_ID` with a job's ID.
 | Trial options | `dalan help try` |
 | Bridge and queue state | `dalan status --json` |
 | Job notices across all requesters on this host (last 72 hours by default) | `dalan inbox --all` |
+| Summary of rejected jobs | `dalan rejections` |
 | A full job record | `dalan get REQUEST_ID --json` |
 | A job's open worker questions | `dalan questions REQUEST_ID` |
 | Host diagnostics | `dalan doctor --json` |
