@@ -405,10 +405,12 @@ function withOutputPaths(result) {
 // The same path rules protect submission, input delivery and the check sandbox.
 // A one-path refusal carries the path separately from the display text.
 const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensitive_path:file});
-const ordinaryCredentialDirectory=/(?:^|\/)(?:secrets?|credentials?)$/i;
+// A directory name alone (signing, token, secrets, ...) withholds nothing below it: only a known
+// secret location (.ssh, .env*, a key file used as an ancestor, ...) refuses as a directory, and
+// each file below is judged on its own name, the content scan and the owner's sensitive_paths.
 function hardSensitiveRepoPath(file,{directory=false}={}) {
   const normalized=file.replace(/\/+$/,'');
-  const matches=candidate=>directory&&ordinaryCredentialDirectory.test(candidate)?secretLocation.test(candidate):hardPath(candidate);
+  const matches=candidate=>directory?secretLocation.test(candidate):hardPath(candidate);
   return matches(normalized)||(hasRouterSyntax(normalized)&&matches(normalized.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
 }
 const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
