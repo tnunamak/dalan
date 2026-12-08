@@ -82,6 +82,20 @@ function submit(payload, discard = false) {
     req.end(body);
   });
 }
+function durableSubmitBinding(id) {
+  const db = new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
+  try {
+    const assignment = db.prepare(
+      'SELECT request_id, payload_hash, delivery, thread_id, created_at FROM assignments WHERE request_id=?'
+    ).get(id);
+    const deliveryIds = db.prepare(
+      "SELECT id, subscription_id FROM notifications WHERE request_id=? AND kind='event' ORDER BY id"
+    ).all(id);
+    assert(assignment, 'the committed unread assignment has no durable binding');
+    assert(deliveryIds.length > 0, 'the committed unread assignment has no delivery identity');
+    return { assignment, deliveryIds };
+  } finally { db.close(); }
+}
 function inspect(expected, acknowledged, subscriptions) {
   // Read the actual DB; do not instantiate Store or call recovery code in the oracle.
   const db = new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
@@ -174,14 +188,25 @@ try {
     await Promise.all(pending);
     const before = inspect(expected, acknowledged, subscriptions);
     assert(before.has(unread.request_id), 'committed unread response lost');
+    const originalBinding = durableSubmitBinding(unread.request_id);
     await start(round, 'restart');
     assert.deepEqual(inspect(expected, acknowledged, subscriptions), before, 'restart changed durable assignments');
+    const conflicting = await submit({ ...unread, brief: unread.brief + ' changed intent' });
+    assert(
+      conflicting.status >= 400 && conflicting.status < 500,
+      'same retry identity with changed intent should return a checked client refusal'
+    );
+    assert.match(JSON.stringify(conflicting.value), /request_id conflict/);
+    assert.deepEqual(durableSubmitBinding(unread.request_id), originalBinding, 'conflicting retry changed durable binding');
     for (const [id, value] of expected) {
       if (acknowledged.has(id)) continue;
       const retry = await submit(value);
       assert.equal(retry.status, 200, JSON.stringify(retry));
       assert.equal(retry.value.request_id, id);
       assert.equal(retry.value.duplicate, before.has(id), 'retry duplicate does not match durable acceptance');
+      if (id === unread.request_id) {
+        assert.deepEqual(durableSubmitBinding(id), originalBinding, 'unchanged recovery altered the assigned delivery identity');
+      }
       const twice = await submit(value);
       assert.equal(twice.status, 200);
       assert.equal(twice.value.duplicate, true, 'second retry created another assignment');
