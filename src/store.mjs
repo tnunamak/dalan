@@ -3397,13 +3397,16 @@ export class Store {
     if(question.answered_at===null&&!this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(wake.request_id,wake.question_id))return false;
     try { this.assertQuestionGrant(row.request_id,question);return true; } catch { return false; }
   }
+  static revisionNoteText(successorId,inputRevision) {
+    return `This job was revised by ${successorId}, a corrected revision of the same work${inputRevision?` (input revision ${inputRevision})`:''}. Stop work on it and finish with a short report of where you stopped. The report is kept as evidence and cannot be accepted or applied.`;
+  }
   note(id,text) { return this.transaction(() => this.noteInTransaction(id,text)); }
-  noteInTransaction(id,text) {
+  noteInTransaction(id,text,origin='owner') {
     this.assertProtocolAvailable(id);
     validateOwnerNote(text,this.ownerNotes(id));
     const assignment=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id);
     if(!assignment) throw new Error('assignment not found');
-    const note={id:`note_${randomUUID()}`,at:this.stamp(),text};
+    const note={id:`note_${origin}_${randomUUID()}`,at:this.stamp(),text};
     this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(note.id,id,note.at,note.text);
     for(const sub of this.activeSubscriptions().filter(sub=>this.mayAct(sub.worker,id))) {
       const eventId=`evt_${randomUUID()}`;
@@ -3416,9 +3419,9 @@ export class Store {
   // as they were. An exhausted note budget skips only the note: the link alone makes the result stale.
   announceRevisionInTransaction(priorId,successorId,inputRevision) {
     if(!['queued','claimed'].includes(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId).status)) return;
-    const text=`This job was revised by ${successorId}, a corrected revision of the same work${inputRevision?` (input revision ${inputRevision})`:''}. Stop work on it and finish with a short report of where you stopped. The report is kept as evidence and cannot be accepted or applied.`;
+    const text=Store.revisionNoteText(successorId,inputRevision);
     try { validateOwnerNote(text,this.ownerNotes(priorId)); } catch { return; }
-    this.noteInTransaction(priorId,text);
+    this.noteInTransaction(priorId,text,'bridge');
   }
   tell(text,worker=null,work=null) { return this.transaction(() => {
     if(work) {
@@ -4393,8 +4396,17 @@ export class Store {
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
     if(!this.isProtocolJob(id)) {
-      const unseenNotes=this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? ORDER BY sequence')
+      let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
+      if(unseenNotes.some(note=>!note.id.startsWith('note_owner_'))) {
+        // Older notes have no recorded origin. Match the exact generated text against the corresponding correction.
+        const revisions=this.db.prepare('SELECT request_id,input_revision,at FROM job_revisions WHERE prior_id=?').all(id);
+        const legacyCorrections=new Map(revisions.map(row=>[Store.revisionNoteText(row.request_id,row.input_revision),row.at]));
+        unseenNotes=unseenNotes.filter(note=>{
+          const correctedAt=legacyCorrections.get(note.text);
+          return note.id.startsWith('note_owner_')||!correctedAt||note.at<correctedAt;
+        });
+      }
       // Leave the note watermark alone until the authenticated holder reads the job.
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
