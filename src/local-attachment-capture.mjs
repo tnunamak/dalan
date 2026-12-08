@@ -104,7 +104,7 @@ export function captureLocalAttachment({checkout,repo,publishedBase,paths,policy
       if(old&&Number(query('cat-file','-s',old.oid))>maxFile) {omit('file_too_large');continue;}
       const before=old?git(root,['cat-file','blob',old.oid]).stdout:null;
       const after=snap.bytes;
-      if(before&&after&&before.equals(after)&&old.mode===snap.mode) continue;
+      if(before&&after&&before.equals(after)&&old.mode===snap.mode) {omit('unchanged');continue;}
       if(!validText(before)||!validText(after)) {omit('non_text');continue;}
       if((before&&secret(before))||(after&&secret(after))) {omit('credential_content');continue;}
       total+=(before?.length??0)+(after?.length??0);

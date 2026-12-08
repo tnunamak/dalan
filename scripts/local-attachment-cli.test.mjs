@@ -13,7 +13,8 @@ test('explicit preview captures once; a send is typed unavailable without touchi
     captures++;assert.deepEqual(options,{checkout:'/fixture',repo:'example/repo',publishedBase:tree,
       paths:['note.txt','local-config/settings.json'],policy:{excludedPaths:['local-config'],credentialPathTerms:[]}});
     return {patch:Buffer.from('ordinary fixture bytes never to print'),manifest_sha256:manifestHash,
-      manifest:{entries:[{path:'note.txt',disposition:'modified'}],omissions:[{path:'local-config/settings.json',reason:'withheld_path'}]}};
+      manifest:{repo:'example/repo',published_base:tree,published_tree:'c'.repeat(40),
+        entries:[{path:'note.txt',disposition:'modified'}],omissions:[{path:'local-config/settings.json',reason:'withheld_path'}]}};
   }};
   const preview=localAttachmentCommand(['preview','--repo','example/repo','--base',tree,
     '--path','note.txt','--path','local-config/settings.json'],deps);
@@ -38,19 +39,46 @@ test('CLI preview produces only metadata from a real inert Git fixture',t=>{
     const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();
   };
   git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
-  fs.writeFileSync(path.join(repo,'note.txt'),'before\n');git('add','.');git('commit','-qm','base');
+  fs.writeFileSync(path.join(repo,'note.txt'),'before\n');
+  fs.writeFileSync(path.join(repo,'unchanged.txt'),'plain unchanged line\n');
+  git('add','.');git('commit','-qm','base');
   const base=git('rev-parse','HEAD');
   fs.writeFileSync(path.join(repo,'note.txt'),'ordinary line to keep local\n');
   fs.mkdirSync(path.join(repo,'local-config'));
   fs.writeFileSync(path.join(repo,'local-config','settings.json'),'{"theme":"stone"}');
   const cli=(...argv)=>spawnSync(process.execPath,[new URL('../bin/dalan.mjs',import.meta.url).pathname,'attachment',...argv],
     {cwd:repo,encoding:'utf8',env:{PATH:process.env.PATH,HOME:home,DALAN_HOME:home}});
-  const preview=cli('preview','--repo','example/repo','--base',base,'--path','note.txt','--path','local-config/settings.json','--json');
+  const selection=['preview','--repo','example/repo','--base',base,
+    '--path','note.txt','--path','unchanged.txt','--path','local-config/settings.json'];
+  const preview=cli(...selection,'--json');
   assert.equal(preview.status,0,preview.stderr);
   const p=JSON.parse(preview.stdout);
-  assert.deepEqual(p.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
+  assert.equal(p.published_base,base);
+  assert.equal(p.published_tree,git('rev-parse',base+'^{tree}'));
+  assert.equal(p.base_verification,'local_ancestor');
+  assert.equal(p.confirmation,'new');
+  assert.deepEqual(p.omitted,[{path:'local-config/settings.json',reason:'withheld_path'},
+    {path:'unchanged.txt',reason:'unchanged'}]);
   assert.deepEqual(p.selected,[{path:'note.txt',disposition:'modified'}]);
   assert.doesNotMatch(preview.stdout,/ordinary line to keep local|stone/);
+  const plain=cli(...selection);
+  assert.equal(plain.status,0,plain.stderr);
+  assert.ok(plain.stdout.includes('Accepted base: '+base));
+  assert.match(plain.stdout,/Include note\.txt: modified/);
+  assert.match(plain.stdout,/Omit unchanged\.txt: unchanged/);
+  assert.doesNotMatch(plain.stdout,/ordinary line to keep local|stone|^diff --git/m);
+  const check=()=>cli(...selection,'--confirm-manifest',p.manifest_sha256,'--json');
+  const same=check();
+  assert.equal(same.status,0,same.stderr);
+  assert.equal(JSON.parse(same.stdout).confirmation,'matches');
+  fs.writeFileSync(path.join(repo,'note.txt'),'another plain local line\n');
+  const changed=check();
+  assert.equal(changed.status,1,changed.stderr);
+  assert.equal(JSON.parse(changed.stderr).code,'local_attachment_preview_stale');
+  assert.doesNotMatch(changed.stdout+changed.stderr,/another plain local line/);
+  const fresh=cli(...selection,'--json');
+  assert.equal(fresh.status,0,fresh.stderr);
+  assert.notEqual(JSON.parse(fresh.stdout).manifest_sha256,p.manifest_sha256);
   const send=cli('send','--work','req_fixture','--confirm-manifest',p.manifest_sha256,'--json');
   assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'local_attachment_send_unavailable');
   assert.equal(git('rev-parse','HEAD'),base);

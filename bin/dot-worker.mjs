@@ -440,7 +440,10 @@ async function main() {
       result=localAttachmentCommand(args);
       if(!json) {
         const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
+          `Accepted base: ${result.published_base} (verified in this checkout; not checked with the forge)`,
+          `Base tree: ${result.published_tree}`,
           `Manifest ${result.manifest_sha256} (${result.patch_bytes} patch bytes)`,
+          ...(result.confirmation==='matches'?['Selection still matches the earlier preview.']:[]),
           ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
           ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)];
         result=lines.join('\n');plainOutput=true;

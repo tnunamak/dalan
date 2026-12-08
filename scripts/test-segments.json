@@ -466,5 +466,7 @@
   "node --test src/nr-*.test.mjs",
   "node --test scripts/ideal-c-test.mjs",
   "node scripts/publication-grant-test.mjs",
-  "node --test scripts/d8-scoped-artifact-e2e.mjs"
+  "node --test scripts/d8-scoped-artifact-e2e.mjs",
+  "node scripts/local-attachment-cli.test.mjs",
+  "node --test scripts/local-attachment-capture.test.mjs"
 ]
