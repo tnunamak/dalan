@@ -39,6 +39,10 @@ A worker that can send timed heartbeats may pass `heartbeat_ms` and `run_timeout
 
 The bridge offers eligible queued assignments in order up to the current grant capacity. A prior skip is diagnostic on the current batch route. Native protocol jobs and policy work use their existing acquisition paths. Repeating the same batch arguments returns the original sealed slot outcomes, including an empty batch or grants that have since ended. Current grants are separate from that receipt. For more work, call `list_pending` again and use a fresh acquisition ID.
 
+Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.
+
+To estimate a ceiling, group completed claim-to-completion intervals into clock hours and add their overlap within each hour. Compare hours with enough eligible queued demand to exercise capacity (for example, 30 minutes). Exclude abandoned and cancelled claims; use rounded-up p90 only for a sufficient sample, and retain the existing configured capacity for sparse samples. This estimates concurrency observed completing, not a safe maximum or proof of idle time. Verify throughput and tail pickup after a change before expanding it.
+
 Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.
 
 ## Ways to start a run
