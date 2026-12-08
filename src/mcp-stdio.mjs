@@ -421,6 +421,7 @@ function localWorkLink() {
   return {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
+    homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
     remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
@@ -431,7 +432,7 @@ function localWorkLink() {
     },
   };
 }
-export function createRequesterWorkRoute({call, credential, capture, remember}) {
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
   function receiptStatus(id,token) {
@@ -441,6 +442,20 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
   }
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
   function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
+  // Another lane of the same owner may have submitted this job under a
+  // different derivation of the home secret; on an owner refusal, retry once
+  // with the home derivation for this request. The holder records which
+  // token the bridge accepted, so a saved receipt carries a usable token.
+  async function sendOwner(work,route,token,method,payload,holder) {
+    try { const value=await send(route,token,method,payload); if(holder)holder.token=token; return value; }
+    catch(e) {
+      if(e?.owner_access_unavailable!==true||typeof homeCredential!=='function'||!work) throw e;
+      const homeToken=homeCredential(work);
+      const value=await send(route,homeToken,method,payload);
+      if(holder)holder.token=homeToken;
+      return value;
+    }
+  }
   async function history(handle,token,after=0,allowMissing=false) {
     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
     try {
@@ -550,22 +565,22 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         const result=await history(handle,token,args.after);
         return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
       }
-      const work=args.request_id, suffix='?id='+esc(work);
+      const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
-        const result=await send('/get'+suffix+'&peek=1',token);
-        if(result?.request_id!==work||result.subagent_id!==handle)
+        const result=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
+        if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
-          subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
+          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token)}});
       }
       if(name==='dalan_work_artifact') {
         const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
         let view;
-        try { view=await send('/get'+suffix+'&peek=1',token); }
+        try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
         catch { throw reject(); }
-        if(view?.request_id!==work||view.subagent_id!==handle)throw reject();
+        if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
         const id=args.artifact_id;
         const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
         if(matches.length!==1)throw reject();
@@ -573,7 +588,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
           !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
         let body;
-        try {body=await call('/artifact?id='+esc(id),{method:'GET',token,
+        try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
           responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
         catch {throw reject();}
         if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
@@ -584,17 +599,17 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           blob:body.bytes.toString('base64'),
         }}]};
       }
-      if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+      if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         mutationSent=true;
-        return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
+        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
       }
       if(name==='dalan_work_withdraw') {
-        const view=await send('/get'+suffix+'&peek=1',token);
+        const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
         mutationSent=true;
-        const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
+        const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
           throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
         return asResult({value:result});

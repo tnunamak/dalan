@@ -1,6 +1,6 @@
 // Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
 // derived, not stored, so it is the same after a requester restart.
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -23,6 +23,28 @@ export function readOrCreateSecret(file) {
 }
 
 export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
+
+// Read an existing secret without creating one; null when absent or unsafe.
+export function readOwnerSecret(file) {
+  try {
+    if (!file || (fs.statSync(file).mode & 0o777) !== 0o600) return null;
+    const secret = fs.readFileSync(file, 'utf8').trim();
+    return secret.length >= 32 ? secret : null;
+  } catch { return null; }
+}
+
+// Every owner token one bridge home's lanes derive for a job from the home
+// secret: the ACP/CLI lane derives HMAC(secret, request_id), the continuing-work
+// lane derives HMAC(secret, 'ordinary-stdio-work:' + handle), where the default
+// handle is sg_ + base64url(sha256(request_id)) and an explicit handle is the
+// submitting session's subagent id. All of them prove the same owner, so a
+// session presenting any one may act on a job stored under any other.
+export function homeOwnerTokens(secret, requestId, handle) {
+  const handles = ['sg_' + createHash('sha256').update(requestId).digest('base64url')];
+  if (typeof handle === 'string' && handle && !handles.includes(handle)) handles.push(handle);
+  return [ownerToken(secret, requestId),
+    ...handles.map(h => ownerToken(secret, 'ordinary-stdio-work:' + h))];
+}
 
 // A private ACP adapter can ask about the *absence* of a fresh intent only
 // after proving the same derived capability used when it submits that ID.

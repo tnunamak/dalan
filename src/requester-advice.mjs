@@ -100,6 +100,9 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
   }
 
+  if(['unknown_request','owner_unattributable'].includes(error?.code)&&typeof error?.message==='string') {
+    return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
+  }
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
     [401,403,404].includes(error?.http_status)||
