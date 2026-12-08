@@ -3129,7 +3129,10 @@ export class Store {
     const replacing=old&&(old.connection?JSON.stringify(canonical(this.subscriptionConnection(old))):null)!==recordedConnection;
     if(replacing&&(!connection||old.principal!==principal||old.url!==url)) throw new Error('subscription identity conflict');
     if (old && this.subscriptionSecret(old)!==secret) {
-      const pending=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed')").get(id).n;
+      // A verified connection replacement suppresses pending/failed old-key events in the same
+      // transaction below, so they cannot block recovery with a fresh secret. A sending event's
+      // receipt is still unknown: rotation stays blocked until that attempt settles.
+      const pending=this.db.prepare(`SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN (${replacing?"'sending'":"'pending','sending','failed'"})`).get(id).n;
       if (pending) {
         this.db.prepare('UPDATE subscriptions SET rotation_blocked=1 WHERE id=?').run(id);
         throw Object.assign(new Error('signing_key_rotation_blocked'), { pending });
@@ -3140,7 +3143,9 @@ export class Store {
     if(replacing) {
       // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
       // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','sending','failed')").run(id);
+      // A sending event is not retired: its receipt is unknown, queueEvent dedupes against it, and
+      // finishAttempt can still record the outcome before any retry is queued.
+      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
       this.db.prepare('DELETE FROM assignment_reannouncements WHERE subscription_id=?').run(id);
       this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
     }

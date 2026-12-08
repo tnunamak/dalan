@@ -489,6 +489,42 @@ await check('a verified worker re-subscribe replaces a revoked connection withou
   store.db.close();
 });
 
+await check('re-registration after connection replacement recovers with a fresh secret and preserves an in-flight receipt', async () => {
+  const {parseWorkers}=await workersModule();
+  const connection=client_id=>({issuer:ISS,subject:'owner',client_id});
+  const profile=client_id=>parseWorkers({workers:{dot:{connections:[connection(client_id)]}}});
+  const expires=new Date(Date.now()+hours(48)).toISOString(),url='http://127.0.0.1/inert-mock-receiver';
+  // Pending old-key event: a verified replacement suppresses it atomically, so a fresh secret recovers.
+  let store=new Store(path.join(root,'reregister-fresh-secret.db'),{workers:profile('old-client')});
+  store.subscribe('sub_dot',url,'secret-old',expires,'owner','dot',connection('old-client'));
+  const queued=rid('reregister');store.submit(assignment(queued),{mode:'none'},null,'owner');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id='sub_dot' AND state='pending'").get().n,1);
+  store.workers=profile('new-client');
+  assert.throws(()=>store.subscribe('sub_dot',url,'secret-old',expires,'owner','dot',connection('old-client')),/unknown_connection/,'old connection must stay denied');
+  store.subscribe('sub_dot',url,'secret-new',expires,'owner','dot',connection('new-client'));
+  assert.equal(store.activeSubscriptions().length,1);
+  assert.equal(store.subscriptionConnection(store.activeSubscriptions()[0]).client_id,'new-client');
+  assert.equal(store.subscriptionSecret(store.activeSubscriptions()[0]),'secret-new');
+  assert.deepEqual(store.db.prepare("SELECT state,count(*) n FROM notifications WHERE subscription_id='sub_dot' GROUP BY state ORDER BY state").all().map(row=>({...row})),
+    [{state:'pending',n:1},{state:'suppressed',n:1}],'old pending event suppressed, one fresh replay queued');
+  store.db.close();
+  // Sending event: receipt unknown, so replacement keeps the same event and queues no retry before it settles.
+  store=new Store(path.join(root,'reregister-sending.db'),{workers:profile('old-client')});
+  store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client'));
+  const inFlight=rid('in-flight');store.submit(assignment(inFlight),{mode:'none'},null,'owner');
+  const event=store.db.prepare("SELECT id FROM notifications WHERE subscription_id='sub_dot' AND state='pending'").get();
+  const started=store.startAttempt(event.id,null);assert.ok(started?.attempt_id);
+  store.workers=profile('new-client');
+  assert.throws(()=>store.subscribe('sub_dot',url,'secret-rotated',expires,'owner','dot',connection('new-client')),/signing_key_rotation_blocked/,'rotation must wait for the in-flight receipt');
+  store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('new-client'));
+  assert.deepEqual(store.db.prepare("SELECT id,state FROM notifications WHERE subscription_id='sub_dot'").all().map(row=>({...row})),
+    [{id:event.id,state:'sending'}],'no duplicate retry queued before the in-flight receipt');
+  store.finishAttempt(event.id,started.attempt_id,'delivered','');
+  assert.equal(store.db.prepare("SELECT state FROM notifications WHERE id=?").get(event.id).state,'delivered','in-flight receipt is still recorded after replacement');
+  assert.throws(()=>store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client')),/unknown_connection/);
+  store.db.close();
+});
+
 await check('subscriber capacity, send-time checks and liveness survive both profile switches and mixed recorded lanes', async () => {
   const {parseWorkers,LEGACY_PROFILE}=await workersModule();
   for(const reverse of [false,true]) for(const existing of [false,true]) {
