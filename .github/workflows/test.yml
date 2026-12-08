@@ -67,7 +67,8 @@ jobs:
           node-version: 24
       # The runners' package mirror is sometimes very slow (8 December: 13 to 15 minutes for a few MB,
       # five runs). Keep the downloaded packages in the Actions cache so most runs download nothing.
-      - uses: actions/cache@v4
+      - id: apt-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/apt-archives
           # A saved cache never changes; raise v1 when newer packages should be cached.
@@ -92,6 +93,13 @@ jobs:
           esac
           test -x "$go_binary"
           env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version
+      # Save right after the install, so a later test failure still keeps the downloads.
+      - if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/apt-archives
+          key: test-tools-apt-${{ runner.os }}-${{ runner.arch }}-v1
       - run: npm ci --prefer-offline
       - name: Run tests
         env:
