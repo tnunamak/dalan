@@ -96,10 +96,14 @@ if sys.argv[1] != '--inside':
                 '--setenv', 'CARGO_HOME', '/cache/cargo', '--setenv', 'GOPATH', '/cache/go', '--setenv', 'GOMODCACHE', '/cache/go/pkg/mod',
                 '--setenv', 'GOPROXY', 'off', '--setenv', 'GOFLAGS', '-mod=readonly',
                 '--', '/usr/bin/python3', '/supervisor.py', '--inside', str(read_fd)]
-    child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
-    os.close(read_fd)
-    for descriptor in extra_fds:
-        os.close(descriptor)
+    try:
+        child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
+    except BaseException:
+        os.close(write_fd)
+        raise
+    finally:
+        for descriptor in [read_fd, *extra_fds]:
+            os.close(descriptor)
     excluded = set(config['maskPaths']) | {e['path'] for e in config['sourceExemptions']}
 
     def include(info):
@@ -110,17 +114,28 @@ if sys.argv[1] != '--inside':
             raise ValueError('unsupported source file type: ' + name)
         return info
 
+    archive_complete = threading.Event()
+
     def produce():
         try:
             with os.fdopen(write_fd, 'wb') as output:
                 with tarfile.open(fileobj=output, mode='w|', dereference=False) as archive:
                     archive.add(config['dir'], arcname='.', filter=include)
-        except (BrokenPipeError, OSError):
-            pass  # The guest may already have hit memory/storage/time admission.
+            archive_complete.set()
+        except BrokenPipeError:
+            pass  # The guest may already have exited with an admission failure.
+        except (OSError, ValueError, tarfile.TarError):
+            print('host preparation failed: source archive creation', file=sys.stderr, flush=True)
 
     producer = threading.Thread(target=produce, daemon=True)
     producer.start()
-    sys.exit(child.wait())
+    code = child.wait()
+    if code == 0:
+        producer.join()
+        if not archive_complete.is_set():
+            send({'event': 'result', 'result': {'error': 'host preparation failed: source archive creation'}})
+            code = 125
+    sys.exit(code)
 
 # Namespace PID 1 cannot be signalled by descendants without installed handlers.
 # Non-dumpable state also denies /proc/1/fd access and ptrace of the receipt pipe.
@@ -180,10 +195,15 @@ def stop_descendants():
             return
 
 
+stage = 'source extraction'
 try:
     with os.fdopen(int(sys.argv[2]), 'rb') as source:
         with tarfile.open(fileobj=source, mode='r|') as archive:
             archive.extractall('/workspace', filter='data')
+        # Tar extraction may stop at an end marker before the producer finishes writing.
+        while source.read(65536):
+            pass
+    stage = 'dependency input verification'
     dependencies = config['dependencies']
     if dependencies:
         if dependencies.get('kind') == 'pnpm':
@@ -191,11 +211,11 @@ try:
             if os.path.lexists('/workspace/package-lock.json'):
                 raise ValueError('dependencies_invalid: copied lock appeared after admission')
             # pnpm-workspace.yaml is optional: an absent file must hash as empty, like the empty bytes the host recorded.
-            data = b''
+            digest = hashlib.sha256(b'').hexdigest()
             if os.path.lexists('/workspace/pnpm-workspace.yaml'):
                 with open('/workspace/pnpm-workspace.yaml', 'rb') as stream:
-                    data = stream.read()
-            if hashlib.sha256(data).hexdigest() != dependencies['workspace_yaml_sha256']:
+                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if digest != dependencies['workspace_yaml_sha256']:
                 raise ValueError('dependencies_invalid: copied dependency inputs changed')
         else:
             checks = [('package-lock.json', dependencies['lock_sha256']), ('package.json', dependencies['manifest_sha256'])]
@@ -220,6 +240,7 @@ try:
                 raise ValueError('dependencies_invalid: copied Go module inputs changed')
     elif os.path.lexists('/workspace/go.mod'):
         raise ValueError('dependencies_invalid: copied go.mod appeared after admission')
+    stage = 'guest setup'
     for name in ['npm', 'npx']:
         file = '/budget/bin/' + name
         with open(file, 'w') as stream:
@@ -232,7 +253,9 @@ try:
     seccomp_spec = importlib.util.spec_from_file_location('host_budget_seccomp', '/host-budget-seccomp.py')
     seccomp = importlib.util.module_from_spec(seccomp_spec)
     seccomp_spec.loader.exec_module(seccomp)
+    stage = 'seccomp unavailable'
     seccomp.install()
+    stage = 'phase execution'
     for phase in config['phases']:
         inspect()
         if error:
@@ -287,10 +310,14 @@ try:
             stream.close()
         if output_total > budgets['output_bytes']:
             error = error or 'budget exceeded: output'
-        if code is not None and code != 0:
+        if code not in (None, 0) and any(
+            b'inotify_init' in line and (b'Operation not permitted' in line or b'EPERM' in line)
+            for line in chunks.splitlines()
+        ):
             note = b'\nHost check restriction: file watching is unavailable; seccomp denies inotify_init and inotify_init1 (EPERM).\n'
-            chunks.extend(note[:max(0, budgets['output_bytes'] - output_total)])
-            pending.extend(note[:max(0, budgets['output_bytes'] - output_total)])
+            room = max(0, budgets['output_bytes'] - output_total)
+            chunks.extend(note[:room])
+            pending.extend(note[:room])
         selector.close()
         inspect()
         send({'event': 'partial', 'phase': phase['name'], 'output': base64.b64encode(pending).decode(), 'usage': usage()})
@@ -299,11 +326,21 @@ try:
         if error or code != 0:
             break
 except OSError as problem:
-    error = 'budget exceeded: disk_write' if problem.errno == 28 else 'host preparation failed: ' + str(problem)
-except Exception as problem:
-    error = 'host preparation failed: ' + str(problem)
-stop_descendants()
-used = inspect()
+    if problem.errno == 28:
+        error = 'budget exceeded: disk_write'
+    else:
+        error = error or ('host preparation failed: ' + stage)
+except Exception:
+    error = error or ('host preparation failed: ' + stage)
+try:
+    stop_descendants()
+except Exception:
+    error = error or 'host preparation failed: final cleanup'
+try:
+    used = inspect()
+except Exception:
+    used = None
+    error = error or 'host preparation failed: final accounting'
 send({'event': 'result', 'result': {'error': error, 'cancelled': cancelled, 'exit': results[-1]['exit'] if results else {'code': 125},
                                   'phases': results, 'usage': used, 'duration_ms': round((time.monotonic() - started) * 1000)}})
 sys.exit(125 if error else 0)
