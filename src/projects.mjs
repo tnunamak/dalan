@@ -327,6 +327,34 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   }, id);
 }
 
+const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
+const segments=p=>p.split('/').every(x=>x&&x!=='.'&&x!=='..'&&x.toLowerCase()!=='.git');
+const testPath=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_][A-Za-z0-9_.@/-]*\.(?:[cm]?[jt]s)$/.test(p)&&segments(p);
+const testGlob=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_*][A-Za-z0-9_.@/*?-]*$/.test(p)&&segments(p);
+
+function normalizeTestTemplate(check,id) {
+  if(check.test_path_globs===undefined&&!check.argv.some(a=>a.includes(TEST_SLOT))) return {};
+  const globs=check.test_path_globs;
+  // Only direct Node test execution. The owner controls options; the slot is a final argv element.
+  if(id==='default'||check.test_paths!==undefined||!['node','/runtime/node'].includes(check.argv[0])||
+      !check.argv.includes('--test')||check.argv.at(-1)!==TEST_SLOT||check.argv.slice(0,-1).some(a=>a.includes(TEST_SLOT))||
+      !Array.isArray(globs)||!globs.length||globs.length>MAX_SELECTED_TESTS||!globs.every(testGlob))
+    throw new Error(`invalid test-file template ${id}`);
+  return {test_path_globs:[...new Set(globs)]};
+}
+export function selectCheckTestFiles(spec,named,changed,present) {
+  if(!spec.test_path_globs) {
+    if(named!==undefined) throw new Error('check_test_files_not_supported');
+    return spec;
+  }
+  const permitted=p=>testPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
+  const candidates=named===undefined?changed.filter(p=>permitted(p)&&present(p)):named;
+  if(!Array.isArray(candidates)||!candidates.length||candidates.length>MAX_SELECTED_TESTS||
+      new Set(candidates).size!==candidates.length||!candidates.every(p=>permitted(p)&&present(p)))
+    throw new Error('check_test_files_invalid: choose 1 to 16 existing permitted test files');
+  return {...spec,argv:[...spec.argv.slice(0,-1),'--',...candidates.map(p=>'./'+p)],test_paths:[...candidates],test_paths_reason:null};
+}
+
 export function normalizeCheck(check, id = 'default', derived = {}) {
   if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
   if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
@@ -348,6 +376,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
+    ...normalizeTestTemplate(check,id),
     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
   };
 }

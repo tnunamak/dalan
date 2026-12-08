@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
@@ -1195,7 +1195,7 @@ export class Workspace {
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
   }
-  async check(requestId,claimId,subject,checkId,worker='dot') {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1215,6 +1215,9 @@ export class Workspace {
     const readiness=hostReadiness();
     if(!readiness.ready) return refuse(`host_execution (${readiness.reason})`);
     if(this.activeChecks.has(requestId)) {
+      // A template run's ID cannot be reused for a different test selection.
+      if(testFiles!==undefined||hostCheckAuthorization(inputForPolicy.github_repo,checkId,null,context.a.assignment).spec?.test_path_globs)
+        throw new Error('check already running; poll workspace_result');
       const row=this.store.db.prepare("SELECT * FROM check_jobs WHERE request_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId);
       const workspace=this.store.db.prepare('SELECT path,base_sha FROM workspaces WHERE request_id=?').get(requestId);
       if(row?.claim_id===claimId&&row.check_id===checkId&&workspace&&row.diff_sha256===this.diff(workspace.path,workspace.base_sha).sha256) return {check_run_id:row.id,status:'running'};
@@ -1224,15 +1227,26 @@ export class Workspace {
     const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
     const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
     if(namedAuthorization?.refusal) return refuse(namedAuthorization.refusal);
-    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),spec=origin?.spec;
-    if(!spec) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
+    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),template=origin?.spec;
+    if(!template) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
     let currentAvailable;
     try { currentAvailable=availableChecks(input.github_repo,dir); }
     catch { return refuse('host_check_metadata_unavailable: current check metadata cannot be read'); }
     if(!named&&!currentAvailable.includes(checkId)) return refuse('host_check_not_available: this check is not in the current metadata catalog');
-    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,spec,a.assignment);
+    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,template,a.assignment);
     if((!named&&origin.from!=='owner_config')||ownerAuthorization.refusal) return refuse(ownerAuthorization.refusal||'host_check_owner_definition_required: this check has no current owner-configured definition');
     // A declared test path that is not in this checkout would make the command run a different set than the check promises: refuse before anything runs.
+    let preDiff=null,preDiffError=null,spec;
+    try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
+    try {
+      const policy=template.test_path_globs?sensitivePolicyPaths():null;
+      const root=template.test_path_globs?fs.realpathSync(dir):null;
+      spec=selectCheckTestFiles(template,testFiles,preDiff?.paths??[],rel=>{
+        if(policy.error||isSensitiveRepoPath(rel,policy.paths)||a.assignment.scope_excluded?.some(entry=>rel===entry.path||rel.startsWith(entry.path+'/'))) return false;
+        const target=path.join(root,rel);
+        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
+      });
+    } catch(error) {return refuse(error.message);}
     const missingTestPath=missingDeclaredTestPath(dir,spec,origin);
     if(missingTestPath) {
       const error=`check_test_path_missing: ${missingTestPath}`;
@@ -1253,7 +1267,6 @@ export class Workspace {
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     const checkRunId=`check_${randomUUID()}`;
     // A diff that git cannot produce (an unreadable path) is recorded as unavailable; the check still runs and its row is kept.
-    let preDiff=null,preDiffError=null;try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
     const diffSha=preDiff?.sha256??'unavailable';
     let baseTree=null;try{baseTree=git(['-C',dir,'rev-parse','--verify',`${input.base_sha}^{tree}`]).trim();}catch{}
     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
@@ -1281,10 +1294,10 @@ export class Workspace {
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();
-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,spec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:spec,cancelled:()=>{
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
         try { assertCurrentAuthority(); return false; } catch { return true; }
       }});
       hostInvoked=!hosted.notStarted;
@@ -1457,6 +1470,15 @@ export class Workspace {
     if(isNamedCheck(checkId)&&Array.isArray(this.store.get(requestId).assignment.checks)&&this.store.get(requestId).assignment.checks.length>0) {
       const missing=missingNamedTarget(dir,expectedSpec);
       if(missing) throw new Error(`check_test_path_missing: ${missing}`);
+    }
+    if(expectedSpec?.test_path_globs) {
+      const checkout=fs.realpathSync(dir), policy=sensitivePolicyPaths();
+      const candidate=selectCheckTestFiles(expectedSpec,spec.test_paths,[],rel=>{
+        if(policy.error||isSensitiveRepoPath(rel,policy.paths)) return false;
+        const target=path.join(checkout,rel);
+        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
+      });
+      if(JSON.stringify(candidate.argv)!==JSON.stringify(command)) throw new Error('check_test_files_changed_before_launch');
     }
     const budgets=parseHostBudget(spec.host_budget);
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
