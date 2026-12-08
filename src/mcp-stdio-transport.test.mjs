@@ -177,7 +177,7 @@ test('owned recent jobs sort by creation, bound the first line and never return 
       "CREATE TABLE claims(request_id TEXT PRIMARY KEY,worker TEXT);"+
       "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);");
     const old='request_owned_older', recent='request_owned_recent', long='request_owned_long';
-    const insert=db.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)');
+    const insert=db.prepare('INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES (?,?,?,?,?)');
     insert.run(old,'finished','dot','2026-01-01T00:00:00.000Z',JSON.stringify({brief:'Older notes\nomitted second line'}));
     insert.run(long,'claimed','dot','2026-01-02T00:00:00.000Z',JSON.stringify({brief:'A'.repeat(700)}));
     db.prepare('INSERT INTO policy_work_orders VALUES (?, ?, NULL, ?, ?, ?, NULL)').run(recent,'queued','2026-01-03T00:00:00.000Z',
