@@ -36,7 +36,8 @@ export const COMMANDS = [
       'On macOS the service and its update timer are launchd agents that run while you are logged in. On Linux they are systemd user units.',
       'Use --worker once per worker for an empty home. To preserve existing repository allowlists, run `dalan service migrate-workers` first and omit --worker.',
       'The bridge listens on 127.0.0.1. For a Gozar target on another address, systemd forwards that target to the fixed loopback port.',
-      'Migrate: dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...]',
+      'Migrate: dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]',
+      '--source-db reads an old bridge database to help plan re-enrolment, without copying jobs or sign-ins. --workspace-worker enables workspace tools for a migrated named worker; execution still defaults to none.',
       'See docs/service-setup.md for routing and worker migration details.'] },
   { name: 'init', group: 'start', summary: 'Create a bridge home and its first worker profile', usage: 'dalan init --public-url URL (--worker NAME [--enable-workspace] | --legacy) [--json]',
 
