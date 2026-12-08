@@ -2996,7 +2996,7 @@ export class Store {
   }
   ordinaryRewakeStatus() {
     const recent=iso(this.nowMs()-24*HOUR);
-    // Re-wake rows are sparse; use them as the outer loop rather than reading every Dot job.
+    // Re-wake rows are sparse; use them as the outer loop rather than reading every job of the default worker.
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
       FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
