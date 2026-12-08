@@ -665,6 +665,20 @@ export function submitTarget(profile,requested) {
 }
 
 
+/** A fresh explicit job selector is a label, not an authenticated worker identity. */
+export function submitFreshExplicitTarget(profile,requested) {
+  if(typeof requested!=='string'||!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(requested)||profile.workers.has(requested))
+    return assertTarget(profile,requested);
+  const lowercase=requested.toLowerCase();
+  // Only the already-visible configured roster is consulted. Never guess a destination
+  // for an ambiguous label or a reserved name; the exact refusal still applies.
+  if(lowercase!=='pool'&&lowercase!=='unknown') {
+    const matches=[...profile.workers.keys()].filter(name=>name.toLowerCase()===lowercase);
+    if(matches.length===1)return assertTarget(profile,matches[0]);
+  }
+  return assertTarget(profile,requested);
+}
+
 // Pure ranking over candidates whose authorization was checked by the owner
 // route. Capacity is advisory and never overrides a pin or durable binding.
 export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false}){
