@@ -3241,17 +3241,16 @@ export class Store {
     validateQuestion(questionId,text);
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!assignment) throw new Error('assignment not found');
-    if(['finished','cancelled'].includes(assignment.status)) throw questionError('TERMINAL','assignment is terminal');
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    const declined=()=>this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
+    // Owner authorization is checked by the caller. A receipt for an exact stored
+    // answer does not renew or transfer the worker's consume authority.
+    if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true};
+    if(['finished','cancelled'].includes(assignment.status)) throw questionError('TERMINAL','assignment is terminal');
     if(!question) throw questionError('NO_QUESTION','question does not exist');
     const claim=this.assertQuestionGrant(id,question);
-    if(this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId))throw questionError('ALREADY_ANSWERED','question was declined');
-    if(question.answered_at!==null) {
-      // Replay the same receipt without updating the answer, lifecycle or wake queue.
-      // Keyed protocol commands keep their stricter command-ledger path.
-      if(allowExactReplay&&question.answer===text) return {request_id:id,question_id:questionId,answered:true};
-      throw questionError('ALREADY_ANSWERED','question already has an answer');
-    }
+    if(declined())throw questionError('ALREADY_ANSWERED','question was declined');
+    if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
