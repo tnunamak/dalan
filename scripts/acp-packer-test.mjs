@@ -98,14 +98,22 @@ try {
     const scopedFiles=['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
     const line=`[dalan-read] ${pin} ${scopedFiles.join(' ')}`;
     const allow = { ...options, allowedRepos: namedAllowed };
-    write('a.txt', 'uncommitted local content under a separate positive pin\n');
+    const pinnedRequest = { ...request, brief: `${line}\n\nReview the supplied files.` };
+    const marker = 'fixture-local-text-not-in-configured-base';
+    const assertNoLocalMarker = value => assert.ok(!JSON.stringify(value).includes(marker), 'local marker in pinned assignment');
+    const cleanScoped = await prepareAssignment(pinnedRequest, allow);
+    assert.throws(() => assertNoLocalMarker({ ...cleanScoped, brief: `${cleanScoped.brief}\n${marker}` }), /local marker/);
+    assertNoLocalMarker(cleanScoped);
+    write('a.txt', `${marker}\n`);
     try {
-      const scoped = await prepareAssignment({ ...request, brief: `${line}\n\nReview the supplied files.` }, allow);
+      const scoped = await prepareAssignment(pinnedRequest, allow);
+      assert.deepEqual(scoped, cleanScoped);
       assert.deepEqual(scoped.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
       assert.deepEqual(scoped.scope_paths,scopedFiles);
       assert.deepEqual(scoped.read_paths, scoped.scope_paths);
       assert.deepEqual(admitted(scoped).scope_paths,scopedFiles);
-      assert.doesNotMatch(scoped.brief, /uncommitted local content/);
+      assertNoLocalMarker(scoped);
+      assert.equal(git('show', `${scoped.inputs[0].base_sha}:a.txt`), 'base');
       assert.throws(() => admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }), /undeclared instruction path/i);
       for(const brief of ['[dalan-read] a.txt',`[dalan-read] acme/packer@${base.slice(0,7)} a.txt`,`Review this.\n${line}`,`${line}\n${line}`,`[dot-build] a.txt\n${line}`,`${line}\n[dot-build] a.txt`]) {
         await assert.rejects(prepareAssignment({...request,brief},allow),/first-line.*dalan-read/i);
