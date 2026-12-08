@@ -200,6 +200,7 @@
   "node scripts/pr-preflight-commit-test.mjs",
   "node scripts/pr-preflight-e2e.mjs",
   "node scripts/check-metadata-test.mjs",
+  "node --test src/nr-bf72bd92.test.mjs",
   "node scripts/check-test-paths-test.mjs",
   "node scripts/check-readiness-e2e.mjs",
   "node scripts/deadman-test.mjs",
