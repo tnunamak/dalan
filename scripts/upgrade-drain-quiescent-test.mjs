@@ -171,11 +171,15 @@ if(args[0]==='quiesce'&&args[1]==='status'){
 }
 else if(args[0]==='quiesce'){if(lie!==args[1]+'-quiesce')fs.writeFileSync(gate,String(args[1]==='on'));out({on:fs.readFileSync(gate,'utf8')==='true',ok:true});}
 else if(args[0]==='status')out({paused:fs.readFileSync(flag,'utf8')==='true',pause_reason:null});
-else if(args[0]==='pause'){if(lie!=='pause')fs.writeFileSync(flag,'true');out({paused:fs.readFileSync(flag,'utf8')==='true'});}
+else if(args[0]==='pause'){
+  if(lie==='pause-error')err({error:'fixture pause failed',kind:'local'});
+  if(lie!=='pause')fs.writeFileSync(flag,'true');out({paused:fs.readFileSync(flag,'utf8')==='true'});
+}
 else if(args[0]==='resume'){if(lie!=='resume')fs.writeFileSync(flag,'false');out({paused:fs.readFileSync(flag,'utf8')==='true'});}
 else if(args[0]==='claims'){
   if(${JSON.stringify(claims)}==='fail')err({error:'claims unavailable',kind:'local'});
   if(${JSON.stringify(claims)}==='malformed'){out({});process.exit(0);}
+  if(${JSON.stringify(claims)}==='null'){out({claims:null});process.exit(0);}
   if(${JSON.stringify(claims)}==='odd'){out({claims:[{request_id:'req_odd',lease_expires_at:0}]});process.exit(0);}
   out({claims:${JSON.stringify(claims)}==='live'?[{request_id:'req_live',lease_expires_at:new Date(Date.now()+3600000).toISOString()}]:[]});
 }
@@ -251,8 +255,8 @@ test('a pause drain that fails after its own pause releases that pause',withRoot
   assert.equal(paused(root),false);
 }));
 
-test('a pause drain whose claims reply has no claims array stops and releases its own pause',withRoot(root=>{
-  service(root,{quiesce:'http404',claims:'malformed'});
+for(const claims of ['malformed','null']) test(`a pause drain refuses a ${claims} claims list and releases its own pause`,withRoot(root=>{
+  service(root,{quiesce:'http404',claims});
   const result=runWith(root,[]);
   assert.equal(result.status,1,result.stdout+result.stderr);
   assert.doesNotMatch(result.stdout,/No unexpired claims/i);
@@ -275,6 +279,25 @@ test('a pause that does not take stops the pause drain and never reports ready',
   assert.equal(result.status,1,result.stdout+result.stderr);
   assert.match(result.stderr,/did not report claims as paused/);
   assert.doesNotMatch(result.stdout,/No unexpired claims/);
+}));
+
+test('a failed pause command never reads claims or reports a drained queue',withRoot(root=>{
+  service(root,{quiesce:'http404',claims:'empty',lie:'pause-error'});
+  const result=runWith(root,['--pause']);
+  assert.equal(result.status,1,result.stdout+result.stderr);
+  assert.match(result.stderr,/fixture pause failed/);
+  assert.doesNotMatch(result.stdout,/Claims paused|No unexpired claims/);
+  assert.deepEqual(calls(root),['status','pause --reason upgrade drain','resume']);
+  assert.equal(paused(root),false);
+}));
+
+test('an actual empty claims array completes and leaves the pause for the restart',withRoot(root=>{
+  service(root,{quiesce:'http404',claims:'empty'});
+  const result=runWith(root,['--pause']);
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/No unexpired claims remain/);
+  assert.deepEqual(calls(root),['status','pause --reason upgrade drain','claims']);
+  assert.equal(paused(root),true);
 }));
 
 test('a gate reopen whose reply still shows the gate closed is reported as unconfirmed',withRoot(root=>{
