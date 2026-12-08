@@ -485,7 +485,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   };
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
-  if(hasSecretContent(rendered)&&!(inertOwnerProse&&['dot','muse'].includes(worker))) throw new Error('hard sensitive content exclusion');
+  // A caller-provided diff header is not proof that its text came from the pinned source.
+  if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
   for(const candidate of rendered.inputs??[]) {
