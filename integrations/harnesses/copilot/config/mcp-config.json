@@ -13,6 +13,7 @@
         "dalan_work_questions",
         "dalan_work_answer",
         "dalan_wait",
+        "dalan_jobs",
         "dalan_cancel"
       ]
     }
