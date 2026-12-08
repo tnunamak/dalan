@@ -1,0 +1,205 @@
+diff --git a/docs/local-agent-requester.md b/docs/local-agent-requester.md
+index c160b17..88e96f0 100644
+--- a/docs/local-agent-requester.md
++++ b/docs/local-agent-requester.md
+@@ -15,7 +15,7 @@ Submitting queues the job; it does not start the hosted agent. You will need to
+ 
+ ## Work with a continuing subagent
+ 
+-Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file up to 4 KiB. Dalan checks the selection against the configured policy and scans the contents before submitting.
++Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file within the byte limit advertised by the connected bridge. Dalan checks the selection against the configured policy and scans the contents before submitting.
+ 
+ 1. Call `dalan_work_offer` with a fresh `assignment.request_id`, a named worker and your assignment. For a local brief, pass its relative name as `local_context_file` and set `require_local_context` to true. The reply includes a `subagent_id` and `request_id`. Keep both.
+ 2. Continue your own work. A queued offer can wait for the worker to poll. The bridge records acceptance and an observed work start separately.
+@@ -23,6 +23,14 @@ Register `dalan mcp` as a local stdio MCP server on the machine that runs the br
+ 4. Call `dalan_work_follow` with the original `subagent_id`, the finished job as `prior_request_id`, and a fresh assignment ID. Wait for that job's own result.
+ 5. If you need to start locally before the worker accepts, call `dalan_work_withdraw` with both IDs and a stable `command_key`. Proceed locally if the decision is `withdrawn_while_queued`. If the worker already accepted, decide whether to wait, request a stop, or allow work to overlap. Retry a lost withdrawal reply with the same key.
+ 
++For work you have explicitly authorized to change repository files, put `execution_scope: "implementation"`, one input `{ "github_repo": "OWNER/REPO", "base_sha": "FULL_PUSHED_COMMIT_SHA" }`, and explicit `scope_paths` in the assignment JSON. Name an eligible worker. The selected evidence is context, not permission to write more paths.
++
++```sh
++dalan offer --file assignment.json --context-file Evidence.md --worker NAME --execution worker --json
++```
++
++The same MCP argument shape is `dalan_work_offer({ assignment, worker: "NAME", execution: "worker", local_context_file: "Evidence.md", require_local_context: true })`. Keep the returned request and subagent IDs. Use the same assignment and evidence with the original request ID for an exact replay, or recover it with `dalan_work_recover`. Leave read-only assignments read-only and use `--execution none` for their CLI offers.
++
+ This route supports recovery by ID after a requester exits. Its calls work with ordinary MCP and return while a worker is still picking up the job. If your caller requires native MCP Tasks, set `require_native_tasks` so the offer is refused before any job is created.
+ 
+ For files returned by the worker, use `dalan get REQUEST_ID --json` to obtain the artifact ID and index it for `dalan artifact ARTIFACT_ID --output FILE`. The local MCP server saves the owner receipt after the bridge confirms the job. If the response says `cli_receipt: unavailable`, continue to use the handle and request ID to recover the report.
+diff --git a/scripts/requester-evidence-offer.test.mjs b/scripts/requester-evidence-offer.test.mjs
+index b113dec..8d2e0de 100644
+--- a/scripts/requester-evidence-offer.test.mjs
++++ b/scripts/requester-evidence-offer.test.mjs
+@@ -50,3 +50,89 @@ test('a duplicate or wrong execution flag never calls the owner route',async t=>
+     assert.equal(result.value.request_certainty,'not_sent');
+   }
+ });
++
++test('CLI and standard MCP preserve a scoped implementation offer and recover its one receipt', async t=>{
++  const {createRequesterWorkRoute,handleFrame}=await import('../src/mcp-stdio.mjs');
++  const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
++  const {validateIntegrationPatch}=await import('../src/workspace.mjs');
++  const {mkdtempSync,mkdirSync,rmSync,writeFileSync}=await import('node:fs');
++  const home=mkdtempSync(join(tmpdir(),'dalan-implementation-evidence-'));
++  t.after(()=>rmSync(home,{recursive:true,force:true}));
++  mkdirSync(join(home,'src'));
++  writeFileSync(join(home,'src','allowed.js'),'export const fixture = 1;\n');
++  writeFileSync(join(home,'Evidence.md'),'Synthetic reproduction notes; no confidential data.');
++  writeFileSync(join(home,'credentials.md'),'This dummy file is withheld by fixture policy.');
++  writeFileSync(join(home,'too-big.md'),'x'.repeat(129));
++  const a={schema_version:1,request_id:'fixture_implementation_offer',brief:'Fix the selected fixture.',
++    execution_scope:'implementation',inputs:[{github_repo:'fixture/repository',base_sha:'a'.repeat(40)}],
++    scope_paths:['src/allowed.js'],expected_output:'scoped patch and tests'};
++  const file=join(home,'assignment.json');writeFileSync(file,JSON.stringify(a));
++  const durable=new Map();let submits=0;
++  const route=createRequesterWorkRoute({
++    credential:()=> 'fixture-owner',
++    capture:(selection,maxBytes)=>captureRequesterLocalContext({root:home,selection,maxBytes,localRequester:true,
++      policy:{excludedPaths:['credentials.md'],credentialPathTerms:[]}}),
++    call:async (path,{method,token,payload})=>{
++      if(path==='/requester-capabilities')return {selected_context_max_bytes:128};
++      assert.equal(token,'fixture-owner');
++      if(path.startsWith('/subagent?')) {
++        const id=new URL(path,'https://fixture.invalid').searchParams.get('id');
++        return {subagent_id:id,work:[]};
++      }
++      if(path.startsWith('/get?')) {
++        const id=new URL(path,'https://fixture.invalid').searchParams.get('id');
++        const saved=durable.get(id);return {request_id:id,subagent_id:saved.subagent_id,status:'queued'};
++      }
++      assert.equal(path,'/submit');assert.equal(method,'POST');submits++;
++      const {assignment,subagent_id,command_key}=payload;
++      assert.equal(command_key,assignment.request_id);
++      assert.equal(payload.worker,'dot');
++      assert.equal(payload.delivery,'none');
++      const prior=durable.get(assignment.request_id);
++      if(prior)assert.deepEqual(payload,prior);else durable.set(assignment.request_id,payload);
++      return {request_id:assignment.request_id,subagent_id,status:'queued',duplicate:!!prior,selected_worker:'dot'};
++    },
++  });
++  const rpc=async(name,args)=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{requesterWork:route})).result;
++  const args={assignment:a,worker:'dot',execution:'worker',local_context_file:'Evidence.md',require_local_context:true};
++  for(const [over,code] of [
++    [{local_context_file:undefined},'context_selection_required'],
++    [{local_context_file:'credentials.md'},'context_path_withheld'],
++    [{local_context_file:'too-big.md'},'context_too_large'],
++    [{worker:undefined},'implementation_worker_required'],
++    [{assignment:{...a,inputs:[]}},'implementation_source_required'],
++    [{assignment:{...a,scope_paths:[]}},'implementation_writable_scope_required'],
++  ]){
++    const invalid={...args,...over};
++    for(const key of Object.keys(invalid))if(invalid[key]===undefined)delete invalid[key];
++    const refused=await rpc('dalan_work_offer',invalid);
++    assert.equal(refused.isError,true);assert.equal(refused.structuredContent.code,code);
++    assert.equal(refused.structuredContent.request_certainty,'not_sent');
++  }
++  assert.equal(submits,0);
++  const cli=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
++  assert.equal(cli.exitCode,0);
++  const saved=durable.get(a.request_id);
++  assert.equal(saved.execution,'worker');
++  assert.equal(saved.assignment.execution_scope,'implementation');
++  assert.deepEqual(saved.assignment.inputs,a.inputs);
++  assert.deepEqual(saved.assignment.scope_paths,a.scope_paths);
++  assert.equal(decodeRequesterLocalContext(saved.assignment.brief).text,'Synthetic reproduction notes; no confidential data.');
++  assert(!JSON.stringify(cli.value).includes('Synthetic reproduction notes'));
++  const repeat=(await rpc('dalan_work_offer',args)).structuredContent;
++  assert.equal(repeat.request_id,cli.value.request_id);assert.equal(repeat.subagent_id,cli.value.subagent_id);
++  assert.equal(repeat.duplicate,true);assert.equal(durable.size,1);
++  const recovered=(await rpc('dalan_work_recover',{request_id:repeat.request_id,subagent_id:repeat.subagent_id})).structuredContent;
++  assert.equal(recovered.request_id,a.request_id);assert.equal(recovered.subagent_id,repeat.subagent_id);
++  const fixturePatch=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-export const fixture = 1;\n+export const fixture = 2;\n`;
++  assert.deepEqual(validateIntegrationPatch(home,fixturePatch('src/allowed.js'),saved.assignment),['src/allowed.js']);
++  assert.throws(()=>validateIntegrationPatch(home,fixturePatch('src/ungranted.js'),saved.assignment),/scope|allowed/i);
++  const reading={...a,request_id:'fixture_read_only_evidence',execution_scope:'read-only'};
++  const readonly=await rpc('dalan_work_offer',{...args,assignment:reading,execution:'none'});
++  assert.equal(readonly.structuredContent.request_id,reading.request_id);
++  assert.equal(durable.get(reading.request_id).assignment.execution_scope,'read-only');
++  writeFileSync(file,JSON.stringify(reading));
++  const escalation=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
++  assert.equal(escalation.value.code,'implementation_scope_required');
++  assert.equal(submits,3);
++});
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 1505abf..7d01c42 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -53,8 +53,8 @@ export const COMMANDS = [
+       'Examples (pair a worker named local):', '  dalan connect start --worker local', '  dalan connect pending', '  dalan connect approve CODE --worker local --confirm-redirect URI',
+       'Replace CODE with the code that pending and the browser page both show.', 'For URI, use the callback you expect from your client\'s own configuration and compare it', 'with pending: do not approve when they differ or you cannot verify it.'] },
+   { name: 'offer', group: 'everyday', summary: 'Offer work with one selected local text file',
+-    usage: 'dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json',
+-    detail: ['Uses the current bridge and the local operator-configured requester root. The owner route validates the selected evidence. JSON output contains work IDs or a typed refusal, never the attachment.'] },
++    usage: 'dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json',
++    detail: ['Uses the current bridge and the local operator-configured requester root. Use none for read-only; use worker for explicitly authorized implementation with a named worker, full pushed base SHA and writable scope. The owner route validates the evidence and preserves existing grants. JSON returns work IDs or a typed refusal, not the attachment.'] },
+   { name: 'correct-active', summary: 'Replace active work and revoke its earlier grant',
+     usage: 'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json',
+     detail: ['Use the same subagent and give the correction a new stable request ID. The bridge revokes the earlier grant when it queues the replacement. It does not confirm that the old process stopped or that the replacement started.'] },
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index a786e55..3bca409 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -26,7 +26,7 @@ import { writeAtomic } from './as-files.mjs';
+ import { serviceHomeFor } from './default-home.mjs';
+ import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+ import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+-import { sensitivePolicyPaths } from './submission-policy.mjs';
++import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
+ import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
+ 
+ const MODERN_VERSION = '2026-07-28';
+@@ -473,6 +473,21 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
+       }
+ 
++      if(name==='dalan_work_offer'&&a?.execution_scope==='implementation'&&
++         (args.local_context_file!==undefined||args.require_local_context===true)) {
++        const [source]=a.inputs, sha=/^[a-f0-9]{40}$/i;
++        const repo=/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
++        if(typeof args.worker!=='string'||!args.worker)
++          throw unavailable('implementation_worker_required','Name the worker authorized to implement this assignment.');
++        if(a.inputs.length!==1||!source||typeof source.github_repo!=='string'||!repo.test(source.github_repo)||
++           typeof source.base_sha!=='string'||!sha.test(source.base_sha)||
++           (source.head_sha!==undefined&&(typeof source.head_sha!=='string'||source.head_sha.toLowerCase()!==source.base_sha.toLowerCase())))
++          throw unavailable('implementation_source_required','Pin the implementation to one repository and a full pushed base commit.');
++        if(!Array.isArray(a.scope_paths)||!a.scope_paths.length||!a.scope_paths.every(p=>p==='.'||isLiteralScopePath(p)))
++          throw unavailable('implementation_writable_scope_required','Select the repository paths this implementation may write.');
++        // Only validate the offer shape here. The owner route checks worker eligibility,
++        // pushed source, path policy and execution grants; the attachment grants none.
++      }
+       if(args.require_local_context===true&&args.local_context_file===undefined)
+         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+       if(args.local_context_file!==undefined) {
+diff --git a/src/requester-evidence-offer.mjs b/src/requester-evidence-offer.mjs
+index 689c5a6..9767bbb 100644
+--- a/src/requester-evidence-offer.mjs
++++ b/src/requester-evidence-offer.mjs
+@@ -6,7 +6,7 @@ const workerName=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+ const requestId=/^\w[-\w]{7,127}$/;
+ const subagentId=/^sg_[A-Za-z0-9_-]{22,80}$/;
+ const codeId=/^[a-z][a-z0-9_]{0,79}$/;
+-const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json';
++const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json';
+ 
+ export function parseEvidenceOffer(argv) {
+   const options=new Map();
+@@ -20,8 +20,8 @@ export function parseEvidenceOffer(argv) {
+     options.set(flag,value);
+   }
+   if(!options.has('--json')||[...valueFlags].some(flag=>!options.has(flag))||
+-    options.get('--execution')!=='none'||!workerName.test(options.get('--worker')))return null;
+-  return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:'none'};
++    !['none','worker'].includes(options.get('--execution'))||!workerName.test(options.get('--worker')))return null;
++  return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:options.get('--execution')};
+ }
+ const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json';
+ export function parseEvidenceFollow(argv) {
+@@ -76,6 +76,8 @@ export async function requesterEvidenceOffer(argv, {
+   try {
+     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
+     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
++    if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
++      return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
+   } catch {
+     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
+   }

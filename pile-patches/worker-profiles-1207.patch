@@ -1,0 +1,68 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -193,5 +193,7 @@
+ ## Reference
+ 
++Fleet profiles: [Dot](docs/workers/dot.md), [Muse](docs/workers/muse.md), and [Strata](docs/workers/strata.md).
++
+ Replace `REQUEST_ID` with a job's ID.
+ 
+ | Need | Command or guide |
+diff --git a/docs/workers/dot.md b/docs/workers/dot.md
+new file mode 100644
+--- /dev/null
++++ b/docs/workers/dot.md
+@@ -0,0 +1,14 @@
++# Dot worker profile
++
++## What it is
++Dot is a ChatGPT-hosted worker. The [manual onboarding](../chatgpt-worker-onboarding.md) proves one text job, not unattended service.
++## Unattended settings
++The client refreshes OAuth and, if subscribed, independently renews Events before `refreshBefore`. The documented smoke uses read-only scope, executor `none`, no repo or T3 grant.
++unknown: deployed wake mode/cadence and unattended startup support; slot ceiling/free capacity, repo grants, capabilities, other executor modes and provider limits.
++## Who can change it
++Tim handles the worker's ChatGPT sign-in and vendor settings; the authorized bridge operator controls the Dalan profile, connection approval, grants and configured limits.
++## How to check
++Use `dalan connect list` (`revoked_at: null` for intended built-in connection), `dalan worker list NAME --json` (intended repo grants), and `dalan get REQUEST_ID --json` (actual worker/executor). In `dalan status --json`, require fresh `last_worker_call_at`/`last_list_pending_at` at intended cadence, no `stale_claims`, and pickup when eligible with capacity (`claimed_outer_count`, `max_claimed_outer_assignments`, `queue_classes`). A 401 or `connection_inactive` fails sign-in; event 2xx alone is not pickup.
++## Known faults
++unknown: independently verified unattended round trip after the requester stopped. Treat a manual smoke, event 2xx or queue labels as evidence of only the step they observed.
++Source: [onboarding](../chatgpt-worker-onboarding.md), [liveness](../connection-longevity.md), [operations](../operations.md#use).
+diff --git a/docs/workers/muse.md b/docs/workers/muse.md
+new file mode 100644
+--- /dev/null
++++ b/docs/workers/muse.md
+@@ -0,0 +1,14 @@
++# Muse worker profile
++
++## What it is
++Muse is a hosted worker at muse.ai, connected via remote HTTPS MCP. A queued job alone does not launch it.
++## Unattended settings
++Approved OAuth uses `dalan.read` and `dalan.work`; the client refreshes credentials and separately renews Events before `refreshBefore` if subscribed. Documented text smoke: read-only, executor `none`, no repo grant.
++unknown: current poll cadence or independent subscribed wake; slot ceiling/free capacity, repo grants, capabilities, other executor modes and vendor limits.
++## Who can change it
++Tim handles the Muse account sign-in and vendor trigger. The authorized bridge operator manages Dalan profile, approved connection, grants and limits; bridge configuration cannot enable vendor wake.
++## How to check
++Use `dalan connect list` (`revoked_at: null` for intended built-in connection), `dalan worker list NAME --json` (intended repo grants), and `dalan get REQUEST_ID --json` (actual worker/executor). In `dalan status --json`, look for recent `last_worker_call_at`/`last_list_pending_at`, no `stale_claims`, and pickup when eligible with capacity (`claimed_outer_count`, `max_claimed_outer_assignments`, `queue_classes`). Poll-only needs fresh authenticated pulls; subscribed mode also needs an unexpired subscription and actual wake/pickup.
++## Known faults
++Reported incident: no Muse subscription, claims only on polls. unknown: fix state; check observed wake mode, not merely whether the bridge sent an event.
++Source: [Muse setup](../codex-to-muse.md), [acceptance sheet](../trials/muse.md), [liveness](../connection-longevity.md).
+diff --git a/docs/workers/strata.md b/docs/workers/strata.md
+new file mode 100644
+--- /dev/null
++++ b/docs/workers/strata.md
+@@ -0,0 +1,14 @@
++# Strata worker profile
++
++## What it is
++Strata is a worker on another machine with its own Dalan sign-in. The scoped docs do not identify its client/installer.
++## Unattended settings
++Credential refresh and Events renewal are separate. If subscribed, the client renews before `refreshBefore`; a saved date or a timer exit of zero establishes neither authorization nor pickup.
++unknown: actual issuer/client, renewal procedure, cadence and subscribe/poll mode; slot ceiling/free capacity, repo grants, capabilities, executor modes and remote resource limits.
++## Who can change it
++Tim handles Strata sign-in and any owner-side approval; the authorized bridge operator manages Dalan profile, grants and limits. unknown: who owns the timer or remote worker service.
++## How to check
++Use `dalan connect list` (`revoked_at: null` for intended built-in connection), `dalan worker list NAME --json` (intended repo grants), and `dalan get REQUEST_ID --json` (actual worker/executor). Require fresh authenticated `last_worker_call_at`/`last_list_pending_at` in `dalan status --json`, no `stale_claims`, and pickup when eligible with capacity (`claimed_outer_count`, `max_claimed_outer_assignments`, `queue_classes`). Investigate revoked/inactive connection, 401 or absent authenticated calls instead of trusting the timer.
++## Known faults
++Reported incident: six days of revoked sign-in while the daily renew timer read a saved date and exited zero. unknown: fix state; evidence is fresh authenticated work and a liveness warning when contact stops.
++Source: [remote worker clients](../worker-clients.md#native-client-on-a-remote-https-bridge), [liveness](../connection-longevity.md), [operator duties](../operator-duties.md#status-and-availability).

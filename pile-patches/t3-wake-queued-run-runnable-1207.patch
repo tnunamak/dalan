@@ -1,0 +1,52 @@
+diff --git a/docs/t3-wake-fence-r4.md b/docs/t3-wake-fence-r4.md
+index 12c055c..16a8369 100644
+--- a/docs/t3-wake-fence-r4.md
++++ b/docs/t3-wake-fence-r4.md
+@@ -21,7 +21,7 @@ The thread states are copied into `scripts/fixtures/t3-r4-thread-states.mjs`. Th
+ 
+ ## Decision
+ 
+-Measurement 2 says a wake can resurrect a stopped parent. Measurement 1 says nothing separates stop from interrupt. So Dalan treats a latest run in `interrupted`, `cancelled` or `canceled` as held, and does not send the wake. A latest run in any status other than `completed`, `running` or `failed` is held too, with the reason `latest run status "<status>" is not recognized` in the wait queue, so a status T3 adds later waits and says why. This also holds back a wake for a parent that the user only interrupted. That is the conservative over-fence, chosen over waking a stopped parent. A `failed` run is not held: it errored on its own, and a wake that starts a new run is how a crashed or usage-limited parent resumes. The probe recorded a user stop and a user interrupt as `interrupted`, never as `failed`.
++Measurement 2 says a wake can resurrect a stopped parent. Measurement 1 says nothing separates stop from interrupt. So Dalan treats a latest run in `interrupted`, `cancelled` or `canceled` as held, and does not send the wake. A latest run in any status other than `completed`, `running`, `queued`, `starting` or `failed` is held too, with the reason `latest run status "<status>" is not recognized` in the wait queue, so a status T3 adds later waits and says why. This also holds back a wake for a parent that the user only interrupted. That is the conservative over-fence, chosen over waking a stopped parent. A `queued` or `starting` run is treated like `running`: the wake queues behind it. A `failed` run is not held: it errored on its own, and a wake that starts a new run is how a crashed or usage-limited parent resumes. The probe recorded a user stop and a user interrupt as `interrupted`, never as `failed`.
+ 
+ `interrupted` is treated as held until the parent resumes. Held wakes stay in the durable wait queue and in `dalan inbox`. The hold writes a `wake_held` lifecycle event with the reason `parent_stopped` and the scope `wake:NOTIFICATION_ID`, in the same transaction as the hold, once per hold. `dalan inbox` marks the request's line with `wake held: parent_stopped`, or lists the request as `held_wake` when it has no other inbox item, and `dalan status` counts held wakes. They are not dropped, and a restart keeps them. A timer (`DALAN_T3_HELD_RECHECK_MS`, default 15 s) inspects each held wake's parent. When the parent is active again with no held reason, which means a new run with a higher ordinal started, the wake goes back to its original kind (`blocker` or `t3`) and the next drain sends it once, through the stable-ID path. A resend after that is deduped by T3. A question that its job's result superseded is not released. The original kind is kept in `notifications.held_kind`, a nullable column added by migration 68.
+ 
+diff --git a/scripts/t3-wake-fence-e2e.mjs b/scripts/t3-wake-fence-e2e.mjs
+index 9d235d8..f44a291 100644
+--- a/scripts/t3-wake-fence-e2e.mjs
++++ b/scripts/t3-wake-fence-e2e.mjs
+@@ -14,6 +14,7 @@ import { Store } from '../src/store.mjs';
+ import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
+ import { reservedPort } from '../src/test-support/port.mjs';
+ import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
++import { classifyThread } from '../src/t3.mjs';
+ import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
+ 
+ const repo = resolve(new URL('..', import.meta.url).pathname);
+@@ -33,6 +34,12 @@ const assert = (ok, message) => { if (!ok) throw new Error(message); };
+ const log = message => console.log(`PASS ${message}`);
+ let service = null, t3Fixture = null, tickets = 0;
+ 
++for (const status of ['queued', 'starting']) {
++  assert(classifyThread({ status: 'active', latestRun: { status } }).state === 'active', `${status}: wake can queue behind the run`);
++}
++const unknownRun = classifyThread({ status: 'active', latestRun: { status: 'future_unrecognized' } });
++assert(unknownRun.state === 'held' && unknownRun.reason.includes('not recognized'), 'unknown run status must remain held');
++
+ function run(argv, input) {
+   return new Promise(done => {
+     const child = spawn(argv[0], argv.slice(1), { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] });
+diff --git a/src/t3.mjs b/src/t3.mjs
+index 5a2ec3a..b975266 100644
+--- a/src/t3.mjs
++++ b/src/t3.mjs
+@@ -191,7 +191,8 @@ export async function inspectThread(threadId, environmentId) {
+ // nothing else that tells them apart (measured on T3 4643: docs/t3-wake-fence-r4.md). A wake after either starts a new run.
+ // So a latest run in one of these states holds the wake. A held wake over-fences a plain interrupt: it costs a held wake, never a wrong one.
+ // A 'failed' run errored on its own, and a wake that restarts it is how a crashed or usage-limited parent resumes, so it is runnable.
+-export const runnableRunStatuses=['completed','running','failed'];
++// Queued and starting runs keep the thread active; the wake waits behind the new run.
++export const runnableRunStatuses=['completed','running','queued','starting','failed'];
+ export const heldRunStatuses=['interrupted','cancelled','canceled'];
+ // The parent generation: the thread, its environment and the latest run seen in one inspect.
+ export const threadGeneration=(thread,environmentId)=>({threadId:thread.id,environmentId,runId:thread.latestRun?.runId??null,ordinal:Number.isInteger(thread.latestRun?.ordinal)?thread.latestRun.ordinal:null});
