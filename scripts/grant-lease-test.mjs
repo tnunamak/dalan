@@ -32,7 +32,7 @@ try {
   assert.equal(retry.claim_id,long.claim_id);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_long').lease_ms,1500,'live retry changed stored duration');
   const refreshed=store.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_long');
-  now+=1499;
+  now+=499;
   assert.throws(()=>store.claim('req_long','rival','local-principal',6,null,'dot',null,100),/already claimed by another claimant/,'shorter rival stole a live long grant');
   assert.deepEqual(store.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_long'),refreshed,'refused rival altered old duration/deadline');
   now+=1;
@@ -56,8 +56,8 @@ try {
   assert.equal(store.get('req_long').claim.lease_expires_at,beforeRead);
   const exact=readLease(next.claim_id);
   assert.deepEqual([exact.mode,exact.epoch,exact.renewed,exact.lease_expires_at],
-    ['current',2,true,new Date(now+100).toISOString()]);
-  now+=100;
+    ['current',2,false,beforeRead]);
+  now+=75;
   assert.equal(readLease(next.claim_id).mode,'not_current','exactly at deadline cannot renew');
   assert.equal(store.get('req_long').claim.lease_expires_at,exact.lease_expires_at);
 
@@ -86,7 +86,7 @@ try {
   raw.exec('ALTER TABLE claims DROP COLUMN lease_ms; PRAGMA user_version=52;');
   raw.close();
   store=open(file,1800);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_persist').lease_ms,1800,'schema-52 grant did not inherit prior configured lease');
 
   // A blocked regrant keeps the expired old claim and its epoch intact.
@@ -111,9 +111,9 @@ try {
     }
     const held=row('muse-default');
     now+=30000;
-    capped.touchClaim('muse-default',held.claim_id,'local-principal','muse');
+    assert.equal(capped.recordSuccessfulClaimWork('muse-default',held.claim_id,'local-principal','muse'),true);
     assert.equal(row('muse-default').lease_ms,cap);
-    assert.equal(Date.parse(row('muse-default').lease_deadline_at),now+cap,'ordinary claim-bearing tool activity renews capped lease');
+    assert.equal(Date.parse(row('muse-default').lease_deadline_at),now+cap,'successful work renews only the capped lease');
     now+=cap-1;
     assert.equal(capped.sweepStaleLeases().includes('muse-default'),false);
     now+=1;

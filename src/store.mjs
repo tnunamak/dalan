@@ -79,7 +79,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 76;
+const SUPPORTED_SCHEMA_VERSION = 77;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -253,6 +253,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_claim_lease_ms===null||typeof workerClaimLeaseMs!=='object'||Array.isArray(workerClaimLeaseMs)||
     Object.entries(workerClaimLeaseMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
     throw new Error('invalid worker_claim_lease_ms');
+  const maxUnstartedClaims=value.max_unstarted_claims??0;
+  if(!Number.isSafeInteger(maxUnstartedClaims)||maxUnstartedClaims<0||maxUnstartedClaims>8)throw new Error('invalid max_unstarted_claims');
+  const recentClaimWorkMs=value.recent_claim_work_ms??900000;
+  if(!Number.isSafeInteger(recentClaimWorkMs)||recentClaimWorkMs<60000||recentClaimWorkMs>604800000)throw new Error('invalid recent_claim_work_ms');
   const workerHeartbeatMs=value.worker_heartbeat_ms??{};
   if(value.worker_heartbeat_ms===null||typeof workerHeartbeatMs!=='object'||Array.isArray(workerHeartbeatMs)||
     Object.entries(workerHeartbeatMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
@@ -310,7 +314,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(!Number.isInteger(maxResponseBytesPerHour)||maxResponseBytesPerHour<100000||maxResponseBytesPerHour>1000000000) throw new Error('invalid max_response_bytes_per_hour');
   const maxResponseBytesPer24h=value.max_response_bytes_per_24h??defaultRedeliveryLimits.maxResponseBytesPer24h;
   if(!Number.isInteger(maxResponseBytesPer24h)||maxResponseBytesPer24h<1000000||maxResponseBytesPer24h>10000000000) throw new Error('invalid max_response_bytes_per_24h');
-  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -1155,6 +1159,11 @@ export class Store {
         at TEXT NOT NULL
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+      if(version<77) {
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='last_successful_work_at'").get())
+          this.db.exec('ALTER TABLE claims ADD COLUMN last_successful_work_at TEXT');
+        this.db.exec('PRAGMA user_version=77;');
+      }
       setupContinuingEvents(this.db);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -2676,8 +2685,32 @@ export class Store {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(!c)return false;
     authorize?.(c);
-    const deadline=this.refreshClaimActivity(id,claimId);
-    return deadline!==null&&deadline>this.leaseExpiresAt(c);
+    this.observeClaimActivity(id,claimId);
+    return false;
+  }
+  observeClaimActivity(id,claimId) {
+    this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
+  }
+  hasRecentClaimWork(claim) {
+    const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
+    return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
+  }
+  recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
+    const claim=this.liveHeldClaim(id,claimId,subject,worker);
+    if(!claim||this.isProtocolJob(id))return false;
+    this.assertMutationConnection(id,claim,connectionId);
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
+    this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
+    this.refreshClaimActivity(id,claimId);
+    return true;
+  }); }
+  assertUnstartedClaimRoom(subject,worker,id) {
+    const max=this.limits.maxUnstartedClaims??0;
+    if(max===0)return;
+    if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
+    const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.subject=? AND c.worker=? AND c.request_id<>? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL").all(subject,worker,id);
+    if(held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length>=max)
+      throw Object.assign(new Error('unstarted_claim_limit: unstarted claim allowance exhausted; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
@@ -2726,7 +2759,7 @@ export class Store {
     this.markNotesSeen(id,subject,worker);
     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
-    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
+    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
     return true;
   }); }
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
@@ -3573,7 +3606,7 @@ export class Store {
       await this.batchSettlements.get(key);
     } else {
       const settle=Promise.resolve().then(async()=>{
-        const refused=new Set();
+        const refused=new Map();
         try {
           for(const [slot,id] of plan.ids.entries()) {
             if(this.batchPlan(key).settlement.sealed) break;
@@ -3584,11 +3617,13 @@ export class Store {
                 firstReplies.set(id,reply);
                 continue;
               }
-            } catch { /* The durable slot tells whether this failure followed a grant. */ }
+            } catch(error) {
+              if(error?.code==='unstarted_claim_limit') refused.set(slot,'unstarted_claim_limit');
+            }
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
-            refused.add(slot);
+            if(!refused.has(slot))refused.set(slot,'claim_refused');
           }
         } finally {this.sealBatchPlan(key,refused);}
       });
@@ -3626,7 +3661,7 @@ export class Store {
       const plan=this.batchPlan(key);
       if(!plan.settlement||plan.settlement.sealed) return plan;
       plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
-        ...slot,status:'not_granted',reason:refused?.has(slot.slot)?'claim_refused':'interrupted'
+        ...slot,status:'not_granted',reason:refused?.get(slot.slot)??'interrupted'
       });
       plan.settlement.sealed=true;
       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
@@ -3864,6 +3899,7 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
     if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+    this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
@@ -3871,7 +3907,7 @@ export class Store {
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
-      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
+      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
@@ -3917,8 +3953,9 @@ export class Store {
   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null) {
     this.assertAttachmentRecipientQualified(old.request_id);
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
+    if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
-    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
+    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
     this.rebindClaim(id,claimId);
     return {claimId,at,epoch};
@@ -4229,7 +4266,9 @@ export class Store {
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,this.stamp(),worker);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=?').run(this.stamp(),id);
-    this.refreshClaimActivity(id,claim.claim_id);
+    if(question&&!this.isProtocolJob(id))this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claim.claim_id);
+    if(question||this.hasRecentClaimWork(claim)||this.isProtocolJob(id))this.refreshClaimActivity(id,claim.claim_id);
+    else this.observeClaimActivity(id,claim.claim_id);
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) {

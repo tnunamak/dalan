@@ -71,16 +71,33 @@ try {
   assert.equal(liveGet.error,undefined);
   assert.equal(liveGet.request_id,id);
   assert.equal(liveGet.status,'claimed');
-  const renewed=claimRow(id);
-  assert.deepEqual(authority(renewed).slice(0,4),authority(beforePassive).slice(0,4));
-  assert.equal(renewed.lease_ms,beforePassive.lease_ms);
-  assert.ok(Date.parse(renewed.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
-  assert.ok(Date.parse(renewed.lease_deadline_at)>Date.parse(beforePassive.lease_deadline_at),'worker get did not renew the exact lease');
-  backdate(id,30*60000);let lease=claimRow(id).last_claim_activity_at;
+  const touched=claimRow(id);
+  assert.deepEqual(authority(touched).slice(0,4),authority(beforePassive).slice(0,4));
+  assert.equal(touched.lease_ms,beforePassive.lease_ms);
+  assert.ok(Date.parse(touched.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
+  assert.equal(liveGet.claim_lease.renewed,false);
+  assert.equal(touched.lease_deadline_at,beforePassive.lease_deadline_at,'worker get must not extend the exact lease');
+
+  backdate(id,30*60000);
+  const beforePing=claimRow(id);
   const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
   assert.equal(progressed.recorded,true,JSON.stringify(progressed));
-  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(lease),'progress did not extend the lease');
-  pass('operator claims is passive; exact worker get and progress renew activity');
+  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(beforePing.last_claim_activity_at),'progress did not record activity');
+  assert.equal(claimRow(id).lease_deadline_at,beforePing.lease_deadline_at,'progress without work evidence must not extend the lease');
+
+  assert.equal(side.recordSuccessfulClaimWork(id,c1.claim_id,'local-principal','dot'),true,'record inert successful work on the exact fixture grant');
+  const worked=claimRow(id);
+  assert.ok(Date.parse(worked.lease_deadline_at)>Date.parse(beforePing.lease_deadline_at),'successful work did not extend the lease');
+  const getAfterWork=await tool('get',{request_id:id,claim_id:c1.claim_id});
+  assert.equal(getAfterWork.claim_lease.renewed,false);
+  assert.equal(claimRow(id).lease_deadline_at,worked.lease_deadline_at,'worker get still must not extend the lease after work');
+
+  backdate(id,30*60000);
+  const beforeWorkingProgress=claimRow(id);
+  const workingProgress=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working after fixture work'});
+  assert.equal(workingProgress.recorded,true,JSON.stringify(workingProgress));
+  assert.ok(Date.parse(claimRow(id).lease_deadline_at)>Date.parse(beforeWorkingProgress.lease_deadline_at),'progress with recent work did not extend the lease');
+  pass('operator claims is passive; worker get and unsupported progress record activity without extending the lease; work-backed progress renews');
 
   // expired lease: listed as expired, then another claimant takes over; the stale holder is fenced at the MCP boundary
   backdate(id,3600000+1000);
@@ -92,7 +109,7 @@ try {
   if(listed.length===0)assert.equal(side.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status,'queued');
   const taken=await tool('claim',{request_id:id,claimant:'second-process'});
   assert.equal(taken.epoch,2);assert.notEqual(taken.claim_id,c1.claim_id);
-  backdate(id,10*60000);lease=claimRow(id).last_claim_activity_at;
+  backdate(id,10*60000);const lease=claimRow(id).last_claim_activity_at;
   const beforeStaleRead=authority(claimRow(id));
   const staleGet=await tool('get',{request_id:id,claim_id:c1.claim_id});
   assert.equal(staleGet.error,undefined);

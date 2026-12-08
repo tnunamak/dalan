@@ -118,7 +118,7 @@ const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
 const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
-fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1}}),{mode:0o600});
+fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1},...(batchFixture?{max_unstarted_claims:2}:{})}),{mode:0o600});
 if(batchFixture) fs.writeFileSync(path.join(home,'.config/dalan/workers.json'),JSON.stringify({
   workers:{dot:{connections:[{issuer:'https://issuer.test',subject:'local-principal',client_id:'fixture'}],finish_handoff:{wait_ms:0,only_when_empty:true}}}
 }),{mode:0o600});
@@ -140,6 +140,12 @@ async function rpc(name,args={},method='tools/call') {
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
 const ids=['req_claim_hint_1','req_claim_hint_2','req_claim_hint_3'];
 const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});
+const recordFixtureWork=grant=>{
+  const side=new Store(path.join(home,'.local/share/dalan/bridge.db'));
+  try {
+    assert.equal(side.recordSuccessfulClaimWork(grant.request_id,grant.claim_id,'local-principal','dot'),true,'record synthetic successful work on the exact fixture grant');
+  } finally {side.db.close();}
+};
 try {
   const deadline=Date.now()+10000;
   while(!port&&!exited&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
@@ -269,13 +275,16 @@ try {
     assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
     assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
     assert.match(inconsistent.content[1].text,/The job is still queued/);
+    recordFixtureWork(two);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
+    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,2),'only two fresh unstarted grants despite three physical lanes');
+    assert.equal(batch.acquisition_receipt.slots[2].status,'not_granted');
+    assert.equal(parse(await rpc('get',{request_id:readyIds[2]})).status,'queued','the ungranted job remains queued');
     assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
-    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1800,'three grants fit under 600 bytes each');
-    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
-    assert.equal(batch.free_lanes,0);
+    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1200,'two grants fit under 600 bytes each');
+    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,2);
+    assert.equal(batch.free_lanes,1,'an unstarted limit is not a physical lane limit');
     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
     const grant=batch.claims[0];
     const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
@@ -284,19 +293,27 @@ try {
     const exactLease=parse(await rpc('get',{request_id:grant.request_id,claim_id:grant.claim_id})).claim_lease;
     assert.equal(exactLease.mode,'current');
     assert.equal(exactLease.epoch,grant.epoch);
-    assert.equal(typeof exactLease.renewed,'boolean');
-    assert.ok(Date.parse(exactLease.lease_expires_at)>=Date.parse(grant.lease_expires_at));
+    assert.equal(exactLease.renewed,false,'exact get observes but does not renew');
+    assert.equal(exactLease.lease_expires_at,grant.lease_expires_at);
     assert.ok(Date.parse(exactLease.lease_expires_at)<=Date.parse(grant.run_deadline_at));
     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
     assert.equal(changedTiming.isError,true);
     assert.match(changedTiming.content[0].text,/parameters changed/);
     assert.equal(changedTiming.structuredContent.claim_state,'unknown');
     assert.match(changedTiming.content[1].text,/Reconcile the original call/);
-    assertBatchInstruction(batch,4,{expectsWork:false});
+    assertBatchInstruction(batch,3);
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');
     assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
+    recordFixtureWork(grant);
+    const oldReceipt=parse(await rpc('claim',args));
+    assert.deepEqual(oldReceipt.acquisition_receipt,batch.acquisition_receipt,'work cannot reopen a settled acquisition');
+    assert.deepEqual(oldReceipt.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
+    const lastLane=parse(await rpc('claim',{...args,next:1,acquisition_id:'fixture-final-lane'}));
+    assert.deepEqual(lastLane.claims.map(x=>x.assignment.request_id),[readyIds[2]]);
+    assert.equal(lastLane.free_lanes,0);
+    assertBatchInstruction(lastLane,4,{expectsWork:false});
     // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
     const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
     assert.deepEqual(empty.claims,[]);
@@ -326,7 +343,10 @@ try {
     const extras=Array.from({length:6},(_,i)=>`req_plain_${i}`);
     for(const id of extras)await submit(id);
     let last;
-    for(const id of [...ids.slice(1),...extras])last=await claim(id);
+    for(const id of [...ids.slice(1),...extras]) {
+      last=await claim(id);
+      recordFixtureWork(last);
+    }
     assert.match(last.guidance,/All your lanes are busy\. Finish a job before you claim another\./);
     console.log('PASS no claim hint: concrete free, waiting, full and finish guidance');
   } else {

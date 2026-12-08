@@ -370,7 +370,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
         const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
         recordOnRead(()=>store.inTransaction(()=>{
-          store.touchClaim(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
+          store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
           store.recordScopedInputChunk(requestId,{
             epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
             chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
@@ -1551,6 +1551,13 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
     if(typeof result?.error==='string') error=redactNote(result.error);
     else error=skippedCheckActivity(name,result);
+    const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
+      (name==='list_files'&&Array.isArray(result?.files)&&result.files.length>0)||
+      (name==='apply_patch'&&Array.isArray(result?.files)&&result.files.length>0);
+    if(error===null&&worked&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
+      try { store.recordSuccessfulClaimWork(a.request_id,a.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
+      catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
+    }
     return result;
   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
   finally {
@@ -1950,8 +1957,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
       return patchResult;
     }
-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,a.test_files);
-    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
+    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,a.test_files,connectionId);
+    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker,null,connectionId);
     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
   }
 }

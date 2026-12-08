@@ -40,40 +40,44 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
       assert.equal(status(s,id),'claimed','migration requeued a claim');
+      assert.equal(r.last_successful_work_at,null,'migration did not establish work it could not observe');
     }
     assert.deepEqual(s.claims().map(c=>[c.request_id,c.epoch,c.expired]),[['req_old_fresh',1,true],['req_old_idle',1,true]],'claims() after migration');
     assert.throws(()=>s.progress('req_old_idle',idle.claim_id,'too late','subject_a'),/lease_expired/,'an expired pre-migration claim must be refused at the deadline');
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,true,'a refused call did not extend the lease');
     now-=2*LEASE-MIN; // back inside the lease: the pre-migration claim_ids still act
+    const originalDeadline=row(s,'req_old_idle').lease_deadline_at;
     assert.equal(s.progress('req_old_idle',idle.claim_id,'still here','subject_a').recorded,true,'pre-migration claim_id rejected');
-    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'progress inside the lease extends it');
+    assert.equal(row(s,'req_old_idle').lease_deadline_at,originalDeadline,'migrated progress without work changed the deadline');
+    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid before the original deadline');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
-  // ---- a matching retry refreshes activity using the grant's stored duration
+  // ---- a matching retry observes activity without moving the grant's original deadline
   {
     const s=open('retry');
     s.submit(payload('req_retry'),{mode:'none'},null,'owner');
     const first=s.claim('req_retry','dot','subject_a',6,null,'dot',null,1000);
     assert.equal(first.epoch,1);assert.equal(first.duplicate,false);
-    const original=s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry');
+    const original=s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry');
     now+=500;
     const again=s.claim('req_retry','dot','subject_a',6,null,'dot',null,100);
     assert.equal(again.claim_id,first.claim_id);assert.equal(again.duplicate,true);assert.equal(again.epoch,1);
-    const retried=s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry');
+    const retried=s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry');
     assert.equal(retried.lease_ms,original.lease_ms,'retry changed the stored duration');assert.equal(retried.last_claim_activity_at,new Date(now).toISOString(),'exact retry did not refresh activity');
-    now+=999;
+    assert.equal(retried.lease_deadline_at,original.lease_deadline_at,'exact retry renewed the lease');
+    now+=499;
     const beforeRival=JSON.stringify(retried);
     assert.throws(()=>s.claim('req_retry','rival','subject_a',6,null,'dot',null,100),/claim_busy|already claimed by another claimant/,'rival took the longer grant early');
-    assert.equal(JSON.stringify(s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry')),beforeRival,'failed shorter claim changed the old duration or deadline');
+    assert.equal(JSON.stringify(s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry')),beforeRival,'failed shorter claim changed the old duration or deadline');
     now+=1;
     const late=s.claim('req_retry','rival','subject_a',6,null,'dot',null,2000);
     assert.notEqual(late.claim_id,first.claim_id,'a retry after the deadline is not a renewal: it starts a new epoch');assert.equal(late.duplicate,false);assert.equal(late.epoch,2);
@@ -148,16 +152,17 @@ try {
     s.submit(payload('req_fresh'),{mode:'none'},null,'owner');
     const c1=s.claim('req_fresh','dot','subject_a',6,null,'dot','acq_old',30*MIN);
     now+=MIN;s.progress('req_fresh',c1.claim_id,'working','subject_a');
+    assert.equal(s.recordSuccessfulClaimWork('req_fresh',c1.claim_id,'subject_a','dot'),true);
     s.recordToolActivity('req_fresh','subject_a','dot','read_file',{workspace:true});
     s.recordToolActivity('req_fresh','subject_a','dot','run_tests',{error:'boom'});
     const old=row(s,'req_fresh');
-    assert.ok(old.last_progress_at&&old.tool_calls===2&&old.last_tool&&old.last_tool_at&&old.last_tool_error&&old.first_workspace_tool_at&&old.acquisition_id==='acq_old'&&old.lease_ms===30*MIN,'fixture must leave every old-epoch field set');
+    assert.ok(old.last_progress_at&&old.last_successful_work_at&&old.tool_calls===2&&old.last_tool&&old.last_tool_at&&old.last_tool_error&&old.first_workspace_tool_at&&old.acquisition_id==='acq_old'&&old.lease_ms===30*MIN,'fixture must leave every old-epoch field set');
     now+=30*MIN; // the 30 minute lease has expired
     const r=s.resume('req_fresh','subject_a');
     const at=new Date(now).toISOString(), c=row(s,'req_fresh');
     assert.equal(r.epoch,2);assert.equal(c.epoch,2);
     assert.equal(c.claimed_at,at,'claimed_at');assert.equal(c.last_claim_activity_at,at,'last_claim_activity_at');
-    assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.tool_calls,0,'tool_calls');
+    assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.last_successful_work_at,null,'last_successful_work_at');assert.equal(c.tool_calls,0,'tool_calls');
     assert.equal(c.last_tool,null,'last_tool');assert.equal(c.last_tool_at,null,'last_tool_at');assert.equal(c.last_tool_error,null,'last_tool_error');
     assert.equal(c.first_workspace_tool_at,null,'first_workspace_tool_at');assert.equal(c.acquisition_id,'acq_old','acquisition_id kept so the holder can retry its claim exactly');
     assert.equal(c.lease_ms,30*MIN,'resume cannot ask for a lease, so the new epoch keeps the granted length');assert.equal(Date.parse(c.lease_deadline_at),now+30*MIN,'lease deadline restarts from the resume time');
@@ -166,11 +171,11 @@ try {
   }
   pass('resume leaves no old-epoch counters, tool state, acquisition id or lease on the new epoch');
 
-  // ---- a first-epoch holder get renews; a stale ID or ambiguous get after reclaim does not
+  // ---- a first-epoch holder get observes liveness but cannot renew; stale/foreign events cannot update either
   {
     const s=open('touch');
     s.submit(payload('req_touch'),{mode:'none'},null,'owner');
-    const c=s.claim('req_touch','dot','subject_a',6),lease=activity(s,'req_touch');
+    const c=s.claim('req_touch','dot','subject_a',6),lease=activity(s,'req_touch'),deadline=row(s,'req_touch').lease_deadline_at;
     now+=10*MIN;
     s.touchClaim('req_touch','claim_00000000-0000-0000-0000-000000000000','subject_a');
     s.touchClaim('req_touch',c.claim_id,'subject_b');
@@ -179,13 +184,15 @@ try {
     assert.equal(s.markNotesSeenByHolder('req_touch','subject_b'),false);
     assert.equal(activity(s,'req_touch'),lease);
     assert.equal(s.markNotesSeenByHolder('req_touch','subject_a'),true);
-    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not renew');
+    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not record liveness');
+    assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'get renewed the lease');
     now+=MIN;
     s.touchClaim('req_touch',c.claim_id,'subject_a');
-    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not extend the lease');
+    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not record liveness');
+    assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'touch renewed the lease');
     s.db.close();
   }
-  pass('a first-epoch holder get renews the claim; foreign and unfenced reads do not');
+  pass('a first-epoch holder get records liveness without renewal; foreign and unfenced reads record neither');
 
   {
     const id='req_two_clocks', s=open('two-clocks');
@@ -194,10 +201,10 @@ try {
     const grant=s.claim(id,'fixture','subject_a',6,null,'dot','timed',MIN,null,null,null,2*MIN);
     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+MIN);
     now=began+MIN-1;
-    s.touchClaim(id,grant.claim_id,'subject_a');
+    assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN-1);
     now=began+MIN+1;
-    s.touchClaim(id,grant.claim_id,'subject_a');
+    s.progress(id,grant.claim_id,'working after a successful read','subject_a');
     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN);
     s.db.close();
     const reopened=open('two-clocks');
@@ -207,7 +214,7 @@ try {
     assert.equal(Date.parse(row(reopened,id).lease_deadline_at),began+2*MIN);
     reopened.db.close();
   }
-  pass('liveness renews a timed claim only until its original run ceiling');
+  pass('successful work and recent-work progress renew only until the original run ceiling');
 
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {

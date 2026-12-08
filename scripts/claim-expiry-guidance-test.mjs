@@ -78,13 +78,14 @@ try {
     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
     assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
-    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
+    assert.equal(configured.get(next).claim.lease_expires_at,idleDeadline,'holder get leaves the short lease unchanged');
+    assert.equal(configured.recordSuccessfulClaimWork(next,handed.claim_id,'subject','dot'),true);
     const deadline=configured.get(next).claim.lease_expires_at;
-    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
-    assert.equal(configured.get(next).claim.lease_expires_at,deadline);
+    assert.equal(Date.parse(deadline),now+480000,'successful work changes the handoff to its working deadline');
     const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(retry.claim_id,handed.claim_id);
-    assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry refreshes activity and lease');
+    assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry reports the due time');
+    assert.equal(configured.get(next).claim.lease_expires_at,deadline,'exact retry leaves the working deadline unchanged');
     now=Date.parse(configured.get(next).claim.lease_expires_at)+1;
     configured.sweepStaleLeases();
     const fresh=configured.claim(next,'worker','subject',10,null,'dot','fresh-heartbeat',90000);
@@ -94,7 +95,7 @@ try {
     assert.equal(configured.workerGetHeartbeat(current,'dot','subject',fresh.claim_id).progress_due_at,fresh.progress_due_at);
     assert.equal(configured.db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(next).n,1);
 
-    // A worker can check repeatedly on its own computer using ordinary progress.
+    // A working worker sends notes between successfully recorded check groups.
     // A stopped attempt sends nothing. Once its idle deadline passes, polling
     // or a late report from that attempt must leave the replacement's lease alone.
     const local='local-checks';
@@ -105,6 +106,7 @@ try {
     const localDeadline=()=>configured.workerGetLease(local,'dot','subject',running.claim_id).claim_lease.lease_expires_at;
     for(let group=1;group<=15;group++){
       now+=120000;
+      assert.equal(configured.recordSuccessfulClaimWork(local,running.claim_id,'subject','dot'),true);
       assert.equal(configured.progress(local,running.claim_id,`Finished local check group ${group}`,'subject').recorded,true);
       assert.equal(Date.parse(localDeadline()),now+480000);
     }
