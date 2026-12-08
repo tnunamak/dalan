@@ -4,6 +4,7 @@ import { mkdtemp, readFile, writeFile, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3 } from '../src/t3.mjs';
+import { createT3Destination } from '../src/destinations/t3.mjs';
 
 const dir=await mkdtemp(join(tmpdir(),'t3-process-bound-'));
 const bin=join(dir,'fake-t3'),marker=join(dir,'descendant-survived'),pidfile=join(dir,'descendant.pid');
@@ -58,6 +59,26 @@ try {
   }
   await new Promise(resolve=>setTimeout(resolve,800));
   assert.equal(await readFile(marker,'utf8').then(()=>true,()=>false),false,'successful leader cannot leave a same-group delayed callback running');
+  const firstInspect=join(dir,'first-inspect');
+  await writeFile(bin,`#!${process.execPath}\nconst fs=require('node:fs');
+const marker=${JSON.stringify(firstInspect)};
+if(!fs.existsSync(marker)) {fs.writeFileSync(marker,'started');setInterval(()=>{},1000);}
+else console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fixture-env'},thread:{id:'fixture-thread'}}}));\n`,{mode:0o700});
+  const budgets=[];
+  const destination=createT3Destination({callT3:(args,body,options)=>{
+    budgets.push(options?.timeoutMs);
+    // Accelerate the real process deadline; the first subprocess never exits on its own.
+    return callT3(args,body,options ? {...options,timeoutMs:1500} : undefined);
+  }});
+  const verified=await destination.validate({threadId:'fixture-thread'});
+  assert.deepEqual(budgets,[3000,undefined],'one bounded retry only');
+  assert.equal(verified.environmentId,'fixture-env');
+  assert.equal(JSON.parse(verified.generation).threadId,'fixture-thread');
+  assert.equal(await readFile(firstInspect,'utf8'),'started');
+  let hardErrors=0;
+  const invalid=createT3Destination({callT3:async()=>{hardErrors++;return {thread:{id:'wrong-thread'},runtime:{environmentId:'fixture-env'}};}});
+  await assert.rejects(invalid.validate({threadId:'fixture-thread'}),/thread unavailable/);
+  assert.equal(hardErrors,1,'a definitive identity failure is never retried');
   console.log('PASS success, timeout and output overflow settle owned process-group descendants before return');
 } finally {
   if(process.platform==='linux') {

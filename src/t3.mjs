@@ -60,7 +60,7 @@ export function callT3(args,input='',options={}) {
         try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
         try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
       }
-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
+      if(timedOut)return reject(Object.assign(new Error(`t3code timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
       if(limitError)return reject(limitError);
       if(spawnError)return reject(spawnError);
       if(code!==0) {
@@ -177,8 +177,8 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 
 // Metadata requires a CLI supporting threads inspect. Never fall back to a
 // transcript read: its truncation happens after fetching the whole history.
-export async function inspectMetadata(threadId, invoke=callT3) {
-  try { return await invoke(['threads','inspect','--thread',threadId]); }
+export async function inspectMetadata(threadId, invoke=callT3, options) {
+  try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
   catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
 }
 export async function inspectThread(threadId, environmentId) {

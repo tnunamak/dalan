@@ -47,8 +47,8 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
     if(reason) return {ok:false,reason};
     return target.state==='active'?{ok:true}:{ok:false,reason:`thread ${target.state}`};
   };
-  const inspectDelivery=async delivery=>{
-    const inspected=await t3.inspectMetadata(delivery.threadId,callT3);
+  const inspectDelivery=async (delivery,options)=>{
+    const inspected=await t3.inspectMetadata(delivery.threadId,callT3,options);
     if(!inspected?.thread||inspected.thread.id!==delivery.threadId||inspected.thread.deletedAt||!inspected.runtime?.environmentId) throw new Error('thread unavailable');
     return inspected;
   };
@@ -59,7 +59,15 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
     quietReason:quiet,
     admit(delivery,{allowMain=false}={}) { if(mainThreadIds().includes(delivery.threadId)&&allowMain!==true) throw new Error('protected T3 destination'); },
     async validate(delivery) {
-      const inspected=await inspectDelivery(delivery);
+      // Try a short read first, then give a slow responder the original 15s allowance.
+      // Stay within the normal 20s submit budget and record only verified bindings.
+      let inspected;
+      try { inspected=await inspectDelivery(delivery,{timeoutMs:3000}); }
+      catch(error) {
+        const cause=error.cause;
+        if(cause?.code!=='DALAN_T3_TIMEOUT'&&cause?.t3ErrorCode!=='ETIMEDOUT') throw error;
+        inspected=await inspectDelivery(delivery);
+      }
       return {environmentId:inspected.runtime.environmentId,generation:capture(inspected)};
     },
     async capture(delivery) { return capture(await inspectDelivery(delivery)); },
