@@ -165,7 +165,7 @@ export function checkPerformance(dir = root) {
   check(scripts['test:fast']?.endsWith('npm test -- --full'),
     'Keep the full smoke profile available even when an ordinary commit selects fewer tests.');
   const workflow = read('.github/workflows/test.yml');
-  check(/^on:\n  pull_request:\n  merge_group:\n    types: \[checks_requested\]\n  workflow_dispatch:$/m.test(workflow) &&
+  check(/^on:\n  pull_request:\n  merge_group:\n    types: \[checks_requested\]\n  push:\n    branches: \[main\]\n  workflow_dispatch:$/m.test(workflow) &&
     workflow.includes('needs: [performance-policy, test-plan, test-shard]') &&
     workflow.includes('run: node scripts/check-test-performance.mjs') &&
     workflow.includes('run: node --test scripts/test-performance.test.mjs') &&
