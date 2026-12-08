@@ -105,3 +105,21 @@ test('the scan command: private hits fail only with the deny list; inactive allo
   assert.equal(missing.status, 2, missing.stdout + missing.stderr);
   assert.match(missing.stderr, /cannot read/);
 }));
+
+test('the scan command fails closed when a tracked file cannot be read', () => withDir(dir => {
+  const repo = path.join(dir, 'repo');
+  mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  writeFileSync(path.join(repo, 'sensitive.md'), 'private-host.example');
+  writeFileSync(path.join(repo, 'scripts/public-scan-allowlist.json'), '[]');
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', ['-C', repo, 'add', 'sensitive.md', 'scripts/public-scan-allowlist.json']);
+  rmSync(path.join(repo, 'sensitive.md'));
+  mkdirSync(path.join(repo, 'sensitive.md'));
+  writeFileSync(path.join(dir, 'list.txt'), DENYLIST);
+
+  const result = spawnSync(process.execPath, [script, '--root', repo], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, DALAN_PUBLIC_SCAN_DENYLIST: path.join(dir, 'list.txt') },
+  });
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /cannot read tracked file sensitive\.md/);
+}));
