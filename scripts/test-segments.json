@@ -518,5 +518,6 @@
   "node --test src/work-latency-report.test.mjs",
   "node --test scripts/gh-env-test.mjs",
   "node scripts/finish-patch-association-test.mjs",
-  "node --test src/worker-audit-policy.test.mjs"
+  "node --test src/worker-audit-policy.test.mjs",
+  "node --test src/worker-migration-help.test.mjs"
 ]
