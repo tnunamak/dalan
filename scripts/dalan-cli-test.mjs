@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { followTarget } from '../src/follow-current.mjs';
 test('dalan prints help and lists workers without a deprecation notice',()=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-cli-'));
   try {
@@ -22,6 +23,29 @@ test('CLI output does not contain the identity provider runtime warning',()=>{
     assert.equal(result.status,0,result.stderr);
     assert.doesNotMatch(result.stdout+result.stderr,/oidc-provider WARNING: Unsupported runtime/);
   } finally { fs.rmSync(home,{recursive:true,force:true}); }
+});
+
+test('an existing broken install cannot silently fall back to the invoking CLI',t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-follow-fixture-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const ownBin=path.join(home,'invoking.mjs'),current=path.join(home,'current');
+  fs.writeFileSync(ownBin,'// inert fixture\n');
+  const env={DALAN_HOME:home};
+  const select=(argv=[],extra={})=>followTarget({ownBin,env:{...env,...extra},argv});
+  assert.equal(select(),null,'a missing pointer is a bootstrap install');
+  fs.symlinkSync(path.join(home,'missing'),current);
+  assert.throws(()=>select(),{code:'DALAN_CURRENT_UNAVAILABLE'});
+  assert.equal(select(['--home',home]),null,'an explicit home keeps its existing semantics');
+  assert.equal(select([], {DALAN_FOLLOWED:'1'}),null,'the followed CLI does not recurse');
+  assert.equal(select([], {DALAN_NO_FOLLOW:'1'}),null,'the explicit local CLI mode is unchanged');
+  fs.unlinkSync(current);
+  fs.mkdirSync(path.join(current,'bin'),{recursive:true});
+  const target=path.join(current,'bin','dalan.mjs');
+  fs.mkdirSync(target);
+  assert.throws(()=>select(),{code:'DALAN_CURRENT_UNAVAILABLE'});
+  fs.rmdirSync(target);
+  fs.writeFileSync(target,'// inert installed CLI\n');
+  assert.equal(select(),fs.realpathSync(target));
 });
 
 test('dalan version flags print the package version',()=>{
