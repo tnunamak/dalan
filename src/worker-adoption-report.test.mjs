@@ -65,3 +65,29 @@ test('historical report counts the in-day portion of a claim that completed just
     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
   }finally{store.db.close();}
 });
+
+test('native metrics keep host usage, cache semantics and absent observations separate',async()=>{
+  const {aggregateNativeMetrics}=await import('./native-wrapper-metrics.mjs');
+  const clock_id='scratch-clock';
+  const events=[
+    {kind:'wait_start',wait_id:'first',at_ms:0,clock_id,tool_output:'withheld'},
+    {kind:'wait_end',wait_id:'first',at_ms:1800000,clock_id},
+    {kind:'wait_start',wait_id:'resumed',at_ms:1810000,clock_id},
+    {kind:'wait_end',wait_id:'resumed',at_ms:1850000,clock_id},
+    {kind:'coverage',actor:'wrapper',metric:'turns',complete:true},
+    {kind:'model_turn',actor:'wrapper',turn_id:'one',source:'host-model-event',note:'withheld'},
+    {kind:'coverage',actor:'wrapper',metric:'usage',complete:true},
+    {kind:'usage_delta',actor:'wrapper',observation_id:'delta',source:'host-meter',cache_semantics:'input_includes_cache_read',
+      input_tokens:12,output_tokens:3,cache_read_tokens:5}
+  ];
+  const result=aggregateNativeMetrics({host:'claude-code',clock_id,events:[...events,events[5],events[7]]});
+  assert.equal(result.elapsed_ms,1840000);assert.equal(result.waits,2);
+  assert.equal(result.wrapper.turns,1);assert.equal(result.wrapper.input_tokens,12);
+  assert.equal(result.wrapper.cache_read_tokens,5);assert.equal(result.wrapper.cache_write_tokens,null);
+  assert.equal(result.parent.turns,null);assert.equal(result.parent.input_tokens,null);
+  assert(!JSON.stringify(result).includes('withheld'));
+  const partial=aggregateNativeMetrics({host:'codex',clock_id,events:events.filter(e=>e.wait_id!=='resumed'||e.kind!=='wait_end')});
+  assert.equal(partial.elapsed_ms,null);assert.equal(partial.timing_complete,false);
+  const mixed=aggregateNativeMetrics({host:'codex',clock_id,events:[...events,{...events[7],observation_id:'delta2',cache_semantics:'input_excludes_cache_read'}]});
+  assert.equal(mixed.wrapper.input_tokens,null);assert.equal(mixed.wrapper.output_tokens,6);
+});
