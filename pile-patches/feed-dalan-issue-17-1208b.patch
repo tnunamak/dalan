@@ -1,0 +1,68 @@
+diff --git a/scripts/service-migrate-workers-test.mjs b/scripts/service-migrate-workers-test.mjs
+index 5fa4586..cd02bd7 100644
+--- a/scripts/service-migrate-workers-test.mjs
++++ b/scripts/service-migrate-workers-test.mjs
+@@ -5,6 +5,8 @@ import path from 'node:path';
+ import { DatabaseSync } from 'node:sqlite';
+ import { randomBytes, randomUUID } from 'node:crypto';
+ import { loadCapacity } from '../src/projects.mjs';
++import { commandHelp } from '../src/cli-help.mjs';
++import { serviceMain } from '../src/service.mjs';
+ import { migrateWorkers } from '../src/service-migrate-workers.mjs';
+ import { loadWorkers, loadOwnerWorkers, inspectGrantAudit, updateWorkerRepoPolicy, workerRepoMigrationFile } from '../src/workers.mjs';
+ 
+@@ -12,6 +14,16 @@ fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
+ const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-service-migrate-'));
+ const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+ try {
++  const helpLines = [];
++  for (const args of [['help'], ['migrate-workers', '--help']]) {
++    await serviceMain(args, {out: text => helpLines.push(text)});
++  }
++  for (const help of [commandHelp('service'), ...helpLines]) {
++    assert.match(help, /--source-db DB/);
++    assert.match(help, /--workspace-worker NAME/);
++    assert.match(help, /--json/);
++  }
++  assert.deepEqual(fs.readdirSync(root), [], 'help never creates a migration workspace');
+   // Migration may copy only grants backed by source audit evidence, without writing there.
+   const snapshot = directory => fs.readdirSync(directory, {withFileTypes: true}).sort((a,b) => a.name.localeCompare(b.name)).flatMap(entry => {
+     const file = path.join(directory, entry.name), stat = fs.statSync(file);
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 88fb58a..d94f394 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -36,7 +36,8 @@ export const COMMANDS = [
+       'On macOS the service and its update timer are launchd agents that run while you are logged in. On Linux they are systemd user units.',
+       'Use --worker once per worker for an empty home. To preserve existing repository allowlists, run `dalan service migrate-workers` first and omit --worker.',
+       'The bridge listens on 127.0.0.1. For a Gozar target on another address, systemd forwards that target to the fixed loopback port.',
+-      'Migrate: dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...]',
++      'Migrate: dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]',
++      '--source-db reads an old bridge database to help plan re-enrolment, without copying jobs or sign-ins. --workspace-worker enables workspace tools for a migrated named worker; execution still defaults to none.',
+       'See docs/service-setup.md for routing and worker migration details.'] },
+   { name: 'init', group: 'start', summary: 'Create a bridge home and its first worker profile', usage: 'dalan init --public-url URL (--worker NAME [--enable-workspace] | --legacy) [--json]',
+ 
+diff --git a/src/service.mjs b/src/service.mjs
+index 2b79018..bfddf36 100644
+--- a/src/service.mjs
++++ b/src/service.mjs
+@@ -747,6 +747,10 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
+ export async function serviceMain(argv, seams = {}) {
+   const [action, ...args] = argv;
+   if (action === 'migrate-workers') {
++    if (args.length === 1 && args[0] === '--help') {
++      (seams.out ?? console.log)('Usage: dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]');
++      return null;
++    }
+     const { migrationMain } = await import('./service-migrate-workers.mjs');
+     return migrationMain(args);
+   }
+@@ -780,7 +784,7 @@ export async function serviceMain(argv, seams = {}) {
+     return result;
+   }
+   if (action === 'help' || action === '--help' || !action) {
+-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--write-units-only]   (an address you already serve)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.');
++    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--write-units-only]   (an address you already serve)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.');
+     return null;
+   }
+   if (action === 'uninstall') {

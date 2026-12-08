@@ -1,0 +1,279 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 942c551..16dd4b6 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -119,6 +119,8 @@ A request to something outside the store is `unknown` until an observation says
+ 
+ ### Metrics
+ 
++**Worker-declared idle time** (`worker_declared_idle` in metrics JSON on the batch-claim profile) estimates time in the last 24 hours when the same worker connection reported room and had a ready offer it could pick up. It uses pairs of agreeing samples at most two minutes apart, subtracts slots just used by a handoff, and is not a measure of worker uptime. Missing declarations, conflicting connections, pauses, long gaps and unretained history are unknown, not zero. The field reports `covered_ms` and `unknown_ms`; no observed duration is represented as `idle_ms: null`. This does not influence which work is offered or claimed.
++
+ `dalan metrics [--since RFC3339] [--json]` (default window: 30 days) derives queue latency, claim-to-first-activity, working/blocked/waiting/idle time against claimed time, lane utilization (see below), completed reports per day by kind, rework, duplicates and objective coverage, orphaned claims, check outcomes and owner acceptance from the lifecycle event table; `dalan status --explain` adds a one-line summary. A value the events cannot show is `{"value":null,"unknown_reason":"..."}`, never zero.
+ 
+ **Lane utilization** uses `worker_lane_capacity` in limits.json (integer 1..10, default 6; shown in `dalan status --json`; independent of `max_claimed_outer_assignments`) as an explicit denominator, over the last 24 hours and the last 7 days, always ending now (`--since` governs only the other metrics). `utilization` = working lane time / (`worker_lane_capacity` x covered wall time); the JSON states `numerator_ms`, `denominator_ms` and `lanes`. Working time follows the event-gap rules in [Lifecycle events and metrics](operations.md#lifecycle-events-and-metrics), clipped to the window. Three shares of covered time add up to 1: `idle_while_queued` (work queued and fewer active claims than lanes), `queue_empty`, and `all_lanes_busy`. `idle_while_queued` splits in two (`idle_while_queued` stays their sum): `idle_while_fresh_queued` (every queued item has waited at most `pickup_budget_ms`, 180 s) is the normal pickup window after a submit, and `idle_while_waiting_queued` (some queued item has waited longer) indicates a wake-up or claiming gap, not a supply gap. `idle_while_waiting_by_cause` splits it into `owner_break` (an owner-confirmed usage break was active), `worker_inactive` (no claim event by the worker in the last 20 min: the worker is silent or away) and `worker_active` (the worker was working claims but left a free lane unused); `status --explain` prints them as `iwq_waiting24h=X%(break:..,worker_inactive:..,worker_active:..)`.
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..80b2a98 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "39a05608e0dd21429ff646bf98b0d6d518886589e8c3c84733fc9c4776990dce",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..76b4d99 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test src/worker-declared-idle.test.mjs"
+ ]
+diff --git a/src/server.mjs b/src/server.mjs
+index 9557449..ae46c2f 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -64,6 +64,7 @@ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
+ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
+ import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
+ import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
++import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
+ import { normalizeMeta } from './objectives.mjs';
+ import { createRequestLog } from './request-log.mjs';
+ import { createLoopbackProbe } from './loopback-probe.mjs';
+@@ -182,6 +183,8 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
+   // Intentional service startup opts past Store's accidental-migration footgun guard.
+   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true
+ });
++const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
++const workerIdleSourceKey=workerIdle?randomBytes(32):null;
+ // An offline worker allow can precede the database. Reconcile named profiles at startup;
+ // legacy installations retain their pre-relationship behavior until explicitly enrolled.
+ if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
+@@ -1717,6 +1720,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       const claims_accepted=!quiescing()&&!store.paused();
+       if(batchClaimProfile&&a.free_slots!==undefined)
+         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
++      // Only reuse the already-computed offer for this worker/subject. Exclude
++      // hosted estimates and never change a poll result if reporting fails.
++      if(workerIdle&&workers.workers.has(worker)&&principal.scopes.has('dalan.work')) {
++        try {
++          const source=connectionId?createHmac('sha256',workerIdleSourceKey)
++            .update(JSON.stringify([subject,connectionId])).digest('hex'):'unbound';
++          const known=!!connectionId&&claims_accepted&&Number.isInteger(a.free_slots)&&pickup!==null;
++          workerIdle.observe(worker,{at:store.nowMs(),source,state:known?(pickup.next>0?'idle':'not_idle'):null});
++        } catch { /* reporting is not an admission or dispatch input */ }
++      }
+       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
+       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
+       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+@@ -2570,7 +2583,11 @@ const adminServer=http.createServer(async(req,res)=>{
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+     if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+-    if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
++    if(url.pathname==='/metrics'&&req.method==='GET') {
++      const metrics=lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity});
++      if(workerIdle)metrics.worker_declared_idle=workerIdle.metrics([...workers.workers.keys()],store.nowMs());
++      return json(res,200,metrics);
++    }
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
+diff --git a/src/worker-declared-idle.mjs b/src/worker-declared-idle.mjs
+new file mode 100644
+index 0000000..427df14
+--- /dev/null
++++ b/src/worker-declared-idle.mjs
+@@ -0,0 +1,81 @@
++// Bounded reporting only. No consumer of these samples may make work decisions.
++export const windowMs=24*60*60*1000;
++export const sampleGapMs=120000;
++const minRepeatMs=15000, maxIntervals=256, prefix='worker_declared_idle_v1:';
++const observed=s=>s==='idle'||s==='not_idle';
++const safe=t=>Number.isSafeInteger(t)&&t>=0;
++const empty=()=>({last:null,hold:0,intervals:[]});
++
++function decode(text) {
++  if(typeof text!=='string'||text.length>18000)return empty();
++  try {
++    const {last,hold,intervals}=JSON.parse(text);
++    if(!safe(hold)||!Array.isArray(intervals)||intervals.length>maxIntervals||
++      intervals.some((r,i)=>!Array.isArray(r)||r.length!==3||!safe(r[0])||!safe(r[1])||r[0]>=r[1]||
++        !observed(r[2])||(i>0&&intervals[i-1][1]>r[0]))||
++      (last!==null&&(!last||!safe(last.at)||typeof last.source!=='string'||!(last.state===null||observed(last.state)))))return empty();
++    return {last,hold,intervals};
++  } catch { return empty(); }
++}
++
++// Two matching, nearby samples can support an estimate between them. We do
++// not extend the last observation into silence, or backfill before a sample.
++export function observeWorkerIdle(prior,{at,source,state}) {
++  if(!safe(at)||typeof source!=='string'||!source||!(state===null||observed(state)))return prior;
++  const {last,hold}=prior;
++  if(last&&at<last.at)return {...prior,last:null,hold:Math.max(hold,last.at+sampleGapMs)};
++  const contested=!!(last&&source!==last.source&&at-last.at<=sampleGapMs+minRepeatMs);
++  const holdUntil=contested?Math.max(hold,at+sampleGapMs):hold;
++  if(!contested&&last&&source===last.source&&state===last.state&&at-last.at<minRepeatMs)return prior;
++  let intervals=prior.intervals.filter(([,to])=>to>at-windowMs);
++  if(last&&at>last.at&&!contested&&last.at>=holdUntil&&source===last.source&&
++    state===last.state&&observed(state)&&at-last.at<=sampleGapMs&&
++    (intervals.at(-1)?.[1]??0)<=last.at) {
++    const tail=intervals.at(-1);
++    if(tail?.[1]===last.at&&tail[2]===state)intervals[intervals.length-1]=[tail[0],at,state];
++    else intervals.push([last.at,at,state]);
++  }
++  return {last:{at,source,state},hold:holdUntil,intervals:intervals.slice(-maxIntervals)};
++}
++
++export function summarizeWorkerIdle(intervals,now) {
++  const from=now-windowMs;
++  let idle=0,notIdle=0;
++  for(const [lo,hi,state] of intervals) {
++    const ms=Math.max(0,Math.min(hi,now)-Math.max(lo,from));
++    if(state==='idle')idle+=ms;else notIdle+=ms;
++  }
++  const known=idle+notIdle;
++  return {idle_ms:known?idle:null,not_idle_ms:known?notIdle:null,covered_ms:known,
++    unknown_ms:windowMs-known,...(!known?{unknown_reason:'no corroborated worker declaration intervals'}:{})};
++}
++
++// Use existing owner-local generic state. Only opaque connection markers are
++// retained, never emitted; enabled only where the worker declares local room.
++export function createWorkerIdleReporter(store) {
++  let get,put;
++  const interrupted=new Set();
++  const load=worker=>(get??=store.db.prepare('SELECT value FROM bridge_state WHERE key=?')).get(prefix+worker)?.value;
++  return {
++    observe(worker,sample) {
++      try {
++        store.inTransaction(()=>{
++          const saved=decode(load(worker));
++          const prior=interrupted.has(worker)?{...saved,last:null}:saved;
++          const next=observeWorkerIdle(prior,sample);
++          if(next!==saved)(put??=store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')).run(prefix+worker,JSON.stringify(next));
++        });
++        interrupted.delete(worker);
++      } catch (error) {
++        interrupted.add(worker);
++        throw error;
++      }
++    },
++    metrics(workers,now) {
++      return {window_ms:windowMs,sample_gap_ms:sampleGapMs,by_worker:Object.fromEntries(workers.map(worker=>{
++        try { return [worker,summarizeWorkerIdle(decode(load(worker)).intervals,now)]; }
++        catch { return [worker,{...summarizeWorkerIdle([],now),unknown_reason:'worker declaration history unavailable'}]; }
++      }))};
++    }
++  };
++}
+diff --git a/src/worker-declared-idle.test.mjs b/src/worker-declared-idle.test.mjs
+new file mode 100644
+index 0000000..28d7d24
+--- /dev/null
++++ b/src/worker-declared-idle.test.mjs
+@@ -0,0 +1,99 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {createWorkerIdleReporter, sampleGapMs, windowMs} from './worker-declared-idle.mjs';
++
++function fixture(rows=new Map(), faults={}) {
++  let reads=0,writes=0;
++  const store={inTransaction(fn){return fn();},db:{prepare(sql){
++    if(sql.startsWith('SELECT '))return {get(key){reads++;return rows.has(key)?{value:rows.get(key)}:undefined;}};
++    assert.match(sql,/^INSERT INTO bridge_state/);
++    return {run(key,value){if(faults.write)throw Error('fixture storage stopped');writes++;rows.set(key,value);}};
++  }}};
++  const reporter=createWorkerIdleReporter(store);
++  return {...reporter,rows,reads:()=>reads,writes:()=>writes,
++    sample:(worker,at,state,source='a')=>reporter.observe(worker,{source,at,state}),
++    view:(worker,at)=>reporter.metrics([worker],at).by_worker[worker]};
++}
++const start=windowMs*2, minute=60000;
++
++test('retains only corroborated worker-bound intervals and never extends them to now',()=>{
++  const f=fixture();
++  f.sample('dot',start,'idle');
++  assert.equal(f.view('dot',start+minute).idle_ms,null);
++  f.sample('dot',start+minute,'idle');
++  f.sample('muse',start+minute,'not_idle');
++  assert.deepEqual(f.view('dot',start+minute*2),{idle_ms:minute,not_idle_ms:0,covered_ms:minute,unknown_ms:windowMs-minute});
++  assert.equal(f.view('muse',start+minute*2).idle_ms,null);
++  assert.doesNotMatch(JSON.stringify(f.metrics(['dot'],start+minute)),/"source"|"intervals"/);
++});
++
++test('explicit zero is observed non-idle; omitted declaration breaks a valid run',()=>{
++  const f=fixture();
++  f.sample('dot',start,'not_idle');
++  f.sample('dot',start+minute,'not_idle');
++  f.sample('dot',start+2*minute,null);
++  f.sample('dot',start+3*minute,'idle');
++  assert.deepEqual(f.view('dot',start+3*minute),{idle_ms:0,not_idle_ms:minute,covered_ms:minute,unknown_ms:windowMs-minute});
++  f.sample('dot',start+4*minute,'idle');
++  assert.equal(f.view('dot',start+4*minute).covered_ms,2*minute);
++});
++
++test('two overlapping connection scopes are unknown until a quiet corroborated interval',()=>{
++  const f=fixture();
++  f.sample('dot',start,'idle','a');
++  f.sample('dot',start+minute/2,'idle','b');
++  f.sample('dot',start+minute,'idle','b');
++  f.sample('dot',start+2*minute,'idle','b');
++  assert.equal(f.view('dot',start+2*minute).idle_ms,null);
++  f.sample('dot',start+3*minute,'idle','b');
++  f.sample('dot',start+4*minute,'idle','b');
++  assert.equal(f.view('dot',start+4*minute).idle_ms,minute);
++});
++
++test('retained intervals survive a new reader; a changed observation scope does not bridge a restart',()=>{
++  const f=fixture();
++  f.sample('dot',start,'idle');
++  f.sample('dot',start+minute,'idle');
++  const restarted=fixture(f.rows);
++  restarted.sample('dot',start+2*minute,'idle','new-process');
++  assert.equal(restarted.view('dot',start+2*minute).idle_ms,minute);
++  assert.equal(restarted.view('dot',start+windowMs+minute).idle_ms,null);
++});
++
++test('stale samples, invalid history and backwards time are never counted as idle',()=>{
++  const f=fixture();
++  f.sample('dot',start,'idle');
++  f.sample('dot',start+sampleGapMs+1,'idle');
++  f.sample('dot',start+sampleGapMs,'idle');
++  assert.equal(f.view('dot',start+sampleGapMs+1).idle_ms,null);
++  f.rows.set([...f.rows.keys()][0],'{invalid');
++  assert.equal(f.view('dot',start+sampleGapMs+1).unknown_ms,windowMs);
++});
++
++test('same-state bursts avoid extra writes and retained storage remains bounded',()=>{
++  const f=fixture();
++  f.sample('dot',start,'idle');
++  f.sample('dot',start+100,'idle');
++  assert.equal(f.writes(),1);
++  for(let i=1;i<=700;i++) {
++    const at=start+i*minute;
++    const state=i%2?'idle':'not_idle';
++    f.sample('dot',at,state);
++    f.sample('dot',at+minute/2,state);
++  }
++  const state=JSON.parse([...f.rows.values()][0]);
++  assert.equal(state.intervals.length,256);
++  assert.ok(f.view('dot',start+701*minute).unknown_ms>0);
++});
++
++test('a failed sample cannot be bridged by the next successful one',()=>{
++  const faults={},f=fixture(new Map(),faults);
++  f.sample('dot',start,'idle');
++  faults.write=true;
++  assert.throws(()=>f.sample('dot',start+minute,null),/fixture storage stopped/);
++  faults.write=false;
++  f.sample('dot',start+2*minute,'idle');
++  assert.equal(f.view('dot',start+2*minute).idle_ms,null);
++  f.sample('dot',start+3*minute,'idle');
++  assert.equal(f.view('dot',start+3*minute).idle_ms,minute);
++});

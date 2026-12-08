@@ -1,0 +1,1646 @@
+diff --git a/docs/pull-workers.md b/docs/pull-workers.md
+index eee54f7..eca076f 100644
+--- a/docs/pull-workers.md
++++ b/docs/pull-workers.md
+@@ -17,7 +17,7 @@ Each run checks the worker's MCP connector. The bridge stores the job, progress
+    - Keep the existing acquisition routes for named jobs, resume, and policy work. Use `request_id` for ordinary work on a client that does not advertise `next`. A live competing named claim returns `claim_busy`. If the client shows a generic error, keep the actual reason unknown. Refresh `list_pending` before continuing and use only grants returned by a successful claim.
+    - The default lease is 60 minutes. You can request `lease_ms` from 1 ms up to the owner-configured maximum. The grant records that duration and returns `lease_expires_at`. Matching live retries keep the stored duration. Expired idle own claims can rotate as described below.
+ 3. Read the job with `get`. Do the work. For repository jobs, use `list_files`, `read_file`, `apply_patch` and `workspace_result`.
+-4. Call `progress` while you work. For ordinary claims, use the granted deadline and send a short `progress` note with the current claim ID before it expires. On catalogs that advertise `claim_id` on `get`, a read with that live claim ID can refresh activity. A request-only read cannot prove the current epoch after a reacquisition. Native protocol leases have a fixed deadline: activity and repeated `claim` do not slide it. Use explicit `renew_claim` with the current grant, command key and revision before expiry.
++4. Call `progress` while you work. For ordinary claims, use the granted deadline and send a short `progress` note with the current claim ID before it expires. On catalogs that advertise `claim_id` on `get`, a read with that live claim ID records liveness but does not extend the deadline. Successful scoped work or a typed question can renew an ordinary claim; a plain progress note can renew only after recent successful work. A request-only read cannot prove the current epoch after a reacquisition. Native protocol leases have a fixed deadline: activity and repeated `claim` do not slide it. Use explicit `renew_claim` with the current grant, command key and revision before expiry.
+ 5. To ask the requester a question, send `progress` with a note that starts `QUESTION:`. The requester answers with `dalan note REQUEST_ID TEXT`. `list_pending` lists claimed jobs with unread owner notes under `attention`, and `get` shows the answer. QUESTION records waiting history but does not pause the lease, stop compute or renew authority when the answer arrives. Continue with the saved grant while it remains valid. If an independent later run takes over, it must use its own acquisition and wait for lease expiry and verified effect-channel cessation; it must not copy the earlier grant from `get`.
+ 6. Call `finish` with the report. If `finish` returns work that is already claimed for you, start it using the supplied grant. On a wake or a hint about more queued work, start a new cycle at `list_pending`. For builds, inspect `workspace_result` first. The bridge computes the patch from the workspace changes.
+ 
+@@ -35,9 +35,9 @@ Put this loop in the worker's standing instructions, for example in its schedule
+ 
+ The opt-in `batch-claim-v1` catalog accepts `list_pending({ free_slots })` and `claim({ next, claimant, acquisition_id, lease_ms? })`. Reserve free slots in your executor before polling. Pass zero if none are free. Claim only slots you reserved for this cycle and reuse the same acquisition ID on a transport retry. On denial, release that local reservation. The bridge reports whether the offer came from declared slots or service capacity advice. If this run can start several jobs, use the returned claim command before opening an individual assignment. If it can start one, declare one free slot. Each returned grant has its own ID and epoch.
+ 
+-A worker that can send timed heartbeats may pass `heartbeat_ms` and `run_timeout_ms` together on claim. Read the effective heartbeat interval and deadlines from the returned claim. Use authorized activity or `get` with the current claim ID within that interval. A renewal cannot extend the wall-clock run deadline. For confirmed capacity pressure at finish, send `capacity_feedback: capacity_rate_limited` with the retry delay if known, or `capacity_unavailable` for exhausted executor capacity.
++A worker that can send timed heartbeats may pass `heartbeat_ms` and `run_timeout_ms` together on claim. Read the effective heartbeat interval and deadlines from the returned claim. Use authorized substantive activity with the current claim ID within that interval; a `get` only observes liveness. A renewal cannot extend the wall-clock run deadline. For confirmed capacity pressure at finish, send `capacity_feedback: capacity_rate_limited` with the retry delay if known, or `capacity_unavailable` for exhausted executor capacity.
+ 
+-The bridge offers eligible queued assignments in order up to the current grant capacity. A prior skip is diagnostic on the current batch route. Native protocol jobs and policy work use their existing acquisition paths. Repeating the same batch arguments returns the original sealed slot outcomes, including an empty batch or grants that have since ended. Current grants are separate from that receipt. For more work, call `list_pending` again and use a fresh acquisition ID.
++The bridge offers eligible queued assignments in order up to the current grant capacity. A prior skip is diagnostic on the current batch route. Owners can opt into a ceiling on simultaneous unstarted ordinary claims through `max_unstarted_claims` in `limits.json` (0, the default, leaves this additional ceiling off). Native protocol jobs and policy work use their existing acquisition paths. Repeating the same batch arguments returns the original sealed slot outcomes, including an empty batch or grants that have since ended. Current grants are separate from that receipt. For more work, call `list_pending` again and use a fresh acquisition ID.
+ 
+ Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.
+ 
+diff --git a/scripts/alert-debounce-test.mjs b/scripts/alert-debounce-test.mjs
+index 06b2dec..d90d1c4 100644
+--- a/scripts/alert-debounce-test.mjs
++++ b/scripts/alert-debounce-test.mjs
+@@ -246,7 +246,7 @@ await test('pause suspicion requires queued work for the whole delay',()=>fixtur
+ 
+ await test('schema49 episode rows survive additive migration without invented publication',()=>fixture(async h=>{
+   const db=h.store.db;
+-  assert.equal(db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(db.prepare('PRAGMA user_version').get().user_version,77);
+   h.store.setBreak('legacy fixture break');h.store.clearBreak();
+   // The helper also restores the original break table name, as at that version.
+   dropEmptyPost54FixtureState(db);
+@@ -258,7 +258,7 @@ await test('schema49 episode rows survive additive migration without invented pu
+   db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at) VALUES(?,1,?,?)').run('skipped_by_worker',h.store.stamp(),h.store.stamp());
+   const before=db.prepare('SELECT * FROM dot_breaks').get();
+   h.reopen();
+-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(h.store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+   const after=h.store.db.prepare('SELECT * FROM worker_breaks').get();
+   assert.deepEqual({...after,alert_first_observed_at:undefined,attention_published_at:undefined},
+@@ -273,7 +273,7 @@ await test('historical migration fixtures retain columns already present on repl
+   // Test-owned legacy fixtures rewind selected schema sections, retaining unrelated columns.
+   dropEmptyPost54FixtureState(h.store.db);
+   h.store.db.exec('PRAGMA user_version=49;');h.reopen();
+-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
+   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
+ }));
+diff --git a/scripts/artifact-provenance-test.mjs b/scripts/artifact-provenance-test.mjs
+index ae5f2dc..8187045 100644
+--- a/scripts/artifact-provenance-test.mjs
++++ b/scripts/artifact-provenance-test.mjs
+@@ -16,7 +16,7 @@ try {
+   const s=new Store(path.join(home,'bridge.db'),{now:()=>now,capacity:2,limits});
+   const ws=new Workspace(s,false);
+   s.submit({schema_version:1,request_id:'req_prov',brief:'provenance',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},'','owner');
+-  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+   const one=s.claim('req_prov','worker-a','sub-a',2), bytes=Buffer.from('sealed by epoch one');
+   ws.chunk('req_prov',one.claim_id,'sub-a','art_provenance01',0,bytes.toString('base64'),true,createHash('sha256').update(bytes).digest('hex'));
+   let [a]=s.sealedUploads('req_prov',{clientIds:true});
+diff --git a/scripts/check-skip-reporting-test.mjs b/scripts/check-skip-reporting-test.mjs
+index 4c3dd80..995afbd 100644
+--- a/scripts/check-skip-reporting-test.mjs
++++ b/scripts/check-skip-reporting-test.mjs
+@@ -35,7 +35,8 @@ function fixture(output,exit=0,extra={}) {
+   const request_id=`req_${randomUUID()}`,id=`check_${randomUUID()}`;
+   const payload={schema_version:1,request_id,brief:'synthetic check completion',inputs:[{github_repo:'test/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
+   store.submit(payload,{mode:'none'},null,'owner',false,null,'normal',null,payload,null,null,'host');
+-  const claim_id=store.claim(request_id,'fixture','subject',99).claim_id;
++  // Independent synthetic check rows must not occupy a previous case's subject lanes.
++  const claim_id=store.claim(request_id,'fixture',request_id,99).claim_id;
+   const artifact=ws.saveArtifact(request_id,claim_id,'check-output',Buffer.from(output));
+   const result={id,check_run_id:id,request_id,claim_id,check_id:'default',status:'completed',phase:'check',exit_code:exit,timed_out:false,cancelled:false,
+     output_artifact_id:artifact.artifact_id,output_sha256:artifact.sha256,diff_sha256:'synthetic',output_preview:output,duration_ms:1,
+@@ -83,7 +84,7 @@ for(const exit of [0,77]) for(const ending of ['\n','\r\n']) {
+     assert.equal(saved.skipped_segments,1);assert.equal(saved.status,'skipped');
+     assert.deepEqual(saved.skipped_segment_names,['scripts/npm-question-test.mjs']);
+     assert.match(saved.check_summary,/scripts\/npm-question-test\.mjs/);
+-    const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
++    const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+     assert.equal(shown.skipped_segments,1);assert.equal(shown.status,'skipped');
+     assert.deepEqual(shown.skipped_segment_names,['scripts/npm-question-test.mjs']);
+   });
+@@ -96,7 +97,7 @@ for(const exit of [0,77]) for(const ending of ['\n','\r\n']) for(const suffix of
+     assert.equal(saved.skipped_segments,1);assert.equal(saved.status,'skipped');
+     assert.deepEqual(saved.skipped_segment_names,[],'a reason is not a segment name');
+     assert.match(saved.check_summary,/1 skipped segment: segment name unavailable/);
+-    const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
++    const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+     assert.equal(shown.skipped_segments,1);assert.equal(shown.status,'skipped');
+     assert.deepEqual(shown.skipped_segment_names,[]);
+   });
+@@ -129,7 +130,7 @@ test('N2: a legacy completed exit-77 check is visibly skipped',()=>{
+   store.db.prepare("UPDATE check_jobs SET status='completed',output_preview=? WHERE id=?").run(hostSkip,row.id);
+   store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,phase,evidence) VALUES(?,?,?,?,?,0,?,?,1,?,?,?)')
+     .run(row.id,row.request_id,row.claim_id,row.check_id,77,row.output_artifact_id,row.output_sha256,new Date().toISOString(),'check',JSON.stringify(row.evidence));
+-  const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
++  const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+   assert.equal(shown.status,'skipped');
+   assert.equal(shown.skipped_segments,1);
+   assert.deepEqual(shown.skipped_segment_names,['scripts/npm-question-test.mjs']);
+@@ -170,7 +171,7 @@ for(const [name,exit,output,extra,status,event] of [
+     assert.equal(events.length,1);assert.equal(events[0].type,event);
+     if(result.skipped_segments) assert.match(events[0].reason,/skipped/);
+   } finally {db.close();}
+-  const worker=ws.result(row.request_id,row.claim_id,'subject').checks[0];
++  const worker=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+   assert.equal(worker.status,status);assert.equal(worker.skipped_segments,result.skipped_segments);
+ });
+ 
+@@ -187,7 +188,7 @@ test('N2: stored coverage survives a preview that omits the skip line',()=>{
+   const output='TEST SEGMENTS: 2 total, 1 passed, 0 failed, 1 skipped\nSKIP #2/2: node scripts/optional.mjs\n';
+   const row=fixture(output,0);row.output_preview='HEAD\n[omitted]\nTAIL';
+   const saved=ws.recordCheckResult(row,Buffer.from(output));
+-  const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
++  const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+   assert.equal(shown.skipped_segments,1);
+   assert.deepEqual(shown.skipped_segment_names,['scripts/optional.mjs']);
+   assert.equal(shown.check_summary,saved.check_summary);
+diff --git a/scripts/claim-binding-followups-e2e.mjs b/scripts/claim-binding-followups-e2e.mjs
+index a44ca64..a75848c 100644
+--- a/scripts/claim-binding-followups-e2e.mjs
++++ b/scripts/claim-binding-followups-e2e.mjs
+@@ -749,15 +749,7 @@ for(const native of [false,true]) {
+     const leaseFields=['lease_deadline_at','lease_deadline_monotonic_ms','lease_boot_id','lease_ms'];
+     const changed=changedColumns(previous,current);
+     assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
+-    if(native) {
+-      assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'native get must not implicitly renew the protocol deadline');
+-    } else {
+-      assert.ok(Date.parse(current.lease_deadline_at)>Date.parse(previous.lease_deadline_at),'compatibility get did not renew the lease');
+-      assert.equal(current.lease_ms,previous.lease_ms);
+-      assert.equal(current.lease_boot_id,previous.lease_boot_id);
+-      if(previous.lease_deadline_monotonic_ms!==null)
+-        assert.ok(current.lease_deadline_monotonic_ms>previous.lease_deadline_monotonic_ms,'compatibility get did not advance the monotonic deadline');
+-    }
++    assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'get must not renew the deadline');
+     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
+     assert.deepEqual(after.files,before.files);
+   });
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+index 1c4616b..33cb20c 100644
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -261,6 +261,13 @@ try {
+   }
+ 
+   // BEGIN caller reserve fixture
++  // These cases exercise aggregate capacity, not the unstarted-grant cap.
++  // Record inert successful work on the exact grant before filling another lane.
++  const startedGrant=(store,worker)=>id=>{
++    const held=store.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
++    assert.equal(store.recordSuccessfulClaimWork(id,held.claim_id,'fixture-subject',worker),true,'fixture grant must have successful work evidence');
++    return held;
++  };
+   for (const named of [true,false]) {
+     const s=new Store(join(dir,`caller-reserve-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+     const [worker]=s.workers.workers.keys();
+@@ -268,7 +275,7 @@ try {
+     const invalid=join(dir,'invalid-reserve.json');
+     writeFileSync(invalid,JSON.stringify({worker_caller_reserve:{[worker]:10}}),{mode:0o600});
+     assert.throws(()=>loadRedeliveryLimits(invalid),/invalid worker_caller_reserve/);
+-    const grant=id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
++    const grant=startedGrant(s,worker);
+     try {
+       submit(s,'f1','f2','f3','f4','f5','f6','f7','f8');
+       const ids=()=>s.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id);
+@@ -306,7 +313,7 @@ try {
+       try {
+         const [w2]=t.workers.workers.keys();
+         t.limits={...t.limits,workerCallerReserve:{[w2]:2},...(named?{workerMaxClaims:{[w2]:8}}:{})};
+-        const g=id=>t.claim(id,'fixture-worker','fixture-subject',8,null,w2,'fixture-run');
++        const g=startedGrant(t,w2);
+         submit(t,'rc1','rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8','rc2');
+         t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc1'").run();
+         g('rc1');
+@@ -328,7 +335,7 @@ try {
+       const s=new Store(join(dir,`${name}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+       const [worker]=s.workers.workers.keys();
+       s.limits={...s.limits,workerCallerReserve:{[worker]:reserve}};
+-      return {s,worker,grant:id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run'),
++      return {s,worker,grant:startedGrant(s,worker),
+         idle:()=>s.status().by_worker[worker].capacity.reserve_idle_minutes_24h};
+     };
+     {
+diff --git a/scripts/claim-command-store-test.mjs b/scripts/claim-command-store-test.mjs
+index fb7e18e..c84bbd4 100644
+--- a/scripts/claim-command-store-test.mjs
++++ b/scripts/claim-command-store-test.mjs
+@@ -34,11 +34,11 @@ try {
+     claim:grant.claim_id,epoch:grant.epoch,operation:'renew',key:'renew-once',expectedRevision:2,args:{leaseMs:100}};
+   let calls=0;
+   const renew=({command,leaseUntil})=>{
+-    // Existing in-transaction native touch uses this claim's fixed 100ms lease.
++    // Successful work uses this compatibility claim's fixed 100ms lease.
+     // Variable lease changes need a distinct native hook, not SQL fabrication here.
+     store.assertClaim(command.job,command.claim,command.subject,command.worker);
+     assert.equal(native().lease_ms,command.args.leaseMs);
+-    store.touchClaim(command.job,command.claim,command.subject,command.worker);
++    assert.equal(store.recordSuccessfulClaimWork(command.job,command.claim,command.subject,command.worker),true);
+     assert.equal(Date.parse(store.leaseExpiresAt(native())),leaseUntil);
+     calls++;return {claim:command.claim,leaseUntil};
+   };
+diff --git a/scripts/claim-epoch-test.mjs b/scripts/claim-epoch-test.mjs
+index c664085..7df22ca 100644
+--- a/scripts/claim-epoch-test.mjs
++++ b/scripts/claim-epoch-test.mjs
+@@ -40,40 +40,44 @@ try {
+     raw.close();
+     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
+     s=open('migrate');
+-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
+       const r=row(s,id);
+       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
+       assert.equal(status(s,id),'claimed','migration requeued a claim');
++      assert.equal(r.last_successful_work_at,null,'migration did not establish work it could not observe');
+     }
+     assert.deepEqual(s.claims().map(c=>[c.request_id,c.epoch,c.expired]),[['req_old_fresh',1,true],['req_old_idle',1,true]],'claims() after migration');
+     assert.throws(()=>s.progress('req_old_idle',idle.claim_id,'too late','subject_a'),/lease_expired/,'an expired pre-migration claim must be refused at the deadline');
+     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,true,'a refused call did not extend the lease');
+     now-=2*LEASE-MIN; // back inside the lease: the pre-migration claim_ids still act
++    const originalDeadline=row(s,'req_old_idle').lease_deadline_at;
+     assert.equal(s.progress('req_old_idle',idle.claim_id,'still here','subject_a').recorded,true,'pre-migration claim_id rejected');
+-    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'progress inside the lease extends it');
++    assert.equal(row(s,'req_old_idle').lease_deadline_at,originalDeadline,'migrated progress without work changed the deadline');
++    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid before the original deadline');
+     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
+     s.db.close();
+-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);s.db.close();
++    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);s.db.close();
+   }
+   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
+ 
+-  // ---- a matching retry refreshes activity using the grant's stored duration
++  // ---- a matching retry observes activity without moving the grant's original deadline
+   {
+     const s=open('retry');
+     s.submit(payload('req_retry'),{mode:'none'},null,'owner');
+     const first=s.claim('req_retry','dot','subject_a',6,null,'dot',null,1000);
+     assert.equal(first.epoch,1);assert.equal(first.duplicate,false);
+-    const original=s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry');
++    const original=s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry');
+     now+=500;
+     const again=s.claim('req_retry','dot','subject_a',6,null,'dot',null,100);
+     assert.equal(again.claim_id,first.claim_id);assert.equal(again.duplicate,true);assert.equal(again.epoch,1);
+-    const retried=s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry');
++    const retried=s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry');
+     assert.equal(retried.lease_ms,original.lease_ms,'retry changed the stored duration');assert.equal(retried.last_claim_activity_at,new Date(now).toISOString(),'exact retry did not refresh activity');
+-    now+=999;
++    assert.equal(retried.lease_deadline_at,original.lease_deadline_at,'exact retry renewed the lease');
++    now+=499;
+     const beforeRival=JSON.stringify(retried);
+     assert.throws(()=>s.claim('req_retry','rival','subject_a',6,null,'dot',null,100),/claim_busy|already claimed by another claimant/,'rival took the longer grant early');
+-    assert.equal(JSON.stringify(s.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_retry')),beforeRival,'failed shorter claim changed the old duration or deadline');
++    assert.equal(JSON.stringify(s.db.prepare('SELECT lease_ms,last_claim_activity_at,lease_deadline_at FROM claims WHERE request_id=?').get('req_retry')),beforeRival,'failed shorter claim changed the old duration or deadline');
+     now+=1;
+     const late=s.claim('req_retry','rival','subject_a',6,null,'dot',null,2000);
+     assert.notEqual(late.claim_id,first.claim_id,'a retry after the deadline is not a renewal: it starts a new epoch');assert.equal(late.duplicate,false);assert.equal(late.epoch,2);
+@@ -148,16 +152,17 @@ try {
+     s.submit(payload('req_fresh'),{mode:'none'},null,'owner');
+     const c1=s.claim('req_fresh','dot','subject_a',6,null,'dot','acq_old',30*MIN);
+     now+=MIN;s.progress('req_fresh',c1.claim_id,'working','subject_a');
++    assert.equal(s.recordSuccessfulClaimWork('req_fresh',c1.claim_id,'subject_a','dot'),true);
+     s.recordToolActivity('req_fresh','subject_a','dot','read_file',{workspace:true});
+     s.recordToolActivity('req_fresh','subject_a','dot','run_tests',{error:'boom'});
+     const old=row(s,'req_fresh');
+-    assert.ok(old.last_progress_at&&old.tool_calls===2&&old.last_tool&&old.last_tool_at&&old.last_tool_error&&old.first_workspace_tool_at&&old.acquisition_id==='acq_old'&&old.lease_ms===30*MIN,'fixture must leave every old-epoch field set');
++    assert.ok(old.last_progress_at&&old.last_successful_work_at&&old.tool_calls===2&&old.last_tool&&old.last_tool_at&&old.last_tool_error&&old.first_workspace_tool_at&&old.acquisition_id==='acq_old'&&old.lease_ms===30*MIN,'fixture must leave every old-epoch field set');
+     now+=30*MIN; // the 30 minute lease has expired
+     const r=s.resume('req_fresh','subject_a');
+     const at=new Date(now).toISOString(), c=row(s,'req_fresh');
+     assert.equal(r.epoch,2);assert.equal(c.epoch,2);
+     assert.equal(c.claimed_at,at,'claimed_at');assert.equal(c.last_claim_activity_at,at,'last_claim_activity_at');
+-    assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.tool_calls,0,'tool_calls');
++    assert.equal(c.last_progress_at,null,'last_progress_at');assert.equal(c.last_successful_work_at,null,'last_successful_work_at');assert.equal(c.tool_calls,0,'tool_calls');
+     assert.equal(c.last_tool,null,'last_tool');assert.equal(c.last_tool_at,null,'last_tool_at');assert.equal(c.last_tool_error,null,'last_tool_error');
+     assert.equal(c.first_workspace_tool_at,null,'first_workspace_tool_at');assert.equal(c.acquisition_id,'acq_old','acquisition_id kept so the holder can retry its claim exactly');
+     assert.equal(c.lease_ms,30*MIN,'resume cannot ask for a lease, so the new epoch keeps the granted length');assert.equal(Date.parse(c.lease_deadline_at),now+30*MIN,'lease deadline restarts from the resume time');
+@@ -166,11 +171,11 @@ try {
+   }
+   pass('resume leaves no old-epoch counters, tool state, acquisition id or lease on the new epoch');
+ 
+-  // ---- a first-epoch holder get renews; a stale ID or ambiguous get after reclaim does not
++  // ---- a first-epoch holder get observes liveness but cannot renew; stale/foreign events cannot update either
+   {
+     const s=open('touch');
+     s.submit(payload('req_touch'),{mode:'none'},null,'owner');
+-    const c=s.claim('req_touch','dot','subject_a',6),lease=activity(s,'req_touch');
++    const c=s.claim('req_touch','dot','subject_a',6),lease=activity(s,'req_touch'),deadline=row(s,'req_touch').lease_deadline_at;
+     now+=10*MIN;
+     s.touchClaim('req_touch','claim_00000000-0000-0000-0000-000000000000','subject_a');
+     s.touchClaim('req_touch',c.claim_id,'subject_b');
+@@ -179,13 +184,15 @@ try {
+     assert.equal(s.markNotesSeenByHolder('req_touch','subject_b'),false);
+     assert.equal(activity(s,'req_touch'),lease);
+     assert.equal(s.markNotesSeenByHolder('req_touch','subject_a'),true);
+-    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not renew');
++    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not record liveness');
++    assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'get renewed the lease');
+     now+=MIN;
+     s.touchClaim('req_touch',c.claim_id,'subject_a');
+-    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not extend the lease');
++    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not record liveness');
++    assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'touch renewed the lease');
+     s.db.close();
+   }
+-  pass('a first-epoch holder get renews the claim; foreign and unfenced reads do not');
++  pass('a first-epoch holder get records liveness without renewal; foreign and unfenced reads record neither');
+ 
+   {
+     const id='req_two_clocks', s=open('two-clocks');
+@@ -194,10 +201,10 @@ try {
+     const grant=s.claim(id,'fixture','subject_a',6,null,'dot','timed',MIN,null,null,null,2*MIN);
+     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+MIN);
+     now=began+MIN-1;
+-    s.touchClaim(id,grant.claim_id,'subject_a');
++    assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
+     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN-1);
+     now=began+MIN+1;
+-    s.touchClaim(id,grant.claim_id,'subject_a');
++    s.progress(id,grant.claim_id,'working after a successful read','subject_a');
+     assert.equal(Date.parse(row(s,id).lease_deadline_at),began+2*MIN);
+     s.db.close();
+     const reopened=open('two-clocks');
+@@ -207,7 +214,7 @@ try {
+     assert.equal(Date.parse(row(reopened,id).lease_deadline_at),began+2*MIN);
+     reopened.db.close();
+   }
+-  pass('liveness renews a timed claim only until its original run ceiling');
++  pass('successful work and recent-work progress renew only until the original run ceiling');
+ 
+   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
+   {
+diff --git a/scripts/claim-expiry-guidance-test.mjs b/scripts/claim-expiry-guidance-test.mjs
+index 1782774..659124b 100644
+--- a/scripts/claim-expiry-guidance-test.mjs
++++ b/scripts/claim-expiry-guidance-test.mjs
+@@ -78,13 +78,14 @@ try {
+     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
+     assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
+     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
+-    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
++    assert.equal(configured.get(next).claim.lease_expires_at,idleDeadline,'holder get leaves the short lease unchanged');
++    assert.equal(configured.recordSuccessfulClaimWork(next,handed.claim_id,'subject','dot'),true);
+     const deadline=configured.get(next).claim.lease_expires_at;
+-    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
+-    assert.equal(configured.get(next).claim.lease_expires_at,deadline);
++    assert.equal(Date.parse(deadline),now+480000,'successful work changes the handoff to its working deadline');
+     const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
+     assert.equal(retry.claim_id,handed.claim_id);
+-    assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry refreshes activity and lease');
++    assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry reports the due time');
++    assert.equal(configured.get(next).claim.lease_expires_at,deadline,'exact retry leaves the working deadline unchanged');
+     now=Date.parse(configured.get(next).claim.lease_expires_at)+1;
+     configured.sweepStaleLeases();
+     const fresh=configured.claim(next,'worker','subject',10,null,'dot','fresh-heartbeat',90000);
+@@ -94,7 +95,7 @@ try {
+     assert.equal(configured.workerGetHeartbeat(current,'dot','subject',fresh.claim_id).progress_due_at,fresh.progress_due_at);
+     assert.equal(configured.db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get(next).n,1);
+ 
+-    // A worker can check repeatedly on its own computer using ordinary progress.
++    // A working worker sends notes between successfully recorded check groups.
+     // A stopped attempt sends nothing. Once its idle deadline passes, polling
+     // or a late report from that attempt must leave the replacement's lease alone.
+     const local='local-checks';
+@@ -105,6 +106,7 @@ try {
+     const localDeadline=()=>configured.workerGetLease(local,'dot','subject',running.claim_id).claim_lease.lease_expires_at;
+     for(let group=1;group<=15;group++){
+       now+=120000;
++      assert.equal(configured.recordSuccessfulClaimWork(local,running.claim_id,'subject','dot'),true);
+       assert.equal(configured.progress(local,running.claim_id,`Finished local check group ${group}`,'subject').recorded,true);
+       assert.equal(Date.parse(localDeadline()),now+480000);
+     }
+diff --git a/scripts/claim-hint-server-test.mjs b/scripts/claim-hint-server-test.mjs
+index ac36db6..0b29576 100644
+--- a/scripts/claim-hint-server-test.mjs
++++ b/scripts/claim-hint-server-test.mjs
+@@ -118,7 +118,7 @@ const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
+ const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+ if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
+ fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
+-fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1}}),{mode:0o600});
++fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1},...(batchFixture?{max_unstarted_claims:2}:{})}),{mode:0o600});
+ if(batchFixture) fs.writeFileSync(path.join(home,'.config/dalan/workers.json'),JSON.stringify({
+   workers:{dot:{connections:[{issuer:'https://issuer.test',subject:'local-principal',client_id:'fixture'}],finish_handoff:{wait_ms:0,only_when_empty:true}}}
+ }),{mode:0o600});
+@@ -140,6 +140,12 @@ async function rpc(name,args={},method='tools/call') {
+ const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+ const ids=['req_claim_hint_1','req_claim_hint_2','req_claim_hint_3'];
+ const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});
++const recordFixtureWork=grant=>{
++  const side=new Store(path.join(home,'.local/share/dalan/bridge.db'));
++  try {
++    assert.equal(side.recordSuccessfulClaimWork(grant.request_id,grant.claim_id,'local-principal','dot'),true,'record synthetic successful work on the exact fixture grant');
++  } finally {side.db.close();}
++};
+ try {
+   const deadline=Date.now()+10000;
+   while(!port&&!exited&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
+@@ -269,13 +275,16 @@ try {
+     assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
+     assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
+     assert.match(inconsistent.content[1].text,/The job is still queued/);
++    recordFixtureWork(two);
+     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
+     const batch=parse(await rpc('claim',args));
+-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
++    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,2),'only two fresh unstarted grants despite three physical lanes');
++    assert.equal(batch.acquisition_receipt.slots[2].status,'not_granted');
++    assert.equal(parse(await rpc('get',{request_id:readyIds[2]})).status,'queued','the ungranted job remains queued');
+     assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
+-    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1800,'three grants fit under 600 bytes each');
+-    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
+-    assert.equal(batch.free_lanes,0);
++    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1200,'two grants fit under 600 bytes each');
++    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,2);
++    assert.equal(batch.free_lanes,1,'an unstarted limit is not a physical lane limit');
+     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+     const grant=batch.claims[0];
+     const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
+@@ -284,19 +293,27 @@ try {
+     const exactLease=parse(await rpc('get',{request_id:grant.request_id,claim_id:grant.claim_id})).claim_lease;
+     assert.equal(exactLease.mode,'current');
+     assert.equal(exactLease.epoch,grant.epoch);
+-    assert.equal(typeof exactLease.renewed,'boolean');
+-    assert.ok(Date.parse(exactLease.lease_expires_at)>=Date.parse(grant.lease_expires_at));
++    assert.equal(exactLease.renewed,false,'exact get observes but does not renew');
++    assert.equal(exactLease.lease_expires_at,grant.lease_expires_at);
+     assert.ok(Date.parse(exactLease.lease_expires_at)<=Date.parse(grant.run_deadline_at));
+     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
+     assert.equal(changedTiming.isError,true);
+     assert.match(changedTiming.content[0].text,/parameters changed/);
+     assert.equal(changedTiming.structuredContent.claim_state,'unknown');
+     assert.match(changedTiming.content[1].text,/Reconcile the original call/);
+-    assertBatchInstruction(batch,4,{expectsWork:false});
++    assertBatchInstruction(batch,3);
+     const again=parse(await rpc('claim',args));
+     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
+     assert.equal(again.retry,true,'a retry is marked as one');
+     assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
++    recordFixtureWork(grant);
++    const oldReceipt=parse(await rpc('claim',args));
++    assert.deepEqual(oldReceipt.acquisition_receipt,batch.acquisition_receipt,'work cannot reopen a settled acquisition');
++    assert.deepEqual(oldReceipt.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
++    const lastLane=parse(await rpc('claim',{...args,next:1,acquisition_id:'fixture-final-lane'}));
++    assert.deepEqual(lastLane.claims.map(x=>x.assignment.request_id),[readyIds[2]]);
++    assert.equal(lastLane.free_lanes,0);
++    assertBatchInstruction(lastLane,4,{expectsWork:false});
+     // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
+     const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
+     assert.deepEqual(empty.claims,[]);
+@@ -326,7 +343,10 @@ try {
+     const extras=Array.from({length:6},(_,i)=>`req_plain_${i}`);
+     for(const id of extras)await submit(id);
+     let last;
+-    for(const id of [...ids.slice(1),...extras])last=await claim(id);
++    for(const id of [...ids.slice(1),...extras]) {
++      last=await claim(id);
++      recordFixtureWork(last);
++    }
+     assert.match(last.guidance,/All your lanes are busy\. Finish a job before you claim another\./);
+     console.log('PASS no claim hint: concrete free, waiting, full and finish guidance');
+   } else {
+diff --git a/scripts/claim-hint-test.mjs b/scripts/claim-hint-test.mjs
+index 43e2a29..efb9a58 100644
+--- a/scripts/claim-hint-test.mjs
++++ b/scripts/claim-hint-test.mjs
+@@ -19,7 +19,10 @@ const open=(name,hint)=>{
+   now=START;
+   return s;
+ };
+-const claim=(s,id)=>s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
++const claim=(s,id)=>{
++  const held=s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
++  assert.equal(s.recordSuccessfulClaimWork(id,held.claim_id,'subject','dot'),true,'synthetic work frees an unstarted slot, not a lane');
++};
+ const suggested=s=>s.nextQueued(s.freeLanes('subject','dot',CAP,CAP),null,'dot').next_queued?.length??0;
+ 
+ try {
+diff --git a/scripts/claims-admin-e2e.mjs b/scripts/claims-admin-e2e.mjs
+index 87f0e15..a3b314c 100644
+--- a/scripts/claims-admin-e2e.mjs
++++ b/scripts/claims-admin-e2e.mjs
+@@ -71,16 +71,33 @@ try {
+   assert.equal(liveGet.error,undefined);
+   assert.equal(liveGet.request_id,id);
+   assert.equal(liveGet.status,'claimed');
+-  const renewed=claimRow(id);
+-  assert.deepEqual(authority(renewed).slice(0,4),authority(beforePassive).slice(0,4));
+-  assert.equal(renewed.lease_ms,beforePassive.lease_ms);
+-  assert.ok(Date.parse(renewed.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
+-  assert.ok(Date.parse(renewed.lease_deadline_at)>Date.parse(beforePassive.lease_deadline_at),'worker get did not renew the exact lease');
+-  backdate(id,30*60000);let lease=claimRow(id).last_claim_activity_at;
++  const touched=claimRow(id);
++  assert.deepEqual(authority(touched).slice(0,4),authority(beforePassive).slice(0,4));
++  assert.equal(touched.lease_ms,beforePassive.lease_ms);
++  assert.ok(Date.parse(touched.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
++  assert.equal(liveGet.claim_lease.renewed,false);
++  assert.equal(touched.lease_deadline_at,beforePassive.lease_deadline_at,'worker get must not extend the exact lease');
++
++  backdate(id,30*60000);
++  const beforePing=claimRow(id);
+   const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
+   assert.equal(progressed.recorded,true,JSON.stringify(progressed));
+-  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(lease),'progress did not extend the lease');
+-  pass('operator claims is passive; exact worker get and progress renew activity');
++  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(beforePing.last_claim_activity_at),'progress did not record activity');
++  assert.equal(claimRow(id).lease_deadline_at,beforePing.lease_deadline_at,'progress without work evidence must not extend the lease');
++
++  assert.equal(side.recordSuccessfulClaimWork(id,c1.claim_id,'local-principal','dot'),true,'record inert successful work on the exact fixture grant');
++  const worked=claimRow(id);
++  assert.ok(Date.parse(worked.lease_deadline_at)>Date.parse(beforePing.lease_deadline_at),'successful work did not extend the lease');
++  const getAfterWork=await tool('get',{request_id:id,claim_id:c1.claim_id});
++  assert.equal(getAfterWork.claim_lease.renewed,false);
++  assert.equal(claimRow(id).lease_deadline_at,worked.lease_deadline_at,'worker get still must not extend the lease after work');
++
++  backdate(id,30*60000);
++  const beforeWorkingProgress=claimRow(id);
++  const workingProgress=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working after fixture work'});
++  assert.equal(workingProgress.recorded,true,JSON.stringify(workingProgress));
++  assert.ok(Date.parse(claimRow(id).lease_deadline_at)>Date.parse(beforeWorkingProgress.lease_deadline_at),'progress with recent work did not extend the lease');
++  pass('operator claims is passive; worker get and unsupported progress record activity without extending the lease; work-backed progress renews');
+ 
+   // expired lease: listed as expired, then another claimant takes over; the stale holder is fenced at the MCP boundary
+   backdate(id,3600000+1000);
+@@ -92,7 +109,7 @@ try {
+   if(listed.length===0)assert.equal(side.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status,'queued');
+   const taken=await tool('claim',{request_id:id,claimant:'second-process'});
+   assert.equal(taken.epoch,2);assert.notEqual(taken.claim_id,c1.claim_id);
+-  backdate(id,10*60000);lease=claimRow(id).last_claim_activity_at;
++  backdate(id,10*60000);const lease=claimRow(id).last_claim_activity_at;
+   const beforeStaleRead=authority(claimRow(id));
+   const staleGet=await tool('get',{request_id:id,claim_id:c1.claim_id});
+   assert.equal(staleGet.error,undefined);
+diff --git a/scripts/decision-test.mjs b/scripts/decision-test.mjs
+index 8140d67..bb8ef05 100644
+--- a/scripts/decision-test.mjs
++++ b/scripts/decision-test.mjs
+@@ -25,7 +25,7 @@ function add(n, { kind = 'review', finishedAt = new Date(t0).toISOString() } = {
+ const events = (n, type) => db.prepare('SELECT reason FROM lifecycle_events WHERE request_id=? AND type=? ORDER BY id').all(rid(n), type).map(e => e.reason);
+ const rowsOf = n => db.prepare('SELECT decision,actor,via FROM decisions WHERE request_id=? ORDER BY id').all(rid(n)).map(r => ({ ...r }));
+ 
+-assert.equal(db.prepare('PRAGMA user_version').get().user_version,76);
++assert.equal(db.prepare('PRAGMA user_version').get().user_version,77);
+ assert.deepEqual(decisionTypes, ['accepted', 'applied', 'useful_no_change', 'useful_negative', 'not_useful', 'stale']);
+ for (let n = 1; n <= 12; n++) add(n, { kind: n <= 6 ? 'review' : 'build' });
+ 
+@@ -141,7 +141,7 @@ for (const version of [42, 43]) {
+   assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(), []);
+   assert.equal(s.latestDecision('orphan').decision, 'accepted', 'read-only legacy projection remains unchanged');
+   assert.deepEqual(projectionRows(s.db), expectedHistory, 'upgrade must persist the existing legacy projection');
+-  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(s.latestDecision('history').decision, 'not_useful', 'source ID order, not timestamp order, determines latest');
+   assert.equal(s.latestDecision('unknown'), null, 'read/completion/integration do not imply a decision');
+   assert.equal(s.ownerInbox('history').decision, 'not_useful');
+diff --git a/scripts/downgrade-guard-test.mjs b/scripts/downgrade-guard-test.mjs
+index 993bbe4..1a09ac9 100644
+--- a/scripts/downgrade-guard-test.mjs
++++ b/scripts/downgrade-guard-test.mjs
+@@ -28,7 +28,7 @@ const makeFutureDb = file => {
+   const assignment = { schema_version: 1, request_id: 'req_future', brief: 'future schema fixture', inputs: [], expected_output: 'report' };
+   store.submit(assignment, { mode: 'none' }, null, 'owner');
+   store.claim(assignment.request_id, 'dot', 'owner', 6);
+-  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=77;");
++  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=78;");
+   store.db.close();
+ };
+ 
+@@ -36,7 +36,7 @@ try {
+   const file = path.join(root, 'bridge.db');
+   makeFutureDb(file);
+   const before = snapshot(file);
+-  assert.equal(before.version, 77);
++  assert.equal(before.version, 78);
+   assert.equal(before.claims[0].request_id, 'req_future');
+   const home = path.join(root, 'home');
+   fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true });
+@@ -51,23 +51,23 @@ try {
+   assert.ifError(server.error);
+   assert.equal(server.signal, null, 'refusal must complete without a timeout or signal');
+   assert.equal(server.status, 1, 'server must refuse startup for a future schema');
+-  assert.match(output, /schema version 77.*supported version 76/);
++  assert.match(output, /schema version 78.*supported version 77/);
+   assert.match(output, /matching or newer dot-bridge code|consistent compatible backup/);
+   assert.doesNotMatch(output, /MCP listening|admin socket/);
+   assert.deepEqual(snapshot(path.join(home, '.local/share/dot-bridge/bridge.db')), before, 'startup must not alter schema, claims, lifecycle history, or version');
+-  assert.throws(() => new Store(file), /schema version 77.*supported version 76/);
++  assert.throws(() => new Store(file), /schema version 78.*supported version 77/);
+   assert.deepEqual(snapshot(file), before, 'refusal must leave future database contents unchanged');
+ 
+   const unknown = path.join(root, 'unknown-schema.db');
+   const unknownDb = new DatabaseSync(unknown);
+   unknownDb.exec('CREATE TABLE future_only(value TEXT); INSERT INTO future_only VALUES(\'intact\'); PRAGMA user_version=99;');
+   unknownDb.close();
+-  assert.throws(() => new Store(unknown), /schema version 99.*supported version 76.*Do not reset user_version/);
++  assert.throws(() => new Store(unknown), /schema version 99.*supported version 77.*Do not reset user_version/);
+   const unknownAfter = new DatabaseSync(unknown);
+   assert.equal(unknownAfter.prepare('PRAGMA user_version').get().user_version, 99);
+   assert.equal(unknownAfter.prepare('SELECT value FROM future_only').get().value, 'intact');
+   assert.equal(unknownAfter.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='assignments'").get().n, 0, 'guard must run before bootstrap DDL');
+-  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 76/);
++  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 77/);
+   unknownAfter.close();
+ 
+   // Draft builds may have installed any subset of schema 60 before recording its version.
+@@ -90,7 +90,7 @@ try {
+     draft.db.close();
+     const migrated = new Store(file59);
+     try {
+-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76);
++      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,77);
+       assert.equal(migrated.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='destination_revision'").get().n, 1);
+       for (const name of names) assert.ok(migrated.db.prepare('SELECT 1 FROM sqlite_schema WHERE name=?').get(name));
+       assert.equal(migrated.db.prepare('SELECT payload_hash FROM assignments WHERE request_id=?').get(id).payload_hash, 'draft-fixture');
+@@ -102,7 +102,7 @@ try {
+       }
+     } finally { migrated.db.close(); }
+     const again = new Store(file59);
+-    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,77);
+     again.db.close();
+   }
+ 
+@@ -119,7 +119,7 @@ try {
+     old.db.close();
+     const migrated61 = new Store(file60);
+     try {
+-      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,76);
++      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,77);
+       assert.equal(migrated61.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='connection_id'").get().n, 1);
+       assert.equal(migrated61.db.prepare('SELECT connection_id FROM claims WHERE request_id=?').get(id).connection_id, null);
+     } finally { migrated61.db.close(); }
+@@ -127,10 +127,10 @@ try {
+ 
+   const current = path.join(root, 'current.db');
+   const store = new Store(current);
+-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+   store.db.close();
+   const reopened = new Store(current);
+-  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,77);
+   reopened.db.close();
+   {
+     // Optional exact previous source is supplied by the offline qualification runner.
+@@ -164,7 +164,7 @@ try {
+     fs.writeFileSync(path.join(folder,'.snapshot-complete.json'),JSON.stringify({complete:true,roots:{'.config':true,'.local':true}}));
+     const oldBytes=fs.readFileSync(database);
+     const candidate=new Store(database);
+-    assert.equal(candidate.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(candidate.db.prepare('PRAGMA user_version').get().user_version,77);
+     assert.deepEqual(candidate.db.prepare('SELECT * FROM reports WHERE request_id=?').get(originalJob.request_id),reportBefore);
+     assert.deepEqual(candidate.db.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id),submitBefore);
+     const retry=candidate.submit(originalJob,{mode:'none'},null,'original fixture owner',false,null,
+@@ -180,7 +180,7 @@ try {
+ 
+     const candidateBytes=fs.readFileSync(database);
+     if(PreviousStore) {
+-      assert.throws(()=>new PreviousStore(database),/schema version 76.*supported version 75.*Do not reset/);
++      assert.throws(()=>new PreviousStore(database),/schema version 77.*supported version 75.*Do not reset/);
+       assert.deepEqual(fs.readFileSync(database),candidateBytes,'prior executable must not modify the upgraded database');
+     }
+     const archiveRoot=path.join(root,'candidate-evidence');
+diff --git a/scripts/expiry-requeue-test.mjs b/scripts/expiry-requeue-test.mjs
+index a5441f2..404e5a9 100644
+--- a/scripts/expiry-requeue-test.mjs
++++ b/scripts/expiry-requeue-test.mjs
+@@ -314,7 +314,7 @@ try {
+     const before=snapshot();
+     s.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'F6 expected schema 76');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'F6 expected schema 77');
+     deepStrictEqual(snapshot(),before);
+     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
+     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
+@@ -325,7 +325,7 @@ try {
+   // migration 59 on a fresh database: column present, existing rows default to 0.
+   {
+     const s=fresh('migration');
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'schema 76 after migration 59');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'schema 77 after migration 59');
+     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
+     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
+     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);
+diff --git a/scripts/expiry-sweep-test.mjs b/scripts/expiry-sweep-test.mjs
+index f69378e..c425229 100644
+--- a/scripts/expiry-sweep-test.mjs
++++ b/scripts/expiry-sweep-test.mjs
+@@ -161,13 +161,13 @@ try {
+     preWorkerFixture(s);
+     s.db.exec('DROP INDEX assignments_expiry; ALTER TABLE assignments DROP COLUMN valid_until; ALTER TABLE assignments DROP COLUMN cancelled_reason; PRAGMA user_version=26;');s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'migration 27 version');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'migration 27 version');
+     const v=id=>s.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(id).valid_until;
+     assert(v('mg_q')===iso(now+MIN)&&v('mg_c')===iso(now+HOUR)&&v('mg_f')===null,'backfill: '+JSON.stringify([v('mg_q'),v('mg_c'),v('mg_f')]));
+     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id,'claim lost in migration 27');
+     s.progress('mg_c',c.claim_id,'still valid','local-principal');
+     assert(s.get('mg_q').status==='queued','migration cancelled something');
+-    s.db.close();s=new Store(file,{now:()=>now,limits});assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'reopen');s.db.close();
++    s.db.close();s=new Store(file,{now:()=>now,limits});assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'reopen');s.db.close();
+     log('migration 27 on a v26 database: columns and index added, open rows backfilled, claims stay valid, nothing cancelled');
+   }
+ 
+diff --git a/scripts/followup-link-test.mjs b/scripts/followup-link-test.mjs
+index fe29d87..27663a4 100644
+--- a/scripts/followup-link-test.mjs
++++ b/scripts/followup-link-test.mjs
+@@ -80,7 +80,7 @@ test('a database already at schema 74 gains the follow-link table on open',async
+     store.db.close();store=null;
+     // Opening it again must create the follow-link table and advance the schema, then submit and read must work.
+     store=new Store(file);
+-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+     assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get());
+     store.submit({schema_version:1,request_id:'req_upgrade_second',brief:'second job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
+     assert.equal(store.get('req_upgrade_second').request_id,'req_upgrade_second');
+diff --git a/scripts/grant-lease-http-e2e.mjs b/scripts/grant-lease-http-e2e.mjs
+index bef49d2..85c8ab1 100644
+--- a/scripts/grant-lease-http-e2e.mjs
++++ b/scripts/grant-lease-http-e2e.mjs
+@@ -76,7 +76,7 @@ try {
+   side.submit(payload(defaultId),{mode:'none'},null,'owner');
+   await tool('claim',{request_id:defaultId,claimant:'default-holder'});
+   assert.equal(side.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get(defaultId).lease_ms,60000,'omitted duration did not use configured default');
+-  assert.equal(side.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(side.db.prepare('PRAGMA user_version').get().user_version,77);
+   console.log('grant-lease-http-e2e ok: real HTTP expiry, invalid requests, shorter rival, retry retention, default and cap');
+ } finally {
+   try { side?.db.close(); } catch {}
+diff --git a/scripts/grant-lease-test.mjs b/scripts/grant-lease-test.mjs
+index 1843a5f..3226cfb 100644
+--- a/scripts/grant-lease-test.mjs
++++ b/scripts/grant-lease-test.mjs
+@@ -32,7 +32,7 @@ try {
+   assert.equal(retry.claim_id,long.claim_id);
+   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_long').lease_ms,1500,'live retry changed stored duration');
+   const refreshed=store.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_long');
+-  now+=1499;
++  now+=499;
+   assert.throws(()=>store.claim('req_long','rival','local-principal',6,null,'dot',null,100),/already claimed by another claimant/,'shorter rival stole a live long grant');
+   assert.deepEqual(store.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get('req_long'),refreshed,'refused rival altered old duration/deadline');
+   now+=1;
+@@ -56,8 +56,8 @@ try {
+   assert.equal(store.get('req_long').claim.lease_expires_at,beforeRead);
+   const exact=readLease(next.claim_id);
+   assert.deepEqual([exact.mode,exact.epoch,exact.renewed,exact.lease_expires_at],
+-    ['current',2,true,new Date(now+100).toISOString()]);
+-  now+=100;
++    ['current',2,false,beforeRead]);
++  now+=75;
+   assert.equal(readLease(next.claim_id).mode,'not_current','exactly at deadline cannot renew');
+   assert.equal(store.get('req_long').claim.lease_expires_at,exact.lease_expires_at);
+ 
+@@ -86,7 +86,7 @@ try {
+   raw.exec('ALTER TABLE claims DROP COLUMN lease_ms; PRAGMA user_version=52;');
+   raw.close();
+   store=open(file,1800);
+-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_persist').lease_ms,1800,'schema-52 grant did not inherit prior configured lease');
+ 
+   // A blocked regrant keeps the expired old claim and its epoch intact.
+@@ -111,9 +111,9 @@ try {
+     }
+     const held=row('muse-default');
+     now+=30000;
+-    capped.touchClaim('muse-default',held.claim_id,'local-principal','muse');
++    assert.equal(capped.recordSuccessfulClaimWork('muse-default',held.claim_id,'local-principal','muse'),true);
+     assert.equal(row('muse-default').lease_ms,cap);
+-    assert.equal(Date.parse(row('muse-default').lease_deadline_at),now+cap,'ordinary claim-bearing tool activity renews capped lease');
++    assert.equal(Date.parse(row('muse-default').lease_deadline_at),now+cap,'successful work renews only the capped lease');
+     now+=cap-1;
+     assert.equal(capped.sweepStaleLeases().includes('muse-default'),false);
+     now+=1;
+diff --git a/scripts/late-evidence-test.mjs b/scripts/late-evidence-test.mjs
+index 86a2528..1c238a9 100644
+--- a/scripts/late-evidence-test.mjs
++++ b/scripts/late-evidence-test.mjs
+@@ -13,7 +13,7 @@ const payload=id=>({schema_version:1,request_id:id,brief:'late evidence',inputs:
+ const refusal=fn=>{try{fn();}catch(e){return JSON.parse(e.message);}assert.fail('finish must refuse');};
+ try {
+   const s=new Store(path.join(home,'bridge.db'));
+-  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+   const count=(table,id)=>s.db.prepare(`SELECT count(*) n FROM ${table} WHERE request_id=?`).get(id).n;
+   s.submit(payload('req_a'),{mode:'none'},null,'owner');
+   const c=s.claim('req_a','dot','sub',6);
+diff --git a/scripts/lease-authority-cleanup-grace-test.mjs b/scripts/lease-authority-cleanup-grace-test.mjs
+index dcebe62..138f8aa 100644
+--- a/scripts/lease-authority-cleanup-grace-test.mjs
++++ b/scripts/lease-authority-cleanup-grace-test.mjs
+@@ -71,17 +71,19 @@ const beforeDeadline=({s,id,c,D})=>{
+ const pass=text=>console.log('PASS '+text);
+ 
+ try {
+-  // Successful progress moves an ordinary D; use a separate fixture so the
+-  // boundary cases below do not accidentally test an already-renewed deadline.
++  // Progress after recent successful work moves an ordinary D; keep this
++  // separate from the untouched-deadline boundary cases below.
+   {
+     const {s,id,c,D}=make('live-progress');
++    now=D-2;
++    assert.equal(s.recordSuccessfulClaimWork(id,c.claim_id,'subject','dot'),true);
+     now=D-1;
+     assert.equal(s.progress(id,c.claim_id,'still working','subject').recorded,true);
+     assert.equal(s.get(id).claim.last_claim_activity_at,iso(now));
+     assert.equal(s.get(id).claim.lease_expires_at,iso(now+LEASE));
+     now+=LEASE;expired(s,id,c,now);
+     close(s);
+-    pass('ordinary progress at D-1 succeeds and extends D; progress at the new D changes nothing');
++    pass('ordinary progress with recent successful work extends D; progress at the new D changes nothing');
+   }
+   {
+     const f=make('no-grace'),{s,id,c,D}=f;
+diff --git a/scripts/lease-deadline-clock-origin-test.mjs b/scripts/lease-deadline-clock-origin-test.mjs
+index b1e044a..4238645 100644
+--- a/scripts/lease-deadline-clock-origin-test.mjs
++++ b/scripts/lease-deadline-clock-origin-test.mjs
+@@ -44,10 +44,12 @@ try {
+   store.claim('activity-stall','worker','s2',1,null,'dot',null,lease);
+   const activityDeadlineBefore=Date.parse(row('activity-stall').lease_deadline_at);
+   step=3;
+-  store.touchClaim('activity-stall',row('activity-stall').claim_id,'s2','dot');
++  assert.equal(store.touchClaim('activity-stall',row('activity-stall').claim_id,'s2','dot'),false);
++  assert.equal(Date.parse(row('activity-stall').lease_deadline_at),activityDeadlineBefore,'contact alone leaves the deadline unchanged');
++  assert.equal(store.recordSuccessfulClaimWork('activity-stall',row('activity-stall').claim_id,'s2','dot'),true);
+   step=0;
+-  assert.ok(Date.parse(row('activity-stall').lease_deadline_at)>activityDeadlineBefore,'legacy activity advances the persisted deadline');
+-  assertBoundary('activity-stall','legacy touch with stalled clock');
++  assert.ok(Date.parse(row('activity-stall').lease_deadline_at)>activityDeadlineBefore,'successful work advances the persisted deadline');
++  assertBoundary('activity-stall','successful work with stalled clock');
+ 
+   const renewId='renew-stall', subject='s-renew';
+   store.submit({...payload(renewId),protocol:{profile:'job-v0',source:'fixture',scope:'fixture',
+diff --git a/scripts/lease-sweep-test.mjs b/scripts/lease-sweep-test.mjs
+index f42acf3..6e0ffde 100644
+--- a/scripts/lease-sweep-test.mjs
++++ b/scripts/lease-sweep-test.mjs
+@@ -29,7 +29,9 @@ const row=(s,id)=>s.db.prepare('SELECT status,cancelled_reason FROM assignments
+   submit(s,'dead'); submit(s,'live');
+   claim(s,'dead'); const live=claim(s,'live');
+   assert(lane(s)===0,'both lanes held');
+-  now+=50*MIN; s.progress('live',live.claim_id,'still working'); // refreshes only the live claim
++  now+=50*MIN;
++  assert(s.recordSuccessfulClaimWork('live',live.claim_id,'local-principal','dot'),'fixture records successful work for the live grant');
++  s.progress('live',live.claim_id,'still working');
+   now+=15*MIN; // dead: 65 min since claim (> 1 h lease); live: 15 min since progress
+   assert(JSON.stringify(s.sweepStaleLeases())==='["dead"]','sweep result');
+   assert(lane(s)===1,'lane freed: '+lane(s));
+@@ -133,11 +135,13 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
+   const code=e=>{try{return JSON.parse(e.message);}catch{return null;}};
+   const refused=fn=>{try{fn();}catch(e){const j=code(e);assert(j?.error==='lease_expired','not lease_expired: '+e.message);return j;}throw new Error('call was not refused');};
+   const snap=()=>JSON.stringify([s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('f1'),s.db.prepare('SELECT count(*) n FROM progress').get(),s.db.prepare('SELECT count(*) n FROM lifecycle_events').get(),s.db.prepare('SELECT count(*) n FROM reports').get()]);
+-  now+=HOUR-1; // one ms before the deadline: allowed, and it extends the lease
++  const original=s.get('f1').claim.lease_expires_at;
++  now+=HOUR-1; // one ms before the deadline: a note is accepted but does not renew without work
+   assert(s.progress('f1',c.claim_id,'inside the lease').recorded===true,'allowed one ms before the deadline');
+-  const extended=s.db.prepare('SELECT last_claim_activity_at a FROM claims WHERE request_id=?').get('f1').a;
+-  assert(extended===iso(now),'progress extended the lease');
+-  now+=HOUR; // exactly the new deadline
++  const observed=s.db.prepare('SELECT last_claim_activity_at a FROM claims WHERE request_id=?').get('f1').a;
++  assert(observed===iso(now),'progress recorded liveness');
++  assert(s.get('f1').claim.lease_expires_at===original,'progress without work must not extend the lease');
++  now+=1; // exactly the original deadline
+   const before=snap();
+   const err=refused(()=>s.progress('f1',c.claim_id,'at the deadline'));
+   assert(err.request_id==='f1'&&err.lease_expires_at===iso(now)&&/f1/.test(err.message),'error names the request and deadline: '+JSON.stringify(err));
+diff --git a/scripts/lifecycle-events-test.mjs b/scripts/lifecycle-events-test.mjs
+index c5f50df..69fa52f 100644
+--- a/scripts/lifecycle-events-test.mjs
++++ b/scripts/lifecycle-events-test.mjs
+@@ -213,7 +213,7 @@ try {
+     s.db.close();
+     now+=HOUR;
+     s=open('backfill');
+-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+     const rows=s.db.prepare('SELECT * FROM lifecycle_events ORDER BY id').all();
+     assert.ok(rows.every(e=>e.source==='backfill'&&e.actor==='system'),'backfilled rows not marked');
+     assert.deepEqual(types(s,'req_b1'),['queued','claimed','working','waiting','completed','blocked','delivery_uncertain','reconciled','delivery_sent']);
+diff --git a/scripts/limits-test.mjs b/scripts/limits-test.mjs
+index 24ed231..b49162c 100644
+--- a/scripts/limits-test.mjs
++++ b/scripts/limits-test.mjs
+@@ -29,7 +29,7 @@ try {
+   // Every key is independently optional.
+   write({ main_thread_ids: ['00000000-0000-4000-8000-000000000001'] });
+   assert.equal(loadCapacity(file), 1, 'only main_thread_ids: capacity defaults');
+-  assert.deepEqual(loadRedeliveryLimits(file), { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, claimIdleWarningMs: 900000, leaseMs: 3600000, workerClaimLeaseMs: {}, workerPostStartHoldMs: {}, workerClaimHint: {}, workerClaimMinGapMs: {}, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 7200000, rewakeStaleMs: 1200000, breakSilenceMs: 1200000, breakProbeMs: 1800000, maxClaimsPerHour: 90, maxToolCallsPerHour: 1000, maxToolCallsPer24h: 10000, maxResponseBytesPer24h: 100000000, maxResponseBytesPerHour: 8000000 }, 'only main_thread_ids: redelivery defaults');
++  assert.deepEqual(loadRedeliveryLimits(file), { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, claimIdleWarningMs: 900000, leaseMs: 3600000, recentClaimWorkMs: 900000, maxUnstartedClaims: 0, workerClaimLeaseMs: {}, workerPostStartHoldMs: {}, workerClaimHint: {}, workerClaimMinGapMs: {}, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 7200000, rewakeStaleMs: 1200000, breakSilenceMs: 1200000, breakProbeMs: 1800000, maxClaimsPerHour: 90, maxToolCallsPerHour: 1000, maxToolCallsPer24h: 10000, maxResponseBytesPer24h: 100000000, maxResponseBytesPerHour: 8000000 }, 'only main_thread_ids: redelivery defaults');
+   // Queue re-wake keys, validated; the legacy re-announce keys of the live file still load.
+   write({ queue_rewake_ms: 30000, queue_rewake_window_ms: 600000 });
+   assert.deepEqual([loadRedeliveryLimits(file).rewakeMs, loadRedeliveryLimits(file).rewakeWindowMs], [30000, 600000], 'lower re-wake bounds accepted');
+@@ -41,7 +41,7 @@ try {
+   write({ queue_rewake_stale_ms: 86400000 }); assert.equal(loadRedeliveryLimits(file).rewakeStaleMs, 86400000, 'upper stale bound accepted');
+   for (const bad of [299999, 86400001, 1.5, '1200000']) { write({ queue_rewake_stale_ms: bad }); assert.throws(() => loadRedeliveryLimits(file), /invalid queue_rewake_stale_ms/, JSON.stringify(bad)); }
+   write({ max_claimed_outer_assignments: 10, main_thread_ids: ['00000000-0000-4000-8000-000000000002'], background_max_in_flight: 10, assignment_reannounce_interval_ms: 120000, assignment_reannounce_max_count: 10 });
+-  assert.deepEqual(loadRedeliveryLimits(file), { intervalMs: 120000, maxCount: 10, silenceMs: 1200000, claimIdleWarningMs: 900000, leaseMs: 3600000, workerClaimLeaseMs: {}, workerPostStartHoldMs: {}, workerClaimHint: {}, workerClaimMinGapMs: {}, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 7200000, rewakeStaleMs: 1200000, breakSilenceMs: 1200000, breakProbeMs: 1800000, maxClaimsPerHour: 90, maxToolCallsPerHour: 1000, maxToolCallsPer24h: 10000, maxResponseBytesPer24h: 100000000, maxResponseBytesPerHour: 8000000 }, 'live-shaped file with legacy re-announce keys loads');
++  assert.deepEqual(loadRedeliveryLimits(file), { intervalMs: 120000, maxCount: 10, silenceMs: 1200000, claimIdleWarningMs: 900000, leaseMs: 3600000, recentClaimWorkMs: 900000, maxUnstartedClaims: 0, workerClaimLeaseMs: {}, workerPostStartHoldMs: {}, workerClaimHint: {}, workerClaimMinGapMs: {}, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 7200000, rewakeStaleMs: 1200000, breakSilenceMs: 1200000, breakProbeMs: 1800000, maxClaimsPerHour: 90, maxToolCallsPerHour: 1000, maxToolCallsPer24h: 10000, maxResponseBytesPer24h: 100000000, maxResponseBytesPerHour: 8000000 }, 'live-shaped file with legacy re-announce keys loads');
+   // Usage-break and throttle keys: defaults above; bounds validated; each independently optional.
+   write({ worker_break_silence_ms: 60000, worker_break_probe_ms: 86400000, max_claims_per_hour: 1, max_tool_calls_per_hour: 100000 });
+   assert.deepEqual((({ breakSilenceMs, breakProbeMs, maxClaimsPerHour, maxToolCallsPerHour }) => [breakSilenceMs, breakProbeMs, maxClaimsPerHour, maxToolCallsPerHour])(loadRedeliveryLimits(file)), [60000, 86400000, 1, 100000], 'break/throttle bounds accepted');
+diff --git a/scripts/liveness-e2e.mjs b/scripts/liveness-e2e.mjs
+index 6e48848..68e8aea 100644
+--- a/scripts/liveness-e2e.mjs
++++ b/scripts/liveness-e2e.mjs
+@@ -66,9 +66,10 @@ try {
+     for(const id of ['c1','c2','q1']){s.submit(payload(id),'t','e','owner');deliver(s,id);}
+     const c1=s.claim('c1','dot','local-principal',2),c2=s.claim('c2','dot','local-principal',2);
+     now+=30*MIN;assert(klass(s,'q1')==='at_capacity_healthy','at_capacity_healthy missing');
++    assert(s.recordSuccessfulClaimWork('c1',c1.claim_id,'local-principal','dot'),'successful fixture work must be recorded');
+     s.progress('c1',c1.claim_id,'working','local-principal');
+     now+=30*MIN;
+-    assert(klass(s,'q1')==='at_capacity_healthy','fresh progress on one claim should keep capacity healthy');
++    assert(klass(s,'q1')==='at_capacity_healthy','fresh successful work followed by progress on one claim should keep capacity healthy');
+     const st=s.status();
+     assert(st.stale_claims.count===2&&st.stale_claims.max_idle_ms===60*MIN&&st.oldest_claim_age_ms===60*MIN&&st.oldest_claim_progress_age_ms===60*MIN,'stale claim observations wrong');
+     now+=60*MIN;assert(klass(s,'q1')!=='at_capacity_healthy','stale capacity still healthy');
+diff --git a/scripts/migration-atomicity-test.mjs b/scripts/migration-atomicity-test.mjs
+index 7cf9cf3..0997dc3 100644
+--- a/scripts/migration-atomicity-test.mjs
++++ b/scripts/migration-atomicity-test.mjs
+@@ -38,7 +38,7 @@ async function midMigrationFailure(name, file, seed) {
+     assert.deepEqual(snapshot(db), before, 'failed migration must roll back every schema, attribution and version write');
+     db.exec('DROP TABLE worker_calls_v35'); db.close(); db = null;
+     current = new Store(file);
+-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version, 76);
++    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version, 77);
+     assert.equal(current.get(payload.request_id).claim.claim_id, claim.claim_id);
+     assert.equal(current.get(payload.request_id).assignment.brief, payload.brief);
+     assert.doesNotThrow(() => current.progress(payload.request_id, claim.claim_id, 'continued after retry', 'subject'));
+@@ -64,7 +64,7 @@ try {
+     assert.equal(fixture.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='connection_id'").get(), undefined,
+       'schema-34 fixture must not retain the schema-61 connection column');
+     fixture.migrate();
+-    assert.equal(fixture.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(fixture.db.prepare('PRAGMA user_version').get().user_version,77);
+     assert.ok(fixture.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='connection_id'").get(),
+       'migration 61 recreates the connection column');
+   } finally { fixture.db.close(); }
+diff --git a/scripts/native-protocol-commands-test.mjs b/scripts/native-protocol-commands-test.mjs
+index 0a2f984..75be676 100644
+--- a/scripts/native-protocol-commands-test.mjs
++++ b/scripts/native-protocol-commands-test.mjs
+@@ -12,7 +12,7 @@ const subject='subject',worker='dot',owner='owner-capability';
+ try{
+  const open=()=>new Store(file,{now:()=>now});
+  store=open();
+- assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++ assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+  const submit=p=>store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
+  const claim=(id,key,revision,acquisition='acquisition',lease=100,who=subject,w=worker)=>store.claim(id,'fixture',who,10,null,w,acquisition,lease,{key,revision});
+  const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+@@ -116,12 +116,12 @@ try{
+  store.db.close();store=open();
+  assert.equal(store.isProtocolJob(historical.request_id),false);
+  assert.equal(store.protocolRevision(historical.request_id),null);
+- // Legacy stays unregistered and sliding, including across reopen.
++ // Legacy stays unregistered; compatibility get only records liveness.
+  const legacy=payload('legacy');delete legacy.protocol;submit(legacy);
+  const c=store.claim('legacy','fixture',subject,10,null,worker,'legacy',100);
+  assert.equal(Date.parse(row('legacy').lease_deadline_at),now+100);assert.equal(store.isProtocolJob('legacy'),false);
+  now+=20;store.touchClaim('legacy',c.claim_id,subject,worker);
+- assert.equal(Date.parse(store.leaseExpiresAt(row('legacy'))),now+100);
++ assert.equal(Date.parse(store.leaseExpiresAt(row('legacy'))),now+80);
+  assert.equal(store.protocolRevision('legacy'),null);assert.deepEqual(store.protocolFacts('legacy'),[]);
+  console.log('Native strict command assertions passed; HTTP and full comparator pending');
+ }finally{store?.db.close();rmSync(dir,{recursive:true,force:true});}
+diff --git a/scripts/neutral-schema-upgrade-test.mjs b/scripts/neutral-schema-upgrade-test.mjs
+index af9bab5..58ee8b5 100644
+--- a/scripts/neutral-schema-upgrade-test.mjs
++++ b/scripts/neutral-schema-upgrade-test.mjs
+@@ -60,7 +60,7 @@ try {
+     const breakId = insertBreak(old.db);
+     old.db.close();
+     const upgraded = new Store(file);
+-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 76);
++    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 77);
+     assert.deepEqual(rows(upgraded.db, 'SELECT request_id, target_worker FROM assignments ORDER BY request_id'),
+       [{ request_id: 'req_old_1', target_worker: 'dot' }, { request_id: 'req_old_2', target_worker: 'dot' }], 'rows from before schema 35 keep the one worker they had');
+     assert.deepEqual(rows(upgraded.db, 'SELECT message_id, target_worker FROM messages'), [{ message_id: 'msg_old_1', target_worker: 'dot' }]);
+@@ -91,7 +91,7 @@ try {
+     const breakId = insertBreak(old.db);
+     old.db.close();
+     const upgraded = new Store(file);
+-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 76);
++    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 77);
+     assert.deepEqual(rows(upgraded.db, 'SELECT request_id, target_worker, skipped_at FROM assignments ORDER BY request_id'),
+       [{ request_id: 'req_acme', target_worker: 'acme', skipped_at: null }, { request_id: 'req_dot', target_worker: 'dot', skipped_at: AT }], 'each row keeps its worker');
+     assert.deepEqual(rows(upgraded.db, 'SELECT message_id, target_worker FROM messages ORDER BY message_id'), [{ message_id: 'msg_acme', target_worker: 'acme' }, { message_id: 'msg_dot', target_worker: 'dot' }]);
+diff --git a/scripts/objectives-test.mjs b/scripts/objectives-test.mjs
+index 9642e6c..9e1c59c 100644
+--- a/scripts/objectives-test.mjs
++++ b/scripts/objectives-test.mjs
+@@ -34,11 +34,11 @@ try {
+     s.db.exec('DROP INDEX assignments_objective'); for(const c of ['objective_key','revision','task_kind','source']) s.db.exec(`ALTER TABLE assignments DROP COLUMN ${c}`);
+     s.db.exec('PRAGMA user_version=21'); s.db.close();
+     s=open('migrate');
+-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+     assert.deepEqual(Object.fromEntries(Object.entries(row(s,'req_old_1')).filter(([k])=>k!=='payload_hash')),{objective_key:null,revision:null,task_kind:null,source:null});
+     s.progress('req_old_1',claim.claim_id,'still mine','subject_a');
+     assert.equal(s.claims()[0].claim_id,claim.claim_id);
+-    s.db.close(); s=open('migrate'); assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76,'reopen re-ran the migration'); s.db.close();
++    s.db.close(); s=open('migrate'); assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77,'reopen re-ran the migration'); s.db.close();
+   }
+   pass('v22 migration adds nullable objective columns; existing rows stay null and existing claim_ids stay valid');
+ 
+diff --git a/scripts/pr-preflight-e2e.mjs b/scripts/pr-preflight-e2e.mjs
+index 270a04e..fcd6a61 100644
+--- a/scripts/pr-preflight-e2e.mjs
++++ b/scripts/pr-preflight-e2e.mjs
+@@ -93,6 +93,6 @@ process.stdout.write(JSON.stringify(observation));
+   // An expired preparation is cancelled as expired (by the sweep or by this claim) and the claim answers assignment_expired, never a generic preflight failure.
+   {const result=await rpc('claim',{request_id:expires.request_id,claimant:'pr-test'});assert.match(result.error||'',/^assignment_expired: /,JSON.stringify(result));assert.equal(countRows('claims',expires.request_id),0,'expired claim created claim');const row=await get(expires.request_id);assert.equal(row.body.status,'cancelled');assert.equal(row.body.cancelled_reason,'expired');}
+   assert.equal(calls(),beforeExpiredClaim,'expired task fetched PR');
+-  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,76);db.close();
++  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,77);db.close();
+   console.log('pr-preflight-e2e: PASS');
+ } finally {if(service&&service.exitCode===null){service.kill('SIGTERM');await new Promise(resolve=>service.once('exit',resolve));}fs.rmSync(home,{recursive:true,force:true});}
+diff --git a/scripts/priority-test.mjs b/scripts/priority-test.mjs
+index a84ed08..0efa07d 100644
+--- a/scripts/priority-test.mjs
++++ b/scripts/priority-test.mjs
+@@ -52,7 +52,7 @@ try {
+   legacy.exec('DROP INDEX assignments_pending_priority; ALTER TABLE assignments DROP COLUMN priority; PRAGMA user_version=18;');
+   legacy.close();
+   const migrated=new Store(copy);
+-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(migrated.db.prepare("SELECT priority FROM assignments WHERE request_id='req_legacy_shape'").get().priority,'normal','migration backfills existing assignments as normal');
+   migrated.db.close();
+   console.log('PASS priority ordering, yielding, lane-based background admission, status classes, and real-shaped v18 migration');
+diff --git a/scripts/relationship-migration-test.mjs b/scripts/relationship-migration-test.mjs
+index fac31a9..1bd30ca 100644
+--- a/scripts/relationship-migration-test.mjs
++++ b/scripts/relationship-migration-test.mjs
+@@ -35,7 +35,7 @@ try {
+ 
+   store=new Store(file);
+   const upgraded=snapshot(store.db);
+-  assert.equal(upgraded.version,76,'schema 69 must advance to 76 in one open');
++  assert.equal(upgraded.version,77,'schema 69 must advance to 77 in one open');
+   assert.deepEqual(upgraded.tables.relationships,[],'new relationships table must be empty');
+   assert.ok(upgraded.schema.find(row=>row.type==='table'&&row.name==='relationships'));
+   assert.ok(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='relationship_id'").get());
+@@ -58,6 +58,6 @@ try {
+ 
+   store.db.close();store=null;
+   store=new Store(file);
+-  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 76 must change nothing');
+-  console.log('MIGRATION: 69 -> 76; 1 C3-scoped grant preserved; reopen 76 unchanged');
++  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 77 must change nothing');
++  console.log('MIGRATION: 69 -> 77; 1 C3-scoped grant preserved; reopen 77 unchanged');
+ } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}
+diff --git a/scripts/resume-wake-test.mjs b/scripts/resume-wake-test.mjs
+index d63fb75..e6846a5 100644
+--- a/scripts/resume-wake-test.mjs
++++ b/scripts/resume-wake-test.mjs
+@@ -143,7 +143,7 @@ function acquisitionRegressions() {
+     migrating.db.close();
+     const migrated=new Store(migratingFile,{workers,now:()=>now});
+     try {
+-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76);
++      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,77);
+       assert.equal(migrated.get('req_legacy').claim.activity.acquisition_id,null);
+       assert.equal(migrated.get('req_legacy').claim.claim_id,legacyClaim.claim_id);
+       assert.equal(migrated.progress('req_legacy',legacyClaim.claim_id,'still valid','sub',false,'lark').recorded,true);
+diff --git a/scripts/schema-fixture-guard-test.mjs b/scripts/schema-fixture-guard-test.mjs
+index 5c4a156..ef0611d 100644
+--- a/scripts/schema-fixture-guard-test.mjs
++++ b/scripts/schema-fixture-guard-test.mjs
+@@ -80,7 +80,7 @@ try {
+   store.db.exec('PRAGMA user_version=55');
+   store.db.close();
+   store = new Store(file);
+-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.deepEqual({...store.db.prepare('SELECT claim_id,lease_ms,lease_deadline_at FROM claims WHERE request_id=?').get(assignment.request_id)}, {...beforeFixture, lease_deadline_at: new Date(Date.parse(store.db.prepare('SELECT last_claim_activity_at FROM claims WHERE request_id=?').get(assignment.request_id).last_claim_activity_at) + beforeFixture.lease_ms).toISOString()});
+   // Opening the store backfills a missing deadline from the claim's last activity and its lease duration.
+   assert.equal(store.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(assignment.request_id).claim_id, claim.claim_id);
+diff --git a/scripts/startup-import-recovery-test.mjs b/scripts/startup-import-recovery-test.mjs
+index 10f98b8..d73d2c4 100644
+--- a/scripts/startup-import-recovery-test.mjs
++++ b/scripts/startup-import-recovery-test.mjs
+@@ -64,7 +64,7 @@ try {
+   assert.equal(fs.existsSync(path.join(guardHome,'.config')),false,'refusal created key/config files');
+   const nondefault=path.join(guardHome,'fixtures/nondefault.db');dbFixture(nondefault,0);
+   const migrate=await run(['--input-type=module','-e',`import {Store} from ${JSON.stringify(path.join(root,'src/store.mjs'))}; new Store(${JSON.stringify(nondefault)}).db.close();`],{HOME:guardHome});
+-  assert.equal(migrate.code,0,migrate.stderr);assert.equal(version(nondefault),76);
++  assert.equal(migrate.code,0,migrate.stderr);assert.equal(version(nondefault),77);
+   for(const defaultIsSymlink of [true,false]) {
+     const linkedHome=makeHome(),relocated=path.join(linkedHome,'relocated'),defaultLink=path.join(linkedHome,'.local/share/dot-bridge');
+     fs.mkdirSync(path.dirname(defaultLink),{recursive:true});
+@@ -81,7 +81,7 @@ try {
+   const currentHome=makeHome(),currentDb=path.join(currentHome,'.local/share/dot-bridge/bridge.db');
+   fs.mkdirSync(path.dirname(currentDb),{recursive:true});
+   const current=await run(['--input-type=module','-e',`import {Store} from ${JSON.stringify(path.join(root,'src/store.mjs'))}; new Store(${JSON.stringify(currentDb)},{allowDefaultHomeMigration:true}).db.close(); new Store(${JSON.stringify(currentDb)}).db.close(); new Store(':memory:').db.close();`],{HOME:currentHome});
+-  assert.equal(current.code,0,current.stderr);assert.equal(version(currentDb),76);
++  assert.equal(current.code,0,current.stderr);assert.equal(version(currentDb),77);
+ 
+   const badKeysHome=makeHome(),badKeysConfig=path.join(badKeysHome,'.config/dot-bridge');
+   initAsFiles(badKeysConfig,{publicUrl:'http://127.0.0.1:9',allowHttp:true});fs.chmodSync(asFiles(badKeysConfig).jwks,0o644);
+@@ -97,7 +97,7 @@ try {
+   let serviceOut='',serviceErr='';service.stdout.setEncoding('utf8').on('data',s=>serviceOut+=s);service.stderr.setEncoding('utf8').on('data',s=>serviceErr+=s);
+   try {
+     const started=await new Promise(resolve=>{const timer=setTimeout(()=>resolve(false),8000);service.stdout.on('data',()=>{if(serviceOut.includes('MCP listening')){clearTimeout(timer);resolve(true);}});service.once('exit',()=>{clearTimeout(timer);resolve(false);});});
+-    assert.equal(started,true,serviceErr||serviceOut);assert.equal(version(serviceDb),76);
++    assert.equal(started,true,serviceErr||serviceOut);assert.equal(version(serviceDb),77);
+   } finally {await stopChild(service);}
+   console.log('PASS import is inert; invalid auth preserves schema 53; default-home guard refuses; current, nondefault and authorized migrations work');
+ } finally {clean();}
+diff --git a/scripts/submit-command-key-test.mjs b/scripts/submit-command-key-test.mjs
+index d6259b1..12cb297 100644
+--- a/scripts/submit-command-key-test.mjs
++++ b/scripts/submit-command-key-test.mjs
+@@ -139,7 +139,7 @@ if(process.argv[2]==='--race-child') {
+       console.log('PASS continuing subagent history: callers isolated; exact replay and original result survive restart');
+     }
+ 
+-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,77);
+     console.log('submit-command-key-test ok: exact durable receipt, intent and owner binding, legacy compatibility, atomic rollback, 12 concurrent SQLite writers');
+   } finally { s.db.close(); fs.rmSync(root,{recursive:true,force:true}); }
+ }
+diff --git a/scripts/submit-delivery-e2e.mjs b/scripts/submit-delivery-e2e.mjs
+index ddaa47d..a16782c 100644
+--- a/scripts/submit-delivery-e2e.mjs
++++ b/scripts/submit-delivery-e2e.mjs
+@@ -39,7 +39,7 @@ function migrateExistingCopy() {
+   chmodSync(`${copy}.secrets`,0o700);
+   chmodSync(`${copy}.secrets/storage.key`,0o600);
+   const migrated=new Store(copy);
+-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,76,'migration version');
++  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,77,'migration version');
+   assert.equal(migrated.get(oldId).delivery_mode,'t3:mcp:12345678-1234-1234-1234-123456789abc','legacy delivery');
+   migrated.db.close();
+ }
+diff --git a/scripts/t3-grant-migration-test.mjs b/scripts/t3-grant-migration-test.mjs
+index d05b73a..7bbf65f 100644
+--- a/scripts/t3-grant-migration-test.mjs
++++ b/scripts/t3-grant-migration-test.mjs
+@@ -28,7 +28,7 @@ try {
+   store.db.close();
+   store=new Store(file);
+   const after=snapshot(store.db);
+-  assert.equal(after.version,76,'schema 68 must advance through the current migrations to 76');
++  assert.equal(after.version,77,'schema 68 must advance through the current migrations to 77');
+   const grant=after.tables.tool_grants[0];
+   assert.equal(grant.scope,null);
+   assert.deepEqual(after.tables.tool_grants.map(({scope,...row})=>row),before.tables.tool_grants);
+@@ -38,6 +38,6 @@ try {
+   assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+   store.db.close();
+   store=new Store(file);
+-  assert.deepEqual(snapshot(store.db),after,'reopening schema 76 must change nothing');
+-  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 76 unchanged`);
++  assert.deepEqual(snapshot(store.db),after,'reopening schema 77 must change nothing');
++  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 77 unchanged`);
+ } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}
+diff --git a/scripts/t3-wake-fence-e2e.mjs b/scripts/t3-wake-fence-e2e.mjs
+index 9d235d8..24bd3f6 100644
+--- a/scripts/t3-wake-fence-e2e.mjs
++++ b/scripts/t3-wake-fence-e2e.mjs
+@@ -307,9 +307,9 @@ if(sub==='inspect'||sub==='read') {
+     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
+     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
+     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
+-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 76, 'schema version is not 76');
++    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 77, 'schema version is not 77');
+   } finally { reopened.db.close(); }
+-  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 76');
++  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 77');
+   console.log('t3-wake-fence e2e passed');
+ } catch (error) { console.error(`FAIL ${error.stack || error}`); process.exitCode = 1; }
+ finally {
+diff --git a/scripts/tool-registry-test.mjs b/scripts/tool-registry-test.mjs
+index cbda10f..40031a9 100644
+--- a/scripts/tool-registry-test.mjs
++++ b/scripts/tool-registry-test.mjs
+@@ -1108,7 +1108,7 @@ test('lease: a database with the old table shape gains the column and an old pen
+   first.db.close();
+   const store = new Store(dbPath);
+   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='lease_expires_at'").get());
+-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 76);
++  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 77);
+   let runs = 0;
+   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
+   registry.register(spec()); registry.grant('echo_tool', 'dot');
+diff --git a/scripts/wake-test.mjs b/scripts/wake-test.mjs
+index f2ef140..76c1b28 100644
+--- a/scripts/wake-test.mjs
++++ b/scripts/wake-test.mjs
+@@ -362,7 +362,7 @@ try {
+     preWorkerFixture(s);
+     s.db.exec('ALTER TABLE notifications DROP COLUMN covers; PRAGMA user_version=22;');s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'migration version');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'migration version');
+     assert(s.db.prepare("SELECT count(*) n FROM notifications WHERE covers IS NOT NULL").get().n===0,'old rows got covers');
+     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id&&s.claims()[0].epoch===1,'claim lost in migration');
+     s.progress('m1',c.claim_id,'still valid','local-principal');
+@@ -381,7 +381,7 @@ try {
+     s.db.exec(`DROP INDEX notifications_request_state;DROP INDEX notifications_wake_gate;DROP INDEX notifications_wake_time;DROP INDEX notifications_wake_latest;
+       ALTER TABLE notifications DROP COLUMN wake_kind;PRAGMA user_version=23;`);s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'migration 24 version');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'migration 24 version');
+     const kinds=s.db.prepare("SELECT kind,request_id,wake_kind FROM notifications ORDER BY rowid").all().map(r=>`${r.kind}:${r.request_id}:${r.wake_kind}`).join(',');
+     assert(kinds==='event:n1:submit,event:n2:submit,event:n1:owner_note,event:null:message','wake_kind backfill: '+kinds);
+     const indexes=s.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'notifications_%' ORDER BY name").all().map(r=>r.name).join(',');
+diff --git a/scripts/work-order-test.mjs b/scripts/work-order-test.mjs
+index 0f80c16..aebe986 100644
+--- a/scripts/work-order-test.mjs
++++ b/scripts/work-order-test.mjs
+@@ -491,7 +491,7 @@ try {
+   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
+   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
+   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
+-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,77); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
+   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
+   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');
+diff --git a/scripts/worker-break-test.mjs b/scripts/worker-break-test.mjs
+index 877ee0a..55d0670 100644
+--- a/scripts/worker-break-test.mjs
++++ b/scripts/worker-break-test.mjs
+@@ -404,7 +404,7 @@ try {
+     // The rewound fixture carries the break table under its original name.
+     s.db.exec('DROP TABLE break_notices; DROP TABLE dot_breaks; DROP TABLE worker_calls; PRAGMA user_version=24;');s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'migration 25+26+27 version');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'migration 25+26+27 version');
+     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id&&s.claims()[0].epoch===1,'claim lost in migration 25');
+     s.progress('m1',c.claim_id,'still valid','local-principal');
+     call(s);s.setBreak('after migration');
+@@ -424,7 +424,7 @@ try {
+       CREATE INDEX worker_calls_minute ON worker_calls(minute); PRAGMA user_version=25;`);
+     s.db.prepare('INSERT INTO worker_calls VALUES(?,?,?)').run('dot',Math.floor((T-30*MIN)/60000),7);s.db.close();
+     s=new Store(file,{now:()=>now,limits});
+-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'migration 26 version');
++    assert(s.db.prepare('PRAGMA user_version').get().user_version===77,'migration 26 version');
+     const rows=s.db.prepare('SELECT subject,tool,count,bytes FROM worker_calls').all().map(r=>({...r}));
+     assert(JSON.stringify(rows)==='[{"subject":"dot","tool":"unrecorded","count":7,"bytes":null}]','migrated rows: '+JSON.stringify(rows));
+     assert(s.db.prepare("SELECT 1 FROM sqlite_master WHERE name='worker_calls_minute'").get(),'minute index lost');
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+index fdd6467..84f8083 100644
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -128,7 +128,7 @@ for (const active of [true, 'absent', null]) {
+     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
+     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
+     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
+-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,77);
+     store.setBreak('primary new hold');
+     store.recordWorkerCall('secondary-fixture','list_pending','lark');
+     assert.equal(store.holdingBreak('lark'),null);
+diff --git a/scripts/worker-isolation-test.mjs b/scripts/worker-isolation-test.mjs
+index 1a4add5..e0cce0c 100644
+--- a/scripts/worker-isolation-test.mjs
++++ b/scripts/worker-isolation-test.mjs
+@@ -1553,13 +1553,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
+   }
+   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
+   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
+-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
++  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
+ });
+ 
+ await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
+   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
+-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
++  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
+ });
+ 
+@@ -1567,7 +1567,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
+   const file=path.join(root,'review-v35.db'),old=new Store(file);
+   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
+   const next=new Store(file);
+-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
++  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,77);
+   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
+ });
+ 
+@@ -1585,7 +1585,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
+   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
+ });
+ 
+-await historicalCheck('v0.2.0 live claim survives upgrade to schema 76',['v0.2.0'], async () => {
++await historicalCheck('v0.2.0 live claim survives upgrade to schema 77',['v0.2.0'], async () => {
+   const OldStore = await baseStore('v0.2.0');
+   const file = path.join(root, 'upgrade-020-live-claim.db');
+   const now = Date.parse('2026-11-01T00:00:00Z');
+@@ -1616,7 +1616,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 76',['v0.2.0
+     old.db.close(); old = null;
+ 
+     current = new Store(file, options);
+-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,76);
++    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,77);
+     const migrated = current.get(inFlight);
+     assert.equal(migrated.status, 'claimed');
+     assert.equal(migrated.claim.state, 'active');
+diff --git a/src/batch-acquisition.test.mjs b/src/batch-acquisition.test.mjs
+index b46bc03..e6a51b3 100644
+--- a/src/batch-acquisition.test.mjs
++++ b/src/batch-acquisition.test.mjs
+@@ -37,6 +37,57 @@ const take=(store,opts=options)=>(id,acquisition_id,mode)=>
+ const impossible=()=>assert.fail('no callback may create more claims');
+ const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
+ 
++test('ordinary progress records liveness but only recent grant work renews its lease',t=>{
++  const a='only_progress_fixture',b='recent_work_fixture';
++  const {store,advance}=fixture(t,[a,b]);
++  const claim=take(store,{leaseMs:3_600_000});
++  const held=claim(a,'idle-work','queued');
++  const active=claim(b,'working','queued');
++  const deadline=id=>store.get(id).claim.lease_expires_at;
++  const original=deadline(a);
++  advance(16*60_000);
++  store.progress(a,held.claim_id,'First note without work',subject,false,worker);
++  assert.equal(deadline(a),original);
++  advance(43*60_000);
++  store.progress(a,held.claim_id,'Still here',subject,false,worker);
++  assert.equal(deadline(a),original);
++  assert.equal(store.get(a).progress.at(-1).note,'Still here');
++  assert.equal(store.recordSuccessfulClaimWork(b,held.claim_id,subject,worker),false);
++  assert.equal(store.recordSuccessfulClaimWork(b,active.claim_id,subject,worker),true);
++  const workDeadline=deadline(b);
++  advance(10_000);
++  store.progress(b,active.claim_id,'Processing checked input',subject,false,worker);
++  assert.ok(deadline(b)>workDeadline);
++  advance(51_000);
++  store.sweepStaleLeases();
++  assert.equal(store.get(a).status,'queued');
++  assert.equal(store.get(b).status,'claimed');
++});
++
++test('ordinary fresh claims fill available slots before any lane reports work',async t=>{
++  const ids=['uncapped_first_fixture','uncapped_second_fixture','uncapped_third_fixture'];
++  const {store}=fixture(t,ids);
++  const reply=await store.claimBatch({...options,next:3,available:3,acquisitionId:'uncapped-fixture'},take(store));
++  assert.deepEqual(reply.claims.map(x=>x.request_id),ids);
++  assert.ok(reply.acquisition_receipt.slots.every(x=>x.status==='granted'));
++});
++
++test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
++  const ids=['capped_first_fixture','capped_second_fixture','capped_third_fixture'];
++  const {store}=fixture(t,ids,{limits:{maxUnstartedClaims:2}});
++  const batch={...options,next:3,available:3,acquisitionId:'cap-fixture'};
++  const first=await store.claimBatch(batch,take(store));
++  assert.equal(first.claims.length,2);
++  assert.equal(first.acquisition_receipt.slots[2].reason,'unstarted_claim_limit');
++  const retry=await store.claimBatch(batch,take(store));
++  assert.deepEqual(retry.acquisition_receipt,first.acquisition_receipt);
++  const pending=first.acquisition_receipt.slots[2].request_id;
++  assert.equal(store.get(pending).status,'queued');
++  const started=first.claims[0];
++  assert.equal(store.recordSuccessfulClaimWork(started.request_id,started.claim_id,subject,worker),true);
++  assert.ok(take(store)(pending,'after-start','queued').claim_id);
++});
++
+ test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
+   const {store,open}=fixture(t,['batch_zero_fixture']);
+   const empty=await store.claimBatch({...options,available:0},impossible);
+diff --git a/src/server.mjs b/src/server.mjs
+index 9557449..887b31b 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -366,7 +366,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
+         if(JSON.stringify(redactOutput(result))!==JSON.stringify(result)) throw new Error('scoped input encoding refused');
+         const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
+         recordOnRead(()=>store.inTransaction(()=>{
+-          store.touchClaim(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
++          store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
+           store.recordScopedInputChunk(requestId,{
+             epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
+             chunkCount:Math.ceil(bytes.length/scopedSourceChunk),
+@@ -1532,6 +1532,13 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
+     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
+     if(typeof result?.error==='string') error=redactNote(result.error);
+     else error=skippedCheckActivity(name,result);
++    const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
++      (name==='list_files'&&Array.isArray(result?.files)&&result.files.length>0)||
++      (name==='apply_patch'&&Array.isArray(result?.files)&&result.files.length>0);
++    if(error===null&&worked&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
++      try { store.recordSuccessfulClaimWork(a.request_id,a.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
++      catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
++    }
+     return result;
+   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
+   finally {
+@@ -1921,8 +1928,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+       return patchResult;
+     }
+-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
+-    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
++    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,connectionId);
++    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker,null,connectionId);
+     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
+   }
+ }
+diff --git a/src/store.mjs b/src/store.mjs
+index 75bd8ed..9696021 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -78,7 +78,7 @@ function waiterOwnerGone(attemptId) {
+   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
+ }
+ 
+-const SUPPORTED_SCHEMA_VERSION = 76;
++const SUPPORTED_SCHEMA_VERSION = 77;
+ const ADMISSION_RESERVATION_MS = 15_000;
+ const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
+ function systemBootId() {
+@@ -252,6 +252,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
+   if(value.worker_claim_lease_ms===null||typeof workerClaimLeaseMs!=='object'||Array.isArray(workerClaimLeaseMs)||
+     Object.entries(workerClaimLeaseMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
+     throw new Error('invalid worker_claim_lease_ms');
++  const maxUnstartedClaims=value.max_unstarted_claims??0;
++  if(!Number.isSafeInteger(maxUnstartedClaims)||maxUnstartedClaims<0||maxUnstartedClaims>8)throw new Error('invalid max_unstarted_claims');
++  const recentClaimWorkMs=value.recent_claim_work_ms??900000;
++  if(!Number.isSafeInteger(recentClaimWorkMs)||recentClaimWorkMs<60000||recentClaimWorkMs>604800000)throw new Error('invalid recent_claim_work_ms');
+   const workerHeartbeatMs=value.worker_heartbeat_ms??{};
+   if(value.worker_heartbeat_ms===null||typeof workerHeartbeatMs!=='object'||Array.isArray(workerHeartbeatMs)||
+     Object.entries(workerHeartbeatMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
+@@ -309,7 +313,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
+   if(!Number.isInteger(maxResponseBytesPerHour)||maxResponseBytesPerHour<100000||maxResponseBytesPerHour>1000000000) throw new Error('invalid max_response_bytes_per_hour');
+   const maxResponseBytesPer24h=value.max_response_bytes_per_24h??defaultRedeliveryLimits.maxResponseBytesPer24h;
+   if(!Number.isInteger(maxResponseBytesPer24h)||maxResponseBytesPer24h<1000000||maxResponseBytesPer24h>10000000000) throw new Error('invalid max_response_bytes_per_24h');
+-  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
++  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+ }
+ 
+ // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
+@@ -1151,6 +1155,11 @@ export class Store {
+         at TEXT NOT NULL
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
++      if(version<77) {
++        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='last_successful_work_at'").get())
++          this.db.exec('ALTER TABLE claims ADD COLUMN last_successful_work_at TEXT');
++        this.db.exec('PRAGMA user_version=77;');
++      }
+       setupContinuingEvents(this.db);
+       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+@@ -2646,8 +2655,32 @@ export class Store {
+     const c=this.liveHeldClaim(id,claimId,subject,worker);
+     if(!c)return false;
+     authorize?.(c);
+-    const deadline=this.refreshClaimActivity(id,claimId);
+-    return deadline!==null&&deadline>this.leaseExpiresAt(c);
++    this.observeClaimActivity(id,claimId);
++    return false;
++  }
++  observeClaimActivity(id,claimId) {
++    this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
++  }
++  hasRecentClaimWork(claim) {
++    const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
++    return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
++  }
++  recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
++    const claim=this.liveHeldClaim(id,claimId,subject,worker);
++    if(!claim||this.isProtocolJob(id))return false;
++    this.assertMutationConnection(id,claim,connectionId);
++    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
++    this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
++    this.refreshClaimActivity(id,claimId);
++    return true;
++  }); }
++  assertUnstartedClaimRoom(subject,worker,id) {
++    const max=this.limits.maxUnstartedClaims??0;
++    if(max===0)return;
++    if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
++    const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.subject=? AND c.worker=? AND c.request_id<>? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL").all(subject,worker,id);
++    if(held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length>=max)
++      throw Object.assign(new Error('unstarted_claim_limit: unstarted claim allowance exhausted; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
+   }
+   refreshClaimActivity(id,claimId) {
+     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+@@ -2696,7 +2729,7 @@ export class Store {
+     this.markNotesSeen(id,subject,worker);
+     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
+     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
+-    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
++    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
+     return true;
+   }); }
+   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
+@@ -3543,7 +3576,7 @@ export class Store {
+       await this.batchSettlements.get(key);
+     } else {
+       const settle=Promise.resolve().then(async()=>{
+-        const refused=new Set();
++        const refused=new Map();
+         try {
+           for(const [slot,id] of plan.ids.entries()) {
+             if(this.batchPlan(key).settlement.sealed) break;
+@@ -3554,11 +3587,13 @@ export class Store {
+                 firstReplies.set(id,reply);
+                 continue;
+               }
+-            } catch { /* The durable slot tells whether this failure followed a grant. */ }
++            } catch(error) {
++              if(error?.code==='unstarted_claim_limit') refused.set(slot,'unstarted_claim_limit');
++            }
+             // If a grant committed before the reply failed, preserve the issued prefix.
+             // A refusal before commit affects only this slot, not the remaining planned jobs.
+             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
+-            refused.add(slot);
++            if(!refused.has(slot))refused.set(slot,'claim_refused');
+           }
+         } finally {this.sealBatchPlan(key,refused);}
+       });
+@@ -3596,7 +3631,7 @@ export class Store {
+       const plan=this.batchPlan(key);
+       if(!plan.settlement||plan.settlement.sealed) return plan;
+       plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
+-        ...slot,status:'not_granted',reason:refused?.has(slot.slot)?'claim_refused':'interrupted'
++        ...slot,status:'not_granted',reason:refused?.get(slot.slot)??'interrupted'
+       });
+       plan.settlement.sealed=true;
+       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
+@@ -3834,6 +3869,7 @@ export class Store {
+     const reserved=this.admissionReservation(worker);
+     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
+     if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
++    this.assertUnstartedClaimRoom(subject,worker,id);
+     this.assertClaimGap(id,subject,worker,active);
+     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
+     if(preflight) this.clearPrClaimMismatch(id,preflight);
+@@ -3841,7 +3877,7 @@ export class Store {
+     const claimId=`claim_${randomUUID()}`;
+     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+     if(old) {
+-      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
++      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
+       this.rebindClaim(id,claimId);
+     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
+     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
+@@ -3887,8 +3923,9 @@ export class Store {
+   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null) {
+     this.assertAttachmentRecipientQualified(old.request_id);
+     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
++    if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
+     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+-    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
++    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
+     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
+     this.rebindClaim(id,claimId);
+     return {claimId,at,epoch};
+@@ -4199,7 +4236,9 @@ export class Store {
+     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,this.stamp(),worker);
+     this.recordClaimDenials(id,note,worker);
+     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=?').run(this.stamp(),id);
+-    this.refreshClaimActivity(id,claim.claim_id);
++    if(question&&!this.isProtocolJob(id))this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claim.claim_id);
++    if(question||this.hasRecentClaimWork(claim)||this.isProtocolJob(id))this.refreshClaimActivity(id,claim.claim_id);
++    else this.observeClaimActivity(id,claim.claim_id);
+     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
+     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
+     if(isBlocker) {
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index 75d45d3..d83dfbe 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -1195,7 +1195,7 @@ export class Workspace {
+       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
+     return evidence;
+   }
+-  async check(requestId,claimId,subject,checkId,worker='dot') {
++  async check(requestId,claimId,subject,checkId,worker='dot',connectionId=undefined) {
+     const context=this.context(requestId,claimId,subject,false,worker);
+     const filtered=isFilteredHostRead(context.a.assignment);
+     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
+@@ -1335,7 +1335,7 @@ export class Workspace {
+       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
+         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
+         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
+-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff);
++      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
+       this.reconcileHostStops(requestId);
+       return saved;
+     } catch(error) {
+@@ -1414,7 +1414,7 @@ export class Workspace {
+   }
+   // Classify original output before redacting metadata and storing the row atomically;
+   // preview truncation must not discard skipped-segment metadata.
+-  recordCheckResult(result,output,checkedDiff=result.diff_sha256) {
++  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
+     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
+     this.store.transaction(()=>{
+       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
+@@ -1424,6 +1424,8 @@ export class Workspace {
+         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
+       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
+       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
++      if(type==='check_passed'&&connectionId!==undefined)
++        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
+     });
+     return saved;
+   }
+@@ -1509,10 +1511,10 @@ export class Workspace {
+     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+     return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
+   }
+-  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
+-    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation));
++  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
++    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
+   }
+-  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
++  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
+     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
+     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
+     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
+@@ -1579,6 +1581,9 @@ export class Workspace {
+       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
+     }
+     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
++    // Replay returns above. Only the first nonempty seal, after digest validation, records work.
++    if(final&&size>0&&connectionId!==undefined)
++      this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
+     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
+   }
+   artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }

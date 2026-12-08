@@ -1,0 +1,134 @@
+diff --git a/scripts/continuing-checkpoint-journey.test.mjs b/scripts/continuing-checkpoint-journey.test.mjs
+index dd358a9..cf270a2 100644
+--- a/scripts/continuing-checkpoint-journey.test.mjs
++++ b/scripts/continuing-checkpoint-journey.test.mjs
+@@ -151,3 +151,129 @@ test('only a current same-recipient claim can read the authoritative prior resul
+   store.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(store.stamp(),'fixture relation');
+   assert.equal(current(after,reclaimed).predecessor.reason,'recipient_unavailable');
+ });
++
++test('Muse long run recovers one exact result after multiple expired attempts under the same job and handle',t=>{
++  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-long-run-'));
++  const dbPath=path.join(dir,'bridge.db');
++  let now=Date.parse('2026-11-18T10:00:00Z');
++  const open=()=>new Store(dbPath,{now:()=>now,resumeIdleMs:0});
++  let store=open();
++  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
++  const job='fixture_muse_long_run',handle='sg_'+'m'.repeat(30);
++  const owner='fixture Muse parent',subject='fixture subject';
++  const assignment={schema_version:1,request_id:job,brief:'Complete the whole synthetic Muse task.',inputs:[],
++    expected_output:'One exact final result',execution_scope:'read-only'};
++  const submit=()=>store.submit(assignment,{mode:'none'},null,owner,false,null,'normal',null,assignment,null,
++    undefined,null,'none',null,null,'fixture-muse-long-run-submit',null,null,null,null,null,null,undefined,
++    undefined,{id:handle});
++  const submitted=submit();
++  assert.equal(submitted.request_id,job);
++  assert.equal(submitted.subagent_id,handle);
++  // An exact submit retry must keep the original job and handle, not mint a replacement identity.
++  assert.deepEqual(submit(),{...submitted,duplicate:true});
++  const provisional=[1,2].map(n=>`PROVISIONAL attempt ${n} result: not the owner result`);
++  const exact='Exact final Muse result ☕\r\n  recovered once.\n';
++  const grants=[];
++  const parentView=()=>store.subagentHistory(handle,owner);
++  const assertNoOwnerResult=()=>{
++    const history=parentView();
++    assert.equal(history.subagent_id,handle);
++    assert.equal(history.work.length,1);
++    assert.equal(history.work[0].request_id,job);
++    assert.equal(history.work[0].report,null);
++    assert.equal(store.get(job).report,null);
++    assert.equal(store.continuingEvents(job,owner).events.some(event=>event.kind==='completed'),false);
++  };
++  assertNoOwnerResult();
++  for(const attempt of [1,2,3]) {
++    const grant=store.claim(job,`fixture provider run ${attempt}`,subject,8);
++    grants.push(grant);
++    assert.equal(grant.request_id,job);
++    assert.equal(grant.epoch,attempt);
++    assert.deepEqual(grant.assignment,assignment);
++    if(attempt>1) {
++      const stale=grants[attempt-2];
++      assert.notEqual(grant.claim_id,stale.claim_id);
++      // Current-run receipts start empty: a prior attempt's run receipt is not the current run's.
++      assert.deepEqual(store.get(job).worker_runs,[]);
++      assert.throws(()=>store.progress(job,stale.claim_id,'late provisional note',subject),
++        /claim_superseded|invalid claim/);
++      assert.throws(()=>store.finish(job,stale.claim_id,'completed','stale summary',provisional[attempt-2],subject),
++        /claim_superseded|invalid claim/);
++      assertNoOwnerResult();
++    }
++    const feed=store.continuingEvents(job,owner);
++    assert.equal(feed.job_id,job);
++    const accepted=feed.events.filter(event=>event.kind==='accepted');
++    assert.deepEqual(accepted.map(event=>event.epoch),grants.map(item=>item.epoch));
++    assert.equal(new Set(accepted.map(event=>event.attempt_id)).size,attempt);
++    assert.equal(feed.current_attempt_id,accepted.at(-1).attempt_id);
++    if(attempt<3) {
++      store.progress(job,grant.claim_id,provisional[attempt-1],subject);
++      const checkpoint=store.progress(job,grant.claim_id,'CHECKPOINT v1: '+JSON.stringify({
++        key:`attempt-${attempt}`,summary:`Attempt ${attempt} checkpoint; continue the same task.`,artifact_ids:[]}),subject);
++      assert.equal(checkpoint.checkpoint.epoch,attempt);
++      store.recordWorkerRuns(job,grant.claim_id,{runs:[{command:`fixture attempt ${attempt} check`,exit_code:0,
++        output_tail:`provisional run receipt ${attempt}`}],run_limit:null});
++      assert.deepEqual(store.get(job).worker_runs.map(run=>run.output_tail),[`provisional run receipt ${attempt}`]);
++      // Provisional progress, a checkpoint, and a run receipt are not an owner result.
++      assertNoOwnerResult();
++      now=Date.parse(store.get(job).claim.lease_expires_at);
++      assert.equal(store.workerRecovery(job,grant.claim_id,subject,'dot'),null);
++      store.db.close();
++      store=open();
++      assertNoOwnerResult();
++    } else {
++      const recovery=store.workerRecovery(job,grant.claim_id,subject,'dot');
++      assert.equal(recovery.kind,'open_work');
++      assert.equal(recovery.claim_epoch,3);
++      assert.equal(recovery.checkpoint.epoch,2);
++      assert.equal(recovery.checkpoint.summary,'Attempt 2 checkpoint; continue the same task.');
++      store.progress(job,grant.claim_id,'Current run is finishing the same task.',subject);
++      store.recordWorkerRuns(job,grant.claim_id,{runs:[{command:'fixture final check',exit_code:0,
++        output_tail:'current run receipt'}],run_limit:null});
++      assertNoOwnerResult();
++      const finished=store.finish(job,grant.claim_id,'completed','Exact final summary',exact,subject);
++      assert.equal(finished.request_id,job);
++      assert.equal(finished.result_authority,true);
++      const history=parentView();
++      assert.equal(history.subagent_id,handle);
++      assert.equal(history.work.length,1);
++      assert.equal(history.work[0].request_id,job);
++      assert.equal(history.work[0].status,'finished');
++      assert.equal(history.work[0].report.receipt_id,finished.receipt_id);
++      assert.equal(history.work[0].report.outcome,'completed');
++      assert.equal(history.work[0].report.summary,'Exact final summary');
++      assert.equal(history.work[0].report.result,exact);
++      for(const text of provisional) assert.ok(!history.work[0].report.result.includes(text));
++      const view=store.get(job);
++      assert.equal(view.request_id,job);
++      assert.deepEqual(view.assignment,assignment);
++      assert.equal(view.report.claim_id,grant.claim_id);
++      assert.equal(view.report.receipt_id,finished.receipt_id);
++      assert.equal(view.report.result,exact);
++      assert.deepEqual(view.worker_runs.map(run=>[run.command,run.exit_code,run.output_tail]),
++        [['fixture final check',0,'current run receipt']]);
++      assert.ok(view.progress.some(row=>row.note===provisional[0]));
++      assert.ok(view.progress.some(row=>row.note===provisional[1]));
++      const feedAfter=store.continuingEvents(job,owner);
++      const acceptedAfter=feedAfter.events.filter(event=>event.kind==='accepted');
++      const completed=feedAfter.events.filter(event=>event.kind==='completed');
++      assert.deepEqual(acceptedAfter.map(event=>event.epoch),[1,2,3]);
++      assert.equal(new Set(acceptedAfter.map(event=>event.attempt_id)).size,3);
++      assert.deepEqual(feedAfter.events.filter(event=>event.kind==='abandoned').map(event=>event.epoch),[1,2]);
++      assert.equal(completed.length,1);
++      assert.equal(completed[0].epoch,3);
++      assert.equal(completed[0].attempt_id,acceptedAfter[2].attempt_id);
++      assert.equal(feedAfter.current_attempt_id,completed[0].attempt_id);
++      assert.deepEqual(store.workerRecovery(job,grant.claim_id,subject,'dot'),
++        {kind:'completed_result',receipt_id:finished.receipt_id,outcome:'completed'});
++      const replay=store.finish(job,grant.claim_id,'completed','Exact final summary',exact,subject);
++      assert.equal(replay.receipt_id,finished.receipt_id);
++      assert.equal(replay.duplicate,true);
++      assert.throws(()=>store.finish(job,grants[1].claim_id,'completed','stale summary','replacement result',subject),
++        /claim_superseded|invalid claim/);
++      assert.equal(parentView().work[0].report.result,exact);
++    }
++  }
++});

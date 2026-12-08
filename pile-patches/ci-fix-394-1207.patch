@@ -1,0 +1,46 @@
+diff --git a/scripts/acp-review-test.mjs b/scripts/acp-review-test.mjs
+--- a/scripts/acp-review-test.mjs
++++ b/scripts/acp-review-test.mjs
+@@ -1739,18 +1739,28 @@
+     'no heartbeat notice after the cancel');
+ }));
+-registerCase(110, async () => fixture(async f => {
+-  const rid = 'review_cancel_progress';
+-  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+-  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during buffered progress`);
+-  await waitFor(() => f.rows.has(rid), 'submitted');
+-  f.rows.get(rid).progress = Array.from({ length: 5000 }, (_, i) =>
+-    ({ note: `Buffered progress ${i} ${'x'.repeat(200)}`, created_at: '2026-01-01T00:00:00Z' }));
+-  await waitFor(() => a.rawText('agent_message_chunk').includes('Buffered progress 0 '), 'buffered progress relay');
+-  a.cancel(sid);
+-  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+-  assert.doesNotMatch(a.rawText('agent_message_chunk'), /Buffered progress 4999 /,
+-    'buffered progress stops at the cancel');
+-  assert.ok((a.rawText('agent_message_chunk').match(/Buffered progress \d+ /g) ?? []).length < 5000);
+-}));
++registerCase(110, async () => {
++  // Hold the actual relay at its first awaited notification so cancellation
++  // is observed before it can start sending the rest of the buffered progress.
++  const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
++  const start = source.indexOf('async function relayProgress(');
++  const end = source.indexOf('\nasync function handleQuestions(', start);
++  assert.ok(start >= 0 && end > start);
++  const relay = new Function('publishPending', source.slice(start, end) + '\nreturn relayProgress;')(() => {});
++  const entered = deferred(), release = deferred(), sent = [];
++  const ctl = { pending: { progress_count: 0 }, cancelled: false };
++  const row = { progress: [{ note: 'first' }, { note: 'still buffered' }] };
++  const relaying = relay({}, ctl, async (type, text) => {
++    sent.push([type, text]);
++    if (sent.length === 1) {
++      entered.resolve();
++      await release.promise;
++    }
++  }, row);
++  await bounded(entered.promise);
++  ctl.cancelled = true;
++  release.resolve();
++  await bounded(relaying);
++  assert.deepEqual(sent, [['agent_message_chunk', 'first\n\n']], 'buffered progress stops at the cancel');
++});
+ registerCase(111, async () => fixture(async f => {
+   const rid = 'review_cancel_observations';

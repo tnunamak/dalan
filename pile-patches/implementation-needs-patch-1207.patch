@@ -1,0 +1,205 @@
+diff --git a/scripts/fixtures/catalog.golden.json b/scripts/fixtures/catalog.golden.json
+index 0338298..aa7887e 100644
+--- a/scripts/fixtures/catalog.golden.json
++++ b/scripts/fixtures/catalog.golden.json
+@@ -185,7 +185,7 @@
+    },
+    {
+     "name": "finish",
+-    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
++    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. If no safe, authorized patch is possible, finish blocked with a reason code and detail, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+diff --git a/src/server.mjs b/src/server.mjs
+index 9557449..77e3a3d 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,4 +1,5 @@
+ import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
++import {IMPLEMENTATION_PATCH_GUIDANCE,implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
+ import {skippedCheckActivity} from './check-response.mjs';
+ import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+@@ -654,7 +655,7 @@ const tools = [
+   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
+   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
+   ...questionDefinitions,
+-  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
++  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. '+IMPLEMENTATION_PATCH_GUIDANCE,inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
+   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
+   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
+   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
+@@ -1794,7 +1795,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
+-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker)};
++        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)};
+     }
+     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
+     case 'progress': {
+@@ -2393,10 +2394,11 @@ const adminServer=http.createServer(async(req,res)=>{
+       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
+       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
+       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
++      const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload)];
+       if(dryRun) {
+         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
+         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
+-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
++        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+       }
+       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
+       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
+@@ -2404,7 +2406,6 @@ const adminServer=http.createServer(async(req,res)=>{
+         return json(res,409,{error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
+           request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
+       }
+-      const submissionWarnings=order?.warnings??[];
+       const readiness=order?.check_readiness??null;
+       const preflight=order?.preflight??null;
+       const defaultValidity=order?.defaultValidity??null;
+diff --git a/src/store.mjs b/src/store.mjs
+index 75bd8ed..17b3dc0 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,5 +1,6 @@
+ import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+ import {checkFinishResult} from './finish-result.mjs';
++import {implementationGuidance,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+@@ -3463,11 +3464,11 @@ export class Store {
+     if(this.workerHeartbeatMs(worker)===null||!claimId) return {};
+     return this.workerHeartbeatFields(worker,this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND worker=? AND state='active'").get(id,claimId,worker));
+   }
+-  guidanceFor(worker) {
++  guidanceFor(worker,assignment) {
+     const base=this.workers.workers.get(worker)?.guidance==='resume'?`${workerGuidance} ${resumeNudge(this.resumeIdleMs()||defaultResumeIdleMs)}`:workerGuidance;
+     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
+     const heartbeat=this.workerHeartbeatMs(worker);
+-    return heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`;
++    return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment);
+   }
+   claimGapRemainingMs(id,subject,worker,active) {
+     const gap=this.workerClaimGapMs(worker);
+@@ -3811,7 +3812,7 @@ export class Store {
+     if(this.isExactClaimRetry(old,claimant,subject,acquisitionId)) {
+       this.assertRetryConnection(id,old,worker,connectionId);
+       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
+-      return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker),...this.destinationClaimFields(id)};
++      return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
+     }
+     this.requireRepositoryReady(JSON.parse(a.payload),worker);
+     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
+@@ -3854,7 +3855,7 @@ export class Store {
+     this.markBatchGrant(id,acquisitionId,batchMode);
+     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
+     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
+-    return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
++    return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+   }
+   // Resume wake: the same worker and subject claims its own idle claim. The claim moves to a new claim_id and the next epoch in one
+   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
+@@ -3873,7 +3874,7 @@ export class Store {
+     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
+     this.markBatchGrant(id,acquisitionId,batchMode);
+     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
+-    return {request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker),...this.destinationGrantedInTransaction(id)};
++    return {request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+   }
+   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
+   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
+@@ -3913,7 +3914,7 @@ export class Store {
+       this.advanceProtocolRevisionInTransaction(id);
+       this.protocolEventInTransaction(id,'claimed',{claim_id:claimId,resumed:true},old.epoch+1);
+     }
+-    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:workerGuidance,...this.destinationGrantedInTransaction(id)};
++    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+   })); }
+   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
+   abandon(id,{actor='operator',reason='abandoned',fence=null}={}) { return this.transaction(() => {
+@@ -4293,9 +4294,9 @@ export class Store {
+     const submittedOutcome=outcome;
+     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
+     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+-    if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); return {receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
++    if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
+     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
+-    const a=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
++    const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
+     if(a.status==='cancelled') {
+       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
+@@ -4315,6 +4316,8 @@ export class Store {
+         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
+     }
+     if(captureEvidence) evidence=captureEvidence();
++    const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
++    if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
+     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+     const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+     // Authorize and timestamp the report at the insert, after evidence capture.
+@@ -4330,7 +4333,7 @@ export class Store {
+     this.suppressFinishedQuestions(id);
+     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
+     this.laneFreed();
+-    return {receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
++    return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
+   }
+   armFacadeWithdrawal(id, intent) {
+     return this.transaction(() => {
+diff --git a/src/implementation-patch-guidance.mjs b/src/implementation-patch-guidance.mjs
+new file mode 100644
+index 0000000..3672687
+--- /dev/null
++++ b/src/implementation-patch-guidance.mjs
+@@ -0,0 +1,21 @@
++// Worker guidance and advisory evidence only; neither changes scope or admission.
++export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. If no safe, authorized patch is possible, finish blocked with a reason code and detail, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
++export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
++
++export function implementationGuidance(base,assignment) {
++  return assignment?.execution_scope==='implementation'?base+' '+IMPLEMENTATION_PATCH_GUIDANCE:base;
++}
++
++export function implementationSubmissionWarnings(assignment) {
++  return assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
++    Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
++    ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[];
++}
++
++export function implementationCompletionWarning(executionScope,outcome,evidence) {
++  if(executionScope!=='implementation'||outcome!=='completed')return null;
++  const patch=evidence?.patch_artifact;
++  if(patch?.kind==='patch'&&Number.isSafeInteger(patch.size)&&patch.size>0&&
++    patch.size===evidence.diff_bytes&&patch.sha256===evidence.diff_sha256&&/^[a-f0-9]{64}$/.test(patch.sha256))return null;
++  return {code:'implementation_patch_not_proven',message:'Completed implementation has no nonempty bridge-verified workspace patch. A separate sealed upload, if present, was not classified as a patch by this check.'};
++}
+diff --git a/src/implementation-patch-guidance.test.mjs b/src/implementation-patch-guidance.test.mjs
+new file mode 100644
+index 0000000..56dc0f0
+--- /dev/null
++++ b/src/implementation-patch-guidance.test.mjs
+@@ -0,0 +1,19 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {implementationGuidance,implementationSubmissionWarnings,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
++
++test('multi-result re-cut needs a patch even when dispositions come first',()=>{
++  const idList=Array.from({length:2200},(_,i)=>'result-'+i+': re-derive the intended behavior').join('\n');
++  const assignment={execution_scope:'implementation',brief:'Report every disposition first; patch still-applicable changes.\n'+idList};
++  assert.match(implementationGuidance('Observe scope.',assignment),/sealed patch is required/);
++  assert.match(implementationGuidance('Observe scope.',assignment),/dispositions never replace/);
++  assert.equal(implementationSubmissionWarnings(assignment)[0]?.code,'implementation_brief_large');
++  assert.deepEqual(implementationSubmissionWarnings({...assignment,execution_scope:'read-only'}),[]);
++  const notes='result-1 applied\nresult-2 not applied: no longer relevant';
++  const digest='a'.repeat(64);
++  const evidence=(size)=>({diff_bytes:size,diff_sha256:digest,patch_artifact:{kind:'patch',size,sha256:digest}});
++  assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(0))?.code,'implementation_patch_not_proven');
++  assert.match(notes,/not applied: no longer relevant/);
++  assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(42)),null);
++  assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
++});

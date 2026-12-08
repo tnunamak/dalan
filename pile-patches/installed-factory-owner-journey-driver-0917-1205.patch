@@ -1,0 +1,470 @@
+diff --git a/integrations/harnesses/factory/README.md b/integrations/harnesses/factory/README.md
+index abe9c93..b616d74 100644
+--- a/integrations/harnesses/factory/README.md
++++ b/integrations/harnesses/factory/README.md
+@@ -1,3 +1,5 @@
+ # Factory Droid: Dalan
+ 
+ In an approved local project, install this package's profile under `.factory/droids/`, merge its Dalan entry into `.factory/mcp.json`, and copy the canonical `../shared/SKILL.md` byte-for-byte to `.factory/skills/dalan/SKILL.md`. Do not replace rest of config or use a different server. Confirm the Dalan tools through `/mcp` and the profile through `/droids`. Submit through Task and save its native session identifier; use Task.resume on that original identifier to continue. Dalan's durable IDs remain authoritative across host restart. Worker is noninteractive; relay questions to the parent. Exact output and background completion must be measured with one approved real task before certification. [Official subagent and Task fields](https://docs.factory.com/harness/subagents) · [MCP config](https://docs.factory.com/harness/mcp).
++
++Owner-host qualification driver: from a checkout with dependencies installed (`npm ci --ignore-scripts`), run `node integrations/harnesses/factory/owner-journey-driver.mjs`. It drives the installed `droid` binary (`droid exec -o json`, then `droid exec -s <session> -o json`) with the packaged dalan droid against a disposable loopback bridge and inert worker, and only passes on the original request_id/subagent_id, stored receipt, exact result bytes, and a distinct same-handle follow-up. Exit 2 with a disposition JSON means the installed tool/config/native bridge was unavailable; that is not qualification.
+diff --git a/integrations/harnesses/factory/owner-journey-driver.mjs b/integrations/harnesses/factory/owner-journey-driver.mjs
+new file mode 100644
+index 0000000..fc6992f
+--- /dev/null
++++ b/integrations/harnesses/factory/owner-journey-driver.mjs
+@@ -0,0 +1,332 @@
++// Bounded owner-host qualification driver for the installed Factory Dalan package.
++//
++// It starts a disposable loopback Dalan bridge in a temporary home, pairs an
++// inert demo worker through the real OAuth flow, installs only the packaged
++// Factory entry into a temporary project, and drives the installed droid
++// binary through one offer/wait journey plus one distinct same-handle
++// follow-up. The host user's real Factory configuration is not edited: the
++// package is project-local and the Dalan MCP command is a shim pinned to the
++// disposable bridge home. A package check alone is not qualification; this
++// driver only passes when the installed tool returns the original request_id,
++// subagent_id, stored report receipt, and exact result bytes, then a distinct
++// follow-up on the same Dalan handle. It fails clearly (exit 2, disposition
++// JSON on stdout) when the installed tool, its required configuration/auth, or
++// the native bridge connection is unavailable. No production bridge is used.
++import { spawn, spawnSync } from 'node:child_process';
++import { randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import net from 'node:net';
++import os from 'node:os';
++import path from 'node:path';
++import { pathToFileURL } from 'node:url';
++import { beginPairing, openSession, DEMO_REDIRECT } from '../../../src/demo-worker.mjs';
++
++export const TOOLS = ['dalan_work_offer', 'dalan_work_recover', 'dalan_work_follow',
++  'dalan_work_questions', 'dalan_work_answer', 'dalan_wait'];
++export const HARNESS = 'factory';
++export const NATIVE_ENTRY = 'factory-droid:dalan';
++const WORKER = 'qualification';
++const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
++const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
++
++export class JourneyError extends Error {
++  constructor(disposition, message) { super(message); this.disposition = disposition; }
++}
++
++// Map a failed installed-tool run to a stable disposition. Anything that
++// looks like missing tool/config/auth/MCP is a host setup failure, never a
++// pass and never a reason to fall back to a different route.
++export function classifyDisposition(text = '') {
++  const t = String(text);
++  if (/ENOENT|command not found|not recognized as|no such file/i.test(t)) return 'installed_tool_unavailable';
++  if (/not logged in|login required|unauthori[sz]ed|authentication|auth.*(required|failed|expired)|api key|sign in/i.test(t)) return 'configuration_unavailable';
++  if (/mcp|dalan_work_|native (agent|entry|skill|droid)|unknown agent|agent .*not found|skill .*not found/i.test(t)) return 'native_bridge_unavailable';
++  return 'journey_failed';
++}
++
++function assignment(requestId, brief, expected) {
++  return { schema_version: 1, request_id: requestId, brief, inputs: [],
++    expected_output: expected, execution_scope: 'read-only' };
++}
++
++// The prompt binds the exact native entry and the exact inert assignment. The
++// final envelope carries result bytes as base64 so host reflowing cannot
++// silently change them; the driver compares against the stored report.
++export function buildPrompt({ phase, requestId, priorRequestId, subagentId, nonce }) {
++  const expected = `dalan-${HARNESS}-qualification-${phase}-${nonce}`;
++  const job = assignment(requestId,
++    `Inert qualification work. Return exactly this text and nothing else: ${expected}`,
++    `The exact text ${expected}`);
++  const offer = phase === 'first'
++    ? `Call dalan_work_offer once with worker "${WORKER}", execution "none", and this assignment: ${JSON.stringify(job)}`
++    : `Call dalan_work_follow once with subagent_id "${subagentId}", prior_request_id "${priorRequestId}", worker "${WORKER}", execution "none", and this assignment: ${JSON.stringify(job)}`;
++  return [
++    'Use the Task tool with subagent_type "dalan" (the packaged .factory/droids/dalan.md droid) for this work and keep its returned session identifier. On a follow-up, resume that same dalan Task session (Task.resume) if the host offers it; otherwise continue in this session on the same Dalan handle. The dalan droid must make the Dalan MCP calls and return the envelope below exactly; do not substitute a generic subagent.',,
++    'Use only the Dalan MCP tools named dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait. Do not do the delegated work locally, do not use another server, and do not create any other job.',
++    offer,
++    'Save the returned request_id and subagent_id. Then wait for that exact job with dalan_wait (and dalan_work_recover with both saved IDs if a wait slice ends) until it has a terminal report. If a question is open, stop and report it instead of inventing an answer.',
++    `Your final answer must be only one JSON object, no markdown fence and no other text: {"marker":"dalan-${HARNESS}-journey","native_entry":"${NATIVE_ENTRY}","phase":"${phase}","request_id":"<returned request_id>","subagent_id":"<returned subagent_id>","receipt_id":"<report.receipt_id>","result_base64":"<base64 of the exact UTF-8 report.result bytes>"}`,
++  ].join('\n');
++}
++
++// Extract the journey envelope from plain text, stream-json, or JSON output.
++// The last marker object wins; surrounding host decoration is ignored, but a
++// missing or malformed envelope is a failure, not a pass.
++export function parseJourneyReply(text) {
++  const raw = String(text ?? '');
++  // Hosts may return the envelope as plain final text or escaped inside a
++  // stream-json/JSON result field; search both the raw text and every string
++  // value decoded from JSON lines.
++  const candidates = [raw];
++  const collect = value => {
++    if (typeof value === 'string') candidates.push(value);
++    else if (Array.isArray(value)) value.forEach(collect);
++    else if (value && typeof value === 'object') Object.values(value).forEach(collect);
++  };
++  for (const line of raw.split('\n')) { try { collect(JSON.parse(line)); } catch { /* plain text line */ } }
++  let found = null;
++  for (const candidate of candidates) {
++    for (const match of candidate.matchAll(/\{[^{}]*"marker"\s*:\s*"dalan-factory-journey"[^{}]*\}/g)) {
++      try { found = JSON.parse(match[0]); } catch { /* keep scanning */ }
++    }
++  }
++  if (!found) throw new JourneyError('journey_failed', 'installed tool returned no dalan-factory-journey envelope');
++  for (const field of ['native_entry', 'phase', 'request_id', 'subagent_id', 'receipt_id', 'result_base64']) {
++    if (typeof found[field] !== 'string' || !found[field]) {
++      throw new JourneyError('journey_failed', `journey envelope is missing ${field}`);
++    }
++  }
++  return found;
++}
++
++export function extractSessionId(text) {
++  const raw = String(text ?? '');
++  for (const line of raw.split('\n')) {
++    try {
++      const value = JSON.parse(line);
++      const id = value.session_id ?? value.sessionId ?? value.thread_id ?? value.id;
++      if (typeof id === 'string' && id && (value.type === 'system' || value.session_id || value.sessionId)) return id;
++    } catch { /* not a JSON line */ }
++  }
++  return raw.match(/"session_?id"\s*:\s*"([^"]+)"/i)?.[1] ?? null;
++}
++
++// Pure verification: envelope IDs/receipt/bytes must match the stored report
++// and the inert expected text; the follow-up must be distinct and same-handle.
++export function verifyJourney({ first, follow, storedFirst, storedFollow, firstId, followId, nonce }) {
++  const check = (envelope, stored, requestId, phase) => {
++    if (envelope.native_entry !== NATIVE_ENTRY) throw new JourneyError('journey_failed', `${phase}: wrong native entry ${envelope.native_entry}`);
++    if (envelope.phase !== phase) throw new JourneyError('journey_failed', `${phase}: envelope phase is ${envelope.phase}`);
++    if (envelope.request_id !== requestId) throw new JourneyError('journey_failed', `${phase}: request_id ${envelope.request_id} != ${requestId}`);
++    if (!stored?.report) throw new JourneyError('journey_failed', `${phase}: bridge has no stored report for ${requestId}`);
++    if (envelope.receipt_id !== stored.report.receipt_id) throw new JourneyError('journey_failed', `${phase}: receipt mismatch`);
++    const bytes = Buffer.from(envelope.result_base64, 'base64');
++    if (!bytes.equals(Buffer.from(stored.report.result, 'utf8'))) throw new JourneyError('journey_failed', `${phase}: result bytes differ from stored report`);
++    const expected = `dalan-${HARNESS}-qualification-${phase}-${nonce}`;
++    if (stored.report.result !== expected) throw new JourneyError('journey_failed', `${phase}: stored result is not the inert expected text`);
++  };
++  check(first, storedFirst, firstId, 'first');
++  check(follow, storedFollow, followId, 'follow');
++  if (followId === firstId) throw new JourneyError('journey_failed', 'follow-up request_id is not distinct');
++  if (follow.subagent_id !== first.subagent_id) throw new JourneyError('journey_failed', 'follow-up is not on the same Dalan handle');
++  return { ok: true, request_id: firstId, follow_request_id: followId, subagent_id: first.subagent_id,
++    receipt_id: first.receipt_id, follow_receipt_id: follow.receipt_id };
++}
++
++function readPackageFile(relative) {
++  const file = path.join(repoRoot, 'integrations', 'harnesses', relative);
++  if (!fs.existsSync(file)) throw new JourneyError('configuration_unavailable', `packaged file missing: integrations/harnesses/${relative}`);
++  return fs.readFileSync(file, 'utf8');
++}
++
++export function checkContract() {
++  const contract = JSON.parse(readPackageFile('shared/contract.json'));
++  if (contract.type !== 'dalan' || JSON.stringify(contract.tools) !== JSON.stringify(TOOLS)) {
++    throw new JourneyError('configuration_unavailable', 'shared contract does not name the six canonical Dalan tools');
++  }
++  return contract;
++}
++
++function write(file, body, mode = 0o600) {
++  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
++  fs.writeFileSync(file, body, { mode });
++}
++
++// Install only the packaged entry into the disposable project. The MCP
++// command is the disposable-bridge shim (absolute path), so a host-global
++// dalan entry can never be used by accident.
++export function installPackage(project, shim) {
++  checkContract();
++  const skill = readPackageFile('shared/SKILL.md');
++  const mcp = JSON.parse(readPackageFile('factory/.factory/mcp.json'));
++  if (JSON.stringify(mcp.mcpServers?.dalan?.enabledTools) !== JSON.stringify(TOOLS)) throw new JourneyError('configuration_unavailable', 'packaged Factory mcp.json does not list the six canonical tools');
++  mcp.mcpServers.dalan.command = shim;
++  write(path.join(project, '.factory', 'droids', 'dalan.md'), readPackageFile('factory/.factory/droids/dalan.md'));
++  write(path.join(project, '.factory', 'skills', 'dalan', 'SKILL.md'), skill);
++  write(path.join(project, '.factory', 'mcp.json'), JSON.stringify(mcp, null, 2) + '\n');
++  return { project };
++}
++
++export function harnessCommand({ bin, phase, sessionId, promptFile, prompt }) {
++  return phase === 'first'
++    ? { command: bin, args: ['exec', '--auto', 'medium', '-o', 'json', prompt], input: 'none' }
++    : { command: bin, args: ['exec', '-s', sessionId, '--auto', 'medium', '-o', 'json', prompt], input: 'none' };
++}
++
++function runBounded(command, args, { cwd, env, input, timeoutMs }) {
++  return new Promise((resolve, reject) => {
++    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
++    let stdout = '', stderr = '';
++    const timer = setTimeout(() => { child.kill('SIGKILL'); }, timeoutMs);
++    child.stdout.on('data', d => { stdout = (stdout + d).slice(-1_000_000); });
++    child.stderr.on('data', d => { stderr = (stderr + d).slice(-200_000); });
++    child.on('error', error => { clearTimeout(timer); reject(Object.assign(error, { stdout, stderr })); });
++    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
++    child.stdin.end(input ?? '');
++  });
++}
++
++async function freePort() {
++  for (let i = 0; i < 100; i++) {
++    const port = 20000 + Math.floor(Math.random() * 12000);
++    const ok = await new Promise(resolve => {
++      const server = net.createServer();
++      server.once('error', () => resolve(false));
++      server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
++    });
++    if (ok) return port;
++  }
++  throw new JourneyError('journey_failed', 'no free loopback port for the disposable bridge');
++}
++
++export async function runJourney({ env = process.env, timeoutSec = 240, keep = false } = {}) {
++  const bin = env.DALAN_FACTORY_BIN || 'droid';
++  const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000, env });
++  if (probe.error || probe.status !== 0) {
++    throw new JourneyError('installed_tool_unavailable',
++      `installed droid is unavailable (${bin} --version: ${probe.error?.message ?? `exit ${probe.status}`}); install Factory and sign in, then rerun`);
++  }
++  checkContract();
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-factory-'));
++  const project = path.join(root, 'project');
++  const bridgeHome = path.join(root, 'bridge');
++  fs.mkdirSync(project, { recursive: true, mode: 0o700 });
++  fs.mkdirSync(bridgeHome, { recursive: true, mode: 0o700 });
++  const shim = path.join(root, 'bin', 'dalan');
++  write(shim, `#!/bin/sh\nexec env DALAN_HOME=${JSON.stringify(bridgeHome)} ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(repoRoot, 'bin', 'dalan.mjs'))} "$@"\n`, 0o700);
++  installPackage(project, shim);
++  const bridgeEnv = { PATH: env.PATH, HOME: bridgeHome, DALAN_HOME: bridgeHome,
++    DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_CATALOG_PROFILE: 'protocol-v0' };
++  const dalan = async args => {
++    const result = await runBounded(process.execPath, [path.join(repoRoot, 'bin', 'dalan.mjs'), ...args],
++      { cwd: repoRoot, env: bridgeEnv, timeoutMs: 30000 });
++    if (result.code !== 0) throw new JourneyError('native_bridge_unavailable', `dalan ${args[0]} failed: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
++    return result.stdout;
++  };
++  let server = null;
++  let workerStop = false;
++  try {
++    const port = await freePort();
++    bridgeEnv.DALAN_PORT = String(port);
++    await dalan(['init', '--worker', WORKER, '--public-url', `http://127.0.0.1:${port}`]);
++    const workersFile = path.join(bridgeHome, '.config', 'dalan', 'workers.json');
++    const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
++    workers.workers[WORKER].adapter = 'protocol-v0';
++    fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
++    const logFile = path.join(root, 'server.log');
++    const fd = fs.openSync(logFile, 'w', 0o600);
++    server = spawn(process.execPath, [path.join(repoRoot, 'src', 'server.mjs')],
++      { cwd: repoRoot, env: bridgeEnv, stdio: ['ignore', fd, fd] });
++    fs.closeSync(fd);
++    for (let i = 0; i < 300 && !/MCP listening/.test(fs.readFileSync(logFile, 'utf8')); i++) {
++      if (server.exitCode !== null) throw new JourneyError('native_bridge_unavailable', `disposable bridge did not start: ${fs.readFileSync(logFile, 'utf8').slice(-500)}`);
++      await sleep(100);
++    }
++    if (!/MCP listening/.test(fs.readFileSync(logFile, 'utf8'))) throw new JourneyError('native_bridge_unavailable', 'disposable bridge did not start in time');
++    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(bridgeHome, '.config', 'dalan', 'env'), 'utf8'))?.[1];
++    if (!secret) throw new JourneyError('native_bridge_unavailable', 'disposable bridge wrote no path secret');
++    const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
++    await dalan(['connect', 'allow-callback', 'http://127.0.0.1/callback']);
++    await dalan(['connect', 'start', '--worker', WORKER]);
++    const pairing = await beginPairing(mcpUrl);
++    await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
++    const workerCall = await openSession(mcpUrl, await pairing.complete());
++    const nonce = randomUUID().slice(0, 8);
++    const firstId = `qual-factory-first-${nonce}`;
++    const followId = `qual-factory-follow-${nonce}`;
++    const expected = new Map([[firstId, `dalan-${HARNESS}-qualification-first-${nonce}`],
++      [followId, `dalan-${HARNESS}-qualification-follow-${nonce}`]]);
++    // Inert worker: claim only this driver's two jobs, finish with exact text.
++    const workerLoop = (async () => {
++      while (!workerStop) {
++        try {
++          const pending = await workerCall('list_pending', {});
++          for (const row of pending.assignments ?? []) {
++            if (!expected.has(row.request_id)) continue;
++            const { claim_id } = await workerCall('claim', { request_id: row.request_id, claimant: 'qualification-worker' });
++            const result = expected.get(row.request_id);
++            await workerCall('finish', { request_id: row.request_id, claim_id, outcome: 'completed', summary: result, result });
++          }
++        } catch { /* bridge/tool teardown races are handled by the caller */ }
++        await sleep(250);
++      }
++    })();
++    const toolEnv = { ...env, PATH: `${path.dirname(shim)}:${env.PATH ?? ''}` };
++    const drive = async (phase, sessionId) => {
++      const prompt = buildPrompt({ phase, requestId: phase === 'first' ? firstId : followId,
++        priorRequestId: firstId, subagentId: drive.subagentId, nonce });
++      const promptFile = path.join(root, `${phase}-prompt.txt`);
++      write(promptFile, prompt);
++      const command = harnessCommand({ bin, phase, sessionId, promptFile, prompt });
++      let result;
++      try {
++        result = await runBounded(command.command, command.args,
++          { cwd: project, env: toolEnv, input: command.input === 'prompt' ? prompt : '', timeoutMs: timeoutSec * 1000 });
++      } catch (error) {
++        throw new JourneyError(classifyDisposition(`${error.message}\n${error.stderr ?? ''}`),
++          `installed droid could not run: ${error.message}`);
++      }
++      const raw = `${result.stdout}\n${result.stderr}`;
++      if (result.code !== 0) throw new JourneyError(classifyDisposition(raw),
++        `installed droid exited ${result.code}: ${raw.trim().slice(-800)}`);
++      if (!/dalan_work_(offer|follow)/.test(raw) && !command.trustEnvelopeOnly) {
++        // Some hosts do not echo tool calls; the envelope+stored-report binding
++        // below is still required. Recorded in the result, not a silent pass.
++        drive.toolEcho = false;
++      }
++      return { envelope: parseJourneyReply(result.stdout), sessionId: extractSessionId(result.stdout) ?? sessionId, raw };
++    };
++    const firstRun = await drive('first', null);
++    drive.subagentId = firstRun.envelope.subagent_id;
++    if (!firstRun.sessionId) throw new JourneyError('journey_failed', 'installed droid returned no native session/thread id to continue');
++    const followRun = await drive('follow', firstRun.sessionId);
++    workerStop = true;
++    await workerLoop;
++    const storedFirst = JSON.parse(await dalan(['get', firstId, '--json']));
++    const storedFollow = JSON.parse(await dalan(['get', followId, '--json']));
++    const verified = verifyJourney({ first: firstRun.envelope, follow: followRun.envelope,
++      storedFirst, storedFollow, firstId, followId, nonce });
++    return { disposition: 'qualified', harness: HARNESS, native_entry: NATIVE_ENTRY,
++      native_session_id: firstRun.sessionId, tool_echo: drive.toolEcho !== false, ...verified,
++      ...(keep ? { root } : {}) };
++  } finally {
++    workerStop = true;
++    if (server && server.exitCode === null) server.kill('SIGTERM');
++    if (!keep) fs.rmSync(root, { recursive: true, force: true });
++  }
++}
++
++if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
++  const args = process.argv.slice(2);
++  const timeoutSec = Number(args.find(a => a.startsWith('--timeout-sec='))?.split('=')[1] ?? 240);
++  if (!Number.isInteger(timeoutSec) || timeoutSec < 30 || timeoutSec > 900) {
++    console.log(JSON.stringify({ disposition: 'configuration_unavailable', error: '--timeout-sec must be 30..900' }));
++    process.exit(2);
++  }
++  runJourney({ timeoutSec, keep: args.includes('--keep') }).then(result => {
++    console.log(JSON.stringify(result));
++  }, error => {
++    console.log(JSON.stringify({ disposition: error.disposition ?? classifyDisposition(error.message), error: error.message }));
++    process.exit(2);
++  });
++}
+diff --git a/integrations/harnesses/factory/owner-journey-driver.test.mjs b/integrations/harnesses/factory/owner-journey-driver.test.mjs
+new file mode 100644
+index 0000000..83bd183
+--- /dev/null
++++ b/integrations/harnesses/factory/owner-journey-driver.test.mjs
+@@ -0,0 +1,92 @@
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { TOOLS, NATIVE_ENTRY, buildPrompt, classifyDisposition, extractSessionId,
++  harnessCommand, installPackage, parseJourneyReply, verifyJourney } from './owner-journey-driver.mjs';
++
++const nonce = 'abc12345';
++const envelope = (phase, requestId, receipt) => ({
++  marker: 'dalan-factory-journey', native_entry: NATIVE_ENTRY, phase,
++  request_id: requestId, subagent_id: 'sg_fixture', receipt_id: receipt,
++  result_base64: Buffer.from(`dalan-factory-qualification-${phase}-${nonce}`).toString('base64'),
++});
++const stored = (phase, receipt) => ({ report: { receipt_id: receipt,
++  result: `dalan-factory-qualification-${phase}-${nonce}` } });
++
++test('prompt binds the native entry, exact assignment, and envelope', () => {
++  const prompt = buildPrompt({ phase: 'first', requestId: 'qual-first', nonce });
++  assert.match(prompt, /subagent_type "dalan"/);
++  assert.match(prompt, /dalan_work_offer/);
++  assert.match(prompt, /"request_id":"qual-first"/);
++  assert.match(prompt, /"execution_scope":"read-only"/);
++  const follow = buildPrompt({ phase: 'follow', requestId: 'qual-follow',
++    priorRequestId: 'qual-first', subagentId: 'sg_fixture', nonce });
++  assert.match(follow, /dalan_work_follow/);
++  assert.match(follow, /prior_request_id "qual-first"/);
++  assert.match(follow, /subagent_id "sg_fixture"/);
++});
++
++test('envelope parses from decorated and stream-json output; session id is found', () => {
++  const env = envelope('first', 'qual-first', 'rcpt-1');
++  assert.deepEqual(parseJourneyReply(`noise ${JSON.stringify(env)} tail`), env);
++  const stream = `{"type":"system","session_id":"sess-1"}\n{"type":"result","result":${JSON.stringify(JSON.stringify(env))}}`;
++  assert.deepEqual(parseJourneyReply(stream), env);
++  assert.equal(extractSessionId(stream), 'sess-1');
++  assert.throws(() => parseJourneyReply('no envelope'), /no dalan-factory-journey envelope/);
++  assert.throws(() => parseJourneyReply('{"marker":"dalan-factory-journey"}'), /missing/);
++});
++
++test('verification binds IDs, receipt, exact bytes, distinct same-handle follow-up', () => {
++  const good = { first: envelope('first', 'qual-first', 'rcpt-1'),
++    follow: envelope('follow', 'qual-follow', 'rcpt-2'),
++    storedFirst: stored('first', 'rcpt-1'), storedFollow: stored('follow', 'rcpt-2'),
++    firstId: 'qual-first', followId: 'qual-follow', nonce };
++  assert.equal(verifyJourney(good).ok, true);
++  assert.throws(() => verifyJourney({ ...good, follow: { ...good.follow, subagent_id: 'sg_other' } }), /same Dalan handle/);
++  assert.throws(() => verifyJourney({ ...good, first: { ...good.first, receipt_id: 'rcpt-x' } }), /receipt mismatch/);
++  assert.throws(() => verifyJourney({ ...good,
++    first: { ...good.first, result_base64: Buffer.from('tampered').toString('base64') } }), /result bytes differ/);
++  assert.throws(() => verifyJourney({ ...good, followId: 'qual-first' }), /request_id|distinct/);
++});
++
++test('dispositions fail clearly for missing tool, config, and native bridge', () => {
++  assert.equal(classifyDisposition('spawn amp ENOENT'), 'installed_tool_unavailable');
++  assert.equal(classifyDisposition('not logged in'), 'configuration_unavailable');
++  assert.equal(classifyDisposition('MCP server dalan failed to start'), 'native_bridge_unavailable');
++  assert.equal(classifyDisposition('something else'), 'journey_failed');
++});
++
++test('install writes only the packaged entry with the shim and six tools', () => {
++  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-factory-install-'));
++  try {
++    installPackage(project, '/tmp/disposable/bin/dalan');
++    const files = [];
++    const walk = dir => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
++      const file = path.join(dir, e.name); if (e.isDirectory()) walk(file); else files.push(file); } };
++    walk(project);
++    const bodies = files.map(f => fs.readFileSync(f, 'utf8')).join('\n');
++    assert.match(bodies, /\/tmp\/disposable\/bin\/dalan/);
++    for (const tool of TOOLS) assert.match(bodies, new RegExp(tool));
++    assert.match(bodies, /name: dalan/);
++  } finally { fs.rmSync(project, { recursive: true, force: true }); }
++});
++
++test('commands continue the same native session', () => {
++  const first = harnessCommand({ bin: 'droid', phase: 'first', sessionId: 'sess-1', prompt: 'P' });
++  const follow = harnessCommand({ bin: 'droid', phase: 'follow', sessionId: 'sess-1', prompt: 'Q' });
++  assert.equal(first.command, 'droid');
++  assert.match(JSON.stringify(follow.args), /sess-1/);
++  assert.deepEqual(first.args.slice(0, 5), ['exec', '--auto', 'medium', '-o', 'json']);
++  assert.deepEqual(follow.args.slice(0, 3), ['exec', '-s', 'sess-1']);
++});
++
++test('missing installed tool is a clear disposition, not a pass', () => {
++  const driver = path.join(import.meta.dirname, 'owner-journey-driver.mjs');
++  const result = spawnSync(process.execPath, [driver],
++    { encoding: 'utf8', timeout: 30000, env: { ...process.env, DALAN_FACTORY_BIN: '/nonexistent/droid-missing' } });
++  assert.equal(result.status, 2);
++  assert.equal(JSON.parse(result.stdout).disposition, 'installed_tool_unavailable');
++});
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..1a8c58f 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "ae4154cc458f625bc22bc0b6e60346a326b428c4808fac823f67bf4d75263feb",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..743da10 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -63,7 +63,7 @@
+   "node --test src/requester-advice.test.mjs src/requester-boundary-repair.test.mjs src/a2a-worker-adapter.test.mjs src/bridge-telemetry.test.mjs src/mcp-worker-listen.test.mjs integrations/harnesses/pi/contract.test.mjs scripts/worker-probe-canary.test.mjs",
+   "node --test src/owner-report-return.test.mjs src/a2a-owner-worker.test.mjs src/a2a-requester.test.mjs src/owner-wake-envelope.test.mjs src/owner-feed-cloud-events.test.mjs",
+   "node --test scripts/owner-http-v1-e2e.test.mjs src/owner-feed-cloud-events.socket.test.mjs",
+-  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs",
++  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs integrations/harnesses/factory/owner-journey-driver.test.mjs",
+   "node --test scripts/schema-subset-test.mjs",
+   "node scripts/schema-subset-length-test.mjs",
+   "node --test scripts/tool-registry-test.mjs",

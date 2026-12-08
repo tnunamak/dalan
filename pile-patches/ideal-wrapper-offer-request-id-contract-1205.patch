@@ -1,0 +1,232 @@
+diff --git a/integrations/harnesses/claude/agents/dalan.md b/integrations/harnesses/claude/agents/dalan.md
+index f233557..b564026 100644
+--- a/integrations/harnesses/claude/agents/dalan.md
++++ b/integrations/harnesses/claude/agents/dalan.md
+@@ -8,7 +8,7 @@ tools: mcp__plugin_dalan_dalan__dalan_work_offer, mcp__plugin_dalan_dalan__dalan
+ 
+ You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
+ 
+-For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
++For an initial task use dalan_work_offer with the supplied work order and full selected local_context_file with require_local_context where required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
+ 
+ For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than 120 seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
+ 
+diff --git a/integrations/harnesses/claude/skills/dalan/SKILL.md b/integrations/harnesses/claude/skills/dalan/SKILL.md
+index 2a10380..97d10dc 100644
+--- a/integrations/harnesses/claude/skills/dalan/SKILL.md
++++ b/integrations/harnesses/claude/skills/dalan/SKILL.md
+@@ -9,7 +9,7 @@ Use the installed native agent type `dalan` for this work, not an alternate harn
+ 
+ Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
+-For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
+ 
+ Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
+ 
+@@ -29,6 +29,24 @@ Example of a repository-free read-only offer (replace the ID with a fresh stable
+ 
+ Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+-For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++Example of a linked read-only follow-up (replace the handle and IDs with the actual authorized values):
++
++```json
++{
++  "subagent_id": "sg_AAAAAAAAAAAAAAAAAAAAAAAAAA",
++  "prior_request_id": "example-receipt-001",
++  "assignment": {
++    "schema_version": 1,
++    "request_id": "example-receipt-002",
++    "brief": "Confirm one detail in the original receipt.",
++    "inputs": [],
++    "expected_output": "One confirmed detail.",
++    "execution_scope": "read-only"
++  },
++  "execution": "none"
++}
++```
+ 
+ For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
+diff --git a/integrations/harnesses/codex/generate.mjs b/integrations/harnesses/codex/generate.mjs
+index 367b320..9eff8d3 100644
+--- a/integrations/harnesses/codex/generate.mjs
++++ b/integrations/harnesses/codex/generate.mjs
+@@ -28,9 +28,9 @@ sandbox_mode = "read-only"
+ developer_instructions = """
+ Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.
+ 
+-Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Save the original request_id and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
++Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. Save the original work ID and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
+ 
+-Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable new request ID. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
++Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable assignment.request_id. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
+ 
+ Provide the exact decoded report.result as native final output with no rewriting; retain its receipt and IDs in native context. If the report is missing or clipped, keep the IDs and report that exact output is unverified rather than inventing it.
+ """
+diff --git a/integrations/harnesses/generate-claude.mjs b/integrations/harnesses/generate-claude.mjs
+index 336b37a..ef6ed48 100644
+--- a/integrations/harnesses/generate-claude.mjs
++++ b/integrations/harnesses/generate-claude.mjs
+@@ -24,7 +24,7 @@ tools: ${tools}
+ 
+ You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
+ 
+-For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
++For an initial task use dalan_work_offer with the supplied work order and full selected local_context_file with require_local_context where required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
+ 
+ For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than ${waitSeconds} seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
+ 
+diff --git a/integrations/harnesses/generate-portable.mjs b/integrations/harnesses/generate-portable.mjs
+index e03bd74..0396f2e 100644
+--- a/integrations/harnesses/generate-portable.mjs
++++ b/integrations/harnesses/generate-portable.mjs
+@@ -61,7 +61,7 @@ export function portableFiles(){
+     '  - key: work_order',
+     '    input_type: string',
+     '    requirement: required',
+-    '    description: "The whole authorized assignment, unchanged, with its stable request_id and any explicitly required local_context_file selection."',
++    '    description: "The whole authorized assignment, unchanged, with its stable assignment.request_id and any explicitly required local_context_file selection."',
+     'prompt: |',
+     '  Delegate this work order through Dalan, unchanged: {{work_order}}',
+     '',
+diff --git a/integrations/harnesses/goose/dalan.yaml b/integrations/harnesses/goose/dalan.yaml
+index 3dd1d26..4eac039 100644
+--- a/integrations/harnesses/goose/dalan.yaml
++++ b/integrations/harnesses/goose/dalan.yaml
+@@ -25,7 +25,7 @@ instructions: |
+ 
+   Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
+-  For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++  For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
+ 
+   Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
+ 
+@@ -45,7 +45,25 @@ instructions: |
+ 
+   Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+-  For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++  For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++  Example of a linked read-only follow-up (replace the handle and IDs with the actual authorized values):
++
++  ```json
++  {
++    "subagent_id": "sg_AAAAAAAAAAAAAAAAAAAAAAAAAA",
++    "prior_request_id": "example-receipt-001",
++    "assignment": {
++      "schema_version": 1,
++      "request_id": "example-receipt-002",
++      "brief": "Confirm one detail in the original receipt.",
++      "inputs": [],
++      "expected_output": "One confirmed detail.",
++      "execution_scope": "read-only"
++    },
++    "execution": "none"
++  }
++  ```
+ 
+   For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
+ 
+@@ -72,6 +90,6 @@ parameters:
+   - key: work_order
+     input_type: string
+     requirement: required
+-    description: "The whole authorized assignment, unchanged, with its stable request_id and any explicitly required local_context_file selection."
++    description: "The whole authorized assignment, unchanged, with its stable assignment.request_id and any explicitly required local_context_file selection."
+ prompt: |
+   Delegate this work order through Dalan, unchanged: {{work_order}}
+diff --git a/integrations/harnesses/kiro/agents/dalan.json b/integrations/harnesses/kiro/agents/dalan.json
+index 42698fe..fb07f00 100644
+--- a/integrations/harnesses/kiro/agents/dalan.json
++++ b/integrations/harnesses/kiro/agents/dalan.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "dalan",
+   "description": "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.",
+-  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nFor `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.\n\nExample of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):\n\n```json\n{\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-001\",\n    \"brief\": \"Return the text sample receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"The exact text sample receipt.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
++  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nFor `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.\n\nExample of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):\n\n```json\n{\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-001\",\n    \"brief\": \"Return the text sample receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"The exact text sample receipt.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nExample of a linked read-only follow-up (replace the handle and IDs with the actual authorized values):\n\n```json\n{\n  \"subagent_id\": \"sg_AAAAAAAAAAAAAAAAAAAAAAAAAA\",\n  \"prior_request_id\": \"example-receipt-001\",\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-002\",\n    \"brief\": \"Confirm one detail in the original receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"One confirmed detail.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
+   "mcpServers": {
+     "dalan": {
+       "command": "dalan",
+diff --git a/integrations/harnesses/shared/SKILL.md b/integrations/harnesses/shared/SKILL.md
+index 2a10380..97d10dc 100644
+--- a/integrations/harnesses/shared/SKILL.md
++++ b/integrations/harnesses/shared/SKILL.md
+@@ -9,7 +9,7 @@ Use the installed native agent type `dalan` for this work, not an alternate harn
+ 
+ Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
+-For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
+ 
+ Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
+ 
+@@ -29,6 +29,24 @@ Example of a repository-free read-only offer (replace the ID with a fresh stable
+ 
+ Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+-For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++Example of a linked read-only follow-up (replace the handle and IDs with the actual authorized values):
++
++```json
++{
++  "subagent_id": "sg_AAAAAAAAAAAAAAAAAAAAAAAAAA",
++  "prior_request_id": "example-receipt-001",
++  "assignment": {
++    "schema_version": 1,
++    "request_id": "example-receipt-002",
++    "brief": "Confirm one detail in the original receipt.",
++    "inputs": [],
++    "expected_output": "One confirmed detail.",
++    "execution_scope": "read-only"
++  },
++  "execution": "none"
++}
++```
+ 
+ For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
+diff --git a/integrations/harnesses/request-id-contract.test.mjs b/integrations/harnesses/request-id-contract.test.mjs
+new file mode 100644
+index 0000000..89c109a
+--- /dev/null
++++ b/integrations/harnesses/request-id-contract.test.mjs
+@@ -0,0 +1,32 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import Ajv from 'ajv';
++import {claudeFiles} from './generate-claude.mjs';
++import {codexFiles} from './codex/generate.mjs';
++import {handleFrame} from '../../src/mcp-stdio.mjs';
++
++test('generated Claude and Codex offer/follow examples match the real MCP schemas',async()=>{
++  const {result}=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/list'});
++  const tools=new Map(result.tools.map(({name,inputSchema})=>[name,inputSchema]));
++  const ajv=new Ajv({strict:false});
++  const offerSchema=ajv.compile(tools.get('dalan_work_offer'));
++  const followSchema=ajv.compile(tools.get('dalan_work_follow'));
++  for(const [files,agent] of [
++    [claudeFiles(),'agents/dalan.md'],
++    [codexFiles(),'.codex/agents/dalan.toml'],
++  ]) {
++    assert.match(files[agent],/assignment\.request_id/);
++    assert.match(files[agent],/do not (?:send|place) (?:a )?top-level request_id/i);
++    const examples=Array.from(files['skills/dalan/SKILL.md'].matchAll(/\x60\x60\x60json\n([\s\S]+?)\n\x60\x60\x60/g),m=>JSON.parse(m[1]));
++    assert.equal(examples.length,2);
++    const [offer,follow]=examples;
++    assert.ok(offerSchema(offer),JSON.stringify(offerSchema.errors));
++    assert.ok(followSchema(follow),JSON.stringify(followSchema.errors));
++    assert.equal(Object.hasOwn(offer,'request_id'),false);
++    assert.equal(Object.hasOwn(follow,'request_id'),false);
++    assert.equal(follow.prior_request_id,offer.assignment.request_id);
++    assert.notEqual(follow.assignment.request_id,offer.assignment.request_id);
++    assert.equal(offerSchema({...offer,request_id:offer.assignment.request_id}),false);
++    assert.equal(followSchema({...follow,request_id:follow.assignment.request_id}),false);
++  }
++});

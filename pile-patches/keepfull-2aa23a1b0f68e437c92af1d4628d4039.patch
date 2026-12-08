@@ -1,0 +1,172 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..73f1ca0 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "7742bf145eea761c658e28cd3e871f176dda77fde0d0b86cbc626aa76deeb9d7",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..de27b2a 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/muse-pickup-release-journey.test.mjs"
+ ]
+diff --git a/scripts/muse-pickup-release-journey.test.mjs b/scripts/muse-pickup-release-journey.test.mjs
+new file mode 100644
+index 0000000..8d28e2a
+--- /dev/null
++++ b/scripts/muse-pickup-release-journey.test.mjs
+@@ -0,0 +1,143 @@
++import assert from 'node:assert/strict';
++import {randomBytes, sign} from 'node:crypto';
++import {once} from 'node:events';
++import {writeFileSync} from 'node:fs';
++import http from 'node:http';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
++
++const audienceHost = 'dot-bridge.example.test';
++const worker = 'muse';
++const requester = 'muse-ready-fixture';
++
++function success(reply, note) {
++  assert.equal(reply.error, undefined, note);
++  assert.ok(reply.value, note);
++  return reply.value;
++}
++
++function eventsCall(bridge, method, params) {
++  const body = JSON.stringify({jsonrpc:'2.0', id:1, method, params});
++  return new Promise((resolve, reject) => {
++    const request = http.request({
++      host:'127.0.0.1', port:bridge.port, method:'POST', path:`/${bridge.secret}/mcp`,
++      headers:{host:audienceHost, 'content-type':'application/json', authorization:`Bearer ${bridge.token('W1')}`},
++    }, response => {
++      let data = '';
++      response.setEncoding('utf8');
++      response.on('data', chunk => { data += chunk; });
++      response.on('error', reject);
++      response.on('end', () => {
++        try {
++          const reply = JSON.parse(data);
++          assert.equal(response.statusCode, 200);
++          assert.equal(reply.error, undefined);
++          resolve(reply.result);
++        } catch (error) { reject(error); }
++      });
++    });
++    request.setTimeout(5000, () => request.destroy(new Error('fixture event call timed out')));
++    request.on('error', reject);
++    request.end(body);
++  });
++}
++
++test('Muse can poll ready work without push, then verify push, claim once and return the exact result', {timeout:90000}, async () => {
++  const adapter = new DotBridgeAdapter();
++  const pushes = [];
++  const webhook = http.createServer(async (req, res) => {
++    let body = '';
++    for await (const chunk of req) body += chunk;
++    const event = JSON.parse(body);
++    if (event.type === 'verification') {
++      res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({challenge:event.challenge}));
++      return;
++    }
++    pushes.push(event);
++    res.writeHead(204).end();
++  });
++  webhook.listen(0, '127.0.0.1');
++  try {
++    await once(webhook, 'listening');
++    await adapter.init();
++    await adapter.reset();
++    await adapter.killServer();
++    const originalToken = adapter.token.bind(adapter);
++    // The in-process issuer signs the standard fixture scopes and the configured client identity.
++    adapter.token = subject => {
++      const [header, payload] = originalToken(subject).split('.');
++      const claims = {...JSON.parse(Buffer.from(payload, 'base64url').toString()), azp:'fixture'};
++      const signed = header + '.' + Buffer.from(JSON.stringify(claims)).toString('base64url');
++      return signed + '.' + sign('RSA-SHA256', Buffer.from(signed), adapter.privateKey).toString('base64url');
++    };
++    const connection = subject => ({issuer:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`, subject, client_id:'fixture'});
++    const profile = {workers:{muse:{connections:[connection('W1')]}, dot:{connections:[connection('W2')]}}};
++    writeFileSync(join(adapter.home, '.config/dot-bridge/workers.json'), JSON.stringify(profile), {mode:0o600});
++    await adapter.startServer({
++      DALAN_LEGACY_PROFILE:'0', DALAN_CATALOG_PROFILE:'batch-claim-v1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
++    });
++
++    const requestId = 'req_muse_ready_journey';
++    const owner = adapter.ownerToken(requester);
++    const original = 'The exact fixture result.\nSecond line kept.\n';
++    success(await adapter.admin('POST', '/submit', {
++      worker, delivery:'none', execution:'none', owner_token:owner,
++      assignment:{schema_version:1,request_id:requestId,brief:'Return the fixture result',
++        inputs:[],expected_output:'Text report',execution_scope:'read-only'},
++    }), 'owner submission');
++    const status = async () => success(await adapter.admin('GET', '/status'), 'owner status').by_worker.muse.event_subscription;
++    const before = await status();
++    assert.equal(before.state, 'never_verified');
++    assert.equal(before.eligible_queued, 1);
++    assert.equal(before.queued_without_verified_subscription, true);
++    const peer = success(await adapter.mcp('W2', 'list_pending', {free_slots:1}), 'peer poll');
++    assert.ok(!peer.assignments.some(row => row.request_id === requestId), 'the job stays on Muse');
++    const poll = success(await adapter.mcp('W1', 'list_pending', {free_slots:1}), 'Muse poll');
++    assert.ok(poll.assignments.some(row => row.request_id === requestId && !row.blocked && !row.resume));
++    assert.equal(poll.ready_queued, 1);
++    assert.equal(poll.recommended_claims, 1);
++    const polling = await status();
++    assert.equal(polling.state, 'polling_observed_push_unverified');
++    assert.ok(polling.last_poll_at);
++    assert.equal(polling.last_callback_2xx_at, null);
++
++    // Only the local fixture endpoint may receive this notification.
++    const delivery = {mode:'webhook', url:`http://127.0.0.1:${webhook.address().port}/muse`,
++      secret:`whsec_${randomBytes(32).toString('base64')}`};
++    const subscription = {name:'assignment.available', arguments:{}, delivery, ttlMs:3600000};
++    const subscribed = await eventsCall(adapter, 'events/subscribe', subscription);
++    assert.ok(subscribed.id);
++    await adapter.tick();
++    const verified = await status();
++    assert.equal(verified.state, 'live_verified');
++    assert.equal(verified.verified_live_subscriptions, 1);
++    assert.equal(verified.queued_without_verified_subscription, false);
++    assert.ok(verified.last_callback_2xx_at);
++    assert.ok(pushes.some(notice => notice.data?.request_id === requestId));
++
++    const grant = success(await adapter.mcp('W1', 'claim', {
++      request_id:requestId, claimant:'muse-fixture', acquisition_id:'muse-fixture-acquisition',
++    }), 'one Muse claim');
++    assert.equal(grant.assignment.request_id, requestId);
++    assert.ok(grant.claim_id);
++    assert.deepEqual(adapter.q('SELECT worker FROM claims WHERE request_id=?', requestId).map(row => row.worker), ['muse']);
++    const completed = success(await adapter.mcp('W1', 'finish',{
++      request_id:requestId, claim_id:grant.claim_id, outcome:'completed', summary:'Fixture done', result:original,
++    }), 'Muse finish');
++    const seen = success(await adapter.admin('GET', `/get?id=${requestId}`, undefined, owner), 'requester retrieval');
++    assert.equal(seen.request_id, requestId);
++    assert.equal(seen.status, 'finished');
++    assert.equal(seen.report.result, original);
++    assert.equal(seen.report.receipt_id, completed.receipt_id);
++    const after = await status();
++    assert.equal(after.eligible_queued, 0);
++    assert.equal(after.state, 'live_verified');
++  } finally {
++    try { if (adapter.jwksServer) await adapter.close(); }
++    finally {
++      webhook.closeAllConnections();
++      await new Promise(resolve => webhook.close(resolve));
++    }
++  }
++});

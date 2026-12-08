@@ -1,0 +1,208 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..67bd8cb 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "ffa6852db6ffe107efc15c34ff7459220b8f4c04a5d320eac55cbdb425397da3",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -473,6 +473,7 @@
+     475,
+     476,
+     477,
+-    478
++    478,
++    488
+   ]
+ }
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..5801e5a 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/owner-acp-first-job-release.test.mjs"
+ ]
+diff --git a/scripts/owner-acp-first-job-release.test.mjs b/scripts/owner-acp-first-job-release.test.mjs
+new file mode 100644
+index 0000000..29dab82
+--- /dev/null
++++ b/scripts/owner-acp-first-job-release.test.mjs
+@@ -0,0 +1,170 @@
++import assert from 'node:assert/strict';
++import { spawn } from 'node:child_process';
++import { once } from 'node:events';
++import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { setTimeout as delay } from 'node:timers/promises';
++import { DatabaseSync } from 'node:sqlite';
++import { randomUUID } from 'node:crypto';
++import { test } from 'node:test';
++import { adminRequest, ownerToken, readOrCreateSecret } from '../src/acp-bridge.mjs';
++import { startAdapter } from './acp-client.mjs';
++import { portFromListeningBanner } from '../src/test-support/port.mjs';
++
++const repo = fileURLToPath(new URL('..', import.meta.url));
++const stop = async (child, closed) => {
++  child.kill('SIGKILL');
++  await closed;
++};
++
++async function until(read, label) {
++  const deadline = Date.now() + 12_000;
++  do {
++    const result = await read();
++    if (result) return result;
++    await delay(25);
++  } while (Date.now() < deadline);
++  throw new Error('timed out waiting for ' + label);
++}
++
++function observeTurn(client, promise, phase) {
++  let frame;
++  let rejection;
++  const settled = promise.then(result => { frame = result; }, error => { rejection = error; });
++  const failIfSettled = () => {
++    if (rejection) throw new Error(phase + ': ' + rejection.message, { cause: rejection });
++    if (frame?.error) throw new Error(phase + ': ' + frame.error.message, { cause: frame.error });
++    if (client.errors.length) throw new Error(phase + ': ' + client.errors[0]);
++  };
++  return {
++    async waitFor(read) {
++      return until(async () => {
++        failIfSettled();
++        const observed = await read();
++        if (!observed && frame) {
++          const text = client.text('agent_message_chunk');
++          throw new Error(phase + ': ended before observation' + (text ? ': ' + text : ''));
++        }
++        return observed;
++      }, phase);
++    },
++    async finish() {
++      await settled;
++      failIfSettled();
++      assert.equal(frame?.result?.stopReason, 'end_turn');
++    },
++  };
++}
++
++test('first native ACP offer yields its original result after the same handle is loaded again', { timeout: 90_000 }, async t => {
++  const home = await mkdtemp(join(tmpdir(), 'dalan-acp-first-'));
++  const children = [];
++  t.after(async () => {
++    await Promise.all(children.map(([child, closed]) => stop(child, closed)));
++    await rm(home, { recursive: true, force: true });
++  });
++  const config = join(home, '.config', 'dot-bridge');
++  const bin = join(home, 'bin');
++  await mkdir(config, { recursive: true });
++  await mkdir(bin);
++  const thread = '00000000-0000-4000-8000-000000000001';
++  await writeFile(join(config, 'limits.json'), JSON.stringify({ main_thread_ids: [thread] }), { mode: 0o600 });
++  await writeFile(join(config, 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
++    dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }] },
++  } }), { mode: 0o600 });
++  await writeFile(join(bin, 't3code'), '#!/usr/bin/env node\n' +
++    'process.stdout.write(JSON.stringify({ok:true,data:{runtime:{environmentId:"fixture"},thread:{id:' +
++    JSON.stringify(thread) + ',status:"active"}}}) + "\\n");\n', { mode: 0o755 });
++
++  // Do not inherit the operator's bridge settings, auth keys, Git checkout, or XDG paths.
++  const env = {
++    PATH: [bin, process.env.PATH].join(':'), HOME: home, DALAN_HOME: home,
++    DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1',
++    DOT_ACP_WORKER: 'dot', DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30',
++  };
++  const bridge = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
++  const closed = once(bridge, 'close').then(([code, signal]) => ({ code, signal }), error => ({ error }));
++  children.push([bridge, closed]);
++  let stdout = '', stderr = '', exit;
++  closed.then(result => { exit = result; });
++  bridge.stdout.on('data', bytes => { stdout = (stdout + bytes).slice(-4096); });
++  bridge.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-4096); });
++  const port = await until(() => {
++    if (exit) throw new Error('bridge startup: ' + (exit.error?.message ?? (stderr.trim() || String(exit.signal ?? exit.code))));
++    return portFromListeningBanner(stdout);
++  }, 'bridge startup');
++  const secret = (await readFile(join(config, 'env'), 'utf8')).match(/^BRIDGE_PATH_SECRET=(.+)$/m)?.[1];
++  assert.ok(secret, 'the fixture has a bridge path');
++  const dbPath = join(home, '.local', 'share', 'dot-bridge', 'bridge.db');
++  const rows = id => {
++    const db = new DatabaseSync(dbPath, { readOnly: true });
++    try { return db.prepare('SELECT request_id,status,payload FROM assignments WHERE request_id LIKE ? ORDER BY request_id').all(id); }
++    finally { db.close(); }
++  };
++  const rpc = async (name, args) => {
++    const response = await fetch('http://127.0.0.1:' + port + '/' + secret + '/mcp', {
++      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
++      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }),
++    });
++    const frame = await response.json();
++    if (frame.error) throw new Error(name + ': ' + frame.error.message);
++    return JSON.parse(frame.result.content[0].text);
++  };
++  const adapterOverrides = {
++    ...Object.fromEntries(Object.keys(process.env).map(key => [key, undefined])),
++    ...env,
++  };
++  const launch = async () => {
++    const client = startAdapter(adapterOverrides, home);
++    children.push([client.child, client.exited]);
++    assert.equal((await client.init())?.agentCapabilities?.loadSession, true);
++    return client;
++  };
++
++  const original = await launch();
++  const { sessionId } = await original.newSession(home);
++  assert.equal(rows('%').length, 0, 'opening a session must not enqueue a job');
++  const id = 'dec_owneracp_first';
++  const brief = 'Bring back the first answer.';
++  const turn = observeTurn(original, original.prompt(sessionId, '[dot-decision:' + id + ']\n' + brief), 'first offer');
++  const first = await turn.waitFor(() => rows(id).find(row => row.status === 'queued'));
++  assert.equal(first.request_id, id);
++  assert.equal(JSON.parse(first.payload).brief, brief);
++  const claim = await rpc('claim', { request_id: id, claimant: 'fixture-worker' });
++  assert.ok(claim.claim_id);
++  const state = join(home, '.local', 'state', 'dot-bridge', 'acp', sessionId + '.json');
++  await turn.waitFor(async () => {
++    try { return JSON.parse(await readFile(state, 'utf8')).pending?.rid === id; }
++    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
++  });
++  await stop(original.child, original.exited);
++
++  const resumed = await launch();
++  const loaded = await resumed.loadSession(sessionId, home);
++  assert.equal(loaded.error, undefined, 'the original session handle loads in a fresh native process');
++  const recovery = observeTurn(resumed, resumed.prompt(sessionId, 'Continue where you left off.'), 'recover original offer');
++  await recovery.waitFor(() => resumed.rawText('agent_message_chunk').includes('Work ' + id + ': re-attached'));
++  const answer = 'THE EXACT FIRST ANSWER';
++  const receipt = await rpc('finish', { request_id: id, claim_id: claim.claim_id, outcome: 'completed', summary: 'done', result: answer });
++  assert.ok(receipt.receipt_id);
++  await recovery.finish();
++  assert.equal(resumed.text('agent_message_chunk'), answer);
++  const owner = ownerToken(readOrCreateSecret(join(config, 'acp-secret')), id);
++  const saved = await adminRequest(join(home, '.local', 'share', 'dot-bridge', 'admin.sock'), '/get?id=' + encodeURIComponent(id) + '&peek=1', { token: owner });
++  assert.equal(saved.report.receipt_id, receipt.receipt_id);
++  assert.equal(saved.report.result, answer);
++  assert.deepEqual(rows(id + '%').map(row => [row.request_id, row.status]), [[id, 'finished']]);
++  assert.equal(JSON.parse(await readFile(state, 'utf8')).completed[0].work_id, id);
++
++  // Inject a real RPC refusal, not a synthetic timeout or a mocked result.
++  const missing = '00000000-0000-4000-8000-000000000099';
++  const failure = observeTurn(resumed, resumed.prompt(missing, '[dot-decision:dec_owneracp_refused]\nNo second row.'), 'first-offer admission');
++  await assert.rejects(failure.waitFor(() => rows('dec_owneracp_refused')[0]), error =>
++    error.message.startsWith('first-offer admission:') &&
++    (error.cause?.code === -32602 || /unknown session/i.test(error.message)) &&
++    !/timed out/i.test(error.message));
++  assert.equal(rows('dec_owneracp_refused').length, 0);
++  assert.deepEqual(resumed.errors, []);
++});

@@ -1,0 +1,120 @@
+diff --git a/src/server.mjs b/src/server.mjs
+index 78e1c6f..393eafa 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2283,6 +2283,13 @@ const adminServer=http.createServer(async(req,res)=>{
+       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
+       return json(res,200,store.verdict(requestId,url.pathname==='/accept',note));
+     }
++    if(url.pathname==='/result-ack'&&req.method==='POST') {
++      const requestId=id(body.id); adminOwner(req,requestId);
++      return json(res,200,store.ackLegacyResult(requestId,req.headers['x-owner-capability'],{
++        eventId:str(body.event_id,'event_id',128),receiptId:str(body.report_receipt_id,'report_receipt_id',128),
++        threadId:str(body.thread_id,'thread_id',256),environmentId:str(body.environment_id,'environment_id',256),
++      }));
++    }
+     if(url.pathname==='/decide'&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+       if(body.decision==='stale') throw new Error('stale is recorded by the sweep only');
+diff --git a/src/store.mjs b/src/store.mjs
+index 0504b90..43e14b6 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1144,6 +1144,11 @@ export class Store {
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+       setupContinuingEvents(this.db);
++      this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
++        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
++        event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
++        thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, acknowledged_at TEXT NOT NULL
++      );`);
+       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_rewake_capacity(
+         worker TEXT NOT NULL,subject TEXT NOT NULL,connection_id TEXT NOT NULL,
+         observed_at INTEGER NOT NULL,free_lanes INTEGER NOT NULL,
+@@ -1609,6 +1614,24 @@ export class Store {
+     if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw ownerAccessError('invalid owner capability');
+     this.assertProtocolAvailable(id);
+   }
++  ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
++    return this.transaction(()=>{
++      this.owner(id,ownerToken);
++      const row=this.get(id), delivery=row.result_delivery;
++      if(row.status!=='finished'||!validT3ThreadId(threadId)||row.delivery_mode!==`t3:${threadId}`||row.revised_by||
++        !delivery||delivery.event_id!==eventId||delivery.report_receipt_id!==receiptId||
++        row.thread_id!==threadId||row.environment_id!==environmentId||
++        delivery.attempt_state!=='attempt_observed'||!['delivered','uncertain'].includes(delivery.delivery_state))
++        throw new Error('result delivery not available');
++      this.db.prepare(`INSERT INTO legacy_result_acks (request_id,event_id,report_receipt_id,thread_id,environment_id,acknowledged_at)
++        VALUES (?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING`).run(id,eventId,receiptId,threadId,environmentId,this.stamp());
++      const saved=this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
++        WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
++        .get(id,eventId,receiptId,threadId,environmentId);
++      if(!saved)throw new Error('result delivery not available');
++      return {request_id:id,event_id:eventId,report_receipt_id:receiptId,acknowledgment:'acknowledged',...saved};
++    });
++  }
+   destinationConfigurationError(id,error) {
+     // The hook must never change the public failure, whatever it throws.
+     try { this.onConfigError?.(error); } catch { /* diagnostic only */ }
+@@ -2921,10 +2944,14 @@ export class Store {
+     // with the report. Its stable ID is not an attempt ID or consumer ACK.
+     const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at FROM notifications
+       WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
++    const requesterAck=terminalNotice&&a.delivery_adapter==='t3'?this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
++      WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
++      .get(id,terminalNotice.id,report.receipt_id,a.thread_id,a.environment_id):null;
+     const resultDelivery=terminalNotice?{
+       report_receipt_id:report.receipt_id,event_id:terminalNotice.id,accepted_at:report.created_at,
+       attempt_state:terminalNotice.attempts>0||terminalNotice.attempt_started_at!==null?'attempt_observed':'not_attempted',
+-      delivery_state:terminalNotice.state,acknowledgment:'not_observed',
++      delivery_state:terminalNotice.state,acknowledgment:requesterAck?'acknowledged':'not_observed',
++      ...(requesterAck?{acknowledged_at:requesterAck.acknowledged_at}:{}),
+     }:null;
+     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
+     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
+diff --git a/src/legacy-result-ack.test.mjs b/src/legacy-result-ack.test.mjs
+new file mode 100644
+index 0000000..dd51760
+--- /dev/null
++++ b/src/legacy-result-ack.test.mjs
+@@ -0,0 +1,39 @@
++import assert from 'node:assert/strict';
++import {mkdtemp,rm} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {Store} from './store.mjs';
++
++test('transport acceptance does not acknowledge; only exact owner receipt survives a lost reply and restart',async()=>{
++  const dir=await mkdtemp(join(tmpdir(),'dalan-legacy-ack-'));
++  const db=join(dir,'bridge.db'),id='fixture_legacy_ack';
++  const thread='11111111-2222-4333-8444-555555555555',environment='fixture-environment',owner='fixture-owner';
++  let store=new Store(db);
++  try {
++    const assignment={schema_version:1,request_id:id,brief:'Inert fixture.',inputs:[],expected_output:'Fixture result',execution_scope:'read-only'};
++    store.submit(assignment,{mode:'t3',threadId:thread},environment,owner);
++    const claim=store.claim(id,'fixture');
++    const report=store.finish(id,claim.claim_id,'completed','Fixture summary','Fixture report');
++    const event=store.get(id).result_delivery.event_id;
++    const attempted=store.startAttempt(event,null);
++    assert.ok(attempted);
++    store.finishAttempt(event,attempted.attempt_id,'delivered');
++    assert.equal(store.get(id).result_delivery.acknowledgment,'not_observed');
++    store.db.close();store=new Store(db);
++    const full={eventId:event,receiptId:report.receipt_id,threadId:thread,environmentId:environment};
++    for(const wrong of [{eventId:'different-event'},{receiptId:'different-receipt'},{threadId:'other-thread'},{environmentId:'other-environment'}])
++      assert.throws(()=>store.ackLegacyResult(id,owner,{...full,...wrong}),/result delivery not available/);
++    assert.throws(()=>store.ackLegacyResult(id,'different-owner',full),/invalid owner capability/);
++    assert.equal(store.get(id).result_delivery.acknowledgment,'not_observed');
++    const first=store.ackLegacyResult(id,owner,full);
++    store.db.close();store=new Store(db);
++    assert.deepEqual(store.ackLegacyResult(id,owner,full),first);
++    const status=store.get(id).result_delivery;
++    assert.equal(status.event_id,event);
++    assert.equal(status.delivery_state,'delivered');
++    assert.equal(status.acknowledgment,'acknowledged');
++    assert.equal(status.acknowledged_at,first.acknowledged_at);
++    assert.equal(store.get(id).delivery.filter(d=>d.id===event).length,1);
++  } finally {store.db.close();await rm(dir,{recursive:true,force:true});}
++});

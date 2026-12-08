@@ -1,0 +1,179 @@
+diff --git a/integrations/harnesses/claude/agents/dalan.md b/integrations/harnesses/claude/agents/dalan.md
+index f233557..adf5825 100644
+--- a/integrations/harnesses/claude/agents/dalan.md
++++ b/integrations/harnesses/claude/agents/dalan.md
+@@ -10,6 +10,6 @@ You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and re
+ 
+ For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
+ 
+-For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than 120 seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
++For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than 120 seconds; honor a shorter parent deadline and native host timeout. Return the shared typed pending value before the parent deadline; if it is unknown and work was accepted, return pending now; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
+ 
+ For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.
+diff --git a/integrations/harnesses/claude/skills/dalan/SKILL.md b/integrations/harnesses/claude/skills/dalan/SKILL.md
+index 2a10380..d1767fa 100644
+--- a/integrations/harnesses/claude/skills/dalan/SKILL.md
++++ b/integrations/harnesses/claude/skills/dalan/SKILL.md
+@@ -27,7 +27,7 @@ Example of a repository-free read-only offer (replace the ID with a fresh stable
+ }
+ ```
+ 
+-Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. When the offer is definitely accepted, emit a pending value exactly as `{"state":"pending","request_id":"<original request_id>","subagent_id":"<original subagent_id>"}` if no terminal report is already available and the parent deadline is unknown. With a reliable parent deadline, wait only if at least 32 seconds remain beyond the requested wait slice, and return the same pending value before that deadline. Keep the accepted job running; pending is not a report, receipt, or request to cancel.
+ 
+ For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+ 
+diff --git a/integrations/harnesses/codex/generate.mjs b/integrations/harnesses/codex/generate.mjs
+index 367b320..163bc69 100644
+--- a/integrations/harnesses/codex/generate.mjs
++++ b/integrations/harnesses/codex/generate.mjs
+@@ -30,7 +30,7 @@ Use only the authorized Dalan MCP route for the delegated task. Do not perform t
+ 
+ Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Save the original request_id and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
+ 
+-Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable new request ID. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
++Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable new request ID. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Return the shared typed pending value before the parent deadline; if it is unknown and work was accepted, return pending now. Tool or host wait expiry means pending; never infer cancellation or safe failover.
+ 
+ Provide the exact decoded report.result as native final output with no rewriting; retain its receipt and IDs in native context. If the report is missing or clipped, keep the IDs and report that exact output is unverified rather than inventing it.
+ """
+diff --git a/integrations/harnesses/generate-claude.mjs b/integrations/harnesses/generate-claude.mjs
+index 336b37a..616bb28 100644
+--- a/integrations/harnesses/generate-claude.mjs
++++ b/integrations/harnesses/generate-claude.mjs
+@@ -26,7 +26,7 @@ You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and re
+ 
+ For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
+ 
+-For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than ${waitSeconds} seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
++For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than ${waitSeconds} seconds; honor a shorter parent deadline and native host timeout. Return the shared typed pending value before the parent deadline; if it is unknown and work was accepted, return pending now; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
+ 
+ For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.
+ `};
+diff --git a/integrations/harnesses/goose/dalan.yaml b/integrations/harnesses/goose/dalan.yaml
+index 3dd1d26..e9c4556 100644
+--- a/integrations/harnesses/goose/dalan.yaml
++++ b/integrations/harnesses/goose/dalan.yaml
+@@ -43,7 +43,7 @@ instructions: |
+   }
+   ```
+ 
+-  Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++  Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. When the offer is definitely accepted, emit a pending value exactly as `{"state":"pending","request_id":"<original request_id>","subagent_id":"<original subagent_id>"}` if no terminal report is already available and the parent deadline is unknown. With a reliable parent deadline, wait only if at least 32 seconds remain beyond the requested wait slice, and return the same pending value before that deadline. Keep the accepted job running; pending is not a report, receipt, or request to cancel.
+ 
+   For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+ 
+diff --git a/integrations/harnesses/kiro/agents/dalan.json b/integrations/harnesses/kiro/agents/dalan.json
+index 42698fe..6e3f3aa 100644
+--- a/integrations/harnesses/kiro/agents/dalan.json
++++ b/integrations/harnesses/kiro/agents/dalan.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "dalan",
+   "description": "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.",
+-  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nFor `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.\n\nExample of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):\n\n```json\n{\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-001\",\n    \"brief\": \"Return the text sample receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"The exact text sample receipt.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
++  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nFor `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.\n\nExample of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):\n\n```json\n{\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-001\",\n    \"brief\": \"Return the text sample receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"The exact text sample receipt.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. When the offer is definitely accepted, emit a pending value exactly as `{\"state\":\"pending\",\"request_id\":\"<original request_id>\",\"subagent_id\":\"<original subagent_id>\"}` if no terminal report is already available and the parent deadline is unknown. With a reliable parent deadline, wait only if at least 32 seconds remain beyond the requested wait slice, and return the same pending value before that deadline. Keep the accepted job running; pending is not a report, receipt, or request to cancel.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
+   "mcpServers": {
+     "dalan": {
+       "command": "dalan",
+diff --git a/integrations/harnesses/shared/SKILL.md b/integrations/harnesses/shared/SKILL.md
+index 2a10380..d1767fa 100644
+--- a/integrations/harnesses/shared/SKILL.md
++++ b/integrations/harnesses/shared/SKILL.md
+@@ -27,7 +27,7 @@ Example of a repository-free read-only offer (replace the ID with a fresh stable
+ }
+ ```
+ 
+-Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. When the offer is definitely accepted, emit a pending value exactly as `{"state":"pending","request_id":"<original request_id>","subagent_id":"<original subagent_id>"}` if no terminal report is already available and the parent deadline is unknown. With a reliable parent deadline, wait only if at least 32 seconds remain beyond the requested wait slice, and return the same pending value before that deadline. Keep the accepted job running; pending is not a report, receipt, or request to cancel.
+ 
+ For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+ 
+diff --git a/integrations/harnesses/shared/contract.json b/integrations/harnesses/shared/contract.json
+index 9d5045f..a8b21c0 100644
+--- a/integrations/harnesses/shared/contract.json
++++ b/integrations/harnesses/shared/contract.json
+@@ -8,6 +8,7 @@
+   },
+   "identity": ["native_agent_id", "subagent_id", "request_id"],
+   "selection": ["local_context_file", "require_local_context"],
++  "pending": ["state", "request_id", "subagent_id"],
+   "terminal": ["report.receipt_id", "report.result"],
+   "follow": ["subagent_id", "prior_request_id", "assignment.request_id"],
+   "tools": ["dalan_work_offer", "dalan_work_recover", "dalan_work_follow", "dalan_work_questions", "dalan_work_answer", "dalan_wait"]
+diff --git a/src/native-pending-contract.mjs b/src/native-pending-contract.mjs
+new file mode 100644
+index 0000000..8a1d06e
+--- /dev/null
++++ b/src/native-pending-contract.mjs
+@@ -0,0 +1,20 @@
++import {requesterWaitHostMarginSec,requesterWaitMaxSec} from './requester-wait-budget.mjs';
++
++// A pending envelope is an accepted original binding, never a terminal report
++// or an inference about an uncertain submit.
++export async function nativeOwnerTurn({owner,accepted,recover,deadlineAt,maxWaitSec=requesterWaitMaxSec,clock=Date.now}) {
++  const row=accepted??(recover?await owner.recover(recover):await owner.offer());
++  if(!row||!['queued','claimed','running','accepted'].includes(row.status)||row.request_certainty==='unconfirmed'||
++      typeof row.request_id!=='string'||!row.request_id||typeof row.subagent_id!=='string'||!row.subagent_id)return row;
++  const key={request_id:row.request_id,subagent_id:row.subagent_id};
++  const pending={state:'pending',...key};
++  if(!Number.isFinite(deadlineAt))return pending;
++  const seconds=Math.min(maxWaitSec,requesterWaitMaxSec,
++    Math.floor((deadlineAt-clock())/1000)-requesterWaitHostMarginSec-1);
++  if(!Number.isSafeInteger(seconds)||seconds<1)return pending;
++  const result=await owner.wait(key,seconds);
++  if(result&&['finished','question','blocker','cancelled','worker_break'].includes(result.status)&&
++      (result.request_id===undefined||result.request_id===key.request_id)&&
++      (result.subagent_id===undefined||result.subagent_id===key.subagent_id))return result;
++  return pending;
++}
+diff --git a/src/native-pending-contract.test.mjs b/src/native-pending-contract.test.mjs
+new file mode 100644
+index 0000000..a87c3cc
+--- /dev/null
++++ b/src/native-pending-contract.test.mjs
+@@ -0,0 +1,45 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {nativeOwnerTurn} from './native-pending-contract.mjs';
++
++test('accepted work returns pending within an insufficient budget and recovers exactly',async()=>{
++  const binding={request_id:'fixture_request_001',subagent_id:'fixture_subagent_001'};
++  const ready={status:'queued',...binding};
++  const terminal={status:'finished',...binding,report:{receipt_id:'fixture_report_001',result:' Exact fixture\n'}};
++  let submits=0,waits=0,withdrawals=0,now=10_000;
++  const owner={
++    offer:async()=>{submits++;return ready;},
++    recover:async key=>{assert.deepEqual(key,binding);return terminal;},
++    wait:async(_receipt,seconds)=>{waits++;now+=(seconds+30)*1000;return ready;},
++    withdraw:async()=>{withdrawals++;},
++  };
++  const first=await nativeOwnerTurn({owner,clock:()=>now});
++  assert.deepEqual(first,{state:'pending',...binding});
++  assert.equal(waits,0);
++  const bounded=await nativeOwnerTurn({owner,accepted:ready,deadlineAt:45_000,clock:()=>now});
++  assert.deepEqual(bounded,first);
++  assert.equal(waits,1);
++  assert.ok(now<45_000);
++  assert.equal(submits,1);
++  assert.equal(withdrawals,0);
++  const recovered=await nativeOwnerTurn({owner,recover:binding,clock:()=>now});
++  assert.deepEqual(recovered,terminal);
++  assert.notEqual(recovered.report.result,JSON.stringify(first));
++});
++test('only accepted state gets a pending envelope',async()=>{
++  const refused={request_certainty:'unconfirmed',status:'unknown'};
++  const question={status:'question',request_id:'request',subagent_id:'subagent'};
++  const owner={offer:async()=>refused};
++  assert.equal(await nativeOwnerTurn({owner}),refused);
++  assert.equal(await nativeOwnerTurn({owner,accepted:question}),question);
++});
++test('a wait must not return an explicitly different request or handle',async()=>{
++  const binding={request_id:'fixture_request_001',subagent_id:'fixture_subagent_001'};
++  const accepted={status:'claimed',...binding};
++  for(const diff of [{request_id:'another_request'},{subagent_id:'another_subagent'},{}]){
++    const terminal={status:'finished',...binding,...diff};
++    const owner={wait:async()=>terminal};
++    const result=await nativeOwnerTurn({owner,accepted,deadlineAt:100_000,clock:()=>0});
++    assert.deepEqual(result,Object.keys(diff).length?{state:'pending',...binding}:terminal);
++  }
++});

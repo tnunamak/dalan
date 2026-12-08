@@ -1,0 +1,38 @@
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -261,5 +261,12 @@
+   }
+ 
+-  // BEGIN caller reserve fixture
++  // BEGIN caller reserve fixture
++  // These cases exercise aggregate capacity, not the unstarted-grant cap.
++  // Record inert successful work on the exact grant before filling another lane.
++  const startedGrant=(store,worker)=>id=>{
++    const held=store.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
++    assert.equal(store.recordSuccessfulClaimWork(id,held.claim_id,'fixture-subject',worker),true,'fixture grant must have successful work evidence');
++    return held;
++  };
+   for (const named of [true,false]) {
+     const s=new Store(join(dir,`caller-reserve-${named}.db`),{now:()=>now,capacity:8,limits:{...limits,laneCapacity:8}});
+@@ -269,5 +276,5 @@
+     writeFileSync(invalid,JSON.stringify({worker_caller_reserve:{[worker]:10}}),{mode:0o600});
+     assert.throws(()=>loadRedeliveryLimits(invalid),/invalid worker_caller_reserve/);
+-    const grant=id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run');
++    const grant=startedGrant(s,worker);
+     try {
+       submit(s,'f1','f2','f3','f4','f5','f6','f7','f8');
+@@ -307,5 +314,5 @@
+         const [w2]=t.workers.workers.keys();
+         t.limits={...t.limits,workerCallerReserve:{[w2]:2},...(named?{workerMaxClaims:{[w2]:8}}:{})};
+-        const g=id=>t.claim(id,'fixture-worker','fixture-subject',8,null,w2,'fixture-run');
++        const g=startedGrant(t,w2);
+         submit(t,'rc1','rn1','rn2','rn3','rn4','rn5','rn6','rn7','rn8','rc2');
+         t.db.prepare("UPDATE assignments SET caller_waiting=1 WHERE request_id='rc1'").run();
+@@ -329,5 +336,5 @@
+       const [worker]=s.workers.workers.keys();
+       s.limits={...s.limits,workerCallerReserve:{[worker]:reserve}};
+-      return {s,worker,grant:id=>s.claim(id,'fixture-worker','fixture-subject',8,null,worker,'fixture-run'),
++      return {s,worker,grant:startedGrant(s,worker),
+         idle:()=>s.status().by_worker[worker].capacity.reserve_idle_minutes_24h};
+     };

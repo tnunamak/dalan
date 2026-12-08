@@ -1,0 +1,151 @@
+diff --git a/src/finish-result.mjs b/src/finish-result.mjs
+--- a/src/finish-result.mjs
++++ b/src/finish-result.mjs
+@@ -1,13 +1,25 @@
+ const PILE_REVIEW_FOOTER='Only supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
+ const FIX='send concrete result text or an appropriate blocked report, then call finish again with the same claim_id';
+-class FinishResultInputError extends Error {
+-  constructor(code) {
+-    super(JSON.stringify({error:code,message:FIX}));
+-    this.code=code;
+-  }
++const BLOCKED_CODES=new Set(['pin_unavailable','patch_does_not_apply','scope_denied','brief_unclear','tests_not_runnable','needs_decision','other']);
++const BLOCKED_FIX=`Start summary with reason: patch_does_not_apply, hunks rejected at the pin (replace the example with your reason and non-empty detail). Codes: ${[...BLOCKED_CODES].join(', ')}. Then call finish again with the same claim_id.`;
++class FinishResultInputError extends Error {
++  constructor(code,action=FIX) {
++    super(JSON.stringify({error:code,message:action}));
++    this.code=code;
++    this.action=action;
++  }
++}
++export function blockedReportReason(summary) {
++  if(typeof summary!=='string')return null;
++  const match=/^reason: ([a-z_]+),? ([\s\S]+)$/.exec(summary);
++  return match&&BLOCKED_CODES.has(match[1])&&match[2].trim()&&!match[2].trimStart().startsWith(',')?match[1]:null;
++}
++export function checkBlockedReportReason(outcome,summary) {
++  if(outcome==='blocked'&&!blockedReportReason(summary))
++    throw new FinishResultInputError('blocked_reason_required',BLOCKED_FIX);
+ }
+ export function finishResultWorkerReply(error) {
+   if(!(error instanceof FinishResultInputError)) return null;
+-  const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:FIX,retry_same_claim:true};
++  const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:error.action,retry_same_claim:true};
+   return {content:[{type:'text',text:JSON.stringify(refused)}],structuredContent:refused,isError:false};
+ }
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,4 +1,4 @@
+ import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+-import {checkFinishResult} from './finish-result.mjs';
++import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+@@ -3078,4 +3078,5 @@
+     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
++    if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
+     // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
+     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
+@@ -4315,4 +4316,5 @@
+         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
+     }
++    checkBlockedReportReason(outcome,summary);
+     if(captureEvidence) evidence=captureEvidence();
+     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+diff --git a/src/protocol-finish.mjs b/src/protocol-finish.mjs
+--- a/src/protocol-finish.mjs
++++ b/src/protocol-finish.mjs
+@@ -1,4 +1,5 @@
+ import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
+ import {createHash} from 'node:crypto';
++import {checkBlockedReportReason} from './finish-result.mjs';
+ import {createResultBindings} from './result-binding.mjs';
+ const fail=code=>{throw Object.assign(new Error(code),{code});};
+@@ -90,4 +91,5 @@
+             // A newly committed report cannot already have an owner decision.
+             store.assertQuestionsResolved(id,claimId,outcome);
++            checkBlockedReportReason(effective.outcome,effective.summary);
+             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
+             const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId),acceptance:'unreviewed'};
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -1,4 +1,5 @@
+ // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
+ // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
++import {blockedReportReason} from './finish-result.mjs';
+ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
+ import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
+@@ -344,5 +345,14 @@
+     time_to_finish_resumed:distribution(r._resumed,'no resumed request finished in the window'),time_to_finish_lease_expiry:distribution(r._expiry,'no request that went through lease expiry finished in the window')}]));
+   const duplicateEpochs=db.prepare("SELECT count(*) n FROM (SELECT request_id,epoch FROM lifecycle_events WHERE claim_id IS NOT NULL AND epoch IS NOT NULL AND source='live' AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=?) GROUP BY request_id,epoch HAVING count(DISTINCT claim_id)>1)").get(sinceText).n;
+-  return {
++  const blockedReportCounts=new Map();
++  const blockedRows=db.prepare("SELECT summary FROM reports WHERE outcome='blocked' AND late=0 AND created_at>=? AND created_at<=?")
++    .iterate(sinceText,new Date(nowMs).toISOString());
++  for(const {summary} of blockedRows) {
++    const reason=blockedReportReason(summary)??'not_recorded';
++    blockedReportCounts.set(reason,(blockedReportCounts.get(reason)??0)+1);
++  }
++  return {
++    blocked_reports_by_reason:Object.fromEntries([...blockedReportCounts].sort(([a],[b])=>a.localeCompare(b))
++      .map(([key,value])=>[key,metric(value,'count')])),
+     resume_wake:{by_worker:resumeByWorker,duplicate_epoch_claims:metric(duplicateEpochs,'count')},
+     window:{since:sinceText,until:new Date(nowMs).toISOString(),wall_ms:wallMs,rolled_up:rolledUp},
+diff --git a/scripts/finish-result-presence.test.mjs b/scripts/finish-result-presence.test.mjs
+--- a/scripts/finish-result-presence.test.mjs
++++ b/scripts/finish-result-presence.test.mjs
+@@ -38,6 +38,23 @@
+  assert.equal(a.s.get(a.id).report.result,'undefined');
+  const b=fixture(t);
+- b.s.finish(b.id,b.c,'blocked','BLOCKED: fixture dependency unavailable','');
+- assert.equal(b.s.get(b.id).report.outcome,'blocked');
++ const historical='No submitted patch applied at the exact pin. No changes produced.';
++ const result='The supplied hunks were rejected.';
++ assert.throws(()=>b.s.finish(b.id,b.c,'blocked',historical,result),error=>{
++  const body=finishResultWorkerReply(error).structuredContent;
++  assert.equal(body.error_code,'blocked_reason_required');
++  assert.equal(body.retry_same_claim,true);
++  assert.match(body.action,/reason: patch_does_not_apply, hunks rejected at the pin/);
++  for(const code of ['pin_unavailable','patch_does_not_apply','scope_denied','brief_unclear','tests_not_runnable','needs_decision','other'])
++   assert.ok(body.action.includes(code),code);
++  return true;
++ });
++ assert.equal(b.s.get(b.id).status,'claimed');
++ assert.equal(b.s.get(b.id).report,null);
++ const summary='reason: patch_does_not_apply, hunks rejected at the pin';
++ const blocked=b.s.finish(b.id,b.c,'blocked',summary,result);
++ assert.equal(b.s.get(b.id).report.blocked_reason,'patch_does_not_apply');
++ b.s.db.prepare('UPDATE reports SET summary=? WHERE request_id=?').run(historical,b.id);
++ assert.equal(b.s.get(b.id).report.blocked_reason,null);
++ assert.equal(b.s.finish(b.id,b.c,'blocked',historical,result).receipt_id,blocked.receipt_id);
+  // Represent a legacy persisted report; no new finish can write this placeholder shape.
+  a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
+diff --git a/scripts/finish-keeps-result-test.mjs b/scripts/finish-keeps-result-test.mjs
+--- a/scripts/finish-keeps-result-test.mjs
++++ b/scripts/finish-keeps-result-test.mjs
+@@ -88,8 +88,8 @@
+   for (const blank of ['', '   ']) {
+     job = await newClaim(`blank summary ${blank.length}`);
+-    finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', summary: blank, result: 'Blocked on the missing key' });
+-    assert(!finish.isError && finish.data.summary_derived === true, `blank summary refused: ${finish.text}`);
+-    report = await reportOf(job.requestId);
+-    assert(report.outcome === 'blocked' && report.summary === 'Blocked on the missing key', `blank summary report: ${JSON.stringify(report)}`);
++    finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', summary: blank, result: 'reason: scope_denied, blocked on the missing key' });
++    assert(!finish.isError && finish.data.summary_derived === true, `blank summary refused: ${finish.text}`);
++    report = await reportOf(job.requestId);
++    assert(report.outcome === 'blocked' && report.summary === 'reason: scope_denied, blocked on the missing key', `blank summary report: ${JSON.stringify(report)}`);
+   }
+   console.log('PASS empty and blank summary');
+diff --git a/docs/operations.md b/docs/operations.md
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -250,4 +250,6 @@
+ Every state change appends one row to `lifecycle_events` (`request_id`, `claim_id`, `epoch`, `type`, `at`, `actor`, `source`, `reason`) in the same transaction as the change. Types: `queued`, `claimed` (reason `new`, `reclaim`, `resume` or `takeover`), `working`, `waiting` (progress that leads with `QUESTION:`), `blocked` (`BLOCKED:`, `blocker:true`, or a blocked report), `completed` (the worker filed its terminal report, reason `outcome=...`; never acceptance), `consumed` (the owner first received the finished report through `wait` or `get`; `reject` also writes it with reason `rejected`), `accepted` (owner `accepted` or `applied` decisions, including the `dalan accept` alias; worker finish is not acceptance), `integrated` (the owner runs `dalan integrate ID --reason TEXT` through the operator-key route `/lifecycle`; idempotent per request), `abandoned`, `cancelled`, `delivery_sent`, `delivery_uncertain` and `reconciled` (T3, blocker and watch deliveries; webhook events write nothing), `check_started`, `check_passed`, `check_failed`, `check_skipped`; `wake_held` (an available wake was held); and the control events `detach`, `interrupt_foreground`, `withdraw_work`, `revoke_grant`. Actors are `worker:<subject>` (older rows may carry `dot:<subject>`), `owner`, `operator`, `system` or `fix-loop`. Triggers reject UPDATE and DELETE; the only delete path is the hourly retention job, which sets a cutoff row inside its own transaction, rolls events older than 90 days into `lifecycle_daily(day, type, kind, count)` and deletes them (the trigger admits only rows older than that cutoff; it guards against accidents, not against a process that can change the schema). Migration v21 backfills history once, marked `source=backfill`, from assignments, the current claim (earlier epochs are unknown), progress, reports, cancellations, T3 delivery attempts and check jobs; it invents no `consumed`, `accepted`, `integrated`, `abandoned` or `check_skipped` history. `dalan metrics [--since RFC3339] [--json]` (no key needed, like `status`) reads the events. Definitions: *queue latency* is each `queued` event to the next `claimed`; *claim-to-first-activity* is `claimed` to the first `working`, `blocked`, `waiting` or `check_started`; a claim lasts from `claimed` to the next `claimed`, `completed`, `abandoned` or `cancelled` (or now). Inside a claim, the gap after a `blocked` or `waiting` event counts as blocked or waiting time, the gap after `check_started` counts as working (the check is running), any other gap of at most 20 minutes between consecutive claim activity events (claimed, progress, check events) counts as *working time*, and longer gaps count as idle. Utilization is working time over claimed time, and working time over (wall time × the per-subject lane cap); wall time starts at the window start or the first recorded event, whichever is later. *Kind* is the stored `task_kind` (assignment column, else the payload field) when present, else `review` (review mode) or the `execution_scope`, then `/` and the priority, for example `review/background`. *Rework* counts assignments submitted in the window whose `objective_key` was submitted earlier (at any time) with a different `revision`; *duplicates* count assignments whose `objective_key`+`revision` was submitted earlier under another `request_id`. A row cancelled because its preparation expired (`cancelled_reason` `expired`) is skipped by both: it was never worked, so its re-preparation is no duplicate. Both read the assignment columns `objective_key` and `revision` (migration v22), falling back to payload fields of the same name, and are split `by_source`. `objective_coverage` reports how many assignments in the window carry a key (`keyed`/`total`, also per source); when none does, rework and duplicates are unknown with that reason. See "Objective identity" below. Windows that reach rolled-up days report counts from the roll-ups and durations as unknown (`rolled up`).
+ 
++A newly accepted `blocked` report starts its summary with `reason: patch_does_not_apply, hunks rejected at the pin`, using the code that fits and a short explanation. The other codes are `pin_unavailable`, `scope_denied`, `brief_unclear`, `tests_not_runnable`, `needs_decision`, and `other`. If the reason is missing or invalid, correct the summary and call finish with the same claim. Older reports remain readable and can be retried exactly as filed; their reason is unknown if none was recorded.
++
+ Check metrics report separate `checks.passed`, `checks.failed` and `checks.skipped` counts. `checks.pass_rate` is passed / (passed + failed + skipped): a skipped check reduces the rate, and a window with only skipped checks reports zero. A window with no check outcomes reports an unknown pass rate. `status --explain` names all three counts.
+ 

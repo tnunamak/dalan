@@ -1,0 +1,55 @@
+diff --git a/scripts/scope-exclude-test.mjs b/scripts/scope-exclude-test.mjs
+index 9a2ea12..426689a 100644
+--- a/scripts/scope-exclude-test.mjs
++++ b/scripts/scope-exclude-test.mjs
+@@ -12,7 +12,7 @@ import { runInNewContext } from 'node:vm';
+ import { test } from 'node:test';
+ import { homedir, tmpdir } from 'node:os';
+ import { randomUUID, createHash } from 'node:crypto';
+-import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
++import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+ import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
+ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
+ 
+@@ -73,6 +73,27 @@ await test('a pinned PR review pages ordinary source without revealing known sec
+   }
+ });
+ 
++await test('paged reads and listings reapply canonical owner policy to an existing grant',t=>{
++  const root=fs.mkdtempSync(join(tmpdir(),'dalan-paged-policy-'));
++  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
++  const allowed='Project/Public.ts', withdrawn='Project/Restricte\u0301d/Note.ts';
++  for(const file of [allowed,withdrawn]) {
++    fs.mkdirSync(join(root,file,'..'),{recursive:true});
++    fs.writeFileSync(join(root,file),'inert fixture\n');
++  }
++  const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
++  const functions=source.slice(source.indexOf('export const canonicalPath='),source.indexOf('function patchPaths('))
++    .replaceAll(/^export /gm,'');
++  const {scopeOf,requireScope,guardedFiles}=runInNewContext(functions+'\n({scopeOf,requireScope,guardedFiles})',{
++    fs,path,isSensitiveRepoPath,matchesCredentialPathTerm,
++    sensitivePolicyPaths:()=>({paths:['project/Restrictéd'],error:null}),
++  });
++  const scope=scopeOf({paged_read_scope:true,scope_paths:[allowed,withdrawn]});
++  assert.deepEqual(Array.from(guardedFiles(root,'',200,scope).files),[allowed]);
++  assert.throws(()=>requireScope(withdrawn,scope),/outside scope_paths/);
++  assert.doesNotThrow(()=>requireScope(allowed,scope));
++});
++
+ await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
+   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
+   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index 75d45d3..9b8e7d9 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -134,6 +134,9 @@ function scopeOf(assignment) {
+     }
+     const sensitive=sensitivePolicyPaths();
+     if(sensitive.error) throw new Error('sensitive_policy_unavailable');
++    // Apply the current owner policy with the same canonical ancestor fence as
++    // persisted omissions. Exact file grants must not bypass a policy rotation.
++    for(const denied of sensitive.paths) excluded.add(canonicalPath(denied));
+     return {files,dirs,excluded,outputs:new Set(),sensitive};
+   }
+   const paths=!scope.length||scope.includes('.')?null:scope;

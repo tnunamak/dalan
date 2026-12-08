@@ -1,0 +1,140 @@
+diff --git a/src/admin-http-client.mjs b/src/admin-http-client.mjs
+index c0441b2..91674e2 100644
+--- a/src/admin-http-client.mjs
++++ b/src/admin-http-client.mjs
+@@ -16,7 +16,7 @@ function validAdminVerdict(value) {
+         reason.candidates.every(candidate => typeof candidate === 'string'))));
+ }
+ 
+-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes } = {}) {
++export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType } = {}) {
+   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
+   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
+@@ -66,7 +66,11 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
+       res.on('end', () => {
+         if (capped) return;
+         clearTimeout(timer);
+-        const out = Buffer.concat(chunks).toString('utf8');
++        const data = Buffer.concat(chunks);
++        if (responseType==='artifact' && res.statusCode===200) {
++          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256']});
++        }
++        const out = data.toString('utf8');
+         let value;
+         try { value = JSON.parse(out); } catch { return fail(new Error('invalid admin response')); }
+         const admission = url.pathname === '/submit' || url.pathname === '/submit-preview';
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index e325a9d..a078d40 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -142,11 +142,16 @@ const continuingAssignment = {
+ };
+ const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
+   description:'Exact output of the existing owner-approved destination review. Never guess or infer it.'}};
++// Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
++const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
++const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
+ const workTools = [
+   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
+     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
++  workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
++    {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
+   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
+     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
+@@ -520,6 +525,30 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
+           subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
+       }
++      if(name==='dalan_work_artifact') {
++        const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
++        let view;
++        try { view=await send('/get'+suffix+'&peek=1',token); }
++        catch { throw reject(); }
++        if(view?.request_id!==work||view.subagent_id!==handle)throw reject();
++        const id=args.artifact_id;
++        const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
++        if(matches.length!==1)throw reject();
++        const {sha256,size}=matches[0];
++        if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
++          !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
++        let body;
++        try {body=await call('/artifact?id='+esc(id),{method:'GET',token,
++          responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
++        catch {throw reject();}
++        if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
++          createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
++        const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
++        return {structuredContent,content:[{type:'resource',resource:{
++          uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
++          blob:body.bytes.toString('base64'),
++        }}]};
++      }
+       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+       if(name==='dalan_work_answer') {
+         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+diff --git a/scripts/mcp-work-artifact.test.mjs b/scripts/mcp-work-artifact.test.mjs
+new file mode 100644
+index 0000000..2f9a5f3
+--- /dev/null
++++ b/scripts/mcp-work-artifact.test.mjs
+@@ -0,0 +1,56 @@
++import assert from 'node:assert/strict';
++import {createHash} from 'node:crypto';
++import {test} from 'node:test';
++import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
++
++const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture_sealed';
++const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
++const command={jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_artifact',
++  arguments:{subagent_id:handle,request_id:work,artifact_id:art}}};
++function fixture({wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false}={}){
++  const calls=[];
++  const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',call:async(route,options)=>{
++    calls.push({route,options});
++    assert.equal(options.token,'fixture-authority');
++    if(foreign)throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
++    if(route==='/get?id='+work+'&peek=1')return {request_id:work,subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle,
++      status:'claimed',artifacts:missing?[]:[{id:art,size:large?2**30:wrongSize?14:15,sha256}]};
++    assert.equal(route,'/artifact?id='+art);
++    assert.equal(options.responseType,'artifact');
++    assert.ok(options.maxResponseBytes<=1024*1024);
++    return {bytes:mismatch?Buffer.from('B7-PARITY-xxxx\n'):bytes,sha256:wrongHeader?'0'.repeat(64):sha256};
++  }});
++  return {calls,dispatch:()=>handleFrame(command,{requesterWork:run})};
++}
++test('MCP requester advertises exact work artifact and returns original sealed bytes before finish',async()=>{
++  const tools=await handleFrame({jsonrpc:'2.0',id:6,method:'tools/list'});
++  const entry=tools.result.tools.find(tool=>tool.name==='dalan_work_artifact');
++  assert.deepEqual(entry.inputSchema.required,['subagent_id','request_id','artifact_id']);
++  assert.equal(entry.annotations.readOnlyHint,true);
++  const f=fixture(),r=(await f.dispatch()).result;
++  assert.equal(r.isError,undefined);
++  assert.deepEqual(r.structuredContent,{subagent_id:handle,request_id:work,artifact_id:art,sha256,size:15});
++  const v=r.content[0];
++  assert.equal(v.type,'resource');
++  assert.equal(v.resource.mimeType,'application/octet-stream');
++  assert.deepEqual(Buffer.from(v.resource.blob,'base64'),bytes);
++  assert.equal(f.calls.length,2);
++});
++test('wrong work, foreign owner, unlisted or oversized artifact return no bytes and do not download',async()=>{
++  for(const gate of ['wrongHandle','foreign','missing','large']){
++    const f=fixture({[gate]:true}),r=(await f.dispatch()).result;
++    assert.equal(r.isError,true,gate);
++    assert.equal(r.structuredContent.code,'work_artifact_unavailable');
++    assert.ok(!JSON.stringify(r).includes('private foreign diagnostic'));
++    assert.ok(!r.content.some(x=>x.type==='resource'));
++    assert.equal(f.calls.length,1,gate);
++  }
++});
++test('incorrect digest, missing hash agreement or wrong byte size returns no bytes',async()=>{
++  for(const mode of ['mismatch','wrongHeader','wrongSize']){
++    const f=fixture({[mode]:true}),r=(await f.dispatch()).result;
++    assert.equal(r.isError,true,mode);
++    assert.ok(!r.content.some(x=>x.type==='resource'));
++    assert.equal(f.calls.length,2,mode);
++  }
++});
