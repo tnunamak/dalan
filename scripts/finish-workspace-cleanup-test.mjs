@@ -12,6 +12,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as deadline } from 'node:timers/promises';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -324,7 +325,12 @@ try {
   if (server.exitCode === null && server.signalCode === null) {
     const stopped = new Promise(r => server.once('exit', r));
     server.kill('SIGTERM');
-    await Promise.race([stopped, sleep(5000).then(() => server.kill('SIGKILL'))]);
+    const timeout = new AbortController();
+    try {
+      await Promise.race([stopped, deadline(5000, undefined, { signal: timeout.signal }).then(() => server.kill('SIGKILL'))]);
+    } finally {
+      timeout.abort();
+    }
   }
   await new Promise(r => jwks.close(r));
   if (db) try { db.close(); } catch {}
