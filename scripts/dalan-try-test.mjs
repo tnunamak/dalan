@@ -90,7 +90,7 @@ test('failed leftover cleanup does not start another trial', async () => {
     // The refusal leaves the previous trial's files intact and creates no new demo state.
     assert.equal(fs.readFileSync(log,'utf8'),logText,'the previous log is left intact');
     assert.equal(fs.readFileSync(config,'utf8'),configText,'the previous configuration is left intact');
-    assert.deepEqual(fs.readdirSync(home).sort(),['.config','.dalan-trial','server.log']);
+    assert.deepEqual(fs.readdirSync(home).sort(),['.config','.dalan-trial','server.log','trial-owner.sqlite']);
     assert.ok(!fs.existsSync(path.join(home,'demo')));
     assert.ok(!fs.existsSync(path.join(home,'resource-url')));
     assert.deepEqual(fs.readdirSync(home).filter(name=>/^req_[0-9a-f-]+\.json$/.test(name)),[]);
@@ -627,7 +627,7 @@ test('local trial refuses startup if stale demo cleanup failed', async t => {
     if (file === path.join(home, 'demo')) throw new Error('fixture cleanup failure');
     return remove(file, ...args);
   });
-  await assert.rejects(runTry(args), /previous trial could not be cleaned up/);
+  await assert.rejects(runTry(args), /Previous trial cleanup failed/);
 });
 
 test('local trial holds its home while awaiting port selection', { timeout: 20_000 }, async () => {
@@ -677,7 +677,7 @@ test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_
     argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
     pickPort: async () => { const port = ports[picks.length]; picks.push(port); return port; },
     spawnServer: (_bin, _args, options) => spawn(process.execPath, ['-e', "console.error('previous diagnostic mentioned EADDRINUSE'); process.exitCode = 1;"], options),
-  }), error => error.tryKind === 'startup' && !error.message.includes('previous diagnostic mentioned EADDRINUSE'));
+  }), error => error.tryKind === 'startup' && error.message.includes('previous diagnostic mentioned EADDRINUSE'));
   assert.deepEqual(picks, ports.slice(0, 1), 'only a canonical bind error may trigger another port search');
 });
 
@@ -1253,7 +1253,7 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
     assert.equal(reset.status, 0, reset.stderr);
     run.input.write('y\n');
     await run.until(/no longer current/);
-    await run.until(/No newer attempt is waiting\. Start the sign-in again in your worker\. Its new code appears here\./);
+    await run.until(/No newer attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
     assert.doesNotMatch(run.out, /Looking for the newest/);
     assert.equal(await Promise.race([run.finished, sleepMs(500).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = '';
@@ -1288,8 +1288,9 @@ async function approveRaceRun(name, change) {
   return { run, url, jobId, second };
 }
 
-test('an approval answered after the attempt expired names the command to start a new one', { timeout: 120_000 }, async () => {
-  const clock = { now: () => performance.now(), sleep: ms => sleepMs(Math.min(ms, 200)) };
+test('an approval answered after the attempt expired says it expired and names the command to start a new one', { timeout: 120_000 }, async () => {
+  let offset = 0;
+  const clock = { now: () => Date.now() + offset, sleep: ms => sleepMs(Math.min(ms, 200)) };
   let hook = null;
   const run = await liveTry('expired-approval', { clock, beforeCommand: async args => { if (args[1] === 'approve' && hook) { const fire = hook; hook = null; await fire(); } } });
   try {
@@ -1299,15 +1300,17 @@ test('an approval answered after the attempt expired names the command to start 
     const first = await beginPairing(url, { redirect: 'http://localhost:43201/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);
-    // Only the bridge expires the attempt. The owner's elapsed clock stays unchanged.
+    // Ten minutes pass: the bridge drops the attempt and the owner's clock moves on with it.
     hook = () => {
       const found = spawnSync('find', [run.home, '-name', 'as.sqlite'], { encoding: 'utf8' }).stdout.trim().split('\n')[0];
       const db = new DatabaseSync(found);
       db.prepare('UPDATE pairings SET expires_at=?').run(Date.now() - 1000);
       db.close();
+      offset += 11 * 60_000;
     };
     run.input.write('y\n');
-    await run.until(/That attempt is no longer current\. Attempts expire after 10 minutes\./);
+    await run.until(/That attempt expired after 10 minutes\./);
+    assert.doesNotMatch(run.out, /no longer current/, 'an expired attempt is not called stale');
     await run.until(/connect start --worker local/);
     assert.match(run.out, /Start the sign-in again in your worker/);
   } finally { await run.close(); }
