@@ -726,6 +726,19 @@ async function waitLoop(s, ctl, say, client) {
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
+    // A saved answer whose reply was lost is sent again before the next wait: at start, and after every question round.
+    if (recoverSavedAnswers && !ctl.pending.decisionAttachment?.handle) {
+      try { await recoverAnswers(s, ctl, say, client); recoverSavedAnswers = false; }
+      catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
+        const message = String(error?.message ?? error);
+        if (ctl.lastQuestionError !== message) {
+          ctl.lastQuestionError = message;
+          await say('agent_message_chunk', 'A saved worker answer is still awaiting delivery; retrying.\n\n');
+        }
+      }
+      if (ctl.cancelled) return { cancelled: true };
+    }
     let r, row, waiting = true;
     try {
       r = await call(`/wait?id=${encodeURIComponent(ctl.pending.rid)}&timeout=${slice}&peek=1`, ctl.pending.rid, { signal });
@@ -766,6 +779,7 @@ async function waitLoop(s, ctl, say, client) {
     const attention = r.status === 'question' || r.status === 'blocker';
     if (attention || (row.status === 'claimed' && (r.status === 'timeout' || r.status === 'worker_break'))) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
+      recoverSavedAnswers = true;
       try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
       catch (error) {
         if (ctl.cancelled) return { cancelled: true };
@@ -788,21 +802,6 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (r.status === 'timeout') {
-      if (recoverSavedAnswers && !ctl.pending.decisionAttachment?.handle) {
-        const dir = path.join(P.stateDir, 'answers', ctl.pending.rid + '.answers');
-        try {
-          if (fs.existsSync(dir)) await handleQuestions(s, ctl, say, client, r, { savedOnly: true });
-          recoverSavedAnswers = false;
-        } catch (error) {
-          if (ctl.cancelled) return { cancelled: true };
-          const message = String(error?.message ?? error);
-          if (ctl.lastQuestionError !== message) {
-            ctl.lastQuestionError = message;
-            await say('agent_message_chunk', 'A saved worker answer is still awaiting delivery; retrying.\n\n');
-          }
-        }
-        if (ctl.cancelled) return { cancelled: true };
-      }
       const status = await heartbeat(s, ctl, say, '', signal);
       if (ctl.cancelled) return { cancelled: true };
       const ownedBreak = status?.states?.find(state=>state.request_id===ctl.pending.rid)?.worker_break;
@@ -845,6 +844,11 @@ async function waitLoop(s, ctl, say, client) {
     }
     throw refuse(`unexpected wait status ${r.status}`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
   }
+}
+// Send again any answer saved to disk but not confirmed delivered; it never asks the parent anything.
+async function recoverAnswers(s, ctl, say, client) {
+  if (fs.existsSync(path.join(P.stateDir, 'answers', ctl.pending.rid + '.answers')))
+    await handleQuestions(s, ctl, say, client, {}, { savedOnly: true });
 }
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
