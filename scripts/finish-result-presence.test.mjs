@@ -81,9 +81,9 @@ test('explicit execution-risk refusals stay terminal and retain the original rep
   assert.equal(saved.report.outcome,'refused_by_provider',text);
   assert.equal(saved.report.summary,summary);
   assert.equal(saved.report.result,result);
-  assert.match(saved.report.refusal_notice,/provider refused this job/);
+  assert.match(saved.report.refusal_notice,/execution-risk check stopped it/);
   assert.ok(formatGetSummary(saved,{id,cli:'dalan'}).includes(text));
-  assert.match(formatWaitLine({status:'finished',refusal_notice:saved.report.refusal_notice},{id,cli:'dalan'}),/provider refused this job/);
+  assert.match(formatWaitLine({status:'finished',refusal_notice:saved.report.refusal_notice},{id,cli:'dalan'}),/execution-risk check stopped it/);
   assert.equal(saved.lifecycle_events.filter(event=>event.type==='claimed').length,1);
   assert.equal(saved.lifecycle_events.filter(event=>event.type==='queued').length,1);
  }
@@ -103,4 +103,18 @@ test('mentioning an execution-risk check without an explicit refusal keeps an or
   assert.equal(saved.report.outcome,'blocked');
   assert.equal(saved.report.blocked_reason,'other');
  }
+});
+
+test('content or mixed refusal retains the original provider notice and stays terminal',t=>{
+ const {s,id,c}=fixture(t);
+ const content='Claimed assignment content failed a safety check.';
+ const execution='execution-risk check on the cloned checkout content barred applying/sealing the patch';
+ const receipt=s.finish(id,c,'blocked',content,execution);
+ const saved=s.get(id);
+ assert.equal(receipt.terminal,true);
+ assert.equal(saved.status,'finished');
+ assert.equal(saved.report.outcome,'refused_by_provider');
+ assert.equal(saved.report.refusal_notice,"The worker's provider refused this job. It was not re-run.");
+ assert.equal(saved.report.summary,content);
+ assert.equal(saved.report.result,execution);
 });
