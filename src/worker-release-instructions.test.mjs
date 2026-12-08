@@ -173,3 +173,31 @@ test('checked-in modern, legacy and T3 catalog fixtures are invariant across two
     }
   }finally{db.close();}
 });
+
+for(const principal of [firstWorker,secondWorker]) test(`${principal.worker} gets new guidance with its existing catalog before a schema refresh is required`,()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    const old=create(db,{instructions:'Fixture revision one'});
+    const revised=create(db,{instructions:'Fixture revision two'});
+    assert.notEqual(revised.metadata.release_id,old.metadata.release_id);
+    assert.equal(revised.metadata.schema_sha256,old.metadata.schema_sha256);
+    for(const verb of ['claim','get']){
+      assert.equal(revised.refusal(principal,old.metadata,verb),null);
+      const receipt=revised.pending(principal);
+      assert.equal(receipt.release_id,revised.metadata.release_id);
+      assert.equal(receipt.instructions,'Fixture revision two');
+      assert.equal(receipt.delivery,'included_in_response_not_acknowledged');
+    }
+    const before=revised.status([principal.worker],{currentPrincipals:[principal]});
+    assert.equal(before.release_id,revised.metadata.release_id);
+    assert.equal(before.workers[0].acknowledged_at,null);
+    assert.equal(revised.sent(principal),true);
+    assert.equal(revised.observed(principal,revised.metadata),true);
+    assert.ok(revised.status([principal.worker],{currentPrincipals:[principal]}).workers[0].acknowledged_at);
+    const changed=create(db,{tools:[{...tools[0],inputSchema:{type:'object',required:['selector']}},tools[1]]});
+    assert.notEqual(changed.metadata.schema_sha256,revised.metadata.schema_sha256);
+    const refused=changed.refusal(principal,revised.metadata,'claim');
+    assert.equal(refused.code,'refresh_your_tools');
+    assert.equal(refused.accepted,false);
+  } finally { db.close(); }
+});
