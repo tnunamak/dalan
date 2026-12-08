@@ -517,5 +517,6 @@
   "node --test scripts/legwork-79a832b13765.test.mjs",
   "node --test src/work-latency-report.test.mjs",
   "node --test scripts/gh-env-test.mjs",
-  "node scripts/finish-patch-association-test.mjs"
+  "node scripts/finish-patch-association-test.mjs",
+  "node --test src/worker-audit-policy.test.mjs"
 ]

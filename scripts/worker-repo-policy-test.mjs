@@ -61,16 +61,31 @@ try {
   fs.appendFileSync(auditFile,'{"private":"DO_NOT_ECHO_SENTINEL"');
   const incomplete=readWorkerRepoHistory(auditFile);
   assert.equal(incomplete.complete,false);assert.equal(incomplete.events.length,2);assert.doesNotMatch(JSON.stringify(incomplete),/DO_NOT_ECHO_SENTINEL/);
+  const incompleteAudit=fs.readFileSync(auditFile),configBeforeIncomplete=fs.readFileSync(file);
+  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/third'),/paused because the audit has an unfinished last record/);
+  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/paused because the audit has an unfinished last record/);
+  assert.deepEqual(fs.readFileSync(file),configBeforeIncomplete);
+  assert.deepEqual(fs.readFileSync(auditFile),incompleteAudit);
   fs.writeFileSync(auditFile,goodAudit,{mode:0o600});
   save({workers:{alpha:{connections:[],repos:['acme/project']}}});
   assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/*'),/wildcards are unsupported/);assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,['acme/project']);
-  // Drop the checkpoint with the log so this exercises an unwritable audit, not the missing-log integrity check.
+  // A readable, verified audit still allows a deny to take effect even if its subsequent append throws.
+  fs.openSync=(...args)=>{
+    if(args[0]===auditFile&&typeof args[1]==='number'&&(args[1]&fs.constants.O_APPEND)!==0) throw new Error('fixture append unavailable');
+    return originalOpen(...args);
+  };
+  try {assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/policy was updated, but its audit event could not be written/);}
+  finally {fs.openSync=originalOpen;}
+  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'a deny committed before a later append failure');
+  save({workers:{alpha:{connections:[],repos:['acme/project']}}});
+  // An unreadable audit fails before either policy edit, even with no checkpoint to compare.
   fs.rmSync(path.join(dir,'workers-audit-checkpoint.sqlite'));
-  fs.rmSync(path.join(dir,'workers-audit.jsonl'));fs.mkdirSync(path.join(dir,'workers-audit.jsonl'));
-  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/policy was updated, but its audit event could not be written/);
-  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'audit failure is reported after the policy commit');
-  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/project'),/repository grant not applied/);
-  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'an unrecorded grant leaves the profile unchanged');
+  fs.rmSync(auditFile);fs.mkdirSync(auditFile);
+  const configBeforeUnreadable=fs.readFileSync(file);
+  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/paused because the audit cannot be read/);
+  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/third'),/paused because the audit cannot be read/);
+  assert.deepEqual(fs.readFileSync(file),configBeforeUnreadable);
+  assert.ok(fs.statSync(auditFile).isDirectory());
   fs.rmSync(path.join(dir,'workers-audit.jsonl'),{recursive:true});
   save({workers:{alpha:{connections:[]}}});
   save({workers:{alpha:{connections:[{issuer:'https://issuer.example',subject:'owner',client_id:'alpha'}]},beta:{connections:[]}}});

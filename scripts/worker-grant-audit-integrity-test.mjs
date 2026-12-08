@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
+import { AUDIT_INTEGRITY_HINT, loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
 
 // Serialization and tamper detection for the grant audit: concurrent writers write one event per real change, a
@@ -74,14 +74,20 @@ try {
     assert.ok(inspected.unaudited.some(u=>u.repos.includes('octo/evil')));
     const run=(...args)=>spawnSync(process.execPath,[cli,...args,'--json'],{encoding:'utf8',env:{...process.env,DALAN_WORKERS_FILE:t.file,HOME:t.dir}});
     const doctor=JSON.parse(run('doctor').stdout);
-    assert.ok(doctor.repository_access.warnings.some(w=>/audit log/.test(w)&&/dalan worker allow/.test(w)),'doctor tells the operator how to re-approve');
-    assert.match(JSON.parse(run('worker','list').stdout).workers[0].audit_integrity_error??'',/audit log/);
-    // Re-approval drops the untrusted grants, applies only the named grant and records a new baseline.
-    const r=run('worker','allow','acme','octo/cli');assert.equal(r.status,0,r.stderr);
-    const after=JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos;
-    assert.deepEqual(after,['octo/cli'],'the hand-added grant was not re-approved, so it is dropped');
-    assert.equal(inspectGrantAudit(t.file).integrity_error??null,null);
-    assert.equal(t.load().allowsRepo('acme','octo/cli'),true);assert.equal(t.load().allowsRepo('acme','octo/evil'),false);
+    assert.ok(doctor.repository_access.warnings.some(w=>w.includes(AUDIT_INTEGRITY_HINT)),'doctor explains that repository changes are paused');
+    const listed=JSON.parse(run('worker','list').stdout).workers[0];
+    assert.ok(listed.audit_integrity_error.includes(AUDIT_INTEGRITY_HINT));
+    const before=fs.readFileSync(t.file);
+    for(const action of ['allow','deny']) {
+      const r=run('worker',action,'acme','octo/cli');
+      assert.equal(r.status,1,r.stderr);
+      assert.ok(JSON.parse(r.stderr).error.includes(AUDIT_INTEGRITY_HINT),r.stderr);
+      assert.deepEqual(fs.readFileSync(t.file),before,'a suspended edit does not modify the configured list');
+      assert.equal(fs.existsSync(t.auditFile),false,'a suspended edit does not recreate an untrusted log');
+    }
+    assert.ok(inspectGrantAudit(t.file).integrity_error);
+    assert.equal(t.load().allowsRepo('acme','octo/cli'),false);
+    assert.equal(t.load().allowsRepo('acme','octo/evil'),false);
   }
 
   // 4. Truncating the log fails closed.
@@ -113,7 +119,7 @@ try {
     t.load();assert.equal(t.events().length,1,'idempotent');
     assert.equal(inspectGrantAudit(t.file).integrity_error??null,null);
   }
-  // 6. A reset after a failed integrity check drops every grant from an untrusted history.
+  // 6. Both policy edits are suspended when history fails integrity.
   {
     const t=fresh();dirs.push(t.dir);
     t.save({workers:{acme:{repos:[]}}});
@@ -124,15 +130,16 @@ try {
     const beforeRecovery=t.load();
     assert.equal(beforeRecovery.allowsRepo('acme','octo/a'),false,'a valid-looking event in a changed prefix cannot retain A');
     assert.equal(beforeRecovery.allowsRepo('acme','octo/b'),false,'a valid-looking event in a changed prefix cannot retain B');
-    updateWorkerRepoPolicy(t.file,'acme','allow','octo/c');
-    const repos=JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos;
-    assert.ok(!repos.includes('octo/zzz'),'a repository only the forged log lists is not added');
-    assert.ok(!repos.includes('octo/a')&&!repos.includes('octo/b'),'untrusted prior grants are dropped on recovery');
-    assert.deepEqual(repos,['octo/c'],'only the explicit re-approval survives');
-    const afterRecovery=t.load();
-    assert.equal(afterRecovery.allowsRepo('acme','octo/c'),true);
-    assert.equal(afterRecovery.allowsRepo('acme','octo/a'),false,'recovery cannot make a forged earlier event authoritative again');
-    assert.equal(afterRecovery.allowsRepo('acme','octo/b'),false);
+    const configBefore=fs.readFileSync(t.file),auditBefore=fs.readFileSync(t.auditFile);
+    for(const [action,repo] of [['allow','octo/c'],['deny','octo/a']]) {
+      assert.throws(()=>updateWorkerRepoPolicy(t.file,'acme',action,repo),
+        error=>error.message.includes(AUDIT_INTEGRITY_HINT));
+      assert.deepEqual(fs.readFileSync(t.file),configBefore);
+      assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
+    }
+    const after=t.load();
+    for(const repo of ['octo/a','octo/b','octo/c','octo/zzz']) assert.equal(after.allowsRepo('acme',repo),false);
+    assert.ok(inspectGrantAudit(t.file).integrity_error,'the failed checkpoint remains untrusted');
   }
 
   // A pending seed must not overwrite a later audited revocation when the checkpoint becomes untrustworthy.
@@ -161,20 +168,24 @@ try {
     assert.equal(t.load().allowsRepo('acme','octo/a'),false,'an older pending seed cannot revive a revoked A');
     assert.equal(t.load().allowsRepo('beta','octo/b'),false,'checkpoint failure invalidates every worker grant');
     assert.ok(inspectGrantAudit(t.file).integrity_error,'the changed prefix remains visible to the owner');
-    updateWorkerRepoPolicy(t.file,'acme','allow','octo/c');
-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos,['octo/c'],'recovery applies only the unrelated explicit grant');
-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.beta.repos,[],'recovery drops other workers’ untrusted grants too');
-    const restartProfile={workers:{acme:{repos:['octo/c']},beta:{repos:[]}}};
+    const configBefore=fs.readFileSync(t.file),auditBefore=fs.readFileSync(t.auditFile);
+    assert.throws(()=>updateWorkerRepoPolicy(t.file,'acme','allow','octo/c'),
+      error=>error.message.includes(AUDIT_INTEGRITY_HINT));
+    assert.throws(()=>updateWorkerRepoPolicy(t.file,'beta','deny','octo/b'),
+      error=>error.message.includes(AUDIT_INTEGRITY_HINT));
+    assert.deepEqual(fs.readFileSync(t.file),configBefore);
+    assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
+    const restartProfile=JSON.parse(configBefore);
     const restart=new Store(path.join(t.dir,'recovery.db'),{workers:parseWorkers(restartProfile,{builtin:true})});
     try {seedWorkerRepos(t.file,restart.db);} finally {restart.db.close();}
-    assert.equal(JSON.parse(fs.readFileSync(journalFile,'utf8')).entries[0].complete,true,'restart completes the pending journal without restoring A');
-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos,['octo/c'],'journal retry preserves only the explicit grant');
-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.beta.repos,[],'journal retry cannot restore another worker grant');
-    const recovered=t.load();
-    assert.equal(recovered.allowsRepo('acme','octo/a'),false,'owner recovery cannot restore the old pending seed');
-    assert.equal(recovered.allowsRepo('beta','octo/b'),false,'owner recovery cannot restore another worker grant');
-    assert.equal(recovered.allowsRepo('acme','octo/c'),true,'the explicit recovery grant applies');
-    assert.equal(inspectGrantAudit(t.file).integrity_error??null,null,'recovery establishes a new checkpoint baseline');
+    assert.equal(JSON.parse(fs.readFileSync(journalFile,'utf8')).entries[0].complete,true,'restart completes the journal without restoring authority');
+    assert.deepEqual(fs.readFileSync(t.file),configBefore);
+    assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
+    const after=t.load();
+    assert.equal(after.allowsRepo('acme','octo/a'),false,'journal retry cannot restore the old pending seed');
+    assert.equal(after.allowsRepo('beta','octo/b'),false,'journal retry cannot restore another worker grant');
+    assert.equal(after.allowsRepo('acme','octo/c'),false,'the unexecuted edit is not applied');
+    assert.ok(inspectGrantAudit(t.file).integrity_error,'restart does not rebaseline the failed checkpoint');
   }
 
   // 7. A hand-added repository gets its own reconcile event before `worker allow` records its own change.
