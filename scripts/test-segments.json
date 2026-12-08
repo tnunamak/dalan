@@ -503,5 +503,6 @@
   "node --test src/test-support/full-snapshot-rewake.test.mjs",
   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
-  "node --test src/as-files.test.mjs"
+  "node --test src/as-files.test.mjs",
+  "node --test scripts/legwork-8e4674271ceb.test.mjs scripts/legwork-8f2c8d019d22.test.mjs scripts/legwork-e89ac7267977.test.mjs"
 ]
