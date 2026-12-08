@@ -1396,11 +1396,9 @@ export class Store {
     observed.sort((a,b)=>a-b);
     return {waits_ms:observed,expired_lower_bounds:expiredLowerBounds,samples:observed.length,window_days:days,worker,kind};
   }
-  // Use persisted worker progress for the start proxy. A reclaim resets the
-  // first workspace call on the single current claim row, so mixing that time
-  // in would make a job's measured first start change as it is reclaimed. Notes the bridge writes itself (the resume note)
-  // start with `[bridge] `. Inbox acknowledgments also don't attest to work starting.
-  // A finished job without observed progress started at an unobserved time.
+  // A start comes from a successful scoped operation or an ordinary progress event on a live
+  // attempt. The journal survives reclaim; current-claim counters and unfenced notes do not.
+  // Order by journal ID within timestamp ties so a late event cannot reopen a closed attempt.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
@@ -1415,11 +1413,21 @@ export class Store {
         GROUP BY a.request_id
       ) SELECT a.created_at,a.status,a.cancelled_reason,l.claimed,l.system_expiry,
         c.lease_deadline_at,c.lease_deadline_monotonic_ms,c.lease_boot_id,c.request_id has_claim,
-        (SELECT p.created_at FROM progress p INDEXED BY progress_request WHERE p.request_id=a.request_id
-          AND (p.worker IS NULL OR p.worker=a.target_worker)
-          AND p.note NOT LIKE '[bridge] %'
-          AND NOT EXISTS (SELECT 1 FROM work_messages m WHERE m.progress_id=p.id)
-          ORDER BY p.id LIMIT 1) started
+        (SELECT min(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request
+          WHERE e.request_id=a.request_id AND e.source='live' AND e.worker=a.target_worker
+          AND (e.type='work_started' OR (e.type='working' AND e.actor LIKE 'worker:%' AND e.reason IS NULL))
+          AND EXISTS (SELECT 1 FROM lifecycle_events g INDEXED BY lifecycle_events_request
+            WHERE g.request_id=e.request_id AND g.type='claimed' AND g.source='live'
+            AND g.worker=e.worker AND g.claim_id=e.claim_id AND g.epoch=e.epoch
+            AND g.id<e.id AND g.at<=e.at
+            AND NOT EXISTS (SELECT 1 FROM lifecycle_events boundary INDEXED BY lifecycle_events_request
+              WHERE boundary.request_id=e.request_id AND boundary.source='live'
+              AND boundary.id>g.id AND boundary.id<e.id
+              AND (boundary.type IN ('completed','cancelled')
+                OR (boundary.type='withdraw_work' AND boundary.outcome IN ('done','confirmed'))
+                OR (boundary.type='abandoned' AND boundary.claim_id=g.claim_id AND boundary.epoch=g.epoch)
+                OR (boundary.type='claimed' AND boundary.worker=g.worker AND boundary.epoch>g.epoch))))
+          ) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
       LEFT JOIN claims c ON c.request_id=a.request_id`).all(since,worker,kind);
     const claimed=[], started=[], censored={expired_unclaimed:0,cancelled_unclaimed:0,claimed_not_started:0,finished_unobserved_start:0};

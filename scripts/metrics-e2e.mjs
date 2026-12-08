@@ -90,7 +90,12 @@ try {
   const metrics=await cli('metrics','--json');
   assert.equal(metrics.code,0,metrics.err);
   const m=metrics.value, n=x=>({value:x,unit:'count'});
-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
+  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window','work_latency']);
+  const [latency]=m.work_latency.by_class_and_kind;
+  assert.equal(m.work_latency.by_class_and_kind.length,1);
+  assert.deepEqual([latency.priority_class,latency.kind,latency.jobs],['normal','implementation',1]);
+  assert.deepEqual([latency.claimed.n,latency.started.n,latency.started.unknown,latency.result.n],[1,0,1,1],
+    'a claim and ordinary progress are not a substantive start');
   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
   assert.ok(m.time.claimed.value>0&&m.time.working.value===m.time.claimed.value,'a short claim with steady activity should be all working time');
@@ -122,6 +127,8 @@ try {
   assert.equal(explained.code,0,explained.err); assert.match(explained.out,/^observed=.*\nmetrics\(since=.* acceptance=accepted:1,rejected:0,consumed_only:0,unknown:0 /m);
   const explainedJson=await cli('status','--explain','--json');
   assert.equal(explainedJson.value.metrics.acceptance.accepted.value,1); assert.match(explainedJson.value.explanation,/\nmetrics\(since=/);
+  assert.deepEqual(explainedJson.value.metrics.work_latency.by_class_and_kind,m.work_latency.by_class_and_kind,
+    'CLI metrics and status diagnostics agree on class, kind, and milestone totals');
   pass('status --explain carries a short metrics section');
   const second=`req_${randomUUID()}`;
   fs.writeFileSync(file,JSON.stringify({schema_version:1,request_id:second,brief:'metrics e2e: review hello.txt',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],scope_paths:['hello.txt'],expected_output:'a review',execution_scope:'read-only'}));
