@@ -198,7 +198,7 @@ try {
     const sid=(await b.newSession(plain)).sessionId;
     const r=await b.prompt(sid,'[dot-decision:dec_persistent_conflict]\nsmall synthetic task');
     assert.ok(r.error);
-    assert.match(r.error.message, /conflict did not resolve/);
+    assert.match(r.error.message, /request conflict persisted after the submit retry budget/);
     assert.equal(fake.submitSeen,3);
     assert.equal(fake.rows.size,0);
     // The exhausted conflict stored no work: the next prompt in the session starts a fresh submit.
