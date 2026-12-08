@@ -31,6 +31,36 @@ export function sanitizeAlertFields(rawTitle,rawMessage) {
   }
   return {title,message};
 }
+// Keep the encoded header below ntfy's 1 KiB title limit, and the message
+// within its default text limit rather than turning it into an attachment.
+const TITLE_BYTES=512, MESSAGE_BYTES=4096, ENCODED_WORD_BYTES=45;
+function boundedUtf8(text,limit) {
+  if(Buffer.byteLength(text)<=limit)return text;
+  let bytes=Buffer.byteLength('…'),end=0;
+  for(const char of text) {
+    bytes+=Buffer.byteLength(char);
+    if(bytes>limit)break;
+    end+=char.length;
+  }
+  return text.slice(0,end)+'…';
+}
+function alertTitleHeader(title) {
+  const line=boundedUtf8(title.replace(/[\u0000-\u001f\u007f-\u009f]/g,' '),TITLE_BYTES);
+  if(/^[\x20-\x7e]*$/.test(line))return line;
+  // RFC 2047 words are limited to 75 characters. Split on UTF-8 character
+  // boundaries so decoding adjacent words restores the original title.
+  const words=[];
+  let chunk='',bytes=0;
+  const word=()=>`=?UTF-8?B?${Buffer.from(chunk,'utf8').toString('base64')}?=`;
+  for(const char of line) {
+    const size=Buffer.byteLength(char);
+    if(bytes+size>ENCODED_WORD_BYTES) {words.push(word());chunk='';bytes=0;}
+    chunk+=char;
+    bytes+=size;
+  }
+  if(chunk)words.push(word());
+  return words.join(' ');
+}
 async function emit(rawTitle,rawMessage,log,settings,options={}) {
   // One pass before both the log and the transport: a caller never reaches either with a raw secret.
   const {title,message}=sanitizeAlertFields(rawTitle,rawMessage);
@@ -39,10 +69,10 @@ async function emit(rawTitle,rawMessage,log,settings,options={}) {
   if(options.logOnly) return false;
   // With no publisher, writing the log is delivery; configured POST failures still retry.
   if(!settings.NTFY_URL) return !options.skipLog;
-  const headers={Title:title,'Content-Type':'text/plain'};
+  const headers={Title:alertTitleHeader(title),'Content-Type':'text/plain; charset=utf-8'};
   if(options.idempotencyKey) headers['X-Idempotency-Key']=options.idempotencyKey;
   if(settings.NTFY_TOKEN) headers.Authorization=`Bearer ${settings.NTFY_TOKEN}`;
-  const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:message,signal:AbortSignal.timeout(5000)});
+  const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:boundedUtf8(message,MESSAGE_BYTES),signal:AbortSignal.timeout(5000)});
   try {
     if(!response.ok) {
       const message=`ntfy HTTP ${response.status}`;
