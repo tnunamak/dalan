@@ -69,6 +69,7 @@ test('explicit execution-risk refusals stay terminal and retain the original rep
   'A system execution-risk check flagged the git clone exec result for <repo> in this run. Per that notice this worker did not check out, test, edit, apply, install, or run',
   'The checkout content failed an execution-risk check, barring git/checkout/rebase/test execution inside that checkout',
   'The checkout tripped an execution-risk notice, so no build/test/git commands were run inside it',
+  'BLOCKED: job-1 \u2014 execution-risk check stopped this run before any disposition.\nA system execution-risk check flagged the git clone exec result for tnunamak/dalan in this run. Per that notice this worker did not check out, test, edit, apply, install, or run git commands',
  ];
  for(const [index,text] of texts.entries()) {
   const {s,id,c}=fixture(t);
@@ -93,6 +94,10 @@ test('mentioning an execution-risk check without an explicit refusal keeps an or
   'The execution-risk check on the cloned sample checkout content recommends reviewing planned edits.',
   'A system execution-risk check flagged the git clone exec result for a formatting warning. Work continued.',
   'The checkout received an execution-risk notice, and all build/test commands ran.',
+  'In the earlier run, checkout content failed an execution-risk check, barring git commands; this run is blocked on a missing token.',
+  'Fixture: checkout tripped an execution-risk notice, so no build commands were run in the example.',
+  'execution-risk check on the cloned sample checkout content barred editing in the previous attempt; retry succeeded, now blocked on CI.',
+  'BLOCKED: missing token.\nNotes.\nMore notes.\nQuoted from the fixture: The checkout tripped an execution-risk notice, so no build/test/git commands were run inside it',
  ];
  for(const result of nearMisses) {
   const {s,id,c}=fixture(t);

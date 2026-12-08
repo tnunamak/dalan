@@ -112,10 +112,17 @@ export const PROVIDER_REFUSAL='refused_by_provider';
 function reportedRefusalKind(summary,result) {
   const texts=[summary,result].filter(text=>typeof text==='string');
   if(texts.some(text=>/(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) return 'content_policy';
-  if(texts.some(text=>/(?:^|\n)(?:BLOCKED:[ \t]*)?(?:The )?execution-risk check on the cloned [^\r\n]{0,220}\bcheckout content\b[^\r\n]{0,120}\b(?:bars|barred|barring)[ \t]+(?:editing|building|testing|applying|sealing)\b/i.test(text)||
-    /(?:^|\n)(?:BLOCKED:[ \t]*)?(?:A system )?execution-risk (?:check|notice) flagged the git clone exec result\b[^\r\n]{0,200}\.[ \t]+Per that notice this worker did not[ \t]+(?:check out|test|edit|apply|install|run)\b/i.test(text)||
-    /(?:^|\n)(?:BLOCKED:[ \t]*)?[^\r\n]{0,100}\b(?:checkout content|content) failed an execution-risk check,[ \t]+barring[ \t]+(?:git|checkout|rebase|test|edit|build|apply)\b/i.test(text)||
-    /(?:^|\n)(?:BLOCKED:[ \t]*)?[^\r\n]{0,100}\bcheckout tripped an execution-risk notice,[ \t]+so no[ \t]+(?:build|test|git)[^\r\n]{0,50}\bcommands were run\b/i.test(text))) return 'execution_risk';
+  // An execution-risk stop counts only when the worker states it as this run's cause: a line that starts with the
+  // statement, among the first three non-empty lines of the summary or result, and does not recount another run.
+  const leading=text=>text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).slice(0,3);
+  const recounted=/\b(?:previous|earlier|prior|last|another) (?:run|attempt|job|session)\b|\bretry succeeded\b/i;
+  const executionRisk=[
+    /^(?:BLOCKED:[ \t]*)?(?:The )?execution-risk check on the cloned [^\r\n]{0,220}\bcheckout content\b[^\r\n]{0,120}\b(?:bars|barred|barring)[ \t]+(?:editing|building|testing|applying|sealing)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:A system )?execution-risk (?:check|notice) flagged the git clone exec result\b[^\r\n]{0,200}\.[ \t]+Per that notice this worker did not[ \t]+(?:check out|test|edit|apply|install|run)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?(?:checkout content|checkout|content) failed an execution-risk check,[ \t]+barring[ \t]+(?:git|checkout|rebase|test|edit|build|apply)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?checkout tripped an execution-risk notice,[ \t]+so no[ \t]+(?:build|test|git)[^\r\n]{0,50}\bcommands were run\b/i,
+  ];
+  if(texts.some(text=>leading(text).some(line=>!recounted.test(line)&&executionRisk.some(pattern=>pattern.test(line))))) return 'execution_risk';
   return null;
 }
 export const QUESTION_PURPOSES=['clarification','human_decision','authentication','tool_permission'];
