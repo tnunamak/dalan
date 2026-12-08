@@ -1,0 +1,365 @@
+diff --git a/integrations/harnesses/amp/README.md b/integrations/harnesses/amp/README.md
+index 4895dc5..cd9055b 100644
+--- a/integrations/harnesses/amp/README.md
++++ b/integrations/harnesses/amp/README.md
+@@ -6,8 +6,10 @@ only the six canonical Dalan tools, and get the exact result back.
+ 
+ Install: copy `../shared/SKILL.md` to `skills/dalan/SKILL.md` (canonical skill,
+ not duplicated here), then copy `skills/dalan/` to `.agents/skills/dalan/` in
+-the workspace or `~/.config/amp/skills/dalan/`. The `dalan` command must be on
+-PATH. Amp loads the skill's `mcp.json` server when the skill is invoked.
++the workspace, or install it personally (available in every project) under
++`~/.config/agents/skills/dalan/` -- the location `amp skill add --global`
++uses. The `dalan` command must be on PATH. Amp loads the skill's `mcp.json`
++server when the skill is invoked.
+ 
+ Honest limits: Amp has no named custom subagent type to register as `dalan`;
+ the skill + bundled MCP server is the supported native point, and Amp's Task
+diff --git a/integrations/harnesses/amp/dalan-contract.test.mjs b/integrations/harnesses/amp/dalan-contract.test.mjs
+index f9cc99c..4b2c1f6 100644
+--- a/integrations/harnesses/amp/dalan-contract.test.mjs
++++ b/integrations/harnesses/amp/dalan-contract.test.mjs
+@@ -25,4 +25,5 @@ test('amp skill bundles only the canonical Dalan MCP tools',()=>{
+   assert.deepEqual(m.dalan.includeTools,TOOLS);
+   const r=readFileSync(join(import.meta.dirname,'README.md'),'utf8');
+   assert.match(r,/no named custom subagent type/); assert.match(r,/dalan_work_follow/);
++  assert.match(r,/~\/.config\/agents\/skills\/dalan\//); assert.doesNotMatch(r,/\.config\/amp\/skills/);
+ });
+diff --git a/integrations/harnesses/generate-portable.mjs b/integrations/harnesses/generate-portable.mjs
+new file mode 100644
+index 0000000..e03bd74
+--- /dev/null
++++ b/integrations/harnesses/generate-portable.mjs
+@@ -0,0 +1,88 @@
++import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
++import {join,resolve} from 'node:path';
++import {pathToFileURL} from 'node:url';
++
++// Goose recipes and Kiro agents are installed alone (a recipe file on
++// GOOSE_RECIPE_PATH, an agent JSON in ~/.kiro/agents), so neither may point
++// at the repo-local shared skill. Generate both definitions with the exact
++// canonical skill embedded and the concrete Dalan tool names selected, so an
++// installed definition is self-contained in any project.
++const root=import.meta.dirname;
++const read=name=>readFileSync(join(root,'shared',name),'utf8');
++
++export function portableFiles(){
++  const c=JSON.parse(read('contract.json'));
++  const skill=read('SKILL.md');
++  if(c.type!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
++  const description='Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.';
++  const binding=[
++    'You are the Dalan bridge agent (canonical type: dalan). Use only the dalan',
++    'MCP tools ('+c.tools.join(', ')+'); never run the delegated work locally',
++    'and never switch destination, account, or transport. The canonical shared',
++    'Dalan skill is embedded verbatim below; it is the whole contract for offer,',
++    'recovery, questions, follow-up, and exact-result handling.',
++    'Selection forwarding is mandatory: when the work order explicitly requires',
++    'a local brief selection, pass its exact relative local_context_file and',
++    'require_local_context: true unchanged to dalan_work_offer. If that required',
++    'selection is missing or unavailable, create no offer at all: do not call',
++    'dalan_work_offer, and report the missing selection instead.',
++  ].join('\n');
++  const gooseTail=[
++    'Goose subagents are temporary: there is no resume of this same instance.',
++    'Continuation is a new dalan recipe run carrying the saved subagent_id,',
++    'prior_request_id, and a distinct assignment.request_id via dalan_work_follow.',
++    'A wait timeout is not cancellation and not permission to repeat locally.',
++  ].join('\n');
++  const kiroTail=[
++    'Continuation: same Kiro session, or a new dalan agent session carrying the',
++    'saved subagent_id, prior_request_id, and a distinct assignment.request_id',
++    'via dalan_work_follow. A wait timeout is not cancellation and not',
++    'permission to repeat locally.',
++  ].join('\n');
++  const indent=text=>text.replace(/\n$/,'').split('\n').map(line=>line?'  '+line:'').join('\n');
++  const goose=[
++    'id: dalan',
++    'version: 1.0.0',
++    'title: "Dalan"',
++    'description: '+JSON.stringify(description),
++    'instructions: |',
++    indent(binding+'\n\n'+skill.replace(/\n$/,'')+'\n\n'+gooseTail),
++    'extensions:',
++    '  - type: stdio',
++    '    name: dalan',
++    '    cmd: dalan',
++    '    args:',
++    '      - mcp',
++    '    timeout: 300',
++    '    bundled: false',
++    '    available_tools:',
++    ...c.tools.map(tool=>'      - '+tool),
++    'parameters:',
++    '  - key: work_order',
++    '    input_type: string',
++    '    requirement: required',
++    '    description: "The whole authorized assignment, unchanged, with its stable request_id and any explicitly required local_context_file selection."',
++    'prompt: |',
++    '  Delegate this work order through Dalan, unchanged: {{work_order}}',
++    '',
++  ].join('\n');
++  const kiro=JSON.stringify({
++    name:'dalan',
++    description,
++    prompt:binding+'\n\n'+skill.replace(/\n$/,'')+'\n\n'+kiroTail,
++    mcpServers:{dalan:{command:'dalan',args:['mcp'],disabled:false}},
++    // Kiro tool selectors: @<server>/<tool> selects one MCP tool.
++    tools:c.tools.map(tool=>'@dalan/'+tool),
++    includeMcpJson:false,
++    includePowers:false,
++  },null,2)+'\n';
++  return {'goose/dalan.yaml':goose,'kiro/agents/dalan.json':kiro};
++}
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
++  const output=resolve(process.argv[2]??root);
++  for(const [file,body] of Object.entries(portableFiles())){
++    const to=join(output,file);
++    mkdirSync(resolve(to,'..'),{recursive:true});
++    writeFileSync(to,body);
++  }
++}
+diff --git a/integrations/harnesses/goose/README.md b/integrations/harnesses/goose/README.md
+index b3b32c7..61555a8 100644
+--- a/integrations/harnesses/goose/README.md
++++ b/integrations/harnesses/goose/README.md
+@@ -3,15 +3,19 @@
+ A Goose user can delegate permitted background work to their owner-configured
+ Dalan bridge from a named `dalan` subagent recipe and get the exact result back.
+ 
+-Install: put this directory on `GOOSE_RECIPE_PATH` (or copy `dalan.yaml` to a
+-directory already on it), with the `dalan` command on PATH. Then ask Goose to
+-use the "dalan" recipe. Subagents require Goose autonomous permission mode.
++Install: copy `dalan.yaml` alone to a directory on `GOOSE_RECIPE_PATH`, with
++the `dalan` command on PATH. Then ask Goose to use the "dalan" recipe.
++Subagents require Goose autonomous permission mode. The recipe is generated
++by `../generate-portable.mjs` and embeds the exact canonical shared skill, so
++it works installed alone in any project; its one `dalan` extension selects
++only the six canonical tools via `available_tools`.
+ 
+ Honest limits: Goose recipes are the native named-agent point; there is no
+ persistent same-instance resume. Follow-up is a new recipe run using
+ `dalan_work_follow` with the saved `subagent_id` and `prior_request_id`.
+-Canonical behavior lives in `../shared/SKILL.md` / `../shared/contract.json`;
+-this directory adds only Goose install/continuation binding. No hooks.
++Canonical behavior lives in `../shared/SKILL.md` / `../shared/contract.json`
++and is embedded into the generated recipe; regenerate after changing either.
++No hooks.
+ 
+ Source: https://goose-docs.ai/docs/guides/context-engineering/subagents/
+ Check: `node --test integrations/harnesses/goose/dalan-contract.test.mjs`
+diff --git a/integrations/harnesses/goose/dalan-contract.test.mjs b/integrations/harnesses/goose/dalan-contract.test.mjs
+index 924e550..72a5537 100644
+--- a/integrations/harnesses/goose/dalan-contract.test.mjs
++++ b/integrations/harnesses/goose/dalan-contract.test.mjs
+@@ -23,5 +23,7 @@ test('goose recipe is the dalan type with only the Dalan MCP extension',()=>{
+   assert.match(y,/^id: dalan$/m); assert.match(y,/^title:/m); assert.match(y,/^description:/m);
+   assert.match(y,/type: stdio/); assert.match(y,/name: dalan/); assert.match(y,/cmd: dalan/);
+   assert.match(y,/dalan_work_follow/); assert.match(y,/prior_request_id/);
++  assert.doesNotMatch(y,/integrations\/harnesses\/shared/);
++  for(const tool of TOOLS)assert.match(y,new RegExp('available_tools:[\\s\\S]*- '+tool));
+   assert.doesNotMatch(y,/hooks:|developer|computer/);
+ });
+diff --git a/integrations/harnesses/goose/dalan.yaml b/integrations/harnesses/goose/dalan.yaml
+index 4c9e3c0..d577028 100644
+--- a/integrations/harnesses/goose/dalan.yaml
++++ b/integrations/harnesses/goose/dalan.yaml
+@@ -4,10 +4,33 @@ title: "Dalan"
+ description: "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result."
+ instructions: |
+   You are the Dalan bridge agent (canonical type: dalan). Use only the dalan
+-  extension tools; never run the delegated work locally and never switch
+-  destination, account, or transport. Follow the canonical shared Dalan skill
+-  (integrations/harnesses/shared/SKILL.md) for offer, recovery, questions,
+-  follow-up, and exact-result handling.
++  MCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally
++  and never switch destination, account, or transport. The canonical shared
++  Dalan skill is embedded verbatim below; it is the whole contract for offer,
++  recovery, questions, follow-up, and exact-result handling.
++  Selection forwarding is mandatory: when the work order explicitly requires
++  a local brief selection, pass its exact relative local_context_file and
++  require_local_context: true unchanged to dalan_work_offer. If that required
++  selection is missing or unavailable, create no offer at all: do not call
++  dalan_work_offer, and report the missing selection instead.
++
++  ---
++  name: dalan
++  description: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.
++  ---
++
++  # Dalan
++
++  Use the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.
++
++  Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
++
++  Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++
++  For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++  For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
++
+   Goose subagents are temporary: there is no resume of this same instance.
+   Continuation is a new dalan recipe run carrying the saved subagent_id,
+   prior_request_id, and a distinct assignment.request_id via dalan_work_follow.
+@@ -20,10 +43,17 @@ extensions:
+       - mcp
+     timeout: 300
+     bundled: false
++    available_tools:
++      - dalan_work_offer
++      - dalan_work_recover
++      - dalan_work_follow
++      - dalan_work_questions
++      - dalan_work_answer
++      - dalan_wait
+ parameters:
+   - key: work_order
+     input_type: string
+     requirement: required
+-    description: "The whole authorized assignment, unchanged, with its stable request_id."
++    description: "The whole authorized assignment, unchanged, with its stable request_id and any explicitly required local_context_file selection."
+ prompt: |
+   Delegate this work order through Dalan, unchanged: {{work_order}}
+diff --git a/integrations/harnesses/kiro/README.md b/integrations/harnesses/kiro/README.md
+index bfbf5c2..b7ad915 100644
+--- a/integrations/harnesses/kiro/README.md
++++ b/integrations/harnesses/kiro/README.md
+@@ -3,15 +3,18 @@
+ A Kiro user can delegate permitted background work to their owner-configured
+ Dalan bridge from a named `dalan` custom agent and get the exact result back.
+ 
+-Install: copy `agents/dalan.json` to `.kiro/agents/dalan.json` in the
++Install: copy `agents/dalan.json` alone to `.kiro/agents/dalan.json` in the
+ workspace or `~/.kiro/agents/dalan.json`, with the `dalan` command on PATH,
+-then select the `dalan` agent. `includeMcpJson: false` keeps this agent to
+-its own declared Dalan MCP server only.
++then select the `dalan` agent. The agent is generated by
++`../generate-portable.mjs` and embeds the exact canonical shared skill in its
++prompt, so it works installed alone in any project. `includeMcpJson: false`
++keeps this agent to its own declared Dalan MCP server only, and its `tools`
++select only the six canonical tools via `@dalan/<tool>` selectors.
+ 
+ Continuation is the same session, or a new `dalan` session carrying the saved
+ `subagent_id` / `prior_request_id` via `dalan_work_follow`. Canonical behavior
+-lives in `../shared/SKILL.md` / `../shared/contract.json`; this directory adds
+-only Kiro install/continuation binding. No hooks.
++lives in `../shared/SKILL.md` / `../shared/contract.json` and is embedded
++into the generated agent; regenerate after changing either. No hooks.
+ 
+ Sources: https://kiro.dev/docs/cli/v3/agent-config/ ,
+ https://kiro.dev/docs/mcp/configuration/
+diff --git a/integrations/harnesses/kiro/agents/dalan.json b/integrations/harnesses/kiro/agents/dalan.json
+index ae819ad..93655c4 100644
+--- a/integrations/harnesses/kiro/agents/dalan.json
++++ b/integrations/harnesses/kiro/agents/dalan.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "dalan",
+   "description": "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.",
+-  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan MCP tools; never run the delegated work locally and never switch destination, account, or transport. Follow the canonical shared Dalan skill (integrations/harnesses/shared/SKILL.md) for offer, recovery, questions, follow-up, and exact-result handling. Continuation: same Kiro session, or a new dalan agent session carrying the saved subagent_id, prior_request_id, and a distinct assignment.request_id via dalan_work_follow. A wait timeout is not cancellation and not permission to repeat locally.",
++  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
+   "mcpServers": {
+     "dalan": {
+       "command": "dalan",
+@@ -12,7 +12,12 @@
+     }
+   },
+   "tools": [
+-    "@mcp"
++    "@dalan/dalan_work_offer",
++    "@dalan/dalan_work_recover",
++    "@dalan/dalan_work_follow",
++    "@dalan/dalan_work_questions",
++    "@dalan/dalan_work_answer",
++    "@dalan/dalan_wait"
+   ],
+   "includeMcpJson": false,
+   "includePowers": false
+diff --git a/integrations/harnesses/kiro/dalan-contract.test.mjs b/integrations/harnesses/kiro/dalan-contract.test.mjs
+index d81844d..5d98cda 100644
+--- a/integrations/harnesses/kiro/dalan-contract.test.mjs
++++ b/integrations/harnesses/kiro/dalan-contract.test.mjs
+@@ -25,4 +25,6 @@ test('kiro agent is the dalan type with only its Dalan MCP server',()=>{
+   assert.equal(a.mcpServers.dalan.command,'dalan'); assert.deepEqual(a.mcpServers.dalan.args,['mcp']);
+   assert.equal(a.includeMcpJson,false); assert.equal(a.hooks,undefined);
+   assert.match(a.prompt,/dalan_work_follow/); assert.match(a.prompt,/prior_request_id/);
++  assert.doesNotMatch(a.prompt,/integrations\/harnesses\/shared/);
++  assert.deepEqual(a.tools,TOOLS.map(tool=>'@dalan/'+tool));
+ });
+diff --git a/integrations/harnesses/portable-contract.test.mjs b/integrations/harnesses/portable-contract.test.mjs
+new file mode 100644
+index 0000000..6b24ae4
+--- /dev/null
++++ b/integrations/harnesses/portable-contract.test.mjs
+@@ -0,0 +1,70 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {portableFiles} from './generate-portable.mjs';
++
++const root=import.meta.dirname;
++const skill=readFileSync(join(root,'shared','SKILL.md'),'utf8').replace(/\n$/,'');
++const contract=JSON.parse(readFileSync(join(root,'shared','contract.json'),'utf8'));
++
++// Install the generated definitions alone, then read them back from a
++// different, empty project: no repo-local shared/ sibling may be needed.
++function installed(){
++  const home=mkdtempSync(join(tmpdir(),'dalan-installed-'));
++  const project=mkdtempSync(join(tmpdir(),'dalan-empty-project-'));
++  for(const [file,body] of Object.entries(portableFiles())){
++    const to=join(home,file);
++    mkdirSync(join(to,'..'),{recursive:true});
++    writeFileSync(to,body);
++    // The checked-in definitions are exactly the generated ones.
++    assert.equal(readFileSync(join(root,file),'utf8'),body);
++  }
++  return {
++    project,
++    goose:readFileSync(join(home,'goose','dalan.yaml'),'utf8'),
++    kiro:JSON.parse(readFileSync(join(home,'kiro','agents','dalan.json'),'utf8')),
++  };
++}
++function gooseInstructions(yaml){
++  const block=yaml.split('instructions: |\n')[1].split('\nextensions:')[0];
++  return block.split('\n').map(line=>line.replace(/^  /,'')).join('\n');
++}
++// Fake Dalan MCP endpoint plus the selection rule the installed prompt must
++// state; the journey only runs when the installed text carries that rule.
++function delegate(definitionText,workOrder,offers){
++  assert.match(definitionText,/pass its exact relative local_context_file and\s+require_local_context: true unchanged to dalan_work_offer/);
++  assert.match(definitionText,/create no offer at all/);
++  if(workOrder.require_local_context&&!workOrder.local_context_file)return 'missing required selection';
++  offers.push({tool:'dalan_work_offer',...workOrder});
++  return 'offered';
++}
++
++test('installed goose/kiro definitions embed the exact shared skill and one dalan profile',()=>{
++  const {goose,kiro}=installed();
++  for(const text of [gooseInstructions(goose),kiro.prompt]){
++    assert.ok(text.includes(skill),'exact canonical shared skill embedded');
++    assert.doesNotMatch(text,/integrations\/harnesses\/shared/);
++    for(const tool of contract.tools)assert.match(text,new RegExp(tool));
++  }
++  assert.equal((goose.match(/^ {4}name: dalan$/gm)||[]).length,1);
++  const available=goose.split('available_tools:\n')[1].split('parameters:')[0]
++    .trim().split('\n').map(line=>line.trim().replace(/^- /,''));
++  assert.deepEqual(available,contract.tools);
++  assert.deepEqual(Object.keys(kiro.mcpServers),['dalan']);
++  assert.deepEqual(kiro.tools,contract.tools.map(tool=>'@dalan/'+tool));
++  assert.equal(kiro.includeMcpJson,false);
++});
++
++test('explicit required selection passes unchanged; missing required selection creates no offer',()=>{
++  const {goose,kiro}=installed();
++  for(const text of [gooseInstructions(goose),kiro.prompt]){
++    const offers=[];
++    const workOrder={request_id:'req-1',assignment:'do it',local_context_file:'briefs/task.md',require_local_context:true};
++    assert.equal(delegate(text,workOrder,offers),'offered');
++    assert.deepEqual(offers,[{tool:'dalan_work_offer',...workOrder}]);
++    assert.equal(delegate(text,{request_id:'req-2',assignment:'do it',require_local_context:true},offers),'missing required selection');
++    assert.equal(offers.length,1,'no offer created for the missing required selection');
++  }
++});

@@ -1,0 +1,264 @@
+diff --git a/src/a2a-worker-adapter.mjs b/src/a2a-worker-adapter.mjs
+index a31c8d8..cac6a4f 100644
+--- a/src/a2a-worker-adapter.mjs
++++ b/src/a2a-worker-adapter.mjs
+@@ -46,6 +46,9 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
+     CREATE TABLE IF NOT EXISTS outbound_a2a_bindings(
+       binding TEXT PRIMARY KEY, task_id TEXT NOT NULL, context_id TEXT NOT NULL, finish_receipt TEXT
+     );
++    CREATE TABLE IF NOT EXISTS outbound_a2a_cancellations(
++      binding TEXT PRIMARY KEY, state TEXT NOT NULL
++    );
+     CREATE TABLE IF NOT EXISTS outbound_a2a_inputs(
+       binding TEXT PRIMARY KEY, question_id TEXT NOT NULL, message_id TEXT NOT NULL
+     );`);
+@@ -150,8 +153,16 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
+     async cancel(ctx){
+       const b=check(ctx), bound=current(b);
+       if(!bound)return {state:'acceptance_unresolved',compute_stopped:null};
++      const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations VALUES(?,'cancel_unresolved')").run(b);
++      if(!start.changes){
++        const old=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b).state;
++        return {state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null};
++      }
+       try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
+-        check(ctx);taskBinding(b,task);return {state:state[task.status.state],cancel_request_acknowledged:true,compute_stopped:null};}
++        check(ctx);taskBinding(b,task);
++        const status=state[task.status.state];
++        db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(status,b);
++        return {state:status,cancel_request_acknowledged:true,compute_stopped:null};}
+       catch(error){if(error?.code?.startsWith('a2a_'))throw error;return {state:'cancel_unresolved',compute_stopped:null};}
+     }
+   };
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..b7550dc 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -411,6 +412,25 @@ const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.wo
+ store.retireUnknownSubscriptions();
+ // Config and auth validation above must finish before Store opens or migrates the database.
+ store.capacity=claimCapacity; store.limits=redeliveryLimits; store.backgroundMaxInFlight=backgroundMaxInFlight;
++const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
++let a2aOwnerWorker=null;
++if(a2aRouteFile){
++  if(!as||!path.isAbsolute(a2aRouteFile))throw Error('A2A worker needs an absolute private config path and built-in authorization');
++  const info=fs.lstatSync(a2aRouteFile);
++  if(!info.isFile()||(info.mode&0o777)!==0o600||info.size>1048576||(process.getuid&&info.uid!==process.getuid()))
++    throw Error('A2A worker config must be a local owned mode-0600 regular file');
++  const config=JSON.parse(fs.readFileSync(a2aRouteFile,'utf8'));
++  const token=readEnv('DALAN_A2A_WORKER_TOKEN');
++  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
++  registerSecret(token);
++  a2aOwnerWorker=createA2aOwnerWorker({store,config,
++    connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
++    authenticatedFetch:(url,init)=>{
++      const headers=new Headers(init.headers);headers.set('Authorization','Bearer '+token);
++      return fetch(url,{...init,headers,redirect:'error'});
++    },
++  });
++}
+ const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
+ const workspace=workspaceEnabled?new Workspace(store):null;
+ const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
+@@ -1726,6 +1746,12 @@ const adminServer=http.createServer(async(req,res)=>{
+   try {
+     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
+     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
++    if(url.pathname==='/a2a-worker/step'&&req.method==='POST'){
++      if(!a2aOwnerWorker)return json(res,404,{error:'not found'});
++      adminOperator(req);
++      return json(res,200,await a2aOwnerWorker({requestId:id(body.request_id),ownerCapability:req.headers['x-owner-capability'],
++        action:body.action,operationId:body.operation_id,questionId:body.question_id}));
++    }
+     if(url.pathname.startsWith('/protocol/service/')) {
+       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
+       return json(res,200,await protocolServices.invoke(url.pathname.slice('/protocol/service/'.length),req.headers['x-protocol-service-capability'],body));
+diff --git a/docs/a2a-owner-worker.md b/docs/a2a-owner-worker.md
+new file mode 100644
+index 0000000..ab6c48f
+--- /dev/null
++++ b/docs/a2a-owner-worker.md
+@@ -0,0 +1,28 @@
++# Explicit local A2A worker step
++
++No route runs unless the bridge operator explicitly configures one new worker,
++outside the existing Dot and Muse workers, with the bridge's built-in auth,
++normal worker connection/claim and a destination disclosure whose provider is
++the exact approved HTTPS endpoint. The requester approves the destination
++revision on normal submission. The worker still acquires its ordinary lane.
++
++Set an owned mode-0600 absolute JSON file in `DALAN_A2A_WORKER_CONFIG` with
++`worker`, `subject`, `connection_id`, `endpoint`, and its already reviewed
++`card`. The card must advertise the exact HTTPS URL, A2A 1.0 JSON-RPC, and no
++push notifications. Configure the scoped token separately as
++`DALAN_A2A_WORKER_TOKEN` on the authorized bridge. The bridge neither discovers
++alternative endpoints nor allows redirects.
++
++The private admin socket supports `POST /a2a-worker/step` with
++`x-operator-key`, the original `x-owner-capability`, and
++`{request_id, action}`. The operator explicitly advances the admitted action;
++this does not start a new poller or dispatch any work on configuration alone.
++Actions: `offer`, `inspect`, `recover` (original `operation_id`),
++`answer` (the existing owner-answered `question_id`), and `cancel` while the
++original lease is live. After a lost reply, recover the same operation; without
++a provider-specific qualified proof it may remain unresolved. A new claim
++must not resend the offer. Remote cancel acknowledgment is not physical stop
++or automatic local cancellation. Existing Dot/Muse lanes are unchanged.
++
++Host fixture: `node --test src/a2a-owner-worker.test.mjs src/a2a-worker-adapter.test.mjs`.
++It uses a fake SDK transport and a disposable Store; it sends no live work.
+diff --git a/src/a2a-owner-worker.mjs b/src/a2a-owner-worker.mjs
+new file mode 100644
+index 0000000..31989e0
+--- /dev/null
++++ b/src/a2a-owner-worker.mjs
+@@ -0,0 +1,64 @@
++import {createHash} from 'node:crypto';
++import {bindStoreA2aWorker,createApprovedA2aClient} from './a2a-worker-adapter.mjs';
++
++const fail=code=>{throw Object.assign(Error(code),{code});};
++const validId=x=>typeof x==='string'&&/^[-A-Za-z0-9_.:]{1,160}$/.test(x);
++const taskView=payload=>JSON.stringify({
++  schema_version:payload.schema_version,request_id:payload.request_id,brief:payload.brief,
++  ...(payload.title!==undefined?{title:payload.title}:{}),inputs:payload.inputs??[],
++  execution_scope:payload.execution_scope,scope_paths:payload.scope_paths??[],
++  ...(payload.read_paths!==undefined?{read_paths:payload.read_paths}:{}),
++  ...(payload.read_list!==undefined?{read_list:payload.read_list}:{}),
++  expected_output:payload.expected_output,
++});
++const stable=text=>createHash('sha256').update(text).digest('hex').slice(0,40);
++
++export function createA2aOwnerWorker({store,config,authenticatedFetch,connectionLive,now=Date.now}) {
++  if(!config)return null;
++  const endpoint=new URL(config.endpoint);
++  if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password||endpoint.search||endpoint.hash||
++    !validId(config.worker)||config.worker==='dot'||config.worker==='muse'||
++    !validId(config.connection_id)||!validId(config.subject)||typeof connectionLive!=='function')fail('a2a_route_unqualified');
++  const supported=(config.card?.supportedInterfaces??[]).filter(row=>row.url===endpoint.href&&row.protocolBinding==='JSONRPC'&&row.protocolVersion==='1.0');
++  if(!supported.length||config.card?.capabilities?.pushNotifications===true)fail('a2a_route_unqualified');
++  const route={id:'a2a_'+stable(JSON.stringify([endpoint.href,config.worker,config.subject,config.connection_id])),worker:config.worker,qualified:true};
++  let clientPromise;
++  function authorizeDestination(ctx) {
++    if(connectionLive(config.connection_id,config.worker)!==true)return false;
++    const row=store.db.prepare('SELECT payload,execution,target_worker,status,cancelled_at FROM assignments WHERE request_id=?').get(ctx.request_id);
++    if(!row||row.target_worker!==config.worker||row.execution!=='worker'||row.status!=='claimed'||row.cancelled_at!==null)return false;
++    const approval=store.destinationApproval(ctx.request_id);
++    if(!approval||approval.snapshot?.declaration?.provider!==endpoint.href||approval.revision!==ctx.destination_revision)return false;
++    const current=store.destinationSnapshot(config.worker,row.execution,JSON.parse(row.payload),{required:true});
++    return current?.revision===approval.revision&&current.policy?.allowed===true;
++  }
++  let binding;
++  return async function ownerWorkerStep({requestId,ownerCapability,action,operationId,questionId}) {
++    store.owner(requestId,ownerCapability);
++    // Existing per-job disclosure approval and a live current grant are
++    // required before the configured SDK can make any outbound call.
++    const claim=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(requestId);
++    if(!claim||claim.subject!==config.subject||claim.worker!==config.worker||claim.connection_id!==config.connection_id)fail('a2a_claim_or_destination_unavailable');
++    const ctx={request_id:requestId,claim_id:claim.claim_id,epoch:claim.epoch,destination_id:route.id,
++      destination_revision:claim.destination_revision,deadline_ms:store.leaseDeadlineClockMs(claim),
++      subject:config.subject,worker:config.worker,connection_id:config.connection_id};
++    if(!authorizeDestination(ctx))fail('a2a_claim_or_destination_unavailable');
++    clientPromise??=createApprovedA2aClient({...config.card,supportedInterfaces:supported},{endpoint:endpoint.href,authenticatedFetch});
++    binding??=bindStoreA2aWorker({store,client:await clientPromise,route,authorizeDestination,now});
++    switch(action){
++      case 'offer':{
++        const raw=store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(requestId);
++        return binding.offer(ctx,'offer',taskView(JSON.parse(raw.payload)));
++      }
++      case 'inspect':return binding.inspect(ctx);
++      case 'recover':return binding.recover(ctx,operationId);
++      case 'answer':{
++        const q=store.questions(requestId).find(row=>row.question_id===questionId&&row.epoch===ctx.epoch&&row.claim_id===ctx.claim_id);
++        if(!q?.answered_at||typeof q.answer!=='string'||(q.purpose??'clarification')!=='clarification')fail('a2a_question_binding_mismatch');
++        return binding.answer(ctx,'answer_'+stable(questionId),questionId,q.answer);
++      }
++      case 'cancel':return binding.cancel(ctx);
++      default:fail('a2a_invalid_action');
++    }
++  };
++}
+diff --git a/src/a2a-owner-worker.test.mjs b/src/a2a-owner-worker.test.mjs
+new file mode 100644
+index 0000000..377c9c1
+--- /dev/null
++++ b/src/a2a-owner-worker.test.mjs
+@@ -0,0 +1,74 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {Store} from './store.mjs';
++import {parseWorkers,destinationDisclosure} from './workers.mjs';
++import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
++
++test('production owner worker seam uses an ordinary approved Store claim, fake SDK endpoint, and authoritative receipt',async()=>{
++  const root=mkdtempSync(join(tmpdir(),'a2a-route-'));
++  const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
++  const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
++    supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
++  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
++  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
++  const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection&&allowed});
++  const job=(id,lease=60000)=>{
++    const a={schema_version:1,request_id:id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'};
++    const revision=destinationDisclosure(workers(),worker,'worker',a).revision;
++    store.submit(a,{mode:'none'},'','fixture-owner-token',false,null,'normal',{},a,null,worker,'worker','worker',null,null,null,null,revision);
++    return store.claim(a.request_id,'fixture-run',subject,4,null,worker,'fixture-acq',lease,null,connection);
++  };
++  const fake=async (dest,init)=>{
++    const body=JSON.parse(init.body);
++    calls.push(body.method);
++    assert.equal(String(dest),url);assert.equal(init.redirect,'error');
++    const remote={id:'remote-task',contextId:'remote-context',status:{state}};
++    if(body.method==='SendMessage'){
++      sends++;
++      if(lost)throw Error('synthetic lost reply');
++      return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{task:remote}}),{headers:{'content-type':'application/json'}});
++    }
++    if(body.method==='CancelTask'){cancels++;remote.status.state='TASK_STATE_CANCELED';}
++    if(state==='TASK_STATE_INPUT_REQUIRED')remote.status.message={messageId:'remote-question',role:'ROLE_AGENT',parts:[{text:'Inert clarification'}]};
++    if(state==='TASK_STATE_COMPLETED')remote.artifacts=[{artifactId:'inert',parts:[{text:'Exact returned text\r\n'}]}];
++    return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:remote}),{headers:{'content-type':'application/json'}});
++  };
++  const make=()=>createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>allowed&&id===connection&&w===worker});
++  try{
++    assert.equal(createA2aOwnerWorker({store}),null);
++    assert.throws(()=>createA2aOwnerWorker({store,config:{...config,endpoint:'http://invalid/no'},authenticatedFetch:fake,connectionLive:()=>true}),/unqualified/);
++    const run=make(), id='fixture_worker_001';
++    job(id);
++    const step=(action,extra={})=>run({requestId:id,ownerCapability:'fixture-owner-token',action,...extra});
++    await assert.rejects(run({requestId:id,ownerCapability:'foreign',action:'offer'}),/invalid owner capability/);
++    changed=true;await assert.rejects(step('offer'),/destination/);changed=false;
++    allowed=false;await assert.rejects(step('offer'),/destination/);allowed=true;
++    assert.equal(calls.length,0);
++    assert.equal((await step('offer')).task_id,'remote-task');
++    assert.equal((await step('offer')).replayed,true);
++    state='TASK_STATE_INPUT_REQUIRED';
++    const ask=await step('inspect');
++    await assert.rejects(step('answer',{questionId:ask.question_id}),/mismatch/);
++    store.answerQuestion(id,ask.question_id,'Fixture choice');
++    assert.equal((await step('answer',{questionId:ask.question_id})).context_id,'remote-context');
++    assert.equal((await step('cancel')).compute_stopped,null);
++    await step('cancel'); assert.equal(cancels,1);
++    state='TASK_STATE_COMPLETED';
++    const done=await step('inspect');
++    assert.equal(done.receipt_id,store.get(id).report.receipt_id);
++    assert.equal(store.get(id).report.result,'Exact returned text\r\n');
++
++    const second='fixture_worker_002';job(second);lost=true;
++    const next=(run,action,extra={})=>run({requestId:second,ownerCapability:'fixture-owner-token',action,...extra});
++    const uncertain=await next(run,'offer');assert.equal(uncertain.state,'acceptance_unresolved');
++    assert.equal((await next(make(),'recover',{operationId:uncertain.operation_id})).state,'acceptance_unresolved');
++    assert.equal((await next(make(),'offer')).state,'acceptance_unresolved');
++    assert.equal(sends,3);
++    now+=100000;
++    await assert.rejects(next(make(),'offer'),/destination/);
++    assert.equal(sends,3);
++  }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
++});

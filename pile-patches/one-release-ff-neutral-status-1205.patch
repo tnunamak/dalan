@@ -1,0 +1,93 @@
+diff --git a/scripts/neutral-worker-e2e.mjs b/scripts/neutral-worker-e2e.mjs
+index 9de1e7a..025f43a 100644
+--- a/scripts/neutral-worker-e2e.mjs
++++ b/scripts/neutral-worker-e2e.mjs
+@@ -85,6 +85,8 @@ try {
+   assert.equal(got.report?.result, 'neutral worker report');
+   await dalan(['decide', requestId, 'accepted']);
+   const status = await dalan(['status', '--json']);
++  assert.deepEqual(JSON.parse(status).worker_instruction_release.workers.map(row => row.worker), [WORKER],
++    'instruction uptake reports only configured worker names');
+   await dalan(['status']);
+   await dalan(['paths']);
+   await dalan(['worker', 'list', '--json']);
+diff --git a/src/server.mjs b/src/server.mjs
+index 65e1254..61487b1 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -3,7 +3,7 @@ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from '
+ import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
+ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
+ import { ACCOUNT as builtinAccount } from './as.mjs';
+-import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
++import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply, configuredWorkerReleaseStatus } from './worker-release-instructions.mjs';
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+ import { createA2aRequester } from './a2a-requester.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+@@ -2204,7 +2204,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:configuredWorkerReleaseStatus(workerRelease,workers,releaseTargets()),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/worker-release-instructions.mjs b/src/worker-release-instructions.mjs
+index 096a25d..b5f59c1 100644
+--- a/src/worker-release-instructions.mjs
++++ b/src/worker-release-instructions.mjs
+@@ -26,6 +26,12 @@ export function builtinReleaseTargets(db,{issuer,subject,resource,now}) {
+     .all(resource,now).map(row=>({...row,issuer,subject}));
+ }
+ 
++// Report only workers configured in this installation. The separate
++// two-worker release probe still verifies its explicit built-in cohort.
++export function configuredWorkerReleaseStatus(release,profile,currentPrincipals){
++  return release.status(profile.workers.keys(),{currentPrincipals});
++}
++
+ export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
+   const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
+   const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+index f6658d9..f9e85c0 100644
+--- a/src/worker-release-instructions.test.mjs
++++ b/src/worker-release-instructions.test.mjs
+@@ -4,7 +4,8 @@ import {mkdtempSync,rmSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+ import {DatabaseSync} from 'node:sqlite';
+-import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply} from './worker-release-instructions.mjs';
++import {createWorkerInstructionRelease,builtinReleaseTargets,compatibleReleaseReply,configuredWorkerReleaseStatus} from './worker-release-instructions.mjs';
++import {parseWorkers} from './workers.mjs';
+ import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
+ const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
+ const dot={subject:'observed-dot',client_id:'client-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
+@@ -99,3 +100,26 @@ test('builtin binding source excludes revoked, expired and other-resource grants
+     assert.equal(compatibleReleaseReply({ok:true}),true);
+   }finally{db.close();}
+ });
++
++test('configured status is name-neutral and custom acknowledgments cannot qualify the built-in probe',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    const release=create(db),profile=parseWorkers({workers:{sample:{}},default_execution:'none'},{builtin:true});
++    const neutral={worker:'sample',subject:'fixture',issuer:'fixture',client_id:'sample-client',connection_id:'sample-binding'};
++    const retired={...neutral,worker:'retired'};
++    release.sent(neutral);release.sent(retired);
++    assert.equal(release.observed(neutral,release.metadata),true);
++    const status=configuredWorkerReleaseStatus(release,profile,[neutral,retired]);
++    assert.deepEqual(status.workers.map(w=>w.worker),['sample']);
++    assert.equal(status.canary_pass,true); // observation for the configured cohort only
++    assert.equal(verifyCanary({worker_instruction_release:status},release.metadata.release_id).pass,false);
++
++    const builtins=parseWorkers({workers:{dot:{},muse:{}},default_execution:'none'},{builtin:true});
++    const first={...neutral,worker:'dot',connection_id:'first-binding'};
++    const second={...neutral,worker:'muse',connection_id:'second-binding'};
++    for(const actor of [first,second]){release.sent(actor);release.observed(actor,release.metadata);}
++    const observed=configuredWorkerReleaseStatus(release,builtins,[neutral,first,second]);
++    assert.deepEqual(observed.workers.map(w=>w.worker),['dot','muse']);
++    assert.equal(verifyCanary({worker_instruction_release:observed},release.metadata.release_id).pass,true);
++  }finally{db.close();}
++});

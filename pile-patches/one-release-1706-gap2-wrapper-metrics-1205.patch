@@ -1,0 +1,131 @@
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+index eb86dbe..5ded960 100644
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -52,3 +52,29 @@ test('historical report counts the in-day portion of a claim that completed just
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+ });
++
++test('native metrics keep host usage, cache semantics and absent observations separate',async()=>{
++  const {aggregateNativeMetrics}=await import('./native-wrapper-metrics.mjs');
++  const clock_id='scratch-clock';
++  const events=[
++    {kind:'wait_start',wait_id:'first',at_ms:0,clock_id,tool_output:'withheld'},
++    {kind:'wait_end',wait_id:'first',at_ms:1800000,clock_id},
++    {kind:'wait_start',wait_id:'resumed',at_ms:1810000,clock_id},
++    {kind:'wait_end',wait_id:'resumed',at_ms:1850000,clock_id},
++    {kind:'coverage',actor:'wrapper',metric:'turns',complete:true},
++    {kind:'model_turn',actor:'wrapper',turn_id:'one',source:'host-model-event',note:'withheld'},
++    {kind:'coverage',actor:'wrapper',metric:'usage',complete:true},
++    {kind:'usage_delta',actor:'wrapper',observation_id:'delta',source:'host-meter',cache_semantics:'input_includes_cache_read',
++      input_tokens:12,output_tokens:3,cache_read_tokens:5}
++  ];
++  const result=aggregateNativeMetrics({host:'claude-code',clock_id,events:[...events,events[5],events[7]]});
++  assert.equal(result.elapsed_ms,1840000);assert.equal(result.waits,2);
++  assert.equal(result.wrapper.turns,1);assert.equal(result.wrapper.input_tokens,12);
++  assert.equal(result.wrapper.cache_read_tokens,5);assert.equal(result.wrapper.cache_write_tokens,null);
++  assert.equal(result.parent.turns,null);assert.equal(result.parent.input_tokens,null);
++  assert(!JSON.stringify(result).includes('withheld'));
++  const partial=aggregateNativeMetrics({host:'codex',clock_id,events:events.filter(e=>e.wait_id!=='resumed'||e.kind!=='wait_end')});
++  assert.equal(partial.elapsed_ms,null);assert.equal(partial.timing_complete,false);
++  const mixed=aggregateNativeMetrics({host:'codex',clock_id,events:[...events,{...events[7],observation_id:'delta2',cache_semantics:'input_excludes_cache_read'}]});
++  assert.equal(mixed.wrapper.input_tokens,null);assert.equal(mixed.wrapper.output_tokens,6);
++});
+diff --git a/docs/native-wrapper-metrics.md b/docs/native-wrapper-metrics.md
+new file mode 100644
+index 0000000..9c4ff38
+--- /dev/null
++++ b/docs/native-wrapper-metrics.md
+@@ -0,0 +1,15 @@
++# Compare the cost of native Dalan waits
++
++The helper aggregates operator-exported metadata only, for Claude Code and
++Codex. Do not point it at a transcript, account directory or report archive.
++The paired fixture documents event fields. An elapsed clock must be
++monotonic and consistent across one trace. Resumed waits have distinct IDs;
++their active intervals are summed without double-counting overlaps or gaps.
++Send model-turn events separately from tool notifications. Report parent
++and wrapper usage independently, as observed deltas with explicit source and
++cache-read semantics. Do not relabel a cumulative host counter as a delta or
++infer zeros from missing coverage. A host's cached input is not added twice,
++and mixed inclusion conventions do not produce a combined input number.
++Record absent data as null; this helper makes no adoption or usage assumption.
++
++Offline check: `node --test src/worker-adoption-report.test.mjs`.
+diff --git a/src/native-wrapper-metrics.mjs b/src/native-wrapper-metrics.mjs
+new file mode 100644
+index 0000000..ceca455
+--- /dev/null
++++ b/src/native-wrapper-metrics.mjs
+@@ -0,0 +1,70 @@
++// Aggregate only explicitly observed host metadata. Never retain event payloads.
++const nat=n=>Number.isSafeInteger(n)&&n>=0;
++const actors=['parent','wrapper'];
++const suites=['claude-code','codex'];
++const semantic=['input_includes_cache_read','input_excludes_cache_read','unspecified'];
++const validName=s=>typeof s==='string'&&/^[A-Za-z0-9_-]{1,80}$/.test(s);
++
++export function aggregateNativeMetrics({host,clock_id,events}){
++  if(!suites.includes(host)||!validName(clock_id)||!Array.isArray(events))throw Error('invalid capture envelope');
++  const project=e=>{
++    if(!e||typeof e!=='object')throw Error('invalid capture event');
++    switch(e.kind){
++      case 'wait_start':
++      case 'wait_end':
++        if(e.clock_id!==clock_id||!nat(e.at_ms)||!validName(e.wait_id))throw Error('invalid elapsed wait observation');
++        return {kind:e.kind,at_ms:e.at_ms,wait_id:e.wait_id};
++      case 'coverage':
++        if(!actors.includes(e.actor)||!['turns','usage'].includes(e.metric)||typeof e.complete!=='boolean')throw Error('invalid capture coverage');
++        return {kind:e.kind,actor:e.actor,metric:e.metric,complete:e.complete};
++      case 'model_turn':
++        if(!actors.includes(e.actor)||!validName(e.turn_id)||!validName(e.source))throw Error('invalid model observation');
++        return {kind:e.kind,actor:e.actor,turn_id:e.turn_id,source:e.source};
++      case 'usage_delta':
++        if(!actors.includes(e.actor)||!validName(e.observation_id)||!validName(e.source)||!semantic.includes(e.cache_semantics))throw Error('invalid usage provenance');
++        return {kind:e.kind,actor:e.actor,observation_id:e.observation_id,source:e.source,cache_semantics:e.cache_semantics,
++          input:nat(e.input_tokens)?e.input_tokens:null,output:nat(e.output_tokens)?e.output_tokens:null,
++          cache_read:nat(e.cache_read_tokens)?e.cache_read_tokens:null,cache_write:nat(e.cache_write_tokens)?e.cache_write_tokens:null};
++      default: return null;
++    }
++  };
++  const facts=events.map(project).filter(Boolean);
++  const unique=(list,key)=>{
++    const got=new Map();
++    for(const entry of list){
++      const k=key(entry),old=got.get(k);
++      if(old&&JSON.stringify(old)!==JSON.stringify(entry))throw Error('conflicting replay evidence');
++      got.set(k,entry);
++    }
++    return [...got.values()];
++  };
++  const waits=unique(facts.filter(e=>e.kind.startsWith('wait_')),e=>e.wait_id+':'+e.kind);
++  const ids=[...new Set(waits.map(e=>e.wait_id))];
++  const intervals=ids.map(wait_id=>{
++    const start=waits.find(e=>e.wait_id===wait_id&&e.kind==='wait_start');
++    const end=waits.find(e=>e.wait_id===wait_id&&e.kind==='wait_end');
++    if(!start||!end||start.at_ms>end.at_ms)return null;
++    return [start.at_ms,end.at_ms];
++  }).sort((a,b)=>(a?.[0]??Infinity)-(b?.[0]??Infinity));
++  const complete=intervals.every(Boolean);
++  let elapsed_ms=null;
++  if(complete&&intervals.length){
++    let last=0;elapsed_ms=0;
++    for(const [lo,hi] of intervals){elapsed_ms+=Math.max(0,hi-Math.max(last,lo));last=Math.max(last,hi);}
++  }
++  const usage=actor=>{
++    const scoped=facts.filter(e=>e.actor===actor);
++    const coverage=metric=>scoped.some(e=>e.kind==='coverage'&&e.metric===metric&&e.complete)&&
++      !scoped.some(e=>e.kind==='coverage'&&e.metric===metric&&!e.complete);
++    const turns=unique(scoped.filter(e=>e.kind==='model_turn'),e=>e.turn_id);
++    const measurements=unique(scoped.filter(e=>e.kind==='usage_delta'),e=>e.observation_id);
++    const cache=[...new Set(measurements.map(e=>e.cache_semantics))];
++    const sum=k=>coverage('usage')&&measurements.length&&measurements.every(e=>e[k]!==null)
++      ?measurements.reduce((acc,e)=>acc+e[k],0):null;
++    return {turns:coverage('turns')?turns.length:null,turn_sources:[...new Set(turns.map(e=>e.source))].sort(),
++      input_tokens:cache.length===1?sum('input'):null,output_tokens:sum('output'),
++      cache_read_tokens:sum('cache_read'),cache_write_tokens:sum('cache_write'),
++      reported_cache_semantics:cache.sort(),usage_sources:[...new Set(measurements.map(e=>e.source))].sort()};
++  };
++  return {host,waits:ids.length,timing_complete:complete&&ids.length>0,elapsed_ms,parent:usage('parent'),wrapper:usage('wrapper')};
++}

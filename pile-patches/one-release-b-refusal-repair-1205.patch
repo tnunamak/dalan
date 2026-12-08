@@ -1,0 +1,350 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index ca7329f..20f0c49 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env node
+-import { safeRequesterAdvice } from '../src/requester-advice.mjs';
++import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } from '../src/requester-advice.mjs';
+ import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
+ import { readEnv } from '../src/env.mjs';
+ import http from 'node:http';
+@@ -98,7 +98,15 @@ function bridgeNotRunning(error) {
+ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
+   return new Promise((resolve, reject) => {
+     const bytes = payload ? JSON.stringify(payload) : '';
+-    const transportFailure=error=>reject(Object.assign(error.syscall==='connect'&&['ENOENT','ECONNREFUSED'].includes(error.code)?bridgeNotRunning(error):error,{kind:'transport'}));
++    const context=adminRequestContext(route,method,payload);
++    const transportFailure=error=>{
++      const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
++      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
++      const stopped=beforeConnect&&['ENOENT','ECONNREFUSED'].includes(error.code);
++      const diagnosed=stopped?bridgeNotRunning(error):error;
++      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
++        fix:stopped?diagnosed.fix:detail.fix,local_code:detail.code}));
++    };
+     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
+     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
+       let out = '';
+@@ -654,7 +662,9 @@ async function main() {
+         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
+         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
+         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
+-        if(fresh&&error.kind==='http'&&(error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
++        if(fresh&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
++          !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
++          (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
+         throw error;
+       }
+       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
+@@ -1061,6 +1071,10 @@ function humanError(e) {
+     if(wrong?.length) message=`the job is not a valid assignment: ${wrong.join('; ')}`;
+   }
+   const bytes=e.bytes?.limits&&(e.bytes.limits.brief||e.bytes.limits.instructions)?e.bytes:undefined;
++  if(e.request_certainty) {
++    const action=e.action&&e.request_id?` (${e.action}, request ${e.request_id})`:'';
++    if(e.kind==='transport')return `dalan: ${message} [${e.local_code}, ${e.request_certainty}]${action}${(fix??[]).map(line=>'\ndalan: fix: '+line).join('')}`;
++  }
+   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
+ }
+-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
++main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+diff --git a/scripts/acp-review-test.mjs b/scripts/acp-review-test.mjs
+index 48717e1..8c7b773 100644
+--- a/scripts/acp-review-test.mjs
++++ b/scripts/acp-review-test.mjs
+@@ -715,11 +715,11 @@ registerCase(27, async () => fixture(async f => {
+   const rid='review_other_owner';
+   f.hook(async ({url,rid:found,res,json}) => {
+     if(found!==rid||url.pathname!=='/get') return false;
+-    json(res,{error:'invalid owner capability'},400); return true;
++    json(res,{error:'The original work is unavailable to this requester.',requester_advice:[{code:'owner_access_unavailable'}]},400); return true;
+   });
+   const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
+   const result=await bounded(a.prompt(sid,`[dot-decision:${rid}]\nsomeone else's id`));
+-  assert.match(result.error?.message ?? '',/exists under another owner/);
++  assert.match(result.error?.message ?? '',/original work is unavailable to this requester/i);
+   assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
+   assert.equal(result.error?.data?.failure_type_source,'dot_acp_bridge_response');
+ }));
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 63f8001..ec12167 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -1,3 +1,5 @@
++import { requesterTransportFields } from './requester-advice.mjs';
++import { safeDiagnostic } from './diagnostic.mjs';
+ // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
+ // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
+ // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
+@@ -8,7 +10,6 @@ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+ import { redactOutput, redactSinkText } from './redaction.mjs';
+-import { safeDiagnostic } from './diagnostic.mjs';
+ import { failureTypes } from './failure-type.mjs';
+ import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+ import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+@@ -192,23 +193,23 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
+ const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
+ 
+ const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
+-export function cliError(run, label) {
++export function cliError(run, label, requestId) {
++  const mutation=!RETRYABLE_CLI_READS.has(label);
++  const context={action:label,requestId,mutation};
+   if (run.termination === 'deadline') {
+-    return { isError: true, value: { code: 'cli_deadline', retryable: RETRYABLE_CLI_READS.has(label),
+-      error: `dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s` } };
++    return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', retryable: !mutation } };
+   }
+   if (run.termination === 'exec_failed') {
+-    return { isError: true, value: { code: 'cli_exec_failed', retryable: false, error: `could not start dalan ${label}` } };
++    return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
+   }
+   const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
+   if (body) {
+     const advice=safeRequesterAdvice(body.requester_advice);
+     if(advice.some(item=>item.code==='owner_access_unavailable'))
+-      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true},{mutationSent:!RETRYABLE_CLI_READS.has(label)})};
++      return {isError:true,value:requesterErrorFields({owner_access_unavailable:true})};
+     return { isError: true, value: body };
+   }
+-  const exit = run.signal ? ` (signal ${run.signal})` : run.code === null ? '' : ` (exit ${run.code})`;
+-  return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
++  return { isError: true, value:requesterTransportFields(context) };
+ }
+ 
+ function capped(value) {
+@@ -276,7 +277,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
+   const value = run.code === null ? undefined : parseJson(run.stdout);
+   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
+   if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+-  const error = cliError(run, forecast ? 'forecast' : 'submit');
++  const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
+   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
+   return error;
+ }
+@@ -285,13 +286,13 @@ async function ownerTransition(command, id, flag, text) {
+   if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
+   const run = await runCli([command, id, ...(text === undefined ? [] : [flag, text])]);
+   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+-  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command));
++  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, id));
+ }
+ 
+ async function readCli(command, id, flags = []) {
+   const run = await runCli([command, id, ...flags]);
+   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+-  return value !== undefined ? { value } : cliError(run, command);
++  return value !== undefined ? { value } : cliError(run, command, id);
+ }
+ const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
+ const readQuestions = id => readCli('questions', id);
+@@ -308,7 +309,7 @@ const handlers = {
+     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
+     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
+     const value = run.code === null ? undefined : parseJson(run.stdout);
+-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
++    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait', args.request_id));
+   },
+   async dalan_result(args) { return asResult(await readJob(args.request_id)); },
+   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
+@@ -320,7 +321,7 @@ const handlers = {
+     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
+     const run = await runCli(['answer', args.id, args.question_id, args.text]);
+     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer'));
++    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
+   },
+   async dalan_status() {
+     const run = await runCli(['status']);
+diff --git a/src/mcp-tasks.mjs b/src/mcp-tasks.mjs
+index 6421fcc..8821193 100644
+--- a/src/mcp-tasks.mjs
++++ b/src/mcp-tasks.mjs
+@@ -54,7 +54,7 @@ export class TaskError extends Error {
+ function checkRead(reply) {
+   if (!reply.isError) return reply.value;
+   const { value } = reply;
+-  if (value?.code === 'unknown_request' || value?.http_status === 404 ||
++  if (['unknown_request','owner_access_unavailable'].includes(value?.code) || value?.http_status === 404 ||
+       ['assignment not found', 'message not found', 'invalid owner capability'].includes(value?.error)) {
+     throw new TaskError(-32602, 'Unknown Dalan task');
+   }
+diff --git a/src/owner-capability.mjs b/src/owner-capability.mjs
+index 23b6c6f..52f523f 100644
+--- a/src/owner-capability.mjs
++++ b/src/owner-capability.mjs
+@@ -1,6 +1,6 @@
+ // Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
+ // derived, not stored, so it is the same after a requester restart.
+-import { createHmac, randomBytes } from 'node:crypto';
++import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+ import fs from 'node:fs';
+ import path from 'node:path';
+ 
+@@ -23,3 +23,15 @@ export function readOrCreateSecret(file) {
+ }
+ 
+ export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
++
++// A private ACP adapter can ask about the *absence* of a fresh intent only
++// after proving the same derived capability used when it submits that ID.
++export function asFreshAcpIntent({file,requestId,token}) {
++  if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token)||
++    !/^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId))return false;
++  try {
++    if((fs.statSync(file).mode&0o777)!==0o600)return false;
++    const secret=fs.readFileSync(file,'utf8').trim();
++    return secret.length>=32&&timingSafeEqual(Buffer.from(token,'hex'),Buffer.from(ownerToken(secret,requestId),'hex'));
++  } catch {return false;}
++}
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index 2ac63d9..762d555 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -45,6 +45,7 @@ const facts = new Map(Object.entries({
+   delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
+   delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
++  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
+   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
+   owner_request_refused:['response','No supported refusal detail was returned.','Inspect the original work from the same owner context before retrying.'],
+ }));
+@@ -103,3 +104,20 @@ export function requesterErrorFields(error,{mutationSent=false}={}) {
+   const item=adviceFor(code);
+   return {code,cause_code:code,request_certainty:mutationSent?'unconfirmed':'not_sent',error:item.cause,requester_advice:[item]};
+ }
++
++const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
++const readAdminPosts = new Set(['/submit-preview', '/owner-states']);
++export function adminRequestContext(route,method,payload) {
++  const url = new URL(route,'http://admin.invalid');
++  const action = url.pathname.slice(1);
++  return {action, requestId:safeId(payload?.assignment?.request_id ?? payload?.id ?? payload?.request_id ?? url.searchParams.get('id')),
++    mutation: !['GET','HEAD'].includes(method) && !readAdminPosts.has(url.pathname)};
++}
++export function requesterTransportFields({action,requestId,mutation}, {mayHaveReachedBridge=true}={}) {
++  const uncertain = mutation && mayHaveReachedBridge;
++  const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
++  const item = adviceFor(reason), id=safeId(requestId);
++  return {error:item.cause,code:reason,cause_code:reason,request_certainty:uncertain?'unconfirmed':'not_sent',
++    ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
++}
++export const publicOwnerDenial = () => requesterErrorFields({owner_access_unavailable:true});
+diff --git a/src/server.mjs b/src/server.mjs
+index 602394e..984b435 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -36,7 +37,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
+ import { createDrainRunner } from './drain-runner.mjs';
+ import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
+ import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+-import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError } from './requester-advice.mjs';
++import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
+ import { preflightPR } from './pr-preflight.mjs';
+ import { admitImplementation } from './check-readiness.mjs';
+@@ -1938,8 +1939,11 @@ const adminServer=http.createServer(async(req,res)=>{
+     if(url.pathname==='/get') {
+       const requestId=id(url.searchParams.get('id'));
+       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
+-        if(req.headers['x-owner-capability']!==undefined&&!requestId.startsWith('msg_')) throw ownerAccessError('assignment not found');
+-        return json(res,200,{kind:'message',message:store.getMessage(requestId)});
++        if(/^msg_/.test(requestId)&&req.headers['x-owner-capability']===undefined) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
++        if(url.searchParams.get('peek')==='1'&&url.searchParams.get('admission')==='1'&&
++          asFreshAcpIntent({file:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
++            requestId, token:req.headers['x-owner-capability']})) throw new Error('assignment not found');
++        throw ownerAccessError('assignment not found');
+       }
+       if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
+       else adminOwner(req,requestId);
+@@ -2233,6 +2237,7 @@ const adminServer=http.createServer(async(req,res)=>{
+     }
+     json(res,404,{error:'not found'});
+   } catch(e) {
++    if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
+     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
+     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
+diff --git a/src/requester-boundary-repair.test.mjs b/src/requester-boundary-repair.test.mjs
+new file mode 100644
+index 0000000..b98442c
+--- /dev/null
++++ b/src/requester-boundary-repair.test.mjs
+@@ -0,0 +1,69 @@
++import {EventEmitter} from 'node:events';
++import {readFileSync,writeFileSync,mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {runInNewContext} from 'node:vm';
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {adminRequestContext,ownerAccessError,publicOwnerDenial,requesterErrorFields,requesterTransportFields} from './requester-advice.mjs';
++import {asFreshAcpIntent,ownerToken} from './owner-capability.mjs';
++import {cliError} from './mcp-stdio.mjs';
++
++test('real CLI HTTP wrapper sees one committed effect and an aborted reply, retaining the exact original action and request ID without retrying',async()=>{
++  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
++  const start=source.indexOf('function request('),end=source.indexOf('function download(');
++  const human=source.slice(source.indexOf('function humanError('),source.indexOf('main().catch('));
++  const effects=new Set(); let sends=0;
++  const fake={request(_opts,receive){
++    const req=new EventEmitter();
++    req.setTimeout=()=>{};
++    req.end=bytes=>{
++      sends++;
++      const sub=JSON.parse(bytes);
++      effects.add(sub.assignment.request_id);
++      const response=new EventEmitter();
++      receive(response);
++      response.emit('aborted');
++    };
++    return req;
++  }};
++  const {request,humanError}=runInNewContext(source.slice(start,end)+human+';({request,humanError})',{
++    http:fake,Buffer,socket:'/inert',adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
++  });
++  await assert.rejects(request('/submit','POST',{assignment:{request_id:'original_fixture_01'}}),error=>{
++    assert.equal(error.request_certainty,'unconfirmed');assert.equal(error.action,'submit');
++    assert.equal(error.request_id,'original_fixture_01');assert.equal(error.local_code,'owner_result_unconfirmed');
++    assert.match(error.fix[0],/Recover the original request/);
++    assert.match(humanError(error),/unconfirmed.*submit.*original_fixture_01/);
++    assert.doesNotMatch(humanError(error),/nothing was queued/);
++    return true;
++  });
++  assert.equal(sends,1);assert.deepEqual([...effects],['original_fixture_01']);
++});
++
++test('no-body MCP read, validation preview and mutation produce typed but different certainty',()=>{
++  const died={code:1,stderr:'inert stdout diagnostics',stdout:''};
++  assert.equal(cliError(died,'get','fixture_job_01').value.request_certainty,'not_sent');
++  const error=cliError(died,'submit','fixture_job_01').value;
++  assert.equal(error.request_certainty,'unconfirmed');
++  assert.equal(error.request_id,'fixture_job_01');
++  assert.equal(error.action,'submit');
++  assert.equal(error.requester_advice[0].code,'owner_result_unconfirmed');
++  assert.equal(requesterTransportFields(adminRequestContext('/submit-preview','POST',{})).request_certainty,'not_sent');
++  assert.equal(requesterTransportFields(adminRequestContext('/submit','POST',{}),{mayHaveReachedBridge:false}).request_certainty,'not_sent');
++});
++
++test('typed ownership denials have one wire shape; only a genuine local ACP intent proof qualifies for the internal absence check',()=>{
++  const reasons=['assignment not found','invalid owner capability','legacy request requires operator adoption'];
++  for(const reason of reasons)assert.deepEqual(requesterErrorFields(ownerAccessError(reason)),publicOwnerDenial());
++  const dir=mkdtempSync(join(tmpdir(),'dalan-proof-')),file=join(dir,'proof');
++  try {
++    const secret='synthetic-test-fixture-secret-not-live';
++    const requestId='acp-'+ 'c'.repeat(24);
++    writeFileSync(file,secret,{mode:0o600});
++    const token=ownerToken(secret,requestId);
++    assert.equal(asFreshAcpIntent({file,requestId,token}),true);
++    assert.equal(asFreshAcpIntent({file,requestId:requestId+'_r2',token}),false);
++    assert.equal(asFreshAcpIntent({file,requestId,token:'b'.repeat(64)}),false);
++  } finally {rmSync(dir,{recursive:true,force:true});}
++});

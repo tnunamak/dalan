@@ -1,0 +1,285 @@
+diff --git a/integrations/harnesses/codex/README.md b/integrations/harnesses/codex/README.md
+index 6f68fd6..d1bd442 100644
+--- a/integrations/harnesses/codex/README.md
++++ b/integrations/harnesses/codex/README.md
+@@ -2,7 +2,7 @@
+ 
+ This adapter uses native `spawn_agent`, `followup_task` and Codex's native wait/completion for one agent type, `dalan`. It uses the existing operator-authorized Dalan stdio executable, no provider override or separate harness.
+ 
+-1. From the full source tree (including the shared harness package), run `node integrations/harnesses/codex/generate.mjs /path/to/output`. For a different per-tool wait limit, add seconds, between 32 and 600; 335 is only a provisional default, not a measured host capability. The bridge caps one wait at 300 seconds. The template leaves at least 31 seconds of host margin, and a 30-minute single-call native wait is unqualified on 0.9.12. Recover the exact IDs across repeat observations.
++1. From the full source tree (including the shared harness package), run `node integrations/harnesses/codex/generate.mjs /path/to/output`. For a different per-tool wait limit, add seconds, between 32 and 1831. Use 1831 only to opt into a single 1800-second bridge wait with a 30-second child-process margin and one further second for the host. The 335-second template retains the previous 300-second documented default slice. Neither setting qualifies a particular native host; measure the exact installed versions before relying on a 30-minute wait. A cancelled wait does not cancel work. Recover the exact IDs across repeat observations.
+ 2. Register the generated local plugin using the operator's existing local marketplace/plugin flow. Its manifest names the canonical skill and plugin MCP declaration. Verify that the installed Dalan bridge advertises the expected tools. Do not register a duplicate parallel Dalan server. Where a supported installation uses user-managed MCP config instead of the bundled server, merge the generated `config/dalan.mcp.toml` stanza into the appropriate existing config only after operator approval; do not overwrite it.
+ 3. Install the single generated `.codex/agents/dalan.toml` under an authorized project's `.codex/agents/` or the operator's `~/.codex/agents/`. The agent file is a separate documented Codex configuration step; the plugin manifest does not claim to install it. Keep other config and credentials untouched.
+ 4. On an authorized host, verify that the native spawn tool sees `dalan`, that the child actually sees the configured Dalan MCP, and that native completion delivers the original report digest; use `followup_task` on the same native handle and confirm one linked Dalan request. This is a host gate. Timeout only leaves a pending job; never start a second job on that evidence.
+diff --git a/integrations/harnesses/codex/contract.test.mjs b/integrations/harnesses/codex/contract.test.mjs
+index b1f65e3..7be049c 100644
+--- a/integrations/harnesses/codex/contract.test.mjs
++++ b/integrations/harnesses/codex/contract.test.mjs
+@@ -30,4 +30,11 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
+     assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
+   } finally{rmSync(root,{recursive:true,force:true});}
+ });
+-test('bad timeout fails closed',()=>{for(const n of [0,31,601,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.600/);});
++test('bad timeout fails closed',()=>{for(const n of [0,31,1832,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.1831/);});
++
++test('explicit native template leaves one second between the child and parent maximum',()=>{
++  const files=codexFiles({toolTimeoutSec:1831,sharedDir});
++  assert.equal(JSON.parse(files['.mcp.json']).mcpServers.dalan.tool_timeout_sec,1831);
++  assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
++  assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
++});
+diff --git a/integrations/harnesses/codex/generate.mjs b/integrations/harnesses/codex/generate.mjs
+index 97a2cdb..367b320 100644
+--- a/integrations/harnesses/codex/generate.mjs
++++ b/integrations/harnesses/codex/generate.mjs
+@@ -1,16 +1,17 @@
++import {requesterWaitMaxSec,requesterWaitHostMarginSec,requesterWaitHostMaxSec} from '../../../src/requester-wait-budget.mjs';
+ import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+ import {dirname,join,resolve} from 'node:path';
+ import {pathToFileURL} from 'node:url';
+ const here=import.meta.dirname;
+ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared')}={}){
+-  if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>600)throw Error('toolTimeoutSec must be 32..600');
++  if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>requesterWaitHostMaxSec)throw Error('toolTimeoutSec must be 32..'+requesterWaitHostMaxSec);
+   const c=JSON.parse(readFileSync(join(sharedDir,'contract.json'),'utf8'));
+   const skill=readFileSync(join(sharedDir,'SKILL.md'),'utf8');
+   if(c.type!=='dalan'||c.version!==1||c.native.codex.start!=='spawn_agent'||c.native.codex.continue!=='followup_task')throw Error('unsupported Dalan shared contract');
+   if(c.tools.some(x=>!/^dalan_[a-z_]+$/.test(x))||new Set(c.tools).size!==c.tools.length
+     ||!c.tools.includes('dalan_work_offer')||!c.tools.includes('dalan_work_recover')||!c.tools.includes('dalan_work_follow'))throw Error('invalid tools');
+   const json=x=>JSON.stringify(x,null,2)+'\n';
+-  const budget=Math.min(300,toolTimeoutSec-31);
++  const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
+   const server={command:'dalan',args:['mcp'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
+   const settings=`[mcp_servers.dalan]
+ command = "dalan"
+diff --git a/src/mcp-stdio-transport.test.mjs b/src/mcp-stdio-transport.test.mjs
+index 8c384b7..ca3f345 100644
+--- a/src/mcp-stdio-transport.test.mjs
++++ b/src/mcp-stdio-transport.test.mjs
+@@ -5,7 +5,7 @@ import {syncBuiltinESMExports} from 'node:module';
+ import {test} from 'node:test';
+ import {handleFrame} from './mcp-stdio.mjs';
+ 
+-function startWait(t) {
++function startWait(t,{seconds=1,signal}={}) {
+   const child = new EventEmitter();
+   child.stdin = new EventEmitter();
+   child.stdin.end = () => {};
+@@ -19,7 +19,7 @@ function startWait(t) {
+   };
+   const spawn = childProcess.spawn;
+   childProcess.spawn = (_file, args) => {
+-    assert.deepEqual(args.slice(1), ['wait', 'req_transport_fixture', '--timeout', '1', '--json']);
++    assert.deepEqual(args.slice(1), ['wait', 'req_transport_fixture', '--timeout', String(seconds), '--json']);
+     return child;
+   };
+   syncBuiltinESMExports();
+@@ -29,8 +29,8 @@ function startWait(t) {
+   });
+   const pending = handleFrame({
+     jsonrpc: '2.0', id: 1, method: 'tools/call',
+-    params: {name: 'dalan_wait', arguments: {request_id: 'req_transport_fixture', timeout_seconds: 1}},
+-  });
++    params: {name: 'dalan_wait', arguments: {request_id: 'req_transport_fixture', timeout_seconds: seconds}},
++  },{signal});
+   return {child, pending, kills};
+ }
+ 
+@@ -67,3 +67,51 @@ test('a completed wait returning timeout is a normal tool result', async t => {
+   assert.equal(result.isError, undefined);
+   assert.deepEqual(result.structuredContent, {status:'timeout',request_id:'req_transport_fixture'});
+ });
++
++test('an explicit 1800 second owner wait outlives the old clamp and returns a question immediately',async t=>{
++  t.mock.timers.enable({apis:['setTimeout']});
++  const {child,pending,kills}=startWait(t,{seconds:1800});
++  t.mock.timers.tick(1_799_999);
++  assert.deepEqual(kills,[]);
++  child.stdout.emit('data','{"status":"question","request_id":"req_transport_fixture","blocker_text":"Choose."}\n');
++  child.emit('close',3,null);
++  const {result}=await pending;
++  assert.equal(result.structuredContent.status,'question');
++  assert.deepEqual(kills,[]);
++});
++test('explicit wait uses an 1830-second process deadline and has ordinary terminal early return',async t=>{
++  t.mock.timers.enable({apis:['setTimeout']});
++  const {pending,kills}=startWait(t,{seconds:1800});
++  t.mock.timers.tick(1_829_999);assert.deepEqual(kills,[]);
++  t.mock.timers.tick(1);
++  const {result}=await pending;
++  assert.equal(result.structuredContent.code,'cli_deadline');
++  assert.deepEqual(kills,['SIGKILL']);
++});
++test('interruption aborts only the original wait; same-handle recovery remains an ordinary read',async t=>{
++  const controller=new AbortController();
++  const {pending,kills}=startWait(t,{seconds:1800,signal:controller.signal});
++  controller.abort();
++  const {result}=await pending;
++  assert.deepEqual(kills,['SIGTERM']);
++  assert.equal(result.structuredContent.code,'wait_interrupted');
++  assert.equal(result.structuredContent.cancellation_requested,false);
++  assert.equal(result.structuredContent.request_id,'req_transport_fixture');
++  const handle='sg_inert_transport_fixture_handle';
++  let recovered=0;
++  await handleFrame({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'dalan_work_recover',
++    arguments:{request_id:'req_transport_fixture',subagent_id:handle}}},{requesterWork:(name,args)=>{
++    recovered++;
++    assert.equal(name,'dalan_work_recover');
++    assert.deepEqual(args,{request_id:'req_transport_fixture',subagent_id:handle});
++    return {content:[{type:'text',text:'original fixture result'}]};
++  }});
++  assert.equal(recovered,1);
++});
++test('terminal owner receipt can return before the long deadline',async t=>{
++  const {child,pending,kills}=startWait(t,{seconds:1800});
++  child.stdout.emit('data','{"status":"finished","request_id":"req_transport_fixture","report_result":"exact fixture"}\n');
++  child.emit('close',0,null);
++  assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
++  assert.deepEqual(kills,[]);
++});
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index fb3ec06..29df562 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -1,3 +1,4 @@
++import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitChildMs} from './requester-wait-budget.mjs';
+ import {PassThrough, Writable} from 'node:stream';
+ import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
+ import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+@@ -37,7 +38,7 @@ const isRecord = value => value !== null && typeof value === 'object' && !Array.
+ export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+ export const RESULT_CAP_BYTES = 32 * 1024;
+ export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
+-const WAIT_DEFAULT = 120, WAIT_MAX = 300;
++
+ const SUBMIT_NEXT = 'Check dalan_status or dalan_result later, or read the inbox.';
+ const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
+ const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
+@@ -174,13 +175,15 @@ function validate(tool, args) {
+ }
+ 
+ // Run `dalan <args> --json`. stdout and stderr are collected, never forwarded: stdout of this process is the protocol.
+-function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
++function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } = {}) {
+   return new Promise(resolve => {
++    if(signal?.aborted){resolve({code:null,termination:'aborted'});return;}
+     let child;
+     try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
+     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
+     let stdout = '', stderr = '', done = false;
+-    const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
++    const abort=()=>{finish({code:null,termination:'aborted'});child.kill('SIGTERM');};
++    const finish = value => { if (!done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort',abort); resolve(value); } };
+     const timer = setTimeout(() => {
+       finish({ code: null, termination: 'deadline', timeoutMs });
+       child.kill('SIGKILL');
+@@ -190,7 +193,8 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env } = {}) {
+     child.on('error', () => finish({ code: null, termination: 'exec_failed' }));
+     child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
+     child.stdin.on('error', () => {});
+-    child.stdin.end(input ?? '');
++    signal?.addEventListener('abort',abort,{once:true});
++    if(signal?.aborted)abort();else child.stdin.end(input ?? '');
+   });
+ }
+ const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
+@@ -201,6 +205,8 @@ const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'st
+ export function cliError(run, label, requestId) {
+   const mutation=!RETRYABLE_CLI_READS.has(label);
+   const context={action:label,requestId,mutation};
++  if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
++    status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
+   if (run.termination === 'deadline') {
+     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
+   }
+@@ -319,9 +325,9 @@ const handlers = {
+   async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
+   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
+   dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
+-  async dalan_wait(args) {
+-    const seconds = Math.min(args.timeout_seconds ?? WAIT_DEFAULT, WAIT_MAX);
+-    const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
++  async dalan_wait(args,{signal}={}) {
++    const seconds=requesterWaitSeconds(args.timeout_seconds);
++    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
+     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
+     const value = run.code === null ? undefined : parseJson(run.stdout);
+     return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait', args.request_id));
+@@ -504,16 +510,16 @@ async function invokeTool(tool, rawArgs, call) {
+     return asResult({ message: `Error executing tool ${tool.name} (error id ${id}; details are in the dalan mcp log)` });
+   }
+ }
+-export async function callTool(name, rawArgs) {
++export async function callTool(name, rawArgs, options) {
+   const tool = TOOLS.find(t => t.name === name);
+-  return tool ? invokeTool(tool, rawArgs, handlers[name]) : null;
++  return tool ? invokeTool(tool, rawArgs,args=>handlers[name](args,options)) : null;
+ }
+ 
+ const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { code, message: redactSinkText(message), ...(data ? { data: redactOutput(data) } : {}) } });
+ const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
+ 
+ // One JSON-RPC message in, zero or one frame out.
+-export async function handleFrame(message, {requesterWork=localRequesterWork}={}) {
++export async function handleFrame(message, {requesterWork=localRequesterWork,signal}={}) {
+   const candidateId = message?.id;
+   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
+       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
+@@ -565,7 +571,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
+           }
+           return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
+         }
+-        const result = await callTool(params.name, params.arguments);
++        const result = await callTool(params.name, params.arguments,{signal});
+         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
+       }
+       default: return rpcError(id, -32601, `method not found: ${method}`);
+@@ -611,7 +617,8 @@ export async function main({ input = process.stdin, output = process.stdout, max
+   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
+     throw new RangeError('invalid stdio frame limit');
+   }
+-  const inflight=new Set();
++  const inflight=new Set(), ownerWaits=new Map();
++  const abortWaits=()=>{for(const controller of ownerWaits.values())controller.abort();};
+   const admitted=new PassThrough();
+   const wireOutput=typeof output?.listeners==='function'?output:new Writable({
+     write(chunk,encoding,callback){try{output.write(chunk.toString());callback();}catch(error){callback(error);}}
+@@ -622,11 +629,21 @@ export async function main({ input = process.stdin, output = process.stdout, max
+   // Use the maintained framing transport but leave Dalan's raw application
+   // extension routing on its exact revision. SDK core negotiation does not
+   // itself supply a server-side Tasks projection.
++  wireOutput.on('close',abortWaits);
+   wire.onmessage=message=>{
+-    const work=handleFrame(message,{requesterWork}).then(frame=>frame?send(frame):undefined,error=>{
++    if(message?.method==='notifications/cancelled'&&message.id===undefined){
++      ownerWaits.get(message.params?.requestId)?.abort();
++      return;
++    }
++    let controller=null;
++    if(message?.method==='tools/call'&&message.params?.name==='dalan_wait'&&message.id!==undefined){
++      if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
++      controller=new AbortController();ownerWaits.set(message.id,controller);
++    }
++    const work=handleFrame(message,{requesterWork,signal:controller?.signal}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
+       return send(rpcError(message?.id??null,-32603,'internal error'));
+-    }).finally(()=>inflight.delete(work));
++    }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});
+     inflight.add(work);
+   };
+   await wire.start();
+diff --git a/src/requester-wait-budget.mjs b/src/requester-wait-budget.mjs
+new file mode 100644
+index 0000000..b417d99
+--- /dev/null
++++ b/src/requester-wait-budget.mjs
+@@ -0,0 +1,9 @@
++// Owner HTTP already accepts up to 3600s. This local requester surface keeps
++// shorter defaults and makes a 30-minute wait an explicit opt-in.
++export const requesterWaitDefaultSec=120;
++export const requesterWaitMaxSec=1800;
++export const requesterWaitChildMarginSec=30;
++export const requesterWaitHostMarginSec=31;
++export const requesterWaitHostMaxSec=requesterWaitMaxSec+requesterWaitHostMarginSec;
++export const requesterWaitSeconds=value=>Math.min(requesterWaitMaxSec,Math.max(1,value??requesterWaitDefaultSec));
++export const requesterWaitChildMs=seconds=>(seconds+requesterWaitChildMarginSec)*1000;

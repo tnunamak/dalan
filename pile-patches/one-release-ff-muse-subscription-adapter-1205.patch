@@ -1,0 +1,132 @@
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index b86c47a..f936902 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -226,7 +226,7 @@ The public path `/<secret>/mcp` accepts JSON-RPC POST. It supports `server/disco
+ 
+ While assignments stay queued, a subscription with a free lane can receive one re-wake event per tick (a new event ID, same payload schema). The usual minimum interval after its last sent assignment or owner-note event is `queue_rewake_ms` (default 90 s); a freed lane waives that interval once. A pending, sending or failed assignment wake holds back another re-wake for that subscription. Items younger than `queue_rewake_window_ms` (default 2 h) are eligible at the usual cadence. Older items remain eligible after `queue_rewake_stale_ms` (default 20 min) since their last sent assignment wake; recorded usage breaks do not count toward queued age. The event names the first eligible item in `list_pending` order and can include the queue count and free lanes in its title. Pause, no active subscription, an uncertain or sending owner delivery for the item, a reported claim denial, and a terminal HTTP 410/413 callback rejection suppress it. Capacity holds and owner-confirmed breaks add further pacing. Eligibility and free lanes are checked again before sending. These limits are configurable in `~/.config/dalan/limits.json`; see [operations](docs/operations.md) for the full rule. The bridge verifies callbacks with a challenge, checks DNS addresses and pins the checked address. Private webhook URLs are rejected outside the test flag.
+ 
+-`events/subscribe` accepts `name`, empty `arguments`, `delivery:{mode:"webhook",url,secret:"whsec_<base64>"}`, optional cursor and `ttlMs`. It returns deterministic `id`, `refreshBefore`, null cursor and `truncated`. The default TTL is **7 days**, capped at **7 days**; an explicit value below 60 seconds is raised to 60 seconds. A verified refresh updates the subscription; on a lapsed resubscribe, still-queued requests get a fresh availability event; at most one active availability notification per request and subscription is queued. Key rotation blocks while old-key events remain outstanding. `events/unsubscribe` revokes that callback and suppresses pending retries. An event 2xx does not imply a worker claim.
++`events/subscribe` accepts `name`, empty `arguments`, `delivery:{mode:"webhook",url,secret:"whsec_<base64>"}`, optional cursor and `ttlMs`. It returns deterministic `id`, `refreshBefore`, null cursor and `truncated`. The default TTL is **7 days**, capped at **7 days**; an explicit value below 60 seconds is raised to 60 seconds. A verified refresh updates the subscription; on a lapsed resubscribe, still-queued requests get a fresh availability event; at most one active availability notification per request and subscription is queued. Key rotation blocks while old-key events remain outstanding, except that a verified re-subscribe under a replacement connection for the same principal, worker and callback URL suppresses pending/failed old-key events in the same transaction and may use a fresh secret; a sending event still blocks rotation until its receipt settles, and re-registration queues no duplicate retry before that receipt. `events/unsubscribe` revokes that callback and suppresses pending retries. An event 2xx does not imply a worker claim.
+ 
+ ## Claims and worker tools
+ 
+diff --git a/docs/operations.md b/docs/operations.md
+index 869ac97..d01d64c 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -243,7 +243,7 @@ Every state change appends one row to `lifecycle_events` (`request_id`, `claim_i
+ 
+ Check metrics report separate `checks.passed`, `checks.failed` and `checks.skipped` counts. `checks.pass_rate` is passed / (passed + failed + skipped): a skipped check reduces the rate, and a window with only skipped checks reports zero. A window with no check outcomes reports an unknown pass rate. `status --explain` names all three counts.
+ 
+-Subscriptions default to 7 days, capped at 7 days. A verified refresh updates expiry. Lapsed subscriptions leave queued work visible; resubscribe creates a coalesced availability event for each still-queued request. A signing-key change is blocked while old-key events remain outstanding, because the receiver's rotation overlap behavior has not been verified. Unsubscribe revokes the subscription and suppresses retries.
++Subscriptions default to 7 days, capped at 7 days. A verified refresh updates expiry. Lapsed subscriptions leave queued work visible; resubscribe creates a coalesced availability event for each still-queued request. A signing-key change is blocked while old-key events remain outstanding, because the receiver's rotation overlap behavior has not been verified. The exception is recovery under a replacement connection for the same principal, worker and callback URL: pending/failed old-key events are suppressed in the re-registration transaction, so a fresh secret is accepted, while a sending event still blocks rotation until its receipt settles and no duplicate retry is queued before that receipt. The replaced connection stays denied and no new callback destination is invented; the caller re-registers its existing receiver. Unsubscribe revokes the subscription and suppresses retries.
+ 
+ The service checks subscription lapse, missing active subscriptions, repeated callback auth failures, and unclaimed assignments every minute. Health attention is published only after a condition has remained observed for at least 30 minutes. Recovery is published only if that episode has a recorded successful attention. Short episodes send neither message. Missing or failed publication stays retryable, and recorded success stops retries across restart. The timing assumes a trusted OS wall clock. Remote acceptance and the local success record are not atomic, so a lost reply can duplicate transport. Schema 50 adds nullable publication markers without treating older alert timestamps as proof of delivery. Subscription lapse still uses the configured alert lead time (`ALERT_LEAD_MS`) even if the queue is empty; the default is 6 hours. Named alerts are `skipped_by_worker`, `pause_suspected`, `stale_claims`, `transport_failing`, `unclaimed_queued` and `denial_mentioned`, each with attention after the delay and recovery after published attention (except `denial_mentioned`, which remains log-only: a progress or finish note that matches `auto-review`, `guardian`, `denied`, `not approved` or `paused out of precaution` raises one deduplicated alert quoting at most 80 characters, with token-like strings redacted; the bridge takes no action). Each new assignment gets its own availability event at once. After that the bridge re-wakes the default worker (named `dot` in the legacy profile) on a flat, coalesced cadence: on each tick, for each active subscription, it queues at most one fresh availability event, and only when all of these hold: the subscriber has room (`dot_lane_capacity` bounded by the claim cap, minus active claims in its recorded worker lanes and its principal's recorded subject lanes); no assignment wake (a submit event or a re-wake) for the subscription is pending, sending or failed (a failed one is retried, so that retry is the wake; pending or failed owner-note and message events never hold re-wake back); the last wake that went out to it (a submit event, a re-wake or an owner-note event, delivered or sending: each one wakes the default worker) is at least `queue_rewake_ms` old (default 90000, 90 s), unless a freed lane waives that interval once; and at least one queued item is eligible. An item is eligible when it has no owner-facing delivery that is uncertain or sending, its latest assignment wake for that subscription (owner-note events do not count) was not rejected by the callback with HTTP 410 or 413 (terminal), and, if it has been queued `queue_rewake_window_ms` (default 7200000, 2 h; counted from when it last entered the queue, so a requeue after abandon restarts it) or longer, no wake for it was delivered or sending in the last `queue_rewake_stale_ms` (default 1200000, 20 min). Inside the window the 90 s cadence applies; past it each item backs off to one re-wake per `queue_rewake_stale_ms`, without cancellation or parking based on re-wake age alone. The re-wake is an ordinary single event with its own id. It names the first eligible item in `list_pending` order (normal before background, then oldest; priority only orders, so background items stay listed and claimable while normal work is queued; an item the default worker skipped goes behind its peers) and is titled `N assignments queued (F free lanes); claim oldest first via list_pending: <brief>` when more than one item is eligible (F is the subscriber's free capacity; the head is the oldest eligible item). It marks nothing else delivered. Drain may send a queued re-wake later than it was chosen, so the bridge checks it again just before the send: the subscription must still be active, the bridge not paused, the subscriber must still have capacity, and the named item must still be queued and eligible. Otherwise the re-wake is suppressed unsent (`re-wake not sent: <reason>`), and the next tick picks a head again. A retry of a still-eligible re-wake keeps its event id and body. A suppressed event (assignment cancelled, subscription revoked or inactive at send time) woke nobody and does not count, so the next tick re-wakes. Re-wake is also suppressed during pause and with no active subscription. An item queued longer than the window is re-woken only on the stale backoff; while it stays queued (and has no uncertain delivery) it counts as unclaimed: `status --json` shows `unclaimed_after_reannounce` (`count`, `oldest_age_ms` since it entered the queue, up to 10 `request_ids`), `status --explain` shows `unclaimed=N`, and `unclaimed_queued` alerts after 30 continuous observed minutes and recovers only after published attention. Stale re-wake age alone neither cancels nor parks work. Explicit cancellation, preparation expiry and default-worker-only skip expiry still apply (see **Preparation expiry** and **Skip expiry** under [Usage breaks and usage estimates](#usage-breaks-and-usage-estimates)). The `pause_suspected`, `alive_not_claiming` and `at_capacity_healthy` classes remain status observations; re-wake does not depend on them. `<config>/dalan/limits.json` (mode 0600) can set `queue_rewake_ms` (default 90000, range 30000 to 3600000), `queue_rewake_window_ms` (default 7200000, range 600000 to 86400000), `queue_rewake_stale_ms` (default 1200000, range 300000 to 86400000), `pause_suspected_silence_ms` (default 1200000) and `claim_lease_ms` (default 3600000, range 60000 to 604800000); every key is optional. The legacy keys `assignment_reannounce_interval_ms` (60000 to 86400000) and `assignment_reannounce_max_count` (0 to 10) are still accepted and validated, but no longer drive re-wake: the interval only sets the `alive_not_claiming` status threshold (2x the interval), and the max count is ignored. The older `stale_claim_ms` key sets the lease only when `claim_lease_ms` is absent. An item is marked `skipped_by_worker` when the default worker passes it over: it claimed three assignments listed after an item it had just listed (passed over), or the item stayed among the first `free_lanes` assignments for 10 minutes after it first was, with no claim (a poll with no free lane resets that clock). Columns `listed_count`, `last_listed_at`, `skipped_by_worker_at` (migration 33), `last_seen_listed_at`, `eligible_since`, `passed_over` (migration 34). `get` shows `skipped_by_worker:{at,listed_count,passed_over}`, `status --json` shows `skipped_by_worker:{count,request_ids}`, the `skipped_by_worker` alert pages after 30 continuous observed minutes, and the item lists after its same-priority peers until it is claimed. Every `list_pending` answer logs `kind:list_pending_result` with `free_lanes`, `total` and the first 20 `request_ids`. `list_pending` results include `attention`: claimed assignments of the caller with owner notes it has not yet read through `get` or `claim`. `list_pending` results also include `free_lanes` (the lane capacity, bounded by the claim cap, minus the caller's active claims) and a `guidance` string: claim every assignment you can start now, up to `free_lanes`, in this turn. `claim` and `get` results include a short `guidance` string about auto-review denials; `claim` results add `queued_after_claim`, `free_lanes` and one sentence asking to claim more while lanes are free and work is queued. `<config>/dalan/alerts.env` (mode 0600) can set `NTFY_URL` and `ALERT_LEAD_MS`; without a publishable ntfy URL, alerts are logged to `<home>/.local/state/dalan/requests.jsonl`. Alerts contain no assignment text or secrets. The installed unit uses `UMask=0077`.
+ 
+diff --git a/scripts/builtin-as-e2e.mjs b/scripts/builtin-as-e2e.mjs
+index 55a1137..4d474e6 100644
+--- a/scripts/builtin-as-e2e.mjs
++++ b/scripts/builtin-as-e2e.mjs
+@@ -1423,7 +1423,7 @@ try {
+     } finally { await bridge.stop(); await receiver.close(); }
+   });
+ 
+-  await check('17b', 'replacing a built-in connection prevents the old callback from receiving future assignments', async () => {
++  await check('17b', 'replacing a built-in connection prevents the old callback from receiving future assignments until the new connection re-registers the same receiver', async () => {
+     const bridge = await new Bridge('event-replace').init(), receiver = await eventReceiver();
+     try {
+       assert.equal(await bridge.start(), true, 'isolated bridge did not start');
+@@ -1443,6 +1443,18 @@ try {
+       assert.equal(receiver.events.length, 0, 'replaced callback received a future assignment event');
+       assert.equal(bridge.bridgeDb('SELECT state FROM subscriptions WHERE id=?', subscriptionId)[0].state, 'revoked');
+       assert.equal(bridge.bridgeDb("SELECT count(*) n FROM notifications WHERE kind='event' AND subscription_id=? AND request_id=? AND state IN ('pending','failed')", subscriptionId, request)[0].n, 0);
++      // Default poll still sees the queued work, and the replaced connection stays denied.
++      assert.ok(JSON.stringify((await bridge.tool(newConnection.access, 'list_pending')).value).includes(request), 'poll lost queued work after connection replacement');
++      assert.equal((await bridge.rpc(oldConnection.access, 'tools/list')).status, 401, 'replaced connection token still worked');
++      // Provider-neutral recovery: the already-authorized new connection re-registers the same
++      // inert mock receiver (no new destination is invented) with a fresh signing secret.
++      const recovered = await bridge.rpc(newConnection.access, 'events/subscribe', { name: 'assignment.available', arguments: {}, delivery: { mode: 'webhook', url: receiver.url, secret: `whsec_${randomBytes(32).toString('base64')}` } });
++      assert.equal(recovered.status, 200, 'new connection could not re-register the same receiver');
++      assert.equal(recovered.body.result.id, subscriptionId, 're-registration changed the stable subscription ID');
++      assert.equal(bridge.bridgeDb('SELECT state FROM subscriptions WHERE id=?', subscriptionId)[0].state, 'active');
++      for (let i = 0; i < 50 && !receiver.events.includes(request); i++) await sleep(100);
++      assert.ok(receiver.events.includes(request), 're-registered receiver did not receive the queued assignment wake');
++      assert.equal((await bridge.rpc(oldConnection.access, 'tools/list')).status, 401, 're-registration revived the replaced connection');
+     } finally { await bridge.stop(); await receiver.close(); }
+   });
+ 
+diff --git a/scripts/worker-isolation-test.mjs b/scripts/worker-isolation-test.mjs
+index 791bc0f..f932365 100644
+--- a/scripts/worker-isolation-test.mjs
++++ b/scripts/worker-isolation-test.mjs
+@@ -489,6 +489,42 @@ await check('a verified worker re-subscribe replaces a revoked connection withou
+   store.db.close();
+ });
+ 
++await check('re-registration after connection replacement recovers with a fresh secret and preserves an in-flight receipt', async () => {
++  const {parseWorkers}=await workersModule();
++  const connection=client_id=>({issuer:ISS,subject:'owner',client_id});
++  const profile=client_id=>parseWorkers({workers:{dot:{connections:[connection(client_id)]}}});
++  const expires=new Date(Date.now()+hours(48)).toISOString(),url='http://127.0.0.1/inert-mock-receiver';
++  // Pending old-key event: a verified replacement suppresses it atomically, so a fresh secret recovers.
++  let store=new Store(path.join(root,'reregister-fresh-secret.db'),{workers:profile('old-client')});
++  store.subscribe('sub_dot',url,'secret-old',expires,'owner','dot',connection('old-client'));
++  const queued=rid('reregister');store.submit(assignment(queued),{mode:'none'},null,'owner');
++  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id='sub_dot' AND state='pending'").get().n,1);
++  store.workers=profile('new-client');
++  assert.throws(()=>store.subscribe('sub_dot',url,'secret-old',expires,'owner','dot',connection('old-client')),/unknown_connection/,'old connection must stay denied');
++  store.subscribe('sub_dot',url,'secret-new',expires,'owner','dot',connection('new-client'));
++  assert.equal(store.activeSubscriptions().length,1);
++  assert.equal(store.subscriptionConnection(store.activeSubscriptions()[0]).client_id,'new-client');
++  assert.equal(store.subscriptionSecret(store.activeSubscriptions()[0]),'secret-new');
++  assert.deepEqual(store.db.prepare("SELECT state,count(*) n FROM notifications WHERE subscription_id='sub_dot' GROUP BY state ORDER BY state").all().map(row=>({...row})),
++    [{state:'pending',n:1},{state:'suppressed',n:1}],'old pending event suppressed, one fresh replay queued');
++  store.db.close();
++  // Sending event: receipt unknown, so replacement keeps the same event and queues no retry before it settles.
++  store=new Store(path.join(root,'reregister-sending.db'),{workers:profile('old-client')});
++  store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client'));
++  const inFlight=rid('in-flight');store.submit(assignment(inFlight),{mode:'none'},null,'owner');
++  const event=store.db.prepare("SELECT id FROM notifications WHERE subscription_id='sub_dot' AND state='pending'").get();
++  const started=store.startAttempt(event.id,null);assert.ok(started?.attempt_id);
++  store.workers=profile('new-client');
++  assert.throws(()=>store.subscribe('sub_dot',url,'secret-rotated',expires,'owner','dot',connection('new-client')),/signing_key_rotation_blocked/,'rotation must wait for the in-flight receipt');
++  store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('new-client'));
++  assert.deepEqual(store.db.prepare("SELECT id,state FROM notifications WHERE subscription_id='sub_dot'").all().map(row=>({...row})),
++    [{id:event.id,state:'sending'}],'no duplicate retry queued before the in-flight receipt');
++  store.finishAttempt(event.id,started.attempt_id,'delivered','');
++  assert.equal(store.db.prepare("SELECT state FROM notifications WHERE id=?").get(event.id).state,'delivered','in-flight receipt is still recorded after replacement');
++  assert.throws(()=>store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client')),/unknown_connection/);
++  store.db.close();
++});
++
+ await check('subscriber capacity, send-time checks and liveness survive both profile switches and mixed recorded lanes', async () => {
+   const {parseWorkers,LEGACY_PROFILE}=await workersModule();
+   for(const reverse of [false,true]) for(const existing of [false,true]) {
+diff --git a/src/store.mjs b/src/store.mjs
+index c5cc1b4..0b585f7 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -2791,7 +2791,10 @@ export class Store {
+     const replacing=old&&(old.connection?JSON.stringify(canonical(this.subscriptionConnection(old))):null)!==recordedConnection;
+     if(replacing&&(!connection||old.principal!==principal||old.url!==url)) throw new Error('subscription identity conflict');
+     if (old && this.subscriptionSecret(old)!==secret) {
+-      const pending=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed')").get(id).n;
++      // A verified connection replacement suppresses pending/failed old-key events in the same
++      // transaction below, so they cannot block recovery with a fresh secret. A sending event's
++      // receipt is still unknown: rotation stays blocked until that attempt settles.
++      const pending=this.db.prepare(`SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN (${replacing?"'sending'":"'pending','sending','failed'"})`).get(id).n;
+       if (pending) {
+         this.db.prepare('UPDATE subscriptions SET rotation_blocked=1 WHERE id=?').run(id);
+         throw Object.assign(new Error('signing_key_rotation_blocked'), { pending });
+@@ -2802,7 +2805,9 @@ export class Store {
+     if(replacing) {
+       // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
+       // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
+-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','sending','failed')").run(id);
++      // A sending event is not retired: its receipt is unknown, queueEvent dedupes against it, and
++      // finishAttempt can still record the outcome before any retry is queued.
++      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
+       this.db.prepare('DELETE FROM assignment_reannouncements WHERE subscription_id=?').run(id);
+       this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
+     }

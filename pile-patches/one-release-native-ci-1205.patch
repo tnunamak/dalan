@@ -1,0 +1,108 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index 8ad5af1..0d3ef31 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -174,7 +174,7 @@ function withReadScope(context,scope,count) {
+   return accepted===null?context:`${context.split('\nAccepted read scope: ',1)[0]}\nAccepted read scope: ${accepted}.`;
+ }
+ 
+-const isKeyedWithdrawal = (row,rid) => row?.request_id===rid&&row.status==='cancelled'&&
++const isKeyedWithdrawal = (row,rid) => typeof rid==='string'&&row?.request_id===rid&&row.status==='cancelled'&&
+   row.offer?.state==='terminal'&&row.offer.status==='cancelled'&&
+   row.offer.withdrawal_disposition==='withdrawn_while_queued';
+ const withdrawalText = rid => `Work ${rid}: withdrawn_while_queued before acceptance. No replacement work was submitted.`;
+@@ -201,7 +201,8 @@ async function acquire(s, parsed, ctl) {
+   const readIntent=explicitReadIntent(parsed.brief);
+   // Reuse work admitted before worker-scoped anonymous identities were introduced.
+   // A legacy row belongs to this retry only when its authenticated worker matches.
+-  if (!ctl.continuingSupported && !parsed.root && !ctl.correction && parsed.legacyRequestRoot !== parsed.requestRoot) {
++  if (!ctl.continuingSupported && !parsed.root && !ctl.correction &&
++      typeof parsed.legacyRequestRoot==='string' && parsed.legacyRequestRoot !== parsed.requestRoot) {
+     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+       const legacyRid=attemptId(parsed.legacyRequestRoot,attempt);
+       const legacy = await readRow(legacyRid, undefined, true, true);
+diff --git a/scripts/acp-review-test.mjs b/scripts/acp-review-test.mjs
+index 48717e1..d008031 100644
+--- a/scripts/acp-review-test.mjs
++++ b/scripts/acp-review-test.mjs
+@@ -209,7 +209,19 @@ registerCase(4, async () => {
+     f.rows.get(root).status = 'cancelled'; f.rows.get(root).cancelled_reason = 'expired';
+     const text = steer ? 'also check the follow-up' : 'Continue where you left off.';
+     const p = b.prompt(sid, text);
+-    await waitFor(() => f.rows.has(`${root}_r2`), 'retry of original root');
++    // Distinguish the two recovery routes if a hosted test stalls, and reject
++    // a bogus legacy lookup even when the eventual retry happens to succeed.
++    const mode=steer?'same-process steer':'restored child';
++    let ended;
++    void p.then(value=>{ended=value;},error=>{ended={error};});
++    const observed=[];
++    f.hook(async ({url,rid})=>{if(url.pathname==='/get')observed.push(rid);return false;});
++    await waitFor(()=>{
++      if(ended?.error)throw new Error(`${mode}: prompt ended before ordinary expiry retry: ${ended.error.message}`);
++      return f.rows.has(`${root}_r2`);
++    }, `${mode}: retry of original root`);
++    assert(!observed.some(id=>/^undefined(?:_r\d+)?$/.test(id)),`${mode}: no lookup for a missing legacy root`);
++
+     assert.equal(f.rows.get(`${root}_r2`).assignment.brief, brief);
+     f.finish(`${root}_r2`, 'RETRIED RESULT');
+     assert.equal((await bounded(p)).result?.stopReason, 'end_turn');
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+index 013a628..d6300b2 100644
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -157,11 +157,38 @@ clearInterval(keepAlive);
+ console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
+ 
+ 
++// The VM exercises the production helpers, not a parallel cancellation rule.
++const withdrawalAt=source.indexOf('\nconst isKeyedWithdrawal = ');
++const withdrawalEnd=source.indexOf('\n// Find the assignment',withdrawalAt);
++assert(withdrawalAt>=0&&withdrawalEnd>withdrawalAt);
++const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
++
+ // Run the production cancellation functions in isolation using saved session state.
+ {
+   const a=source.indexOf('\nasync function cancelYieldedSession('),b=source.indexOf('\n}',source.indexOf('\nasync function cancelPending(',a));
+   assert(a>=0&&b>a);
+   const replayAt=source.indexOf('\nfunction completedReplay(');
++  const acquireAt=source.indexOf('\nasync function acquire(');
++  const beforeSubmit=source.indexOf('\n  const briefHash =',acquireAt);
++  assert(acquireAt>=0&&beforeSubmit>acquireAt);
++  // Continued ordinary work reconstructed from the exact owner row lacks an
++  // old root alias. Neither a missing row nor absent alias is a keyed receipt.
++  const parsed={brief:'original assignment',requestRoot:'original_saved_request'};
++  let lookedUp=[];
++  const guard=new Function('readRow','attemptId','explicitReadIntent',`
++    ${withdrawalHelpers}
++    ${source.slice(acquireAt,beforeSubmit)}
++      return parsed;
++    }
++    return {acquire,isKeyedWithdrawal};
++  `)(async rid=>{lookedUp.push(rid);return null;},(id,n)=>n===1?id:id+'_r'+n,()=>null);
++  assert.equal(guard.isKeyedWithdrawal(null,undefined),false);
++  assert.equal(guard.isKeyedWithdrawal({request_id:'fixture_job',status:'cancelled',cancelled_reason:'expired'},'fixture_job'),false);
++  assert.equal(guard.isKeyedWithdrawal({request_id:'fixture_job',status:'cancelled',
++    offer:{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'}},'fixture_job'),true);
++  assert.equal(await guard.acquire({},parsed,{pending:null}),parsed);
++  assert.deepEqual(lookedUp,[],'ordinary Continue must not probe an absent legacy root');
++
+   const sourceSlice=source.slice(replayAt>=0?replayAt:a,b+2);
+   for (const stale of [false,true]) {
+   const saved={pending:{rid:'live',work_id:'live',notes:[]},completed:[],builds:[]};
+@@ -171,6 +198,7 @@ console.log('worker-break-wait-test: PASS (held-break, worker isolation and canc
+     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+       currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
+     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
++    ${withdrawalHelpers}
+     ${sourceSlice}
+     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
+   `)({
+@@ -202,7 +230,7 @@ for (const failFirst of [false, true]) {
+   const ctl={pending:saved.pending};
+   const session={id:'test',ctl,cancelledRid:null};
+   let intent=null, requests=0, retries=0;
+-  const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
++  const run=runInNewContext(withdrawalHelpers+source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
+     currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
+     cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
+     readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},

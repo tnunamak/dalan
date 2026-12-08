@@ -1,0 +1,141 @@
+diff --git a/src/a2a-requester.test.mjs b/src/a2a-requester.test.mjs
+index 14a5af9..a9dadc5 100644
+--- a/src/a2a-requester.test.mjs
++++ b/src/a2a-requester.test.mjs
+@@ -3,6 +3,7 @@ import {test} from 'node:test';
+ import {DatabaseSync} from 'node:sqlite';
+ import {readFileSync} from 'node:fs';
+ import {createA2aRequester} from './a2a-requester.mjs';
++import {handleA2aRequesterHttp} from "./a2a-requester-http.mjs";
+ 
+ const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',client_id:'fixture',connection_id:'a',worker:'requester'},
+   b={...a,subject:'owner-b',connection_id:'b'};
+@@ -103,3 +104,57 @@ test('initial unknown acceptance can later recover by GET without resubmitting',
+     assert.equal(offers,1);
+   }finally{db.close();}
+ });
++
++test('shipped Gemini card path drives the authorized server entrypoint without a listener',async()=>{
++  const profile=readFileSync(new URL('../integrations/harnesses/gemini/dalan.md',import.meta.url),'utf8').split('---')[1];
++  const cardUrl=new URL(/^agent_card_url: (.+)$/m.exec(profile)[1]);
++  assert.match(profile,/^  scheme: Bearer\n  token: \$DALAN_A2A_REQUESTER_BEARER$/m);
++  const f=fixture();
++  const allowed={...a,builtin:true,connection:{worker:a.worker}}, foreign={...b,builtin:true,connection:{worker:b.worker}};
++  let adminCalls=0;
++  const original=f.make;
++  let app=original();
++  try{
++    // Production entrypoint calls the built-in verifier first. This inert
++    // verifier models a missing/wrong-issuer token, then routes a verified but
++    // different principal to the separate owner fence in the real dispatcher.
++    const request=async(method,path,bearer,message)=>{
++      const outcome={};
++      const req={method,url:path,headers:{authorization:bearer,'a2a-version':'0.3'}};
++      const res={setHeader(){},writeHead(code){outcome.code=code;return this;},end(){}};
++      const handled=await handleA2aRequesterHttp(req,res,{a2aRequester:app,verifyBearer:async header=>{
++        if(header==='Bearer fixture-owner')return {...allowed};
++        if(header==='Bearer fixture-foreign')return {...foreign};
++        if(header==='Bearer fixture-other-connection')return {...allowed,connection_id:'outside'};
++        throw Error('fixture issuer rejected');
++      },readBody:async()=>{adminCalls++;return JSON.stringify(message);},
++      json:(_res,code,data)=>{outcome.code=code;outcome.data=data;},rpcError:(id,code,message)=>({id,error:{code,message}})});
++      assert.equal(handled,true);return outcome;
++    };
++    const card=await request('GET',cardUrl.pathname,'Bearer fixture-owner');
++    assert.equal(card.code,200);assert.equal(card.data.securitySchemes.bearer.scheme,'bearer');
++    const rpcPath=new URL(card.data.url).pathname;
++    for(const denied of [undefined,'Bearer wrong-issuer']){
++      assert.equal((await request('GET',cardUrl.pathname,denied)).code,401);
++      assert.equal((await request('POST',rpcPath,denied,send('denied','No work'))).code,401);
++    }
++    assert.equal((await request('POST',rpcPath,'Bearer fixture-other-connection',send('denied','No work'))).code,403);
++    assert.equal(adminCalls,0);
++    f.lost();const {data:first}=await request('POST',rpcPath,'Bearer fixture-owner',send('exact-first','Report one piece of evidence'));
++    const {id,contextId}=first.result;assert.equal(f.offers.length,1);
++    app=original();
++    assert.equal((await request('POST',rpcPath,'Bearer fixture-owner',e('tasks/get',{id}))).data.result.id,id);
++    assert.equal(f.offers.length,1);
++    const denied=await request('POST',rpcPath,'Bearer fixture-foreign',e('tasks/get',{id}));
++    assert(denied.data.error);
++    f.jobs.get(id).status='finished';
++    f.jobs.get(id).report={late:0,outcome:'completed',receipt_id:'fixture-original',result:'Exact text\r\n'};
++    const finished=await request('POST',rpcPath,'Bearer fixture-owner',e('tasks/get',{id}));
++    assert.equal(finished.data.result.artifacts[0].parts[0].text,'Exact text\r\n');
++    assert.equal(finished.data.result.metadata.receipt_id,'fixture-original');
++    const follow=await request('POST',rpcPath,'Bearer fixture-owner',send('new-message','Follow on the original context',contextId));
++    assert.equal(follow.data.result.contextId,contextId);assert.notEqual(follow.data.result.id,id);
++    assert.equal(f.jobs.get(follow.data.result.id).payload.follows.prior_id,id);
++    assert.equal(f.offers.length,2);
++  }finally{f.db.close();}
++});
+diff --git a/src/server.mjs b/src/server.mjs
+index 96fb7b7..dbf60be 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -6,6 +6,7 @@ import { ACCOUNT as builtinAccount } from './as.mjs';
+ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+ import { createA2aRequester } from './a2a-requester.mjs';
++import { handleA2aRequesterHttp } from './a2a-requester-http.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+@@ -1779,26 +1780,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+     if(!as && req.url==='/.well-known/oauth-protected-resource' && oauthMetadata && req.method==='GET') return json(res,200,protectedResource(oauthMetadata));
+     // RFC 9728 / MCP auth: clients first try metadata suffixed with the MCP path, whose resource is the exact MCP URL.
+     if(req.url===`/.well-known/oauth-protected-resource${publicPath}` && oauthMetadata && req.method==='GET') { if(as)res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(oauthMetadata,new URL(publicPath,oauthMetadata.OAUTH_AUDIENCE).href)); }
+-    if(a2aRequester&&(req.url==='/a2a'||req.url==='/a2a/agent-card')){
+-      let principal;
+-      try{principal=await as.verifyBearer(req.headers.authorization,{});}
+-      catch{return res.writeHead(401,{'WWW-Authenticate':'Bearer'}).end();}
+-      if(!a2aRequester.allowed(principal))return res.writeHead(403).end();
+-      principal.worker=principal.connection.worker;
+-      res.setHeader('Cache-Control','no-store');
+-      const version=req.headers['a2a-version'];
+-      if(version!==undefined&&!['0.3','0.3.0','1.0'].includes(version))return res.writeHead(400).end();
+-      if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
+-      if(req.method==='POST'&&req.url==='/a2a'){
+-        const raw=await readBody(req);
+-        let message;
+-        try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
+-        if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
+-          return json(res,200,rpcError(message.id??null,-32601,'Streaming is not enabled'));
+-        return json(res,200,await a2aRequester.dispatch(message,principal,version));
+-      }
+-      return res.writeHead(405).end();
+-    }
++    if(await handleA2aRequesterHttp(req,res,{a2aRequester,verifyBearer:(...args)=>as.verifyBearer(...args),readBody,json,rpcError}))return;
+     if(signal&&signal.handle(req,res)) return;
+     if(as&&await as.handle(req,res)) return;
+     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
+diff --git a/src/a2a-requester-http.mjs b/src/a2a-requester-http.mjs
+new file mode 100644
+index 0000000..45fec03
+--- /dev/null
++++ b/src/a2a-requester-http.mjs
+@@ -0,0 +1,25 @@
++// Exact production A2A HTTP handler, separated from socket construction so
++// package qualification can run the authorized route without listening.
++export async function handleA2aRequesterHttp(req,res,{a2aRequester,verifyBearer,readBody,json,rpcError}){
++  if(!a2aRequester||(req.url!=='/a2a'&&req.url!=='/a2a/agent-card'))return false;
++  const empty=(code,headers)=>{res.writeHead(code,headers).end();return true;};
++  const answer=(...args)=>{json(...args);return true;};
++  let principal;
++  try{principal=await verifyBearer(req.headers.authorization,{});}
++  catch{return empty(401,{'WWW-Authenticate':'Bearer'});}
++  if(!a2aRequester.allowed(principal))return empty(403);
++  principal.worker=principal.connection.worker;
++  res.setHeader('Cache-Control','no-store');
++  const version=req.headers['a2a-version'];
++  if(version!==undefined&&!['0.3','0.3.0','1.0'].includes(version))return empty(400);
++  if(req.method==='GET'&&req.url==='/a2a/agent-card')return answer(res,200,a2aRequester.card(version));
++  if(req.method==='POST'&&req.url==='/a2a'){
++    const raw=await readBody(req);
++    let message;
++    try{message=JSON.parse(raw);}catch{return answer(res,400,rpcError(null,-32700,'Parse error'));}
++    if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
++      return answer(res,200,rpcError(message.id??null,-32601,'Streaming is not enabled'));
++    return answer(res,200,await a2aRequester.dispatch(message,principal,version));
++  }
++  return empty(405);
++}

@@ -1,0 +1,46 @@
+diff --git a/scripts/neutral-worker-e2e.mjs b/scripts/neutral-worker-e2e.mjs
+index 9de1e7a..094053b 100644
+--- a/scripts/neutral-worker-e2e.mjs
++++ b/scripts/neutral-worker-e2e.mjs
+@@ -85,6 +85,7 @@ try {
+   assert.equal(got.report?.result, 'neutral worker report');
+   await dalan(['decide', requestId, 'accepted']);
+   const status = await dalan(['status', '--json']);
++  assert.deepEqual(JSON.parse(status).worker_instruction_release.workers.map(row=>row.worker),[WORKER]);
+   await dalan(['status']);
+   await dalan(['paths']);
+   await dalan(['worker', 'list', '--json']);
+diff --git a/src/server.mjs b/src/server.mjs
+index 96fb7b7..b36e8a7 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2207,7 +2207,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(workers.workers.keys(),{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+index dc83330..e38f4ff 100644
+--- a/src/worker-release-instructions.test.mjs
++++ b/src/worker-release-instructions.test.mjs
+@@ -168,3 +168,16 @@ test('checked-in modern, legacy and T3 catalog fixtures are invariant across two
+     }
+   }finally{db.close();}
+ });
++
++test('status handles a configured neutral worker and an empty capability fixture without phantom rows',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    const release=create(db);
++    const profile=new Map([['sample',{}]]);
++    assert.deepEqual(release.status(profile.keys()).workers.map(row=>row.worker),['sample']);
++    assert.equal(release.status(profile.keys()).canary_pass,false);
++    const noWorkers=release.status(new Map().keys());
++    assert.deepEqual(noWorkers.workers,[]);
++    assert.equal(noWorkers.canary_pass,false);
++  }finally{db.close();}
++});

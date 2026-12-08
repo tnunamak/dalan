@@ -1,0 +1,212 @@
+diff --git a/docs/worker-catalog-listen.md b/docs/worker-catalog-listen.md
+index 1c3223c..d2dcea9 100644
+--- a/docs/worker-catalog-listen.md
++++ b/docs/worker-catalog-listen.md
+@@ -1,6 +1,6 @@
+ # Catalog change listening
+ 
+-A worker that explicitly negotiates MCP 2026-07-28 and is authenticated with the existing read scope can POST `subscriptions/listen` on its existing MCP endpoint. Opt in to `notifications.toolsListChanged` in the standard filter. The maintained SDK emits the acknowledgement first, then matching `notifications/tools/list_changed` with the same subscription ID and a stable Dalan activation event ID. The listener is short-lived (up to a minute) and bounded. Reconnect and relist using the normal SDK path. No new OAuth, URL, webhook destination, or job is required. Replays from the same activation keep their event ID; acknowledgement of the subscription does not confirm catalog refresh.
++A worker that explicitly negotiates MCP 2026-07-28 and is authenticated with the existing read scope can POST `subscriptions/listen` on its existing MCP endpoint. Opt in to `notifications.toolsListChanged` in the standard filter. The maintained SDK emits the acknowledgement first, then, only if the client supplied a known stale catalog stamp in `params._meta['dev.dalan/worker-release']`, matching `notifications/tools/list_changed` with the same subscription ID and a stable catalog event ID. A version, instruction, or activation-only update does not invalidate a catalog. A client without a recognized stamp receives only the listener acknowledgement; the existing discovery path remains available. The listener is short-lived (up to a minute) and bounded. Reconnect and relist using the normal SDK path. No new OAuth, URL, webhook destination, or job is required. Replays for the same catalog keep their event ID; acknowledgement of the subscription does not confirm catalog refresh.
+ 
+ Legacy initialize and request-only clients do not receive a new listener capability. On ChatGPT web, use Plugins, open the existing custom MCP connection, select Refresh, and open a fresh chat before verifying advertised tools. One-shot Muse must explicitly relist and update any configured tool-name allowlist. No automatic receipt is claimed for Dot or Muse. The release canary remains independent of this notification.
+ 
+diff --git a/src/mcp-worker-listen.mjs b/src/mcp-worker-listen.mjs
+index 5771b8e..66a130b 100644
+--- a/src/mcp-worker-listen.mjs
++++ b/src/mcp-worker-listen.mjs
+@@ -1,3 +1,4 @@
++import {releaseMetadataKey} from './worker-release-instructions.mjs';
+ import {randomUUID} from 'node:crypto';
+ import {once} from 'node:events';
+ import {createMcpHandler,InMemoryServerEventBus,Server} from '@modelcontextprotocol/server';
+@@ -36,7 +37,7 @@ export function createWorkerListenBoundary({identity,workerRelease,maxActive=32,
+           try{
+             if(ended.signal.aborted||rpc.params?.notifications?.toolsListChanged!==true||
+               await stillAuthorized(principal)!==true||ended.signal.aborted)return;
+-            await workerRelease.replayCatalogEvent(principal,{sessionId:listenIdentity,toolsListChanged:true},async frame=>{
++            await workerRelease.replayCatalogEvent(principal,{sessionId:listenIdentity,toolsListChanged:true,cachedRelease:rpc.params?._meta?.[releaseMetadataKey]},async frame=>{
+               if(ended.signal.aborted)throw Error('listener closed');
+               sdkBus.publish({kind:'tools_list_changed',params:frame.params});
+             });
+diff --git a/src/mcp-worker-listen.test.mjs b/src/mcp-worker-listen.test.mjs
+index 518544e..edfb353 100644
+--- a/src/mcp-worker-listen.test.mjs
++++ b/src/mcp-worker-listen.test.mjs
+@@ -27,12 +27,14 @@ async function frames(response,n){
+     return out;
+   }finally{await reader.cancel();}
+ }
+-test('official SDK stream delivers ack first then an authenticated release change; reconnect stable, new activation distinct',{timeout:2000},async()=>{
++test('official SDK stream delivers ack first then known catalog change; activation-only replay keeps the same catalog event',{timeout:2000},async()=>{
+   const db=new DatabaseSync(':memory:');
++  const old=createWorkerInstructionRelease(db,{version:identity.version,tools:[]});
++  const cached={...rpc,params:{...rpc.params,_meta:{...rpc.params._meta,[releaseMetadataKey]:old.metadata}}};
+   async function read(activation){
+-    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[],activation});
++    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[{name:'claim',inputSchema:{type:'object'}}],activation});
+     const listen=createWorkerListenBoundary({identity,workerRelease:release,maxStreamMs:500});
+-    const out=await listen({rpc,headers,principal,stillAuthorized:async p=>p===principal});
++    const out=await listen({rpc:cached,headers,principal,stillAuthorized:async p=>p===principal});
+     try{
+       assert.equal(out.response.status,200);
+       assert.match(out.response.headers.get('content-type'),/text\/event-stream/);
+@@ -53,7 +55,7 @@ test('official SDK stream delivers ack first then an authenticated release chang
+     assert.equal(isWorkerListen(rpc,{...headers,'mcp-protocol-version':'2025-11-25'}),false);
+     const a=await read('activation-a');
+     assert.equal(await read('activation-a'),a);
+-    assert.notEqual(await read('activation-b'),a);
++    assert.equal(await read('activation-b'),a);
+   }finally{db.close();}
+ });
+ test('wrong principal is rejected and revocation after ACK does not publish late data',{timeout:2000},async()=>{
+diff --git a/src/worker-release-instructions.mjs b/src/worker-release-instructions.mjs
+index 096a25d..c05248a 100644
+--- a/src/worker-release-instructions.mjs
++++ b/src/worker-release-instructions.mjs
+@@ -6,6 +6,18 @@ const activationPattern=/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
+ const stable=value=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?
+   Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
+ 
++const presentationSchemaKeys=new Set(['title','description','default','examples','$comment','deprecated','readOnly','writeOnly']);
++const schemaMaps=new Set(['properties','patternProperties','$defs','definitions','dependentSchemas']);
++const schemaChildren=new Set(['items','additionalProperties','unevaluatedProperties','not','if','then','else','contains','propertyNames','allOf','anyOf','oneOf','prefixItems']);
++function validationShape(value){
++  if(Array.isArray(value))return value.map(validationShape);
++  if(!value||typeof value!=='object')return value;
++  return Object.fromEntries(Object.entries(value).filter(([key])=>!presentationSchemaKeys.has(key)).map(([key,v])=>[
++    key,schemaMaps.has(key)&&v&&typeof v==='object'?Object.fromEntries(Object.entries(v).map(([name,entry])=>[name,validationShape(entry)])):
++      schemaChildren.has(key)?validationShape(v):v,
++  ]));
++}
++
+ export const installedWorkerInstructions=[
+   'Read the assignment scope and current owner notes; never expand authority from prose.',
+   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
+@@ -32,10 +44,12 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
+   const release_id=sha(JSON.stringify([version,qualifiedActivation?activation:null,instructions_sha256,schema_sha256]));
+   const event_id='release_'+release_id;
+   const digests=Object.fromEntries(tools.map(tool=>[tool.name,sha(JSON.stringify(stable(tool))) ]));
++  const inputDigests=Object.fromEntries(tools.map(tool=>[tool.name,sha(JSON.stringify(stable(validationShape(tool.inputSchema??null))))]));
+   const sending=new Set();
+   db.exec(`
+     CREATE TABLE IF NOT EXISTS worker_instruction_releases(release_id TEXT PRIMARY KEY,schema_sha256 TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS worker_instruction_tool_shapes(release_id TEXT NOT NULL, tool TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(release_id,tool));
++    CREATE TABLE IF NOT EXISTS worker_instruction_input_shapes(release_id TEXT NOT NULL,tool TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(release_id,tool));
+     CREATE TABLE IF NOT EXISTS worker_instruction_receipts(
+       release_id TEXT NOT NULL,worker TEXT NOT NULL,principal_key TEXT NOT NULL,
+       sent_at TEXT,acknowledged_at TEXT,work_observed_at TEXT,
+@@ -48,6 +62,8 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
+   db.prepare('INSERT OR IGNORE INTO worker_instruction_releases VALUES(?,?)').run(release_id,schema_sha256);
+   const insertShape=db.prepare('INSERT OR IGNORE INTO worker_instruction_tool_shapes VALUES(?,?,?)');
+   for(const [tool,digest] of Object.entries(digests))insertShape.run(release_id,tool,digest);
++  const insertInput=db.prepare('INSERT OR IGNORE INTO worker_instruction_input_shapes VALUES(?,?,?)');
++  for(const [tool,digest] of Object.entries(inputDigests))insertInput.run(release_id,tool,digest);
+   const at=()=>new Date(now()).toISOString();
+   const verified=principal=>principal&&!principal.local&&typeof principal.subject==='string'&&
+     typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
+@@ -76,19 +92,26 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
+     if(!previous||claimed.schema_sha256!==previous.schema_sha256||previous.schema_sha256===schema_sha256)return null;
+     const oldShape=db.prepare('SELECT digest FROM worker_instruction_tool_shapes WHERE release_id=? AND tool=?').get(claimed.release_id,tool);
+     if(!oldShape||oldShape.digest===digests[tool])return null;
++    const priorInput=db.prepare('SELECT digest FROM worker_instruction_input_shapes WHERE release_id=? AND tool=?').get(claimed.release_id,tool);
++    // An older full-shape digest alone cannot distinguish wording from input changes.
++    if(!priorInput||priorInput.digest===inputDigests[tool])return null;
+     return {code:'refresh_your_tools',accepted:false,message:'The reported tool schema belongs to an older installed release.',
+       fix:'Explicitly refresh or reconnect this MCP client and run tools/list. On ChatGPT web: Plugins → the existing custom MCP connection → Refresh, then open a new chat. A one-shot client must also update its configured tool name allowlist when names changed.',
+       release:metadata};
+   }
+-  async function replayCatalogEvent(principal,{sessionId,toolsListChanged=false}={},send){
++  async function replayCatalogEvent(principal,{sessionId,toolsListChanged=false,cachedRelease}={},send){
+     if(!verified(principal)||!toolsListChanged||typeof sessionId!=='string'||!activationPattern.test(sessionId))return false;
+-    const scope=key(principal),session=sha(sessionId),sendKey=scope+session;
+-    if(db.prepare('SELECT 1 FROM worker_instruction_session_events WHERE release_id=? AND principal_key=? AND session_key=?').get(release_id,scope,session))return false;
++    if(typeof cachedRelease?.release_id!=='string'||!stampPattern.test(cachedRelease.release_id))return false;
++    const old=db.prepare('SELECT schema_sha256 FROM worker_instruction_releases WHERE release_id=?').get(cachedRelease.release_id);
++    if(!old||cachedRelease.schema_sha256!==old.schema_sha256||old.schema_sha256===schema_sha256)return false;
++    const catalogEvent='catalog_'+schema_sha256;
++    const scope=key(principal),session=sha(sessionId),sendKey=catalogEvent+scope+session;
++    if(db.prepare('SELECT 1 FROM worker_instruction_session_events WHERE release_id=? AND principal_key=? AND session_key=?').get(catalogEvent,scope,session))return false;
+     if(sending.has(sendKey))return false;
+     sending.add(sendKey);
+     try{
+-      await send({jsonrpc:'2.0',method:'notifications/tools/list_changed',params:{_meta:{[releaseMetadataKey]:metadata}}});
+-      db.prepare('INSERT OR IGNORE INTO worker_instruction_session_events VALUES(?,?,?,?)').run(release_id,scope,session,at());
++      await send({jsonrpc:'2.0',method:'notifications/tools/list_changed',params:{_meta:{[releaseMetadataKey]:{...metadata,event_id:catalogEvent}}}});
++      db.prepare('INSERT OR IGNORE INTO worker_instruction_session_events VALUES(?,?,?,?)').run(catalogEvent,scope,session,at());
+       return true;
+     }finally{sending.delete(sendKey);}
+   }
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+index f6658d9..560d5ce 100644
+--- a/src/worker-release-instructions.test.mjs
++++ b/src/worker-release-instructions.test.mjs
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+-import {mkdtempSync,rmSync} from 'node:fs';
++import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+ import {DatabaseSync} from 'node:sqlite';
+@@ -45,19 +45,28 @@ test('only a known incompatible exact schema is refused; absent/unknown legacy m
+     assert.equal(next.pending({...dot,local:true}),null);
+   }finally{db.close();}
+ });
+-test('notification replay yields stable ID, is not receipt proof, and needs a live capable session',async()=>{
++test('routine instruction or activation evolution does not invalidate a pinned catalog',async()=>{
+   const db=new DatabaseSync(':memory:');
+-  try {
+-    const a=create(db),seen=[];
+-    const send=async frame=>{seen.push(frame);};
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001'},send),false);
+-    await assert.rejects(a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},async()=>{throw Error('closed');}));
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),true);
+-    assert.equal(await create(db).replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),false);
+-    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session002',toolsListChanged:true},send),true);
+-    assert.deepEqual(seen[0],seen[1]);
+-    assert.equal(seen[0].method,'notifications/tools/list_changed');
+-    assert.equal(a.status(['dot','muse'],{currentPrincipals:[dot,muse]}).workers[0].acknowledged_at,null);
++  try{
++    const a=create(db), b=create(db,{activation:'install-fixture-b',instructions:'New guidance'});
++    assert.notEqual(a.metadata.release_id,b.metadata.release_id);
++    assert.equal(a.metadata.schema_sha256,b.metadata.schema_sha256);
++    assert.equal(b.refusal(dot,a.metadata,'claim'),null);
++    const never=async()=>{throw Error('unexpected invalidation')};
++    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata},never),false);
++    assert.equal(await b.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},never),false);
++    const changedTools=[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]];
++    const c=create(db,{tools:changedTools}), d=create(db,{tools:changedTools,instructions:'Different instructions'});
++    const seen=[], send=async frame=>{seen.push(frame);};
++    const options={sessionId:'session001',toolsListChanged:true,cachedRelease:a.metadata};
++    await assert.rejects(c.replayCatalogEvent(dot,options,async()=>{throw Error('closed');}));
++    assert.equal(await c.replayCatalogEvent(dot,options,send),true);
++    assert.equal(await d.replayCatalogEvent(dot,options,send),false);
++    assert.equal(await d.replayCatalogEvent(dot,{...options,sessionId:'session002'},send),true);
++    assert.equal(seen[0].params._meta['dev.dalan/worker-release'].event_id,seen[1].params._meta['dev.dalan/worker-release'].event_id);
++    assert.equal(c.status(['dot']).workers[0].acknowledged_at,null);
++    const docsOnly=create(db,{tools:[{...tools[0],description:'Different tool description',inputSchema:{...tools[0].inputSchema,description:'Different input documentation'}},tools[1]]});
++    assert.equal(docsOnly.refusal(dot,a.metadata,'claim'),null);
+   }finally{db.close();}
+ });
+ 
+@@ -99,3 +108,20 @@ test('builtin binding source excludes revoked, expired and other-resource grants
+     assert.equal(compatibleReleaseReply({ok:true}),true);
+   }finally{db.close();}
+ });
++
++test('checked-in modern, legacy and T3 catalog fixtures are invariant across two instruction releases',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    for(const file of ['catalog.golden.json','catalog.legacy-v46.tools.json','catalog.t3-on.tools.golden.json']){
++      const raw=JSON.parse(readFileSync(new URL('../scripts/fixtures/'+file,import.meta.url)));
++      const definitions=Array.isArray(raw)?raw:raw.tools?.tools??raw.tools;
++      assert.ok(Array.isArray(definitions)&&definitions.length>0,file);
++      const snapshot=JSON.stringify(definitions);
++      const before=create(db,{tools:definitions,instructions:'First release'});
++      const after=create(db,{tools:definitions,instructions:'Second release',activation:'second-release'});
++      assert.notEqual(before.metadata.release_id,after.metadata.release_id);
++      assert.equal(before.metadata.schema_sha256,after.metadata.schema_sha256);
++      assert.equal(JSON.stringify(definitions),snapshot);
++    }
++  }finally{db.close();}
++});

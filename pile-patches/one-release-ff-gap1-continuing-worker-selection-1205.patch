@@ -1,0 +1,662 @@
+diff --git a/integrations/harnesses/claude/skills/dalan/SKILL.md b/integrations/harnesses/claude/skills/dalan/SKILL.md
+index 9ec7cc9..2a10380 100644
+--- a/integrations/harnesses/claude/skills/dalan/SKILL.md
++++ b/integrations/harnesses/claude/skills/dalan/SKILL.md
+@@ -9,6 +9,24 @@ Use the installed native agent type `dalan` for this work, not an alternate harn
+ 
+ Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
++For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++
++Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
++
++```json
++{
++  "assignment": {
++    "schema_version": 1,
++    "request_id": "example-receipt-001",
++    "brief": "Return the text sample receipt.",
++    "inputs": [],
++    "expected_output": "The exact text sample receipt.",
++    "execution_scope": "read-only"
++  },
++  "execution": "none"
++}
++```
++
+ Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+ For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+diff --git a/integrations/harnesses/goose/dalan.yaml b/integrations/harnesses/goose/dalan.yaml
+index d577028..3dd1d26 100644
+--- a/integrations/harnesses/goose/dalan.yaml
++++ b/integrations/harnesses/goose/dalan.yaml
+@@ -25,6 +25,24 @@ instructions: |
+ 
+   Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
++  For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++
++  Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
++
++  ```json
++  {
++    "assignment": {
++      "schema_version": 1,
++      "request_id": "example-receipt-001",
++      "brief": "Return the text sample receipt.",
++      "inputs": [],
++      "expected_output": "The exact text sample receipt.",
++      "execution_scope": "read-only"
++    },
++    "execution": "none"
++  }
++  ```
++
+   Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+   For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+diff --git a/integrations/harnesses/kiro/agents/dalan.json b/integrations/harnesses/kiro/agents/dalan.json
+index 93655c4..42698fe 100644
+--- a/integrations/harnesses/kiro/agents/dalan.json
++++ b/integrations/harnesses/kiro/agents/dalan.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "dalan",
+   "description": "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.",
+-  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
++  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan\nMCP tools (dalan_work_offer, dalan_work_recover, dalan_work_follow, dalan_work_questions, dalan_work_answer, dalan_wait); never run the delegated work locally\nand never switch destination, account, or transport. The canonical shared\nDalan skill is embedded verbatim below; it is the whole contract for offer,\nrecovery, questions, follow-up, and exact-result handling.\nSelection forwarding is mandatory: when the work order explicitly requires\na local brief selection, pass its exact relative local_context_file and\nrequire_local_context: true unchanged to dalan_work_offer. If that required\nselection is missing or unavailable, create no offer at all: do not call\ndalan_work_offer, and report the missing selection instead.\n\n---\nname: dalan\ndescription: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.\n---\n\n# Dalan\n\nUse the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.\n\nSave the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.\n\nFor `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.\n\nExample of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):\n\n```json\n{\n  \"assignment\": {\n    \"schema_version\": 1,\n    \"request_id\": \"example-receipt-001\",\n    \"brief\": \"Return the text sample receipt.\",\n    \"inputs\": [],\n    \"expected_output\": \"The exact text sample receipt.\",\n    \"execution_scope\": \"read-only\"\n  },\n  \"execution\": \"none\"\n}\n```\n\nTriage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.\n\nFor a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.\n\nFor terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.\n\nContinuation: same Kiro session, or a new dalan agent session carrying the\nsaved subagent_id, prior_request_id, and a distinct assignment.request_id\nvia dalan_work_follow. A wait timeout is not cancellation and not\npermission to repeat locally.",
+   "mcpServers": {
+     "dalan": {
+       "command": "dalan",
+diff --git a/integrations/harnesses/shared/SKILL.md b/integrations/harnesses/shared/SKILL.md
+index 9ec7cc9..2a10380 100644
+--- a/integrations/harnesses/shared/SKILL.md
++++ b/integrations/harnesses/shared/SKILL.md
+@@ -9,6 +9,24 @@ Use the installed native agent type `dalan` for this work, not an alternate harn
+ 
+ Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
+ 
++For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. In addition to the stable `request_id`, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
++
++Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
++
++```json
++{
++  "assignment": {
++    "schema_version": 1,
++    "request_id": "example-receipt-001",
++    "brief": "Return the text sample receipt.",
++    "inputs": [],
++    "expected_output": "The exact text sample receipt.",
++    "execution_scope": "read-only"
++  },
++  "execution": "none"
++}
++```
++
+ Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+ 
+ For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
+diff --git a/scripts/continuing-requester-cli.test.mjs b/scripts/continuing-requester-cli.test.mjs
+index f2cfb3d..3f22a48 100644
+--- a/scripts/continuing-requester-cli.test.mjs
++++ b/scripts/continuing-requester-cli.test.mjs
+@@ -74,9 +74,13 @@ test('selected local text through actual stdio and owner socket survives replay
+     const handle=offered.structuredContent.subagent_id;
+     assert.ok(/^sg_/.test(handle));
+     assert.equal(offered.structuredContent.request_id,first);
++    assert.equal(offered.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
+     const localCredential=ownerToken((await readFile(ownerFile,'utf8')).trim(),'ordinary-stdio-work:'+handle);
+     const owner=await h.admin('/get?id='+first+'&peek=1',null,{'x-owner-capability':localCredential});
+     assert.equal(owner.status,200);
++    assert.equal(owner.body.selected_worker,h.inspect(s=>s.get(first).target_worker));
++    const foreign=await h.admin('/get?id='+first+'&peek=1',null,{'x-owner-capability':'inert incorrect owner'});
++    assert.notEqual(foreign.status,200);assert.equal(foreign.body.selected_worker,undefined);
+     const captured=decodeRequesterLocalContext(owner.body.assignment.brief);
+     assert.equal(captured.text,text);
+     assert.equal(captured.manifest.byte_length,Buffer.byteLength(text));
+@@ -96,6 +100,7 @@ test('selected local text through actual stdio and owner socket survives replay
+     });
+     const recovered=await rpc('dalan_work_recover',{subagent_id:handle,request_id:first});
+     assert.equal(recovered.structuredContent.report.result,'Fixture result.');
++    assert.equal(recovered.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
+     assert.ok(!JSON.stringify(recovered).includes(localCredential));
+     const cliResult=await cli('get',first,'--peek');
+     assert.equal(cliResult.report.receipt_id,recovered.structuredContent.report.receipt_id);
+@@ -116,6 +121,7 @@ test('selected local text through actual stdio and owner socket survives replay
+     assert.equal(next.isError,undefined);
+     assert.equal(next.structuredContent.subagent_id,handle);
+     assert.equal(next.structuredContent.request_id,follow);
++    assert.equal(next.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
+     const exactFollow=await h.admin('/get?id='+follow+'&peek=1',null,{'x-owner-capability':localCredential});
+     assert.equal(exactFollow.status,200);
+     assert.equal(exactFollow.body.follows.request_id,first);
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index 0bbaa9f..7964246 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -1,5 +1,5 @@
+ import { workerRunEvidenceLines } from './worker-runs.mjs';
+-import { adviceFromVerdict, safeRequesterAdvice } from './requester-advice.mjs';
++import { adviceFromVerdict, safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
+ export { workerRunEvidenceLines };
+ import { materialize, publicationFailureText } from './patch-apply.mjs';
+ import { defaultPath } from './paths.mjs';
+@@ -114,6 +114,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
+           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
++            isContinuingSelectionCode(value.code)?{code:value.code}:{},
+             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+         }
+         else resolve(value);
+diff --git a/src/mcp-sdk-binding.test.mjs b/src/mcp-sdk-binding.test.mjs
+index 9c91a7e..cd85b48 100644
+--- a/src/mcp-sdk-binding.test.mjs
++++ b/src/mcp-sdk-binding.test.mjs
+@@ -6,7 +6,9 @@ import {Client} from '@modelcontextprotocol/client';
+ import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
+ import Ajv from 'ajv/dist/2020.js';
+ import addFormats from 'ajv-formats';
+-import {main} from './mcp-stdio.mjs';
++import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
++import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
++import {Store} from "./store.mjs";
+ import {sdkHttpExchange} from './mcp-sdk-http.mjs';
+ import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+ const version='2026-07-28', method='server/discover';
+@@ -89,3 +91,113 @@ test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
+   await new Promise(r=>setImmediate(r));
+   assert.equal(publish,0);
+ });
++
++test('native continuing offer and follow advertise the full assignment and refuse incomplete intent before the bridge',async()=>{
++  const discovery=await stdio([rpc(1,'tools/list')]);
++  const tools=Object.fromEntries(discovery[0].result.tools.map(tool=>[tool.name,tool]));
++  const getAssignment=name=>tools[name].inputSchema.properties.assignment;
++  assert.deepEqual(getAssignment('dalan_submit').required,['request_id']);
++  assert.deepEqual(getAssignment('dalan_forecast').required,['request_id']);
++  for(const name of ['dalan_work_offer','dalan_work_follow']){
++    assert.deepEqual(getAssignment(name).required,['request_id','schema_version','inputs','expected_output','execution_scope']);
++    assert.deepEqual(getAssignment(name).properties.execution_scope.enum,['read-only','implementation']);
++    assert.equal(getAssignment(name).properties.execution_scope.default,undefined);
++    assert.equal(getAssignment(name).properties.schema_version.const,1);
++  }
++  const id='fixture-native-offer';
++  const original={request_id:id,schema_version:1,brief:'Return an inert receipt.',inputs:[],
++    expected_output:'One receipt.',execution_scope:'read-only'};
++  let creds=0,captures=0,calls=[];
++  const route=createRequesterWorkRoute({
++    credential:()=>{creds++;return 'inert owner';},
++    capture:()=>{captures++;throw Error('unexpected selection');},
++    call:async(endpoint,{payload})=>{
++      calls.push({endpoint,payload});
++      if(endpoint==='/submit')return {subagent_id:payload.subagent_id,request_id:payload.assignment.request_id,status:'queued',selected_worker:'fixture-worker'};
++      const handle=new URL(endpoint,'http://fixture.invalid').searchParams.get('id');
++      return {subagent_id:handle,work:[]};
++    },
++  });
++  const action=(id,name,args)=>rpc(id,'tools/call',{name,arguments:args});
++  const invalid=await stdio([action(2,'dalan_work_offer',
++    {assignment:{request_id:id,brief:original.brief,inputs:[]},local_context_file:'inert.md',require_local_context:true}),
++    action(3,'dalan_work_follow',{subagent_id:'sg_'+'a'.repeat(22),prior_request_id:'fixture-initial',
++      assignment:{...original,execution_scope:'unknown'}})],{requesterWork:route});
++  for(const reply of invalid){
++    assert.equal(reply.result.isError,true);
++    assert.equal(reply.result.structuredContent.code,'invalid_work_assignment');
++    assert.equal(reply.result.structuredContent.request_certainty,'not_sent');
++    assert.match(reply.result.structuredContent.error,/execution_scope/);
++  }
++  assert.match(invalid[0].result.structuredContent.error,/schema_version.*expected_output.*execution_scope/);
++  assert.equal(creds,0);assert.equal(captures,0);assert.deepEqual(calls,[]);
++  const full=await stdio([action(4,'dalan_work_offer',{assignment:original})],{requesterWork:route});
++  const handle=full[0].result.structuredContent.subagent_id;
++  assert.equal(full[0].result.structuredContent.request_id,id);
++  assert.equal(full[0].result.structuredContent.selected_worker,'fixture-worker');
++  assert.equal(calls[1].payload.continuing_worker_selection,true);
++  assert.deepEqual(calls[1].payload.assignment,original);
++  assert.equal(Object.hasOwn(calls[1].payload,'execution'),false);
++  const successor={...original,request_id:'fixture-native-follow',execution_scope:'implementation'};
++  await stdio([action(5,'dalan_work_follow',{subagent_id:handle,prior_request_id:id,assignment:successor})],{requesterWork:route});
++  assert.deepEqual(calls[3].payload.assignment,successor);
++  assert.equal(calls[3].payload.follows.prior_id,id);
++  const structured={...original,request_id:'fixture-native-structured',objective:'Inspect one point.',stop_rule:'Stop after one observation.'};
++  delete structured.brief;
++  await stdio([action(6,'dalan_work_offer',{assignment:structured})],{requesterWork:route});
++  assert.deepEqual(calls[5].payload.assignment,structured);
++});
++
++test('continuing worker selection considers only eligible candidates and is deterministic',()=>{
++  const a={worker:'alpha',free_lanes:1,admission_ms:200,ahead:1};
++  const b={worker:'beta',free_lanes:2,admission_ms:600,ahead:0};
++  assert.equal(resolveContinuingWorker({candidates:[a,b]}),'beta');
++  assert.equal(resolveContinuingWorker({candidates:[{...b,free_lanes:1},a]}),'alpha');
++  assert.equal(resolveContinuingWorker({candidates:[{worker:'beta'},{worker:'alpha'}]}),'alpha');
++  assert.equal(resolveContinuingWorker({candidates:[{worker:'alpha'},{worker:'beta'}]}),'alpha');
++  assert.equal(resolveContinuingWorker({candidates:[b]}),'beta');
++  assert.equal(resolveContinuingWorker({pin:'alpha',candidates:[a,b]}),'alpha');
++  assert.equal(resolveContinuingWorker({boundTarget:'alpha',candidates:[b]}),'alpha');
++  for(const [input,code] of [
++    [{pin:'forbidden',candidates:[a,b]},'no_eligible_worker'],
++    [{candidates:[]},'no_eligible_worker'],
++    [{pin:'beta',boundTarget:'alpha',candidates:[a,b]},'continuing_worker_conflict'],
++    [{autoAllowed:false,candidates:[a,b]},'worker_pin_required'],
++  ])assert.throws(()=>resolveContinuingWorker(input),error=>error.continuing_selection_code===code);
++});
++
++test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',()=>{
++  const workers=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'none'},{builtin:true});
++  const store=new Store(':memory:',{workers});
++  const author='fixture-owner',handle='sg_'+'a'.repeat(22),first='fixture_sticky_initial',next='fixture_sticky_follow';
++  function original(id){return {request_id:id,schema_version:1,brief:'Read one inert item.',inputs:[],
++    expected_output:'One observation.',execution_scope:'read-only'};}
++  function submit(p,worker,follows=null,token=author){
++    return store.submit(p,{mode:'none'},null,token,false,null,'normal',null,p,null,worker,'none','none',
++      null,null,p.request_id,null,null,null,null,null,null,follows,false,{id:handle});
++  }
++  try{
++    let a=original(first);
++    const initial=resolveContinuingWorker({candidates:[{worker:'alpha',free_lanes:8},{worker:'beta',free_lanes:1}]});
++    const receipt=submit(a,initial);
++    assert.equal(receipt.duplicate,false);
++    assert.deepEqual(store.continuingAttribution(first),{selected_worker:'alpha'});
++    const rebound=store.checkSubagentSubmission(first,author,{id:handle}).binding.target_worker;
++    const after=resolveContinuingWorker({boundTarget:rebound,candidates:[{worker:'beta',free_lanes:8}]});
++    assert.equal(after,'alpha');assert.equal(submit(a,after).duplicate,true);
++    assert.throws(()=>submit({...a,brief:'Different intent.'},after),/KEY_CONFLICT|request_id conflict/);
++    assert.throws(()=>store.checkSubagentSubmission(first,'wrong owner',{id:handle}));
++    assert.throws(()=>store.subagentHistory(handle,'wrong owner'));
++    const claim=store.claim(first,'fixture-claimant','fixture-subject',4,null,'alpha');
++    store.finish(first,claim.claim_id,'completed','result','Exact result.','fixture-subject',null,'alpha');
++    const linked={prior_id:first,prior_token:author};
++    const binding=store.checkSubagentSubmission(next,author,{id:handle},[first]).binding.target_worker;
++    assert.throws(()=>resolveContinuingWorker({boundTarget:binding,pin:'beta'}),/bound/);
++    assert.equal(store.hasAssignment(next),false);
++    submit(original(next),resolveContinuingWorker({boundTarget:binding}),linked);
++    assert.equal(store.get(next).target_worker,'alpha');
++    assert.deepEqual(store.subagentHistory(handle,author).work.map(x=>[x.request_id,x.selected_worker]),
++      [[first,'alpha'],[next,'alpha']]);
++    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
++  }finally{store.db.close();}
++});
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 29df562..70fefd4 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -123,13 +123,32 @@ function workTool(name,title,description,properties,required,readOnlyHint=false,
+   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
+     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
+ }
++const workExecutionScopes = ['read-only','implementation'];
++const continuingAssignment = {
++  ...submitProperties.assignment,
++  description:'A complete authorized assignment. Choose execution_scope explicitly; supply brief, top-level task, or objective plus stop_rule.',
++  required:['request_id','schema_version','inputs','expected_output','execution_scope'],
++  properties:{
++    ...submitProperties.assignment.properties,
++    schema_version:{type:'integer',const:1},
++    expected_output:{type:'string'},
++    execution_scope:{type:'string',enum:workExecutionScopes,description:'Choose read-only or implementation as authorized. This is separate from the optional execution capability.'},
++    objective:{type:'string'},stop_rule:{type:'string'},
++    inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
++      base_sha:{type:'string'},head_sha:{type:'string'}}}},
++    scope_paths:{type:'array',items:{type:'string'}},read_paths:{type:'array',items:{type:'string'}},
++    output_paths:{type:'array',items:{type:'string'}},valid_until:{type:'string'},
++  },
++};
++const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
++  description:'Exact output of the existing owner-approved destination review. Never guess or infer it.'}};
+ const workTools = [
+   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+-    {...submitProperties,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
++    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
+     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
+   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
+-    {...submitProperties,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
++    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
+     workIdProps,['subagent_id','request_id'],true),
+   workTool('dalan_work_answer','Answer a continuing work question','Answer an existing clarification; the owner route enforces question and grant authority.',
+@@ -419,6 +438,20 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+       let a=args.assignment===undefined?null:normalizedAssignment(args);
+       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
++      if(name==='dalan_work_offer'||name==='dalan_work_follow'){
++        if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
++        const nonblank=v=>typeof v==='string'&&v.trim().length>0;
++        const structured=a.objective!==undefined||a.stop_rule!==undefined;
++        const invalid=[
++          a.schema_version!==1&&'schema_version (must be 1)',
++          !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
++          typeof a.expected_output!=='string'&&'expected_output (a string)',
++          !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
++          (structured?!(nonblank(a.objective)&&nonblank(a.stop_rule)):!nonblank(a.brief))&&'brief (or top-level task, or objective and stop_rule)',
++        ].filter(Boolean);
++        if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
++      }
++
+       if(args.require_local_context===true&&args.local_context_file===undefined)
+         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+       if(args.local_context_file!==undefined) {
+@@ -445,13 +478,14 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
+           ...(args.priority_class==='background'?{background:true}:{}),
+           ...(args.requirements?{required_capabilities:args.requirements}:{}),
++          continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
+           ...(prior?{follows:{prior_id:prior,prior_token:token}}:{})};
+         mutationSent=true;
+         const reply=await send('/submit',token,'POST',payload);
+         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id) {
+           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
+         }
+-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
++        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...receiptStatus(a.request_id,token)}});
+       }
+       if(name==='dalan_work_recover'&&args.request_id===undefined) {
+         const result=await history(handle,token,args.after);
+@@ -464,7 +498,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+         const advice=safeRequesterAdvice(result.requester_advice);
+         const readable=advice.length?advice:lifecycleAdvice(result);
+-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','offer','worker_runs','checks','artifacts','owner_report_exact']),
++        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
+           subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
+       }
+       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+@@ -485,10 +519,10 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+       throw fail('unknown continuing work operation');
+     } catch(e) {
+       if(e?.kind==='work_error')return asResult({isError:true,value:{code:e.code,error:e.message,
+-        request_certainty:mutationSent?'unconfirmed':'not_sent',
++        request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
+         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
+       if(e instanceof SafeError)throw e;
+-      return asResult({isError:true,value:requesterErrorFields(e,{mutationSent})});
++      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent})}});
+     }
+   };
+ }
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index 762d555..29566cb 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -83,7 +83,17 @@ export function lifecycleAdvice(row) {
+ export function ownerAccessError(message) {
+   return Object.assign(new Error(message),{owner_access_unavailable:true});
+ }
++const continuingSelectionMessages=Object.freeze({
++  no_eligible_worker:'No configured worker is currently eligible for this request.',
++  worker_pin_required:'Select an approved worker for work outside the automatic read-only route.',
++  continuing_worker_conflict:'Use the worker already bound to this continuing job.',
++});
++export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
++
+ export function requesterErrorFields(error,{mutationSent=false}={}) {
++  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code))
++    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code]};
++
+   const advice=adviceFromVerdict(error);
+   const access=error?.owner_access_unavailable===true||
+     [401,403,404].includes(error?.http_status)||
+diff --git a/src/server.mjs b/src/server.mjs
+index 96fb7b7..1c1d8c0 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -28,6 +28,7 @@ import path from 'node:path';
+ import os from 'node:os';
+ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
+ import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
++import {resolveContinuingWorker} from './workers.mjs';
+ import { parsePublishGrant } from './publication-authority.mjs';
+ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
+ import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+@@ -849,20 +850,20 @@ function breakWaitReply(breakId,requestIds,note) {
+ function activeBreakWait(row) {
+   if(!row||!['queued','claimed'].includes(row.status)) return null;
+   const active=store.holdingBreak(row.target_worker??'dot');
+-  return active?breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'):null;
++  return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),...store.continuingAttribution(row.request_id)}:null;
+ }
+ function waitSummary(requestId, attention=null) {
+   const row=store.get(requestId);
+   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
+   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
+-  if(body?.break_id) return breakWaitReply(body.break_id,body.request_ids,note);
++  if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note),...store.continuingAttribution(requestId)};
+   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
+   const failure=store.failureFields(requestId);
+   // Only /wait registers these response handles, after exact owner auth.
+   const report = status==='finished' ? row.report : null;
+   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
+   const advice=lifecycleAdvice({...row,...failure,status});
+-  return {status,...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
++  return {status,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+ }
+ function notifyAttachedWaiter(requestId) {
+   const waiter=waiters.get(requestId);
+@@ -958,14 +959,14 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
+         store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+         return json(res,200,waitSummary(requestId));
+       } catch { /* the finished row may no longer be readable */ }
+-      return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
++      return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
+     }
+     const left=deadline-performance.now();
+     if(left<=0) {
+       detach();
+       let workerBreak=null;
+       try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
+-      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
++      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
+     }
+     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
+   };
+@@ -978,7 +979,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+   if(['finished','cancelled'].includes(immediate.status)) { store.recordFetched(requestId);if(consume) store.recordConsumed(requestId,'wait'); return json(res,200,waitSummary(requestId)); }
+   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
+   const queueBlocker=queuedRepositoryBlocker(immediate);
+-  if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker});
++  if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,...store.continuingAttribution(requestId)});
+   // `none` has no fallback delivery channel, so a newly attached waiter must
+   // also observe attention recorded before it attached.
+   const destination=await destinations.for(immediate.delivery_mode);
+@@ -1011,7 +1012,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+       const workerBreak=!blocker&&activeBreakWait(row);
+       if(workerBreak) return json(res,200,workerBreak);
+     } catch { /* the request may have expired while waiting */ }
+-    json(res,200,blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]});
++    json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),...store.continuingAttribution(requestId)});
+   },timeoutMs);
+   waiter.timer.unref();
+   waiters.set(requestId,waiter);
+@@ -1941,9 +1942,52 @@ const adminServer=http.createServer(async(req,res)=>{
+         const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
+         throw new Error(`invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope${wrong.length?`; missing or wrong: ${wrong.join(', ')}`:''}`);
+       }
+-      // Profile mode never falls back to the legacy default worker: retries retain their stored target and policy check.
++      const continuingSelection=body.continuing_worker_selection===true;
++      if(continuingSelection&&!privateOwnerProse)throw ownerAccessError('subagent_unavailable');
++      if(continuingSelection&&retry)store.owner(payload.request_id,owner);
++      const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
++      const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
++      const jobExecution=explicitExecution??workers.defaultExecution;
++      const autoAllowed=delivery.mode==='none'&&payload.execution_scope==='read-only'&&jobExecution==='none'&&
++        body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
++      const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
++      const priority=body.background===true?'background':'normal';
++      const candidate=(name,rank=false)=>{
++        try{
++          assertTarget(repoPolicyFor(payload),name);
++          assertRepoAllowed(name,payload);
++          const snapshot=store.destinationSnapshot(name,jobExecution,payload);
++          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
++          const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
++          const adapter=workers.workers.get(name)?.adapter;
++          admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
++            toolRegistry.hasWorkerTools(name,questionDefinitions,{kind:'worker_question'})});
++          if(jobExecution==='host'&&(payload.execution_scope==='implementation'||requiredCapabilities))
++            admitHostExecution(requiredCapabilities?.filter(x=>!ADAPTER_CAPABILITY_NAMES.includes(x)));
++          const principals=as
++            ? releaseTargets().filter(x=>x.worker===name&&as.store.activeConnection(name)?.scopes?.split(/\s+/).includes('dalan.work'))
++            : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
++          // A no-OAuth single local worker needs no remote OAuth registration.
++          if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
++          if(!principals.length)return null;
++          if(!rank)return {worker:name};
++          const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
++          return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
++            admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
++        }catch{return null;}
++      };
++      // Ordinary legacy submissions retain their original selection and wire.
++      // Exact continuing replays and successors retain authenticated binding.
++
+       const existingRequest=retry?store.get(payload.request_id):null,storedTarget=existingRequest?.target_worker;
+-      const target=retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
++      const routingBinding=storedTarget??subagentGrant?.binding?.target_worker;
++      const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
++      const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
++      const target=continuingSelection&&!legacyContinuing
++        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,
++            candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
++              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
++        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
+       if(!retry) assertTarget(workers,target??'dot');
+       if(existingRequest) {
+         assertRepoAllowed(storedTarget,existingRequest.assignment);
+@@ -1955,10 +1999,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
+       if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
+       if(body.exclude_sensitive!==undefined&&typeof body.exclude_sensitive!=='boolean') throw new Error('invalid exclude_sensitive');
+-      // Execution capability (design section 3). Omitted: the profile default, which is host for the legacy profile. A retry that omits it is not judged.
+-      const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
+-      const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
+-      const jobExecution=explicitExecution??workers.defaultExecution;
++
+       if(body.queue_anyway!==undefined&&typeof body.queue_anyway!=='boolean') throw new Error('invalid queue_anyway');
+       if(body.refuse_defer!==undefined&&typeof body.refuse_defer!=='boolean') throw new Error('invalid refuse_defer');
+       if(body.defer_queued!==undefined&&(!Number.isSafeInteger(body.defer_queued)||body.defer_queued<1)) throw new Error('invalid defer_queued');
+@@ -2067,9 +2108,18 @@ const adminServer=http.createServer(async(req,res)=>{
+           if(until<=store.nowMs()) throw new Error('facade submission deadline expired');
+         }
+         admitWorkerAdapter();
++        if(continuingSelection&&!legacyContinuing&&!candidate(assignedWorker))
++          throw Object.assign(new Error('The selected worker is no longer eligible.'),{continuing_selection_code:'no_eligible_worker'});
++      }
++      // A concurrent exact submission may have committed while preflight ran.
++      // Reuse that owner-authorized row; capacity is not immutable identity.
++      let commitTarget=target;
++      if(routed&&store.hasAssignment(payload.request_id)){
++        store.owner(payload.request_id,owner);
++        commitTarget=store.get(payload.request_id).target_worker;
+       }
+       mutationMayHaveCommitted=true;
+-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,target,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
++      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
+       // Only a committed first replacement wakes the TARGET's already-attached waiter.
+       if(supersedes&&!result.duplicate) {
+         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
+@@ -2080,7 +2130,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
+       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
+       const observedAdmission=store.admissionForQueuedRequest(payload.request_id)??admission();
+-      return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
++      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+     }
+     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
+@@ -2120,6 +2170,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       Object.assign(got,repositoryReadScope(got.assignment));
+       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
+       if(membership)got.subagent_id=membership.subagent_id;
++      if(!operatorPeek)Object.assign(got,store.continuingAttribution(requestId));
+       const offer=operatorPeek?store.offerView(requestId):store.ownerOfferView(requestId);
+       if(offer)got.offer=offer;
+       const manifests=store.scopedInputManifests(requestId);
+@@ -2236,8 +2287,8 @@ const adminServer=http.createServer(async(req,res)=>{
+       return json(res,200,store.integrated(id(body.id),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)));
+     }
+     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
+-    if(url.pathname==='/answer'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId);const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);return json(res,200,store.answerQuestion(requestId,questionId,str(body.text,'text',4096),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'])); }
+-    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.questions(requestId)}); }
++    if(url.pathname==='/answer'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId);const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);return json(res,200,{...store.answerQuestion(requestId,questionId,str(body.text,'text',4096),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']),...store.continuingAttribution(requestId)}); }
++    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.questions(requestId),...store.continuingAttribution(requestId)}); }
+     if(url.pathname==='/tell'&&req.method==='POST') {
+       const text=str(body.text,'text',4096);
+       if(body.request_id!==undefined) {
+@@ -2362,7 +2413,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       const requestId=id(body.id); adminOwner(req,requestId);
+       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
+       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+-      return json(res,200,result.cancelled?{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:result);
++      return json(res,200,{...result,...(result.cancelled?{scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:{}),...store.continuingAttribution(requestId)});
+     }
+     if(url.pathname==='/break'&&req.method==='POST') {
+       adminOperator(req);
+@@ -2423,7 +2474,7 @@ const adminServer=http.createServer(async(req,res)=>{
+     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
+     const shown=publicErrorText(e,'admin request');
+     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
+-    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),
++    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null}:{}),
+       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+   }
+ });
+diff --git a/src/store.mjs b/src/store.mjs
+index 71eaf61..ee39437 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1834,6 +1834,12 @@ export class Store {
+     return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
+       offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
+   }
++  // Only authenticated owner projections may call this, after owner/job fencing.
++  continuingAttribution(id) {
++    const row=this.db.prepare(`SELECT a.target_worker FROM assignments a
++      JOIN continuing_subagent_jobs j ON j.request_id=a.request_id WHERE a.request_id=?`).get(id);
++    return row?{selected_worker:row.target_worker}:{};
++  }
+   subagentHistory(subagentId, credential, after=0, limit=30) {
+     this.subagentOwner(subagentId,credential);
+     if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
+@@ -1842,7 +1848,7 @@ export class Store {
+       .all(subagentId,after,limit+1);
+     const work=rows.slice(0,limit).map(({request_id})=>{
+       const item=this.get(request_id), report=item.report;
+-      return {request_id,status:item.status,created_at:item.created_at,follows:item.follows??null,
++      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,follows:item.follows??null,
+         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
+           summary:report.summary,result:report.result,created_at:report.created_at}:null};
+     });
+diff --git a/src/workers.mjs b/src/workers.mjs
+index bc28718..50ff3cf 100644
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -676,3 +676,25 @@ export function submitTarget(profile,requested) {
+   if(names.length===1) return names[0];
+   throw new Error(`submit needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
+ }
++
++
++// Pure ranking over candidates whose authorization was checked by the owner
++// route. Capacity is advisory and never overrides a pin or durable binding.
++export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true}){
++  const fail=(code,message)=>{throw Object.assign(new Error(message),{continuing_selection_code:code});};
++  if(boundTarget){
++    if(pin!==undefined&&pin!==boundTarget)fail('continuing_worker_conflict','Use the worker already bound to this continuing job.');
++    return boundTarget;
++  }
++  if(pin!==undefined){
++    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.');
++    return pin;
++  }
++  if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
++  if(!candidates.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.');
++  const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
++  const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
++  return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
++    score(a.admission_ms)-score(b.admission_ms)||score(a.ahead)-score(b.ahead)||
++    (a.worker<b.worker?-1:a.worker>b.worker?1:0))[0].worker;
++}

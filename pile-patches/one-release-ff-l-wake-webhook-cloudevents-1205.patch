@@ -1,0 +1,334 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 31cae50..f8c4714 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "d47509b0b2f68a553430eadd3f20f4cb2d086f92e5e7d4ee065da5c6038f7e00",
++  "manifest_sha256": "aa8d9a4b6e3472beaa4f28179302cdc7037b6fe5c8ac718c62a9934de9d426e6",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 7e0200b..49f3ad6 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -189,7 +189,7 @@
+   "node --test scripts/scanner-stderr-test.mjs",
+   "node scripts/status-evidence-test.mjs",
+   "node --test src/worker-push-status.test.mjs",
+-  "node --test src/webhooks-reference.test.mjs src/owner-http-contract.test.mjs",
++  "node --test src/webhooks-reference.test.mjs src/worker-wake-wire.test.mjs src/owner-http-contract.test.mjs",
+   "node --test scripts/owner-http-v1-e2e.test.mjs",
+   "node --test scripts/status-running-version-test.mjs",
+   "node scripts/db-read-volume-test.mjs",
+diff --git a/src/server.mjs b/src/server.mjs
+index 65e1254..c1ee63e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -32,7 +32,8 @@ import { parsePublishGrant } from './publication-authority.mjs';
+ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
+ import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+ import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
+-import { sendWebhook, validSecret } from './webhooks.mjs';
++import { sendWebhook, validSecret, dispatchWorkerWake } from './webhooks.mjs';
++import {parseWorkerWakeCloudEvents} from './worker-wake-wire.mjs';
+ import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
+ import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
+ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
+@@ -167,6 +168,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
+   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
+   workers,destinationProfile:currentRepoPolicy,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+   limits:redeliveryLimits,admissionOpen:()=>!quiescing,
++  workerWakeCloudEvents:parseWorkerWakeCloudEvents(readEnv('DALAN_WORKER_WAKE_CLOUDEVENTS')),
+   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
+   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
+   // Intentional service startup opts past Store's accidental-migration footgun guard.
+@@ -2524,7 +2526,7 @@ async function drain() {
+             else {
+               const sentAt=Date.now(),sentMono=performance.now();
+               let response;
+-              try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body); }
++              try { response=await dispatchWorkerWake(store,{...item,attempt_id:started.attempt_id}); }
+               catch(error) { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:'failed'}); throw error; }
+               phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:performance.now()-sentMono,status:response.status,state:response.status>=200&&response.status<300?'delivered':'failed'});
+               if(response.status>=200&&response.status<300) { positiveAckObserved=true; ackLedger.record(ack); ackDurablyRecorded=true; }
+diff --git a/src/store.mjs b/src/store.mjs
+index c5cc1b4..f765007 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {serializeWorkerWake} from './worker-wake-wire.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+ import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+@@ -398,6 +399,7 @@ function refuseDefaultHomeMigration(file, authorized) {
+ 
+ export class Store {
+   constructor(file, options={}) {
++    this.workerWakeCloudEvents=options.workerWakeCloudEvents??null;
+     this.resumeIdleOption=options.resumeIdleMs;
+     this.workers=options.workers??LEGACY_PROFILE;
+     this.destinationProfile=options.destinationProfile??null;
+@@ -2197,7 +2199,11 @@ export class Store {
+     const existing=this.db.prepare("SELECT id,state FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND state IN ('pending','sending','failed','delivered') ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id,sub.id);
+     if (existing && (!force || existing.state!=='delivered')) return existing.id;
+     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
+-    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:(title??payload.brief).slice(0,160)},cursor:null});
++    const eventId=`evt_${randomUUID()}`;
++    const event={eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:(title??payload.brief).slice(0,160)},cursor:null};
++    const profile=(wakeKind==='submit'||wakeKind==='rewake')?this.workerWakeCloudEvents:null;
++    const connection=profile?.subscription_id===sub.id&&sub.connection?this.subscriptionConnection(sub):null;
++    const body=serializeWorkerWake(event,{profile,sub,connection});
+     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
+     return eventId;
+   }
+diff --git a/src/webhooks.mjs b/src/webhooks.mjs
+index 270dc74..78a8316 100644
+--- a/src/webhooks.mjs
++++ b/src/webhooks.mjs
+@@ -1,3 +1,4 @@
++import {workerWakeContentType} from './worker-wake-wire.mjs';
+ import { readEnv } from './env.mjs';
+ import http from 'node:http';
+ import https from 'node:https';
+@@ -44,7 +45,28 @@ export function signature(secret, id, timestamp, body) {
+ // The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
+ export const WEBHOOK_DEADLINE_MS = 15000;
+ 
+-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS } = {}) {
++export function webhookHeaders(secret,id,subId,body,timestamp,contentType='application/json') {
++  return {
++    'content-type': contentType, 'content-length': Buffer.byteLength(body),
++    'webhook-id': id, 'Idempotency-Key': id, 'webhook-timestamp': timestamp,
++    'webhook-signature': signature(secret, id, timestamp, body),
++    'X-MCP-Subscription-Id': subId
++  };
++}
++
++export function dispatchWorkerWake(store,item,send=sendWebhook) {
++  // Same checks as the normal dispatch path, immediately before transport.
++  const lookup=store.db.prepare('SELECT * FROM subscriptions WHERE id=?');
++  const sub=lookup.get(item.subscription_id);
++  const canSend=()=>{
++    const current=lookup.get(item.subscription_id);
++    return !!sub&&store.deliveryAttemptIsCurrent(item.id,item.attempt_id)&&store.subscriptionActive(current)&&
++      current.url===sub.url&&current.connection===sub.connection&&store.mayAct(current.worker,item.request_id??item.message_id);
++  };
++  if(!canSend())throw Error('worker_wake_authority_lost');
++  return send(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body,{contentType:workerWakeContentType(item),canSend});
++}
++export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, contentType, canSend } = {}) {
+   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
+   const started = Date.now();
+   let lookupTimer;
+@@ -52,13 +74,9 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs
+     destination(rawUrl),
+     new Promise((_, fail) => { lookupTimer = setTimeout(() => fail(new Error('timeout')), deadlineMs); })
+   ]).finally(() => clearTimeout(lookupTimer));
++  if(canSend&&!canSend())throw Error('worker_wake_authority_lost');
+   const timestamp = String(Math.floor(Date.now() / 1000));
+-  const headers = {
+-    'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+-    'webhook-id': id, 'Idempotency-Key': id, 'webhook-timestamp': timestamp,
+-    'webhook-signature': signature(secret, id, timestamp, body),
+-    'X-MCP-Subscription-Id': subId
+-  };
++  const headers=webhookHeaders(secret,id,subId,body,timestamp,contentType);
+   return new Promise((resolve, reject) => {
+     let deadline;
+     const settle = fn => value => { clearTimeout(deadline); fn(value); };
+diff --git a/docs/worker-wake-cloudevents.md b/docs/worker-wake-cloudevents.md
+new file mode 100644
+index 0000000..19de162
+--- /dev/null
++++ b/docs/worker-wake-cloudevents.md
+@@ -0,0 +1,24 @@
++# Opt in to CloudEvents on an existing worker wake webhook
++
++With the receiver's approval, set the trusted service environment's
++`DALAN_WORKER_WAKE_CLOUDEVENTS` to a JSON object with the exact existing
++`subscription_id` and authenticated `connection_id`, and an opaque, stable
++installation label `source` (8–128 letters, digits, dashes or underscores).
++Get the two IDs from the verified registration, not from a worker report.
++No URL, signing key or scope goes into this setting. It cannot create a
++subscription. Unset it for the original format; standard hosted Events clients
++should leave it unset. The verification challenge and other notification types
++are unchanged.
++
++New assignment wakes for that verified binding use structured CloudEvents 1.0
++(`application/cloudevents+json`, type `dev.dalan.worker.assignment.available`).
++`data` is the existing worker-visible request ID and title, not an owner feed
++record. The event ID is the existing `webhook-id` and `Idempotency-Key`.
++Verify the signed raw UTF-8 request body before parsing. Deduplicate by source
++and ID. A retry retains the same ID and exact bytes; the signed timestamp can
++change. Do not infer pickup from HTTP acceptance.
++
++Configuration changes affect new notifications only. Keep both formats enabled
++on the receiving side while existing events drain. Drain opted-in events before
++downgrading to a bridge that does not support their content type. On connection
++replacement, re-check the receiver and registration before changing the setting.
+diff --git a/src/worker-wake-wire.mjs b/src/worker-wake-wire.mjs
+new file mode 100644
+index 0000000..dbab492
+--- /dev/null
++++ b/src/worker-wake-wire.mjs
+@@ -0,0 +1,36 @@
++export const workerWakeCloudEventsMediaType='application/cloudevents+json';
++const wakeType='dev.dalan.worker.assignment.available';
++const defaultType='application/json';
++const namespace=/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
++
++// Only trusted service configuration calls this parser. Subscription requests
++// cannot select a format, callback, source, or binding through worker RPC.
++export function parseWorkerWakeCloudEvents(value) {
++  if(value===undefined||value==='') return null;
++  const fail=()=>{throw Error('invalid_worker_wake_cloudevents_config');};
++  let config;
++  try { config=JSON.parse(value); } catch { return fail(); }
++  if(!config||Object.keys(config).sort().join(',')!=='connection_id,source,subscription_id'||
++     !/^sub_[a-f0-9]{32}$/.test(config.subscription_id)||
++     typeof config.connection_id!=='string'||config.connection_id.length<1||config.connection_id.length>256||
++     !/^[A-Za-z0-9_.:-]+$/.test(config.connection_id)||
++     typeof config.source!=='string'||!namespace.test(config.source))return fail();
++  return Object.freeze(config);
++}
++
++export function serializeWorkerWake(event,{profile,sub,connection}={}) {
++  if(!profile||profile.subscription_id!==sub?.id||!sub.verified_at||
++     !connection||connection.local||profile.connection_id!==connection.connection_id)return JSON.stringify(event);
++  // This transport event has its own identity; a re-wake does not represent
++  // a second owner event. Keep the existing worker-visible data projection.
++  return JSON.stringify({specversion:'1.0',id:event.eventId,source:'urn:dalan:worker-wake:'+profile.source,
++    type:wakeType,time:event.timestamp,datacontenttype:defaultType,data:event.data});
++}
++
++export function workerWakeContentType(item) {
++  if(item.wake_kind!=='submit'&&item.wake_kind!=='rewake')return defaultType;
++  let envelope;
++  try { envelope=JSON.parse(item.body); } catch { return defaultType; }
++  return envelope?.specversion==='1.0'&&envelope.id===item.id&&envelope.type===wakeType
++    ?workerWakeCloudEventsMediaType:defaultType;
++}
+diff --git a/src/worker-wake-wire.test.mjs b/src/worker-wake-wire.test.mjs
+new file mode 100644
+index 0000000..2bf89e5
+--- /dev/null
++++ b/src/worker-wake-wire.test.mjs
+@@ -0,0 +1,116 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {Webhook} from 'standardwebhooks';
++import {Store} from './store.mjs';
++import {parseWorkers} from './workers.mjs';
++import {dispatchWorkerWake,webhookHeaders} from './webhooks.mjs';
++import {parseWorkerWakeCloudEvents} from './worker-wake-wire.mjs';
++
++const subscription='sub_'+'a'.repeat(32), other='sub_'+'b'.repeat(32);
++const config=JSON.stringify({subscription_id:subscription,connection_id:'fixture-binding-1',source:'fixture-source-01'});
++const client={issuer:'fixture',subject:'fixture-subject',client_id:'fixture-client',connection_id:'fixture-binding-1'};
++const workers=parseWorkers({workers:{sample:{connections:[{issuer:client.issuer,subject:client.subject,client_id:client.client_id}]}},default_execution:'none'});
++const key='whsec_'+Buffer.alloc(32,11).toString('base64'),url='https://callback.invalid/fixture';
++const reportId='fixture_dispatch_job';
++const assignment={request_id:reportId,schema_version:1,brief:'Notify café ☕ without changing route',inputs:[],execution_scope:'read-only',expected_output:'One observation'};
++const withFixture=async (f,run)=>{
++  const dir=mkdtempSync(join(tmpdir(),'worker-wake-wire-'));
++  const open=profile=>new Store(join(dir,'bridge.db'),{workers,workerWakeCloudEvents:profile});
++  let store=open(f);
++  try{
++    await run({get store(){return store;},restart(profile){store.db.close();store=open(profile);}});
++  }finally{store.db.close();rmSync(dir,{recursive:true,force:true});}
++};
++const submit=store=>store.submit(assignment,{mode:'none'},null,'fixture owner',false,null,'normal',null,assignment,null,'sample');
++const subscribe=(store,id=subscription,binding=client,expires=new Date(Date.now()+120_000).toISOString())=>
++  store.subscribe(id,url,key,expires,client.subject,'sample',binding);
++const begin=store=>{const item=store.due()[0];assert(item);const started=store.startAttempt(item.id,null);assert(started);return started;};
++const capture=(records,timestamp=String(Math.floor(Date.now()/1000)))=>async(to,secret,id,sub,body,{contentType})=>{
++  records.push({to,body,headers:webhookHeaders(secret,id,sub,body,timestamp,contentType)});
++  return {status:200,body:''};
++};
++
++test('default, other subscription, and mismatched connection preserve exact ordinary wire',async()=>{
++  for(const [profile,id,binding] of [[null,subscription,client],
++    [parseWorkerWakeCloudEvents(config),other,client],
++    [parseWorkerWakeCloudEvents(config),subscription,{...client,connection_id:'fixture-binding-2'}]]){
++    await withFixture(profile,async fixture=>{
++      const store=fixture.store;subscribe(store,id,binding);submit(store);
++      const item=begin(store),seen=[];
++      await dispatchWorkerWake(store,item,capture(seen));
++      const expected=JSON.stringify({eventId:item.id,name:'assignment.available',timestamp:JSON.parse(item.body).timestamp,
++        data:{request_id:reportId,title:assignment.brief},cursor:null});
++      assert.equal(seen[0].body,expected);
++      assert.equal(seen[0].headers['content-type'],'application/json');
++      assert.equal(seen[0].to,url);
++    });
++  }
++});
++
++test('verified opt-in dispatches signed structured bytes; a lost reply retries the same ID and exact UTF-8 after restart',async()=>{
++  await withFixture(parseWorkerWakeCloudEvents(config),async fixture=>{
++    subscribe(fixture.store);submit(fixture.store);
++    const first=begin(fixture.store),seen=[];
++    const receiver=async (...args)=>{await capture(seen)(...args);throw Error('fixture reply lost');};
++    await assert.rejects(dispatchWorkerWake(fixture.store,first,receiver),/reply lost/);
++    fixture.store.finishAttempt(first.id,first.attempt_id,'failed','fixture reply lost');
++    fixture.store.db.prepare('UPDATE notifications SET next_at=0 WHERE id=?').run(first.id);
++    // A policy change affects new events, not already committed retry bytes.
++    fixture.restart(null);
++    const retry=begin(fixture.store);
++    await dispatchWorkerWake(fixture.store,retry,capture(seen,String(Math.floor(Date.now()/1000)+1)));
++    assert.notEqual(first.attempt_id,retry.attempt_id);
++    assert.equal(retry.id,first.id);
++    const event=JSON.parse(first.body);
++    assert.deepEqual(event,{specversion:'1.0',id:first.id,source:'urn:dalan:worker-wake:fixture-source-01',
++      type:'dev.dalan.worker.assignment.available',time:event.time,datacontenttype:'application/json',
++      data:{request_id:reportId,title:assignment.brief}});
++    assert.equal(event.time,new Date(event.time).toISOString());
++    const verifier=new Webhook(key);
++    for(const entry of seen){
++      const wire=Buffer.from(entry.body);
++      assert.deepEqual(verifier.verify(wire,entry.headers),event);
++      assert.equal(entry.to,url);
++      assert.equal(entry.body,first.body);
++      assert.equal(entry.headers['webhook-id'],first.id);
++      assert.equal(entry.headers['Idempotency-Key'],first.id);
++      assert.equal(entry.headers['X-MCP-Subscription-Id'],subscription);
++      assert.equal(entry.headers['content-type'],'application/cloudevents+json');
++      assert.equal(entry.headers['content-length'],wire.length);
++    }
++    assert.notEqual(seen[0].headers['webhook-signature'],seen[1].headers['webhook-signature']);
++  });
++});
++
++test('operator config never creates authority; missing, expired or revoked binding makes zero invocations',async()=>{
++  for(const mode of ['absent','expired','revoked']){
++    await withFixture(parseWorkerWakeCloudEvents(config),async fixture=>{
++      const store=fixture.store,seen=[];
++      if(mode!=='absent')subscribe(store,subscription,client,mode==='expired'?new Date(Date.now()-1000).toISOString():undefined);
++      submit(store);
++      if(mode==='revoked'){
++        const item=begin(store);
++        store.unsubscribe(subscription);
++        assert.throws(()=>dispatchWorkerWake(store,item,capture(seen)),/authority_lost/);
++      }else assert.deepEqual(store.due(),[]);
++      assert.deepEqual(seen,[]);
++    });
++  }
++  await withFixture(parseWorkerWakeCloudEvents(config),async fixture=>{
++    const store=fixture.store,seen=[];
++    subscribe(store);submit(store);
++    await dispatchWorkerWake(store,begin(store),async (...args)=>{
++      const {canSend}=args.at(-1);
++      assert.equal(canSend(),true);
++      store.unsubscribe(subscription); // authority changes after an asynchronous destination check
++      assert.equal(canSend(),false);
++      if(canSend())await capture(seen)(...args);
++    });
++    assert.deepEqual(seen,[]);
++  });
++  assert.throws(()=>parseWorkerWakeCloudEvents(config.replace('fixture-source-01','https://somewhere.invalid')),/invalid_worker/);
++  assert.throws(()=>parseWorkerWakeCloudEvents(config.replace('source','destination')),/invalid_worker/);
++});

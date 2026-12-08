@@ -1,0 +1,110 @@
+diff --git a/src/a2a-requester.mjs b/src/a2a-requester.mjs
+index 8dacb3b..8511d67 100644
+--- a/src/a2a-requester.mjs
++++ b/src/a2a-requester.mjs
+@@ -8,6 +8,9 @@ const allowedId=/^[A-Za-z0-9_.:-]{1,128}$/;
+ const invalid=()=>new RequestMalformedError('A single bounded text message and stable message ID are required.');
+ const unsupported=()=>new UnsupportedOperationError('Only text submission, task status, and cancellation are supported.');
+ 
++// Shared with the built-in HTTPS route and the packaged client example.
++export const requesterA2aPaths=Object.freeze({rpc:'/a2a',card:'/a2a/agent-card'});
++
+ export function createA2aRequester({db,endpoint,worker,authorize,credential,admin,redact=x=>x}) {
+   const uri=new URL(endpoint);
+   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
+diff --git a/src/a2a-requester.test.mjs b/src/a2a-requester.test.mjs
+index 14a5af9..1fb409e 100644
+--- a/src/a2a-requester.test.mjs
++++ b/src/a2a-requester.test.mjs
+@@ -1,8 +1,10 @@
+ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+ import {DatabaseSync} from 'node:sqlite';
+-import {readFileSync} from 'node:fs';
+-import {createA2aRequester} from './a2a-requester.mjs';
++import {copyFileSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {createA2aRequester,requesterA2aPaths} from './a2a-requester.mjs';
+ 
+ const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',client_id:'fixture',connection_id:'a',worker:'requester'},
+   b={...a,subject:'owner-b',connection_id:'b'};
+@@ -103,3 +105,36 @@ test('initial unknown acceptance can later recover by GET without resubmitting',
+     assert.equal(offers,1);
+   }finally{db.close();}
+ });
++
++test('staged Gemini card URL matches the service route and non-streaming capabilities offline',t=>{
++  const dir=mkdtempSync(join(tmpdir(),'dalan-gemini-card-contract-'));
++  const db=new DatabaseSync(':memory:');
++  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
++  for(const file of ['dalan.md','README.md'])
++    copyFileSync(new URL('../integrations/harnesses/gemini/'+file,import.meta.url),join(dir,file));
++  const profile=readFileSync(join(dir,'dalan.md'),'utf8').split('---')[1];
++  const docs=readFileSync(join(dir,'README.md'),'utf8');
++  const example=new URL(/^agent_card_url: (.+)$/m.exec(profile)[1]);
++  assert.equal(example.protocol,'https:');
++  assert(example.hostname.endsWith('.invalid'),'shipped profile must not point at a live service');
++  assert.equal(example.pathname,requesterA2aPaths.card);
++  assert.equal(example.search+example.hash,'');
++  assert.match(docs,/replace the inert card URL with the owner's\s+exact Dalan HTTPS card URL/);
++  assert.match(docs,/non-streaming A2A task polling/);
++  assert.match(docs,/limited text-only lane/);
++  assert.match(docs,/card and tasks are unavailable by default/);
++
++  // Capability introspection only: no credential, authorization check,
++  // handler invocation, endpoint binding, or job access is needed.
++  const never=()=>{throw Error('card metadata must not use runtime authority');};
++  const endpoint=new URL(requesterA2aPaths.rpc,example.origin).href;
++  const adapter=createA2aRequester({db,endpoint,worker:'fixture',authorize:never,credential:never,admin:never});
++  const legacy=adapter.card(), modern=adapter.card('1.0');
++  assert.deepEqual([legacy.url,legacy.preferredTransport,legacy.protocolVersion],[endpoint,'JSONRPC','0.3.0']);
++  assert.deepEqual(modern.supportedInterfaces,[{url:endpoint,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]);
++  for(const card of [legacy,modern]){
++    assert.deepEqual(card.capabilities,{streaming:false,pushNotifications:false});
++    assert.deepEqual(card.defaultInputModes,['text/plain']);
++    assert.deepEqual(card.defaultOutputModes,['text/plain']);
++  }
++});
+diff --git a/src/server.mjs b/src/server.mjs
+index 1c1d8c0..1d8c2cc 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -5,7 +5,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
+ import { ACCOUNT as builtinAccount } from './as.mjs';
+ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+-import { createA2aRequester } from './a2a-requester.mjs';
++import { createA2aRequester, requesterA2aPaths } from './a2a-requester.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+@@ -1761,7 +1761,7 @@ if(requesterWorker||requesterConnection||requesterTarget){
+   if(!as||!requesterWorker||!requesterConnection||!requesterTarget||requesterWorker===requesterTarget||
+     !workers.workers.has(requesterWorker)||!workers.workers.has(requesterTarget))
+     throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
+-  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',as.publicUrl).href,worker:requesterTarget,
++  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL(requesterA2aPaths.rpc,as.publicUrl).href,worker:requesterTarget,
+     authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
+       p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
+     credential:context=>createHmac('sha256',operatorKey).update('a2a-requester-owner:'+context).digest('hex'),
+@@ -1780,7 +1780,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+     if(!as && req.url==='/.well-known/oauth-protected-resource' && oauthMetadata && req.method==='GET') return json(res,200,protectedResource(oauthMetadata));
+     // RFC 9728 / MCP auth: clients first try metadata suffixed with the MCP path, whose resource is the exact MCP URL.
+     if(req.url===`/.well-known/oauth-protected-resource${publicPath}` && oauthMetadata && req.method==='GET') { if(as)res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(oauthMetadata,new URL(publicPath,oauthMetadata.OAUTH_AUDIENCE).href)); }
+-    if(a2aRequester&&(req.url==='/a2a'||req.url==='/a2a/agent-card')){
++    if(a2aRequester&&(req.url===requesterA2aPaths.rpc||req.url===requesterA2aPaths.card)){
+       let principal;
+       try{principal=await as.verifyBearer(req.headers.authorization,{});}
+       catch{return res.writeHead(401,{'WWW-Authenticate':'Bearer'}).end();}
+@@ -1789,8 +1789,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+       res.setHeader('Cache-Control','no-store');
+       const version=req.headers['a2a-version'];
+       if(version!==undefined&&!['0.3','0.3.0','1.0'].includes(version))return res.writeHead(400).end();
+-      if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
+-      if(req.method==='POST'&&req.url==='/a2a'){
++      if(req.method==='GET'&&req.url===requesterA2aPaths.card)return json(res,200,a2aRequester.card(version));
++      if(req.method==='POST'&&req.url===requesterA2aPaths.rpc){
+         const raw=await readBody(req);
+         let message;
+         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
