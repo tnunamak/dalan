@@ -13,6 +13,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
+  if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
   if (report?.result) lines.push('', report.result);
   const workerRuns = workerRunEvidenceLines(job);
@@ -54,6 +55,7 @@ export function formatGetEndNote(job, { id, cli, decideWords }) {
 export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
+  if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
   return `Job ${id}: ${state}${tail}`;
 }

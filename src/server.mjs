@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -76,6 +76,7 @@ import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from 
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
+import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
@@ -187,7 +188,9 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
   ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
 });
-const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db')});
+const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clock:{
+  offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
+}});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
 const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
@@ -931,7 +934,7 @@ function waitSummary(requestId, attention=null) {
   const failure=store.failureFields(requestId);
   // Only /wait registers these response handles, after exact owner auth.
   const report = status==='finished' ? row.report : null;
-  const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
+  const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,...failure,status});
   return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
@@ -1272,7 +1275,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
         AND c.acquisition_id LIKE 'handoff-%' AND a.status='claimed' AND a.cancelled_at IS NULL
         AND c.first_workspace_tool_at IS NULL AND c.last_progress_at IS NULL
-      ORDER BY c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
+      ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
     if(pending) return {request_id:pending.request_id,claim_id:pending.claim_id,lease_expires_at:store.leaseExpiresAt(pending)};
     const pickup=batchRoom(principal,freeSlots);
     if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
@@ -1313,7 +1316,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     // A repeated finish gets back the jobs its first reply carried. A job that is gone (finished, expired) is not replaced:
     // this finish already had its handoff.
     const ids=Array.from({length:maxJobs},(_,n)=>acquisitionFor(n));
-    const priors=store.db.prepare(`SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY c.claimed_at,c.rowid`).all(worker,subject,...ids);
+    const priors=store.db.prepare(`SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,...ids);
     if(priors.length) {
       for(const prior of priors) { const job=prior.state==='active'&&prior.status==='claimed'?await claim(prior.request_id,prior.acquisition_id):null; if(job) jobs.push(job); }
       return jobs.length?{jobs}:{};
@@ -1881,13 +1884,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         try { dispatchClaim=store.db.prepare('SELECT claimed_at,last_progress_at FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId); }
         catch { /* Telemetry never changes a tool result. */ }
       }
+      const beforeProgress=!strictJob?store.liveHeldClaim(requestId,claimId,subject,worker):null;
       const receipt=store.progress(requestId,claimId,note,subject,a.blocker===true,worker,null,commandContext('progress',{note,blocker:a.blocker===true}),connectionId);
       if(dispatchClaim?.last_progress_at===null) {
         try { phaseTrace.progress({requestId,claimId,claimedAt:dispatchClaim.claimed_at,first:true,note}); }
         catch { /* Telemetry never changes a tool result. */ }
       }
       notifyAttachedWaiter(requestId);
-      return {...receipt,...(!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{}),...repaired.marks};
+      const lease=!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{};
+      if(beforeProgress&&lease.claim_lease?.lease_expires_at>store.leaseExpiresAt(beforeProgress))lease.claim_lease.renewed=true;
+      return {...receipt,...lease,...repaired.marks};
     }
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
@@ -2265,11 +2271,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
+    const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
     if(!quiesceControl&&!serviceCheck){
       if(sealing()||(quiescing()&&((url.pathname==='/submit'&&!ownsCommittedSubmission(body))||
         (url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
         return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
-      tracked=true;admittedInFlight++;
+      if(!metricsRead){tracked=true;admittedInFlight++;}
     }
     // The owner Unix socket advertises the same cap used by the authoritative decoder.
     if(req.method==='GET'&&url.pathname==='/requester-capabilities') {
@@ -2406,12 +2413,19 @@ const adminServer=http.createServer(async(req,res)=>{
       const routingBinding=storedTarget??subagentGrant?.binding?.target_worker;
       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
       const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
+      // This private single-target route already exposes the configured roster.
+      // Interpret capitalization only for a new explicit selection, never a caller
+      // identity, successor, retained binding, replay, or policy-worker offer.
+      const freshExplicit=!continuingSelection&&!retry&&body.worker!==undefined&&
+        body.subagent_id===undefined&&subagentGrant===null&&follows===null&&revises===null&&supersedes===null&&
+        body.relationship_id===undefined&&commandKey===null&&!Object.hasOwn(payload,'protocol');
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate})
-        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
+        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
+        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
@@ -2656,6 +2670,11 @@ const adminServer=http.createServer(async(req,res)=>{
       });
       return json(res,200,{results,marked:results.filter(r=>r.marked).length});
     }
+    // Only this private Unix socket and only jobs with exact owner proofs. No read markers or operator fallback.
+    if(url.pathname==='/owner-recent-jobs'&&req.method==='POST') {
+      res.setHeader('Cache-Control','no-store');
+      return json(res,200,recentOwnedJobs(store,body));
+    }
     // Batch owner read for `dalan wait --drained`: status and blocker notes for each owned request plus whether a refill
     // would be held. Unlike /get it records no 'consumed' event, so a polling waiter does not fake owner reads.
     if(url.pathname==='/owner-states'&&req.method==='POST') {
@@ -2684,15 +2703,23 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
-    if(url.pathname==='/metrics'&&req.method==='GET') {
-      // On a large database one computation holds the only thread for minutes, so no worker can claim meanwhile.
-      // The owner can turn the report off until it no longer blocks the bridge.
+    if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
-      const metrics=await metricsThread.metrics({since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity,
-        limits:{laneCapacity:store.limits.laneCapacity,workerMaxClaims:store.limits.workerMaxClaims},workerNames:[...workers.workers.keys()],
-        expiredClaims:store.claims().filter(c=>c.expired).length,nowMs:store.nowMs()});
-      return json(res,200,workerIdle?{...metrics,worker_declared_idle:workerIdle.metrics([...workers.workers.keys()],store.nowMs())}:metrics);
+      const controller=new AbortController(), disconnected=()=>controller.abort();
+      res.once('close',disconnected);
+      if(res.destroyed) disconnected();
+      try {
+        const metrics=await metricsThread.metrics({since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity,
+          limits:{laneCapacity:store.limits.laneCapacity,workerMaxClaims:store.limits.workerMaxClaims},
+          workerNames:[...workers.workers.keys()],includeWorkerIdle:!!workerIdle},{signal:controller.signal});
+        if(!controller.signal.aborted) return json(res,200,metrics);
+      } catch(error) {
+        if(controller.signal.aborted) return;
+        if(error.code==='metrics_deadline')return json(res,503,{error:'metrics_deadline',reason:error.message});
+        throw error;
+      } finally {res.off('close',disconnected);}
+      return;
     }
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);

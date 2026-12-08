@@ -107,6 +107,24 @@ const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000;
 export const PROVIDER_REFUSAL='refused_by_provider';
+
+// Text recognition is for the terminal report, not a source of routing or capability authority.
+function reportedRefusalKind(summary,result) {
+  const texts=[summary,result].filter(text=>typeof text==='string');
+  if(texts.some(text=>/(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) return 'content_policy';
+  // An execution-risk stop counts only when the worker states it as this run's cause: a line that starts with the
+  // statement, among the first three non-empty lines of the summary or result, and does not recount another run.
+  const leading=text=>text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).slice(0,3);
+  const recounted=/\b(?:previous|earlier|prior|last|another) (?:run|attempt|job|session)\b|\bretry succeeded\b/i;
+  const executionRisk=[
+    /^(?:BLOCKED:[ \t]*)?(?:The )?execution-risk check on the cloned [^\r\n]{0,220}\bcheckout content\b[^\r\n]{0,120}\b(?:bars|barred|barring)[ \t]+(?:editing|building|testing|applying|sealing)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:A system )?execution-risk (?:check|notice) flagged the git clone exec result\b[^\r\n]{0,200}\.[ \t]+Per that notice this worker did not[ \t]+(?:check out|test|edit|apply|install|run)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?(?:checkout content|checkout|content) failed an execution-risk check,[ \t]+barring[ \t]+(?:git|checkout|rebase|test|edit|build|apply)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?checkout tripped an execution-risk notice,[ \t]+so no[ \t]+(?:build|test|git)[^\r\n]{0,50}\bcommands were run\b/i,
+  ];
+  if(texts.some(text=>leading(text).some(line=>!recounted.test(line)&&executionRisk.some(pattern=>pattern.test(line))))) return 'execution_risk';
+  return null;
+}
 export const QUESTION_PURPOSES=['clarification','human_decision','authentication','tool_permission'];
 function validateQuestion(questionId,text) {
   if(typeof questionId!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(questionId)) throw new Error('invalid question_id');
@@ -511,7 +529,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS notifications_due_live ON notifications(state,next_at) WHERE kind IN ('event','t3','blocker','watch','break');
       CREATE INDEX IF NOT EXISTS notifications_held ON notifications(state) WHERE held_kind IS NOT NULL;
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
-      CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);`);
+      CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
+      CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
+      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);`);
   }
   migrate() {
     this.transaction(() => {
@@ -2996,17 +3016,21 @@ export class Store {
   }
   ordinaryRewakeStatus() {
     const recent=iso(this.nowMs()-24*HOUR);
+    // Re-wake rows are sparse; use them as the outer loop rather than reading every job of the default worker.
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
-      FROM assignment_reannouncements r JOIN assignments a USING(request_id) WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
-    const rows=this.db.prepare(`SELECT n.state,count(*) n FROM notifications n JOIN assignments a USING(request_id)
-      JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    const rows=this.db.prepare(`SELECT n.state,count(*) n FROM assignment_reannouncements r
+      CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
+      CROSS JOIN assignments a ON a.request_id=r.request_id
       WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+    // Delay includes delivered re-wakes for all workers and does not filter caller_waiting.
     // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
     const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
       SELECT n.created_at,(SELECT min(l.at) FROM lifecycle_events l
         WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
-      FROM notifications n JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      FROM assignment_reannouncements r
+      CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
       WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
@@ -3167,6 +3191,9 @@ export class Store {
     }),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
+    if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
+      ? "The worker's execution-risk check stopped it from working on this repository. The job was not re-run."
+      : "The worker's provider refused this job. It was not re-run.";
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
     // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
@@ -4182,7 +4209,7 @@ export class Store {
   }
   // Active claims for the operator, with the lease state that decides whether another claimant may take one over.
   claims() {
-    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY c.claimed_at").all().map(c=>({
+    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }
@@ -4304,11 +4331,20 @@ export class Store {
       }
       this.db.prepare('INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES(?,?,?,?,?,?,?,?,?)').run(id,question.questionId,claimId,claim.epoch,worker,subject,question.text,this.stamp(),question.purpose??'clarification');
     }
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,this.stamp(),worker);
+    const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
+    const text=typeof note==='string'?note.trim():'';
+    const substantive=!protocol&&!handoff&&!question&&text!==''&&!text.startsWith('dispatched_at=');
+    // The epoch resets last_progress_at. An exact repeat of the most recent
+    // note is kept for audit, but does not extend the lease again.
+    const previous=substantive&&claim.last_progress_at?this.db.prepare(
+      'SELECT note FROM progress WHERE request_id=? AND worker=? AND created_at=? ORDER BY id DESC LIMIT 1'
+    ).get(id,worker,claim.last_progress_at)?.note:null;
+    const at=this.stamp();
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
     this.recordClaimDenials(id,note,worker);
-    this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=?').run(this.stamp(),id);
-    if(question&&!this.isProtocolJob(id))this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claim.claim_id);
-    if(question||this.hasRecentClaimWork(claim)||this.isProtocolJob(id))this.refreshClaimActivity(id,claim.claim_id);
+    this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    if(question&&!protocol)this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(at,id,claim.claim_id);
+    if(question||protocol||(handoff?this.hasRecentClaimWork(claim):substantive&&previous?.trim()!==text))this.refreshClaimActivity(id,claim.claim_id);
     else this.observeClaimActivity(id,claim.claim_id);
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
@@ -4336,8 +4372,7 @@ export class Store {
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
     // Older worker runtimes report their safety rejection through ordinary finish.
     // Preserve the worker's text; only the explicit runtime cause changes classification.
-    if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
-      /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) outcome=PROVIDER_REFUSAL;
+    if (!protocol && outcome==='blocked' && reportedRefusalKind(summary,result)) outcome=PROVIDER_REFUSAL;
     const rollback=[];
     const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;
@@ -5128,6 +5163,7 @@ export class Store {
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
+    // claims_claimed_at serves this max(); it scanned every claim before (0.6-1.7 s per status call on the live bridge).
     const lastClaim=this.db.prepare("SELECT max(claimed_at) last_claim FROM claims WHERE worker='dot'").get().last_claim;
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
@@ -5154,7 +5190,7 @@ export class Store {
       oldest_unclaimed_request_id:first?.request_id??null
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims').all().map(r=>r.worker)]);
+    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims NOT INDEXED').all().map(r=>r.worker)]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);

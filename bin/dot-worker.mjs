@@ -3,6 +3,7 @@ import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } fr
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
+import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,6 +25,7 @@ import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+import { recentJobCliOptions, recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
@@ -41,7 +43,7 @@ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-s
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -615,7 +617,9 @@ async function main() {
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
         const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
-        const targets=routing?.allowed_workers??[submitTarget(policy,worker??undefined)??'dot'],inputs=body.inputs;
+        // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
+        const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
+        const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
@@ -801,6 +805,15 @@ async function main() {
       else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
       else throw new Error(usage);
       if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      break;
+    }
+    case 'recent-jobs': {
+      const options=recentJobCliOptions(args), items=recentReceiptProofs(receipts);
+      result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
+      if(!json&&process.stdout.isTTY) {
+        result=result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.';
+        plainOutput=true;
+      }
       break;
     }
     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
@@ -1012,7 +1025,7 @@ async function main() {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');
       // A large bridge computes the report on its own thread for minutes; wait for it.
-      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''),'GET',undefined,{},300000);
+      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''),'GET',undefined,{},metricsClientTimeoutMs);
       if(!json) { result=explainMetrics(result).replace(/ (?=[\w/]+=)/g,'\n  '); plainOutput=true; }
       break;
     }

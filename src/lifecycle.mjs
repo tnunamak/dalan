@@ -157,6 +157,11 @@ const ratio=(num,den,unit,why)=>den>0?metric(Math.round(num/den*1000)/1000,unit)
 const activity=new Set(['claimed','working','blocked','waiting','check_started','check_passed','check_failed','check_skipped','completed']);
 const firstActivity=new Set(['working','blocked','waiting','check_started']);
 const closes=new Set(['completed','abandoned','cancelled']);
+const lifecycleStatus={queued:'queued',claimed:'claimed',completed:'finished',cancelled:'cancelled',abandoned:'queued'};
+const futureStatusIds=(db,until)=>new Set(db.prepare(`SELECT DISTINCT request_id FROM lifecycle_events WHERE at>?
+  AND type IN ('queued','claimed','completed','cancelled','abandoned')`).all(until).map(row=>row.request_id));
+const boundedStatus=(events,fallback,future)=>future
+  ? lifecycleStatus[events.findLast(event=>Object.hasOwn(lifecycleStatus,event.type))?.type] : fallback;
 
 // Claim intervals of one request timeline: claimed .. the next claimed, completed, abandoned or cancelled (or now while open).
 function claimSpans(events,nowMs) {
@@ -183,16 +188,16 @@ const windows=[['24h','last_24h',86400000],['7d','last_7d',7*86400000]];
 // Fixed windows ending now, independent of --since. A sweep over interval endpoints splits covered wall time into three shares
 // that add up: queue empty, all lanes busy, and idle-while-queued (queued_count>0 and active_claims<laneCapacity).
 // Time before the first lifecycle event (or before the retention roll-up) is unknown, not idle: it leaves the denominator.
-function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity=()=>laneCapacity}={}) {
-  const db=store.db, startOfAll=nowMs-windows.at(-1)[2], startText=new Date(startOfAll).toISOString();
-  const rows=db.prepare(`SELECT request_id,type,at,epoch,source,actor,worker FROM lifecycle_events WHERE request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=? UNION SELECT request_id FROM assignments WHERE status IN ('queued','claimed')) ORDER BY request_id,at,id`).all(startText);
-  const queuedNow=new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(a=>a.request_id));
+function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity=()=>laneCapacity,futureStates=new Set()}={}) {
+  const db=store.db, startOfAll=nowMs-windows.at(-1)[2], startText=new Date(startOfAll).toISOString(), until=new Date(nowMs).toISOString();
+  const rows=db.prepare(`SELECT request_id,type,at,epoch,source,actor,worker,reason FROM lifecycle_events WHERE at<=? AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ? UNION SELECT request_id FROM assignments WHERE created_at<=? AND status IN ('queued','claimed')) ORDER BY request_id,at,id`).all(until,startText,until,until);
+  const queuedNow=new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND created_at<=?").all(until).map(a=>a.request_id));
   const timelines=new Map();
   for(const row of rows) { if(row.type==='completed'&&row.source==='backfill'&&row.reason?.endsWith(';late')) continue; row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
   // delta = [ms, queued, claims, stale (queued longer than the pickup budget), completion marker, worker active (a claim event by the worker within activeGapMs), owner break]
   const deltas=[], work=[], pickups=[];
   // The same sweep per worker: each job belongs to the worker that claimed it, else the worker it was queued for.
-  const targets=new Map(db.prepare("SELECT request_id,target_worker FROM assignments WHERE status IN ('queued','claimed') OR created_at>=?").all(startText).map(r=>[r.request_id,r.target_worker]));
+  const targets=new Map(db.prepare("SELECT request_id,target_worker FROM assignments WHERE created_at<=? AND (status IN ('queued','claimed') OR created_at>=?)").all(until,startText).map(r=>[r.request_id,r.target_worker]));
   const perWorker=new Map();
   const of=w=>perWorker.get(w)??perWorker.set(w,{deltas:[],work:[],pickups:[]}).get(w);
   const queuedSpan=(from,to)=>{ deltas.push([from,1,0,0,0],[to,-1,0,0,0]); if(to-from>pickupBudgetMs) deltas.push([from+pickupBudgetMs,0,0,1,0],[to,0,0,-1,0]); };
@@ -205,7 +210,7 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
       if(e.type==='queued'&&queuedFrom===null) queuedFrom=e.ms;
       else if((e.type==='claimed'||e.type==='cancelled')&&queuedFrom!==null) { queuedSpan(queuedFrom,e.ms); if(e.type==='claimed'&&!(e.source==='backfill'&&e.epoch>1)) pickups.push([e.ms,e.ms-queuedFrom]); queuedFrom=null; }
     }
-    if(queuedFrom!==null&&queuedNow.has(requestId)) queuedSpan(queuedFrom,nowMs);
+    if(queuedFrom!==null&&boundedStatus(events,queuedNow.has(requestId)?'queued':null,futureStates.has(requestId))==='queued') queuedSpan(queuedFrom,nowMs);
     for(const span of claimSpans(events,nowMs)) {
       deltas.push([span.claim.ms,0,1,0,0],[span.endMs,0,-1,0,0]);
       if(span.closedBy==='completed') deltas.push([span.endMs,0,0,0,1]);
@@ -213,7 +218,7 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
     }
     if(mark) { mark.deltas.push(...deltas.slice(d0)); mark.work.push(...work.slice(w0)); mark.pickups.push(...pickups.slice(p0)); }
   }
-  for(const b of db.prepare("SELECT since,until FROM worker_breaks WHERE source='owner'").all()) for(const list of [deltas,...[...perWorker.values()].map(x=>x.deltas)]) list.push([Date.parse(b.since),0,0,0,0,0,1],[b.until?Date.parse(b.until):nowMs,0,0,0,0,0,-1]);
+  for(const b of db.prepare("SELECT since,until FROM worker_breaks WHERE source='owner' AND since<=?").all(until)) for(const list of [deltas,...[...perWorker.values()].map(x=>x.deltas)]) list.push([Date.parse(b.since),0,0,0,0,0,1],[b.until?Date.parse(b.until):nowMs,0,0,0,0,0,-1]);
   const order=(a,b)=>a[0]-b[0]||b[4]-a[4]; // a completion counts at the concurrency that still includes its own claim
   deltas.sort(order); for(const x of perWorker.values()) x.deltas.sort(order);
   const coveredFrom=Math.max(startOfAll,firstEventMs===null?nowMs:Date.parse(firstEventMs),rolledUpBefore?Date.parse(rolledUpBefore):0);
@@ -255,16 +260,17 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     if (!match || !(day >= 1 && day <= lastDay) || !Number.isFinite(Date.parse(since)))
       throw new Error('since must be an RFC 3339 time with offset');
   }
-  const sinceMs=since===null?nowMs-defaultWindowMs:Date.parse(since), sinceText=new Date(sinceMs).toISOString();
+  const sinceMs=since===null?nowMs-defaultWindowMs:Date.parse(since), sinceText=new Date(sinceMs).toISOString(), until=new Date(nowMs).toISOString();
   if(sinceMs>=nowMs) throw new Error('since must be in the past');
   const rolledUpBefore=db.prepare('SELECT rolled_up_before FROM lifecycle_retention WHERE id=1').get().rolled_up_before;
   const rolledUp=!!rolledUpBefore&&sinceText<rolledUpBefore;
   const rows=db.prepare(`SELECT e.*,${kindSql} kind FROM lifecycle_events e LEFT JOIN assignments a ON a.request_id=e.request_id
-    WHERE e.request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=?) ORDER BY e.request_id,e.at,e.id`).all(sinceText);
+    WHERE e.at<=? AND e.request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ?) ORDER BY e.request_id,e.at,e.id`).all(until,sinceText,until);
   const timelines=new Map();
   for(const row of rows) { row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
-  const statuses=new Map(db.prepare('SELECT request_id,status FROM assignments').all().map(a=>[a.request_id,a.status]));
-  const inWindow=e=>e.ms>=sinceMs;
+  const statuses=new Map(db.prepare('SELECT request_id,status FROM assignments WHERE created_at<=?').all(until).map(a=>[a.request_id,a.status]));
+  const futureStates=futureStatusIds(db,until);
+  const inWindow=e=>e.ms>=sinceMs&&e.ms<=nowMs;
   const queueLatency=[], firstActivityMs=[], totals={working:0,blocked:0,waiting:0,idle:0,claimed:0};
   let stillQueued=0, earlierEpochUnknown=0, noActivity=0, awaitingActivity=0, openClaims=0;
   const clip=(from,to)=>Math.max(0,Math.min(to,nowMs)-Math.max(from,sinceMs));
@@ -272,7 +278,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     events.forEach((e,i)=>{
       if(e.type!=='queued'||!inWindow(e)) return;
       const claimed=events.slice(i+1).find(x=>x.type==='claimed'||x.type==='cancelled'||x.type==='queued');
-      if(claimed?.type!=='claimed') { if(!claimed&&statuses.get(requestId)==='queued') stillQueued++; return; }
+      if(claimed?.type!=='claimed') { if(!claimed&&boundedStatus(events,statuses.get(requestId),futureStates.has(requestId))==='queued') stillQueued++; return; }
       if(claimed.source==='backfill'&&claimed.epoch>1) { earlierEpochUnknown++; return; }
       queueLatency.push(claimed.ms-e.ms);
     });
@@ -286,7 +292,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
       for(const seg of segmentsOf(span)) totals[seg.kind]+=clip(seg.from,seg.to);
     }
   }
-  const firstEventMs=db.prepare('SELECT min(at) at FROM lifecycle_events').get().at??null;
+  const firstEventMs=db.prepare('SELECT min(at) at FROM lifecycle_events WHERE at<=?').get(until).at??null;
   const wallStart=Math.max(sinceMs,firstEventMs?Date.parse(firstEventMs):nowMs), wallMs=Math.max(0,nowMs-wallStart);
   const rolled=why=>({n:unknown(why),p50:unknown(why),p90:unknown(why)});
   const duration=value=>rolledUp?unknown('rolled up'):metric(value,'ms');
@@ -308,14 +314,14 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   // Throughput: completed (terminal worker report) events per UTC day and kind, plus daily roll-ups when the window reaches them.
   const perDay=new Map();
   for(const e of windowed.filter(e=>e.type==='completed')) { const key=`${e.at.slice(0,10)}\0${e.kind}`; perDay.set(key,(perDay.get(key)??0)+1); }
-  if(rolledUp) for(const r of db.prepare("SELECT day,kind,count FROM lifecycle_daily WHERE type='completed' AND day>=?").all(sinceText.slice(0,10))) { const key=`${r.day}\0${canonicalKindLabel(r.kind)}`; perDay.set(key,(perDay.get(key)??0)+r.count); }
+  if(rolledUp) for(const r of db.prepare("SELECT day,kind,count FROM lifecycle_daily WHERE type='completed' AND day BETWEEN ? AND ?").all(sinceText.slice(0,10),until.slice(0,10))) { const key=`${r.day}\0${canonicalKindLabel(r.kind)}`; perDay.set(key,(perDay.get(key)??0)+r.count); }
   const byDay=[...perDay].map(([key,n])=>{ const [day,kind]=key.split('\0'); return {day,kind,completed:n}; }).sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind));
   const completedTotal=byDay.reduce((sum,x)=>sum+x.completed,0), days=Math.max(1,Math.ceil(wallMs/86400000));
   const byKind={}; for(const x of byDay) byKind[x.kind]=(byKind[x.kind]??0)+x.completed;
   // Rework: an earlier submission of the same objective_key had another revision. Duplicate: an earlier one had the same
   // objective_key and revision under another request_id. Columns first, then payload fields (older hand-written payloads).
   // A row cancelled because its preparation expired was never worked: it is neither repeated nor makes its re-preparation one.
-  const all=db.prepare("SELECT request_id,created_at,COALESCE(objective_key,json_extract(payload,'$.objective_key')) k,COALESCE(revision,json_extract(payload,'$.revision')) r,COALESCE(source,'unknown') src,cancelled_reason FROM assignments ORDER BY created_at,request_id").all().map(x=>({...x,k:canonicalObjectiveKey(x.k),src:fromStoredSource(x.src)}));
+  const all=db.prepare("SELECT request_id,created_at,COALESCE(objective_key,json_extract(payload,'$.objective_key')) k,COALESCE(revision,json_extract(payload,'$.revision')) r,COALESCE(source,'unknown') src,CASE WHEN cancelled_at IS NULL OR cancelled_at<=? THEN cancelled_reason END cancelled_reason FROM assignments WHERE created_at<=? ORDER BY created_at,request_id").all(until,until).map(x=>({...x,k:canonicalObjectiveKey(x.k),src:fromStoredSource(x.src)}));
   const seen=new Map(), repeat={rework:{value:0,by_source:{}},duplicates:{value:0,by_source:{}}}, coverage={keyed:0,total:0,by_source:{}};
   for(const x of all) {
     const inside=x.created_at>=sinceText, keyed=x.k!=null&&x.r!=null;
@@ -360,10 +366,10 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   }
   const resumeByWorker=Object.fromEntries(Object.entries(resumeWake).map(([worker,r])=>[worker,{resumed:metric(r.resumed,'count'),lease_expiry_retries:metric(r.lease_expiry_retries,'count'),
     time_to_finish_resumed:distribution(r._resumed,'no resumed request finished in the window'),time_to_finish_lease_expiry:distribution(r._expiry,'no request that went through lease expiry finished in the window')}]));
-  const duplicateEpochs=db.prepare("SELECT count(*) n FROM (SELECT request_id,epoch FROM lifecycle_events WHERE claim_id IS NOT NULL AND epoch IS NOT NULL AND source='live' AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=?) GROUP BY request_id,epoch HAVING count(DISTINCT claim_id)>1)").get(sinceText).n;
+  const duplicateEpochs=db.prepare("SELECT count(*) n FROM (SELECT request_id,epoch FROM lifecycle_events WHERE claim_id IS NOT NULL AND epoch IS NOT NULL AND source='live' AND at<=? AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ?) GROUP BY request_id,epoch HAVING count(DISTINCT claim_id)>1)").get(until,sinceText,until).n;
   const blockedReportCounts=new Map();
   const blockedRows=db.prepare("SELECT summary FROM reports WHERE outcome='blocked' AND late=0 AND created_at>=? AND created_at<=?")
-    .iterate(sinceText,new Date(nowMs).toISOString());
+    .iterate(sinceText,until);
   for(const {summary} of blockedRows) {
     const reason=blockedReportReason(summary)??'not_recorded';
     blockedReportCounts.set(reason,(blockedReportCounts.get(reason)??0)+1);
@@ -372,21 +378,21 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     blocked_reports_by_reason:Object.fromEntries([...blockedReportCounts].sort(([a],[b])=>a.localeCompare(b))
       .map(([key,value])=>[key,metric(value,'count')])),
     resume_wake:{by_worker:resumeByWorker,duplicate_epoch_claims:metric(duplicateEpochs,'count')},
-    window:{since:sinceText,until:new Date(nowMs).toISOString(),wall_ms:wallMs,rolled_up:rolledUp},
+    window:{since:sinceText,until,wall_ms:wallMs,rolled_up:rolledUp},
     queue_latency:rolledUp?rolled('rolled up'):{...distribution(queueLatency,'no queued event in the window was claimed'),still_queued:metric(stillQueued,'count'),earlier_epoch_unknown:metric(earlierEpochUnknown,'count')},
-    work_latency:workLatencyReport(db,timelines,{since:sinceText,until:new Date(nowMs).toISOString()}),
+    work_latency:workLatencyReport(db,timelines,{since:sinceText,until,statusAt:(id,status)=>boundedStatus(timelines.get(id)??[],status,futureStates.has(id))}),
     claim_to_first_activity:rolledUp?rolled('rolled up'):{...distribution(firstActivityMs,'no claim in the window has recorded activity'),closed_without_activity:metric(noActivity,'count'),awaiting_activity:metric(awaitingActivity,'count')},
     time:{claimed:duration(totals.claimed),working:duration(totals.working),blocked:duration(totals.blocked),waiting:duration(totals.waiting),idle:duration(totals.idle),open_claims:metric(openClaims,'count')},
     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},
-    lane_utilization:laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity:w=>store.limits.workerMaxClaims?.[w]??laneCapacity}),
+    lane_utilization:laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity:w=>store.limits.workerMaxClaims?.[w]??laneCapacity,futureStates}),
     worker_starvation:workerStarvationReport(store,sinceMs,nowMs),
     throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
-    uncertain_deliveries:resultDeliveryMetrics(db,sinceText,new Date(nowMs).toISOString()),
+    uncertain_deliveries:resultDeliveryMetrics(db,sinceText,until),
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
-    late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at>=?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at>=?) n').get(sinceText,sinceText).n,'count'),
+    late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at BETWEEN ? AND ?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at BETWEEN ? AND ?) n').get(sinceText,until,sinceText,until).n,'count'),
     orphaned_claims:{current:metric(store.claims().filter(c=>c.expired).length,'count'),lease_expired_takeovers:metric(windowed.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??'')).length,'count'),abandoned:metric(count('abandoned'),'count')},
     checks:{passed:metric(passed,'count'),failed:metric(failed,'count'),skipped:metric(skipped,'count'),pass_rate:ratio(passed,passed+failed+skipped,'ratio','no check passed, failed or skipped in the window'),started:metric(count('check_started'),'count')},
     acceptance:{finished:metric(finished,'count'),accepted:metric(verdicts.accepted,'count'),rejected:metric(verdicts.rejected,'count'),consumed_only:metric(verdicts.consumed_only,'count'),unknown:metric(verdicts.unknown,'count'),

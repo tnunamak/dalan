@@ -1,0 +1,154 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { ownerReceiptFile } from './paths.mjs';
+import { redactSinkText } from './redaction.mjs';
+
+export const recentJobLimit = 50;
+const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
+const requestId = /^\w[-\w]{7,127}$/;
+const capability = /^[a-f0-9]{64}$/;
+const receiptName = /^[a-f0-9]{64}\.json$/;
+
+export function recentJobOptions(limit=15, filter='') {
+  if(!Number.isInteger(limit)||limit<1||limit>recentJobLimit) throw new Error('recent jobs limit must be an integer from 1 to 50');
+  if(typeof filter!=='string'||filter.length>80||/[\u0000-\u001f\u007f-\u009f]/u.test(filter)) throw new Error('recent jobs filter must be one line of at most 80 characters');
+  return {limit,filter:filter.trim().toLowerCase()};
+}
+
+export function recentJobCliOptions(args) {
+  let limit, filter;
+  const seen=new Set();
+  for(let i=0;i<args.length;i++) {
+    const option=args[i];
+    if(option==='--json') continue;
+    if((option!=='--limit'&&option!=='--filter')||seen.has(option)) throw new Error('use recent-jobs [--limit N] [--filter TEXT] [--json]');
+    seen.add(option);
+    const value=args[++i];
+    if(typeof value!=='string'||(option==='--limit'&&!value)||value.startsWith('--')) throw new Error('recent jobs option needs a value');
+    if(option==='--limit') {
+      if(!/^\d+$/.test(value)) throw new Error('recent jobs limit must be an integer from 1 to 50');
+      limit=Number(value);
+    } else filter=value;
+  }
+  return recentJobOptions(limit,filter);
+}
+
+const privateFile=(stat,uid)=>stat.isFile()&&stat.uid===uid&&(stat.mode&0o777)===0o600;
+const readBytes=(fd,count)=>{
+  const buffer=Buffer.alloc(count);
+  let size=0;
+  while(size<count) {
+    const read=fs.readSync(fd,buffer,size,count-size,null);
+    if(!read) return null;
+    size+=read;
+  }
+  return buffer.toString('latin1');
+};
+
+// Both local receipt writers put these fields first. Stop at the token's
+// closing quote: the rest of the file may contain the complete submission.
+function readReceiptHeader(directory,file,uid) {
+  let fd;
+  try {
+    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    if(!privateFile(fs.fstatSync(fd),uid)) return null;
+    const header='{"request_id":"', separator=',"token":"';
+    if(readBytes(fd,header.length)!==header) return null;
+    let id='';
+    for(let i=0;i<=128;i++) {
+      const next=readBytes(fd,1);
+      if(next==='"') break;
+      if(!next||!/^[-\w]$/.test(next)||i===128) return null;
+      id+=next;
+    }
+    if(!requestId.test(id)||ownerReceiptFile(directory,id)!==file||readBytes(fd,separator.length)!==separator) return null;
+    const token=readBytes(fd,64);
+    return capability.test(token??'')&&readBytes(fd,1)==='"'?{id,capability:token}:null;
+  } catch(error) {
+    if(['ENOENT','ELOOP','EACCES'].includes(error.code)) return null;
+    throw error;
+  } finally { if(fd!==undefined) fs.closeSync(fd); }
+}
+
+// Only the current private OS home. File metadata is scanned by the CLI,
+// not the bridge; only a bounded recent window ever opens receipt headers.
+export function recentReceiptProofs(directory) {
+  const uid=process.getuid();
+  let folder;
+  try { folder=fs.lstatSync(directory); }
+  catch(error) { if(error.code==='ENOENT') return []; throw error; }
+  if(!folder.isDirectory()||folder.uid!==uid||(folder.mode&0o077)!==0) throw new Error('recent jobs requires a private receipt directory owned by this user');
+  const latest=[];
+  const dir=fs.opendirSync(directory);
+  try {
+    for(let entry;(entry=dir.readSync());) {
+      if(!entry.isFile()||!receiptName.test(entry.name)) continue;
+      const file=path.join(directory,entry.name);
+      let stat;
+      try { stat=fs.lstatSync(file); }
+      catch(error) { if(error.code==='ENOENT') continue; throw error; }
+      if(!privateFile(stat,uid)) continue;
+      if(latest.length===receiptLimit&&stat.mtimeMs<latest.at(-1).time) continue;
+      latest.push({file,time:stat.mtimeMs});
+      latest.sort((a,b)=>b.time-a.time||b.file.localeCompare(a.file));
+      if(latest.length>receiptLimit) latest.pop();
+    }
+  } finally { dir.closeSync(); }
+  return latest.map(x=>readReceiptHeader(directory,x.file,uid)).filter(Boolean);
+}
+
+// No full brief ever crosses the database interface. A long first line is
+// omitted rather than redacting a clipped secret fragment.
+const oneLine = head => {
+  if(typeof head!=='string'||head.length>512||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(head)) return null;
+  const safe=redactSinkText(head).replace(/[\r\n\u2028\u2029]/gu,' ').trim();
+  let bytes=0, preview='';
+  for(const char of safe) {
+    bytes+=Buffer.byteLength(char);
+    if(bytes>previewLimit) break;
+    preview+=char;
+  }
+  return preview||null;
+};
+
+export function recentOwnedJobs(store,{items,limit,filter}={}) {
+  const options=recentJobOptions(limit,filter);
+  if(!Array.isArray(items)||items.length>receiptLimit||items.some(x=>!x||typeof x.id!=='string'||!requestId.test(x.id)||typeof x.capability!=='string'||!capability.test(x.capability))) {
+    throw new Error('recent jobs requires up to 80 valid owner receipt proofs');
+  }
+  if(!items.length) return {jobs:[]};
+  const select=store.db.prepare(
+    'SELECT a.request_id,a.status,COALESCE(c.worker,a.target_worker) AS worker,a.created_at FROM assignments a LEFT JOIN claims c USING(request_id) WHERE a.request_id=?'
+  );
+  const pending=store.db.prepare(
+    "SELECT request_id,CASE WHEN state='queued' AND json_extract(routing,'$.deadline_at')<=? THEN 'cancelled' ELSE state END AS status,worker,created_at "+
+    'FROM policy_work_orders WHERE request_id=? AND child_request_id IS NULL'
+  );
+  const summarySql=table=>store.db.prepare(
+    "WITH first_chunk(head) AS (SELECT substr(CASE WHEN json_valid(payload) THEN COALESCE(CASE WHEN json_type(payload,'$.brief')='text' THEN NULLIF(json_extract(payload,'$.brief'),'') END,CASE WHEN json_type(payload,'$.objective')='text' THEN json_extract(payload,'$.objective') END) END,1,?) FROM "+table+" WHERE request_id=?) "+
+    "SELECT substr(head,1,min(COALESCE(NULLIF(instr(head,char(13)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(10)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(8232)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(8233)),0),length(head)+1))-1) AS first_line FROM first_chunk"
+  );
+  const summary=summarySql('assignments'), pendingSummary=summarySql('policy_work_orders');
+  const seen=new Set(), owned=[], now=new Date(store.nowMs()).toISOString();
+  for(const item of items) {
+    if(seen.has(item.id)) continue;
+    try { store.owner(item.id,item.capability); }
+    catch(error) { if(error.owner_access_unavailable===true) continue; throw error; }
+    seen.add(item.id);
+    const row=select.get(item.id);
+    if(row) owned.push({row,statement:summary});
+    else {
+      const offer=pending.get(now,item.id);
+      if(offer) owned.push({row:offer,statement:pendingSummary});
+    }
+  }
+  owned.sort((a,b)=>b.row.created_at.localeCompare(a.row.created_at)||b.row.request_id.localeCompare(a.row.request_id));
+  const jobs=[];
+  for(const {row,statement} of owned) {
+    const preview=oneLine(statement.get(lineProbe,row.request_id)?.first_line);
+    if(options.filter&&![row.request_id,row.status,row.worker,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
+    jobs.push({...row,summary:preview});
+    if(jobs.length===options.limit) break;
+  }
+  return {jobs};
+}

@@ -70,8 +70,14 @@ export const TOOLS = [
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: submitProperties },
     annotations: { title: 'Forecast a job', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_jobs', title: 'Find your recent jobs',
+    description: 'Read recent jobs with verified owner receipts in this local bridge home, newest first. Returns only IDs, state, worker, creation time and a redacted preview. Does not cancel or mark jobs read.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results (default 15).' },
+      filter: { type: 'string', maxLength: 80, description: 'Optional case-insensitive text in the returned fields.' } } },
+    annotations: { title: 'Find your recent jobs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_cancel', title: 'Cancel a job',
-    description: 'Stop a queued job or ask the worker on a claimed job to stop. The reply states the job’s state.',
+    description: 'Stop a queued job or ask the worker on a claimed job to stop. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
       request_id: requestId,
       reason: { type: 'string', description: 'Optional reason for cancelling the job.' } } },
@@ -116,7 +122,7 @@ export const TOOLS = [
 const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
   description:'The handle an earlier offer returned. Leave it out on a first offer: Dalan returns one to keep.'};
 // Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
-const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep.']]);
+const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep. For a job an earlier session asked for: Use dalan_jobs to find your request ID, then call dalan_result or dalan_cancel with it.']]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
 const localSelectionProps = {
@@ -371,6 +377,14 @@ const handlers = {
   async dalan_submit(args) { return asResult(await submitJob(args)); },
   async dalan_forecast(args) { return asResult(await submit(args, [], { forecast: true })); },
   async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
+  async dalan_jobs(args) {
+    const cli=['recent-jobs'];
+    if(args.limit!==undefined) cli.push('--limit',String(args.limit));
+    if(args.filter!==undefined) cli.push('--filter',args.filter);
+    const run=await runCli(cli);
+    const value=run.code===0?parseJson(run.stdout):undefined;
+    return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
+  },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
   async dalan_wait(args,{signal}={}) {

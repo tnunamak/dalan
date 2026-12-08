@@ -2,6 +2,17 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.59
+
+- After a restart, a large bridge answers its first `dalan status` in under 2 seconds instead of about 8, and status no longer reads every claim the bridge ever made. The first status after start now looks for denial evidence in the newest 5,000 rows of worker notes and reports, not all history; the denial alert is unchanged (#602).
+- When a worker's own safety checks refuse a job, `dalan get`, `dalan wait` and the MCP wait and result replies say so plainly, with a separate wording for an execution-risk stop. The job is not re-run (#591).
+- The metrics report stops at the time it says it was taken, and a slow or abandoned report no longer holds up `dalan service update`. A report that runs past `DALAN_METRICS_DEADLINE_MS` (default ten minutes) ends with `metrics_deadline` (#590).
+
+## 0.9.58
+
+- `dalan status`, and anything that polls it, answers much faster on a large bridge. The re-wake part of the report no longer reads every job of the default worker; on a 1.4 GB bridge those queries went from about 430 ms to about 6 ms with the same results (#592).
+- An agent can now find a job that an earlier session sent: `dalan recent-jobs` (MCP `dalan_jobs`) lists this home's recent jobs with their request IDs, so it can wait for, read or cancel them (#585, #589).
+
 ## 0.9.57
 
 - Asking a large bridge for its metrics no longer stops it from serving workers. The expensive part of the report is computed on its own thread, so workers keep claiming and the public address keeps answering while it runs. `dalan metrics` gives up only after the bridge has sent nothing for five minutes.
