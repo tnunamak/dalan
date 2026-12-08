@@ -2,3 +2,27 @@
 // the README all give this exact prompt, so it lives here once.
 export const workerPrompt = requestId =>
   `Request ${requestId} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
+
+// This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
+export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
+  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) {
+    throw new Error("worker concurrency must be an integer from 1 to 8");
+  }
+  return [
+    "Call list_pending; stop when nothing is claimable and you have no valid continuation or message to handle.",
+    "Read owner messages (dalan tell) using get and acknowledge them with ack_message.",
+    `Claim only work you can start now, at most ${maxConcurrent} concurrent jobs and no more than the bridge offers. Use claim with a stable claimant and a fresh acquisition ID; retry uncertain calls with identical arguments and ID.`,
+    "Use only live grants returned to this run or saved for its exact continuation. Call get with the grant, inspect owner notes and scope, and stop revoked, cancelled or expired work.",
+    "Do only authorized scoped work. Use list_files and read_file for repository work, apply_patch only when edits are authorized, and workspace_result to check the workspace. Never broaden access, run offensive workflows, or start paid or external actions without required approval.",
+    "Send progress after real work with the current claim ID; do not keep idle jobs alive.",
+    "If blocked, send progress with QUESTION: and what you need from the requester. Check the lease before continuing; a question does not pause it.",
+    "Call finish with the result, evidence and limits. If it returns a valid already-claimed handoff, start it with that grant; otherwise repeat from list_pending. Refill only what you can start.",
+  ].join("\n");
+}
+
+export function configuredStandingWorkerPrompt(profile, worker) {
+  const setting = profile.workers.get(worker);
+  if (!setting) throw new Error(`unknown worker "${worker}"`);
+  const maxConcurrent = setting.maxConcurrent ?? 1;
+  return { worker, max_concurrent: maxConcurrent, prompt: standingWorkerPrompt({ maxConcurrent }) };
+}
