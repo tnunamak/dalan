@@ -135,13 +135,12 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
   const code=e=>{try{return JSON.parse(e.message);}catch{return null;}};
   const refused=fn=>{try{fn();}catch(e){const j=code(e);assert(j?.error==='lease_expired','not lease_expired: '+e.message);return j;}throw new Error('call was not refused');};
   const snap=()=>JSON.stringify([s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('f1'),s.db.prepare('SELECT count(*) n FROM progress').get(),s.db.prepare('SELECT count(*) n FROM lifecycle_events').get(),s.db.prepare('SELECT count(*) n FROM reports').get()]);
-  const original=s.get('f1').claim.lease_expires_at;
-  now+=HOUR-1; // one ms before the deadline: a note is accepted but does not renew without work
+  now+=HOUR-1; // one ms before the original deadline: substantive progress renews even without workspace work
   assert(s.progress('f1',c.claim_id,'inside the lease').recorded===true,'allowed one ms before the deadline');
   const observed=s.db.prepare('SELECT last_claim_activity_at a FROM claims WHERE request_id=?').get('f1').a;
   assert(observed===iso(now),'progress recorded liveness');
-  assert(s.get('f1').claim.lease_expires_at===original,'progress without work must not extend the lease');
-  now+=1; // exactly the original deadline
+  assert(s.get('f1').claim.lease_expires_at===iso(now+HOUR),'progress must extend the lease');
+  now+=HOUR; // exactly the renewed deadline
   const before=snap();
   const err=refused(()=>s.progress('f1',c.claim_id,'at the deadline'));
   assert(err.request_id==='f1'&&err.lease_expires_at===iso(now)&&/f1/.test(err.message),'error names the request and deadline: '+JSON.stringify(err));

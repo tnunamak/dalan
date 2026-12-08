@@ -83,7 +83,7 @@ try {
   const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
   assert.equal(progressed.recorded,true,JSON.stringify(progressed));
   assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(beforePing.last_claim_activity_at),'progress did not record activity');
-  assert.equal(claimRow(id).lease_deadline_at,beforePing.lease_deadline_at,'progress without work evidence must not extend the lease');
+  assert.ok(Date.parse(claimRow(id).lease_deadline_at)>Date.parse(beforePing.lease_deadline_at),'substantive progress must extend the lease');
 
   assert.equal(side.recordSuccessfulClaimWork(id,c1.claim_id,'local-principal','dot'),true,'record inert successful work on the exact fixture grant');
   const worked=claimRow(id);
