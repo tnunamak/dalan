@@ -1785,7 +1785,11 @@ registerCase(111, async () => fixture(async f => {
   assert.equal(answers[0].text, 'SAVED');
   assert.equal(asksBeforeSaved, 0, 'quiet recovery never elicits a new answer');
   f.finish(rid, 'SAVED RESULT');
-  assert.equal((await bounded(pending)).result?.stopReason, 'end_turn');
+  // The fresh question may already have been put to the parent; decline it so the turn can end.
+  const declined = new Set(), decline = setInterval(() => {
+    for (const r of a.requests) if (!declined.has(r.id)) { declined.add(r.id); a.respond(r.id, { action: 'decline' }); }
+  }, 20);
+  try { assert.equal((await bounded(pending)).result?.stopReason, 'end_turn'); } finally { clearInterval(decline); }
 }));
 
 for (const [finding, shape] of [[109, 'missing'], [110, 'cancelled']]) {
