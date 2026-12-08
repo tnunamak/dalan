@@ -372,6 +372,9 @@ try {
     assert.equal(refused.isError, true, name);
     assert.match(refused.content[0].text, /is not a valid request id.*cannot start with a dash/, name);
   }
+  const madeUpHandle = await call('dalan_work_offer', { subagent_id: 'codex-dalan-ops-status-sentence', assignment });
+  assert.equal(madeUpHandle.isError, true);
+  assert.match(madeUpHandle.content[0].text, /is not a handle Dalan returned.*Leave subagent_id out on a first offer/);
   const forecast = await call('dalan_forecast', { assignment, execution: 'none' });
   assert.notEqual(forecast.isError, true, JSON.stringify(forecast));
   const forecastAnswer = textOf(forecast);

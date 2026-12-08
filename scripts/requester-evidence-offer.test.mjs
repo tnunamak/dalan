@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
-import {createRequesterWorkRoute, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
+import {createRequesterWorkRoute, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
 
 const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
 const subagent_id='sg_'+'a'.repeat(24);
@@ -181,4 +181,20 @@ test('valid repository, compatible shorthand, and non-repository offers are not 
     assert.equal(workOfferRepositoryRefusal(offer),null);
     assert.deepEqual(offer,before);
   }
+});
+
+test('a top-level repo repeated as the only input, with no commit, is the shorthand; any other input is kept as sent',()=>{
+  const repeated={repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo}]}};
+  const before=structuredClone(repeated);
+  const dropped=withoutRepeatedRepository(repeated);
+  assert.deepEqual(dropped.assignment.inputs,[]);
+  assert.equal(workOfferRepositoryRefusal(dropped),null);
+  assert.deepEqual(repeated,before);
+  for (const kept of [
+    {repo:pin.github_repo,assignment:{inputs:[pin]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:'fixture/another'}]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo},{github_repo:pin.github_repo}]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo,path:'docs'}]}},
+    {assignment:{inputs:[{github_repo:pin.github_repo}]}},
+  ]) assert.equal(withoutRepeatedRepository(kept),kept);
 });

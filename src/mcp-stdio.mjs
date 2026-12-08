@@ -113,7 +113,10 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { title: 'Bridge status', readOnlyHint: true, openWorldHint: false } }
 ];
-const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$'};
+const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
+  description:'The handle an earlier offer returned. Leave it out on a first offer: Dalan returns one to keep.'};
+// Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
+const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep.']]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
 const localSelectionProps = {
@@ -196,7 +199,7 @@ function validate(tool, args) {
       : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
-    if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)`);
+    if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
   }
   return args;
@@ -443,6 +446,15 @@ function localWorkLink() {
     },
   };
 }
+// An offer that names repo at the top level and repeats exactly that repository, with no commit, as its only input means the
+// shorthand: the input adds nothing, so it is dropped rather than refused (an agent sent this shape in the 12-08 acceptance run).
+export function withoutRepeatedRepository(args) {
+  const inputs = args?.assignment?.inputs;
+  if (typeof args?.repo !== 'string' || !Array.isArray(inputs) || inputs.length !== 1 || !isRecord(inputs[0])) return args;
+  const keys = Object.keys(inputs[0]);
+  if (keys.length !== 1 || keys[0] !== 'github_repo' || inputs[0].github_repo !== args.repo) return args;
+  return {...args, assignment: {...args.assignment, inputs: []}};
+}
 export function workOfferRepositoryRefusal(args) {
   const assignment = args.assignment;
   if (!isRecord(assignment)) return null;
@@ -520,6 +532,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       // because normalization would otherwise discard its original shape.
       const selectedImplementation=rawArgs.assignment?.execution_scope==='implementation'&&
         (rawArgs.local_context_file!==undefined||rawArgs.require_local_context===true);
+      if(name==='dalan_work_offer') rawArgs=withoutRepeatedRepository(rawArgs);
       if(name==='dalan_work_offer'&&(!selectedImplementation||rawArgs.repo!==undefined||rawArgs.base!==undefined)) {
         const refusal=workOfferRepositoryRefusal(rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
