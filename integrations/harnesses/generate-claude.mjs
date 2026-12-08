@@ -11,7 +11,7 @@ export function claudeFiles({waitSeconds=120}={}){
   const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
   if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
   return {
-    '.claude-plugin/plugin.json':json({name:t,description:'Continue authorized Dalan work in one native background agent.',version:'1.0.0'}),
+    '.claude-plugin/plugin.json':json({name:t,description:'Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. You keep working and collect the exact result later.',version:'1.0.0'}),
     '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
     'skills/dalan/SKILL.md':read('SKILL.md'),
     'agents/dalan.md':`---

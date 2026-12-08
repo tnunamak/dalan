@@ -16,16 +16,18 @@ instructions: |
 
   ---
   name: dalan
-  description: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.
+  description: Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
   ---
 
   # Dalan
+
+  One plain sentence is enough to delegate. For a change or review in a GitHub repository, send `repo` as `owner/name`, a `brief` that says what to do, and the authorized `execution_scope`. You may leave out the base commit, the scope and the execution mode: the tool fills in the latest commit of the default branch (or of `base` when you name a branch or `#N` for a pull request's head), the whole repository with secret files withheld, and, for implementation work, a run of the change's own tests on the owner's machine before the result returns. The reply lists each value it filled in under `filled_in`.
 
   Use the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.
 
   Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
 
-  For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic selection is available only for the authorized quiet read-only offer with execution none. Pin an approved worker for other modes. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief, supply a missing scope by default, or drop already authorized fields. If intent is missing, ask the parent before offering work.
+  For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic worker selection covers quiet read-only offers and, for workers the owner allows, quiet implementation offers; otherwise pin an approved worker. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief or drop already authorized fields. If intent is missing, ask the parent before offering work.
 
   Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
 
