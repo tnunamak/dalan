@@ -1770,19 +1770,20 @@ registerCase(111, async () => fixture(async f => {
   const dir = join(f.home, 'state', 'answers', rid + '.answers');
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, 'kept.json'), JSON.stringify({ v: 1, job: rid, question_id: 'kept', key: 'answer:kept', text: 'SAVED', expected_revision: null, state: 'prepared' }) + '\n', { mode: 0o600 });
-  let confirmed = false;
+  let confirmed = false, a = null, asksBeforeSaved = null;
   const answers = questionFixture(f, rid, () => [
     { question_id: 'kept', text: 'Kept?', purpose: 'clarification', ...(confirmed ? { answer: 'SAVED', answered_at: 'fixture' } : {}) },
     { question_id: 'fresh', text: 'Not yet presented?', purpose: 'clarification' },
   ], {
     waitStatus: 'timeout',
-    onAnswer: ({ res, json }) => { confirmed = true; json(res, { answered: true }); return true; },
+    // The fresh question may be asked later in the turn; the saved answer must go out before anything is asked.
+    onAnswer: ({ res, json }) => { asksBeforeSaved ??= a.requests.length; confirmed = true; json(res, { answered: true }); return true; },
   });
-  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  a = await f.adapter(); const sid = (await a.newSession(f.cwd)).sessionId;
   const pending = a.prompt(sid, '[dot-decision:' + rid + ']\nRecover a saved answer during a quiet wait.');
   await waitFor(() => answers.length === 1, 'saved answer delivered without a question event');
   assert.equal(answers[0].text, 'SAVED');
-  assert.equal(a.requests.length, 0, 'quiet recovery never elicits a new answer');
+  assert.equal(asksBeforeSaved, 0, 'quiet recovery never elicits a new answer');
   f.finish(rid, 'SAVED RESULT');
   assert.equal((await bounded(pending)).result?.stopReason, 'end_turn');
 }));
