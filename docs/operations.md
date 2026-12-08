@@ -189,6 +189,7 @@ See the [requester reference](usage.md) for the assignment sequence and [T3 and 
 ## Recovery and operation
 
 `dalan doctor --json` reports host diagnostics.
+`dalan audit` shows the audit trail.
 
 `status --json` includes recent terminal unknown deliveries under `uncertain_terminal_deliveries`. Each record names its notification and request IDs, aging time and reason. `get ID --json` also shows the original attempt time and terminal fields, so operators can distinguish aging from confirmed delivery. An aged delivery still blocks a new claim until delivery is reconciled.
 
