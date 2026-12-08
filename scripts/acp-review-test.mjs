@@ -1896,6 +1896,99 @@ registerCase(118, async () => fixture(async f => {
   assert.deepEqual((await f.state(sid))?.builds, []);
 }));
 
+registerCase(313, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_norow';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`);
+  await waitFor(() => f.rows.has(rid), 'second prompt submits afresh');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(rid, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+registerCase(314, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json, body, rid }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    if (submits === 3) {
+      // The submit landed server-side and was then cancelled, while this side saw only conflicts.
+      f.rows.set(rid, { assignment: body.assignment, status: 'cancelled' });
+    }
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const root = 'review_conflict_cancelled';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`);
+  await waitFor(() => f.rows.has(`${root}_r2`), 'second prompt submits a fresh attempt');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(`${root}_r2`, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+registerCase(315, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url }) => { if (url.pathname === '/submit') submits++; return false; });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_landed';
+  const first = a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`);
+  await waitFor(() => f.rows.has(rid), 'submit lands');
+  assert.equal(submits, 1);
+  f.finish(rid, 'LANDED RESULT');
+  assert.equal((await bounded(first)).result?.stopReason, 'end_turn');
+  const second = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`), 5000);
+  assert.equal(second.result?.stopReason, 'end_turn');
+  assert.equal(submits, 1, 'follow-up prompt must not submit again');
+}));
+registerCase(317, async () => fixture(async f => {
+  const id = 'review_conflict_other_brief';
+  const nextId = 'review_after_other_brief';
+  let sid;
+  let conflicts = 0;
+  f.hook(async ({ url, body, rid, res, json }) => {
+    if (url.pathname !== '/submit' || rid !== id) return false;
+    assert.equal((await f.state(sid))?.pending?.rid, id);
+    const other = { ...body.assignment, brief: 'Different work owned by the existing result' };
+    delete other.acp_brief_hash;
+    f.rows.set(id, { assignment: other, status: 'queued' });
+    conflicts++;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const adapter = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  sid = (await adapter.newSession(f.cwd)).sessionId;
+  const refusal = await bounded(adapter.prompt(sid, `[dot-decision:${id}]\nConflicting work from this session`));
+  assert.match(refusal.error?.message ?? '', /already used with a different brief/);
+  assert.equal(conflicts, 1);
+  assert.equal((await f.state(sid))?.pending ?? null, null, 'definitive conflict must clear the durable pending intent');
+  assert.equal(f.rows.get(id)?.status, 'queued', 'the winning request is not adopted or cancelled');
+  const second = adapter.prompt(sid, `[dot-decision:${nextId}]\nUnrelated work from this same session`);
+  await waitFor(() => f.rows.has(nextId), 'the same session submits unrelated work after the conflict');
+  f.finish(nextId, 'UNRELATED RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
