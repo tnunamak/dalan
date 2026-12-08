@@ -41,6 +41,10 @@ test('forecast counts the first proven start without guessing from claims or hea
     clock+=500;
     history.progress(block,b.claim_id,'QUESTION: Which input?', 'local-principal',false,'dot');
     finish(block,b);
+    const [note,n]=held('coordination-note');
+    clock+=600;
+    history.progress(note,n.claim_id,'I have the assignment; coordinating handoff.', 'local-principal',false,'dot');
+    finish(note,n);
     const [job,old]=held('reclaim');
     clock+=200;
     history.abandon(job);
@@ -56,10 +60,10 @@ test('forecast counts the first proven start without guessing from claims or hea
     const beforePreview=history.db.prepare('SELECT total_changes() AS n').get().n;
     const started=forecast();
     assert.equal(history.db.prepare('SELECT total_changes() AS n').get().n,beforePreview);
-    assert.deepEqual(started.claimed,{n:9,p50_ms:1000,p90_ms:1000,insufficient_history:false});
+    assert.deepEqual(started.claimed,{n:10,p50_ms:1000,p90_ms:1000,insufficient_history:false});
     assert.deepEqual(started.started,{n:5,p50_ms:4000,p90_ms:6000,insufficient_history:false});
     assert.deepEqual(started.censored,{expired_unclaimed:0,cancelled_unclaimed:0,
-      claimed_not_started:1,finished_unobserved_start:3});
+      claimed_not_started:1,finished_unobserved_start:4});
     assert.equal(started.window_days,7);
   } finally { history.db.close(); }
 });
