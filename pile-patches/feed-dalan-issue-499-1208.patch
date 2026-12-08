@@ -1,0 +1,78 @@
+diff --git a/src/requester-local-context.mjs b/src/requester-local-context.mjs
+--- a/src/requester-local-context.mjs
++++ b/src/requester-local-context.mjs
+@@ -1,7 +1,8 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
+ import { createHash } from 'node:crypto';
+-import { isLiteralScopePath, withheldRepoPath } from './submission-policy.mjs';
++import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
++import { hasSecretContent } from './redaction.mjs';
+ 
+ export const requesterLocalContextMaxBytes = 256 * 1024;
+ // Independent client-side safety ceiling. A newer owner may advertise a larger
+@@ -19,8 +20,9 @@
+ const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
+ const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
+   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
+ function scan(text) {
+   if (controls.test(text)) fail('context_not_plain_text');
++  if (hasSecretContent(text)) fail('context_sensitive_content');
+ }
+ function checkedPolicy(policy) {
+   if (!policy || policy.error || !Array.isArray(policy.excludedPaths) ||
+@@ -41,7 +43,8 @@
+     fail('context_invalid_selection');
+   const display_name=path.posix.basename(selection).normalize('NFC');
+   if (!nameOK(display_name)) fail('context_unsupported_document');
+-  if (withheldRepoPath(selection,policy.excludedPaths)) fail('context_path_withheld');
++  if (withheldRepoPath(selection,policy.excludedPaths)||matchesCredentialPathTerm(selection,policy.credentialPathTerms))
++    fail('context_path_withheld');
+   let fd;
+   try {
+     if (fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory()) fail('context_invalid_selection');
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -483,8 +483,8 @@
+   };
+   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
+   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
+-  if(hasSecretContent(rendered)&&!(inertOwnerProse&&['dot','muse'].includes(worker))) throw new Error('hard sensitive content exclusion');
++  if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
+   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
+   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
+   for(const candidate of rendered.inputs??[]) {
+     if(!candidate?.github_repo) continue;
+diff --git a/scripts/scope-exclude-test.mjs b/scripts/scope-exclude-test.mjs
+--- a/scripts/scope-exclude-test.mjs
++++ b/scripts/scope-exclude-test.mjs
+@@ -15,11 +15,28 @@
+ import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+ import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
+ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
++import { captureRequesterLocalContext } from '../src/requester-local-context.mjs';
+ 
+ const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
+ const scan = () => ({ files, diffFiles: [], diff: '', symlinks: [] });
+ const task = (scope, extra = {}) => ({ schema_version: 1, request_id: 'req_scope_0001', brief: 'Read the app server and summarize its lifecycle.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'o/codex', base_sha: 'a'.repeat(40) }], scope_paths: scope, ...extra });
++
++await test('an explicitly selected document still honors configured path terms',t=>{
++  const root=fs.realpathSync(fs.mkdtempSync(join(tmpdir(),'dalan-selected-context-')));
++  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
++  const open='public/overview.md', held='Conformance-Blue/overview.md';
++  for(const selection of [open,held]) {
++    const file=join(root,selection);
++    fs.mkdirSync(path.dirname(file),{recursive:true});
++    fs.writeFileSync(file,'ordinary fixture text\n');
++    assert.ok(fs.statSync(file).isFile());
++  }
++  const policy={excludedPaths:[],credentialPathTerms:['conformance-blue']};
++  const capture=selection=>captureRequesterLocalContext({root,selection,policy,localRequester:true});
++  assert.equal(capture(open).text,'ordinary fixture text\n');
++  assert.throws(()=>capture(held),{code:'context_path_withheld'});
++});
+ 
+ await test('a pinned PR review pages ordinary source without revealing known secret files',t=>{
+   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pr-scope-'));
+   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));

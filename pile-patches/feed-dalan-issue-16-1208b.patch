@@ -1,0 +1,215 @@
+diff --git a/scripts/worker-grant-audit-integrity-test.mjs b/scripts/worker-grant-audit-integrity-test.mjs
+index e137861..8bcdd7a 100644
+--- a/scripts/worker-grant-audit-integrity-test.mjs
++++ b/scripts/worker-grant-audit-integrity-test.mjs
+@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
+ import { fileURLToPath } from 'node:url';
+ import { DatabaseSync } from 'node:sqlite';
+ import { randomUUID } from 'node:crypto';
+-import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
++import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, loadEffectiveOwnerWorkers, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
+ import { Store } from '../src/store.mjs';
+ 
+ // Serialization and tamper detection for the grant audit: concurrent writers write one event per real change, a
+@@ -135,6 +135,51 @@ try {
+     assert.equal(afterRecovery.allowsRepo('acme','octo/b'),false);
+   }
+ 
++  // Repair discards authority for every worker, including absent ones.
++  {
++    const t=fresh();dirs.push(t.dir);
++    t.save({workers:{alpha:{repos:[]},beta:{repos:[]}}});
++    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/a');
++    updateWorkerRepoPolicy(t.file,'beta','allow','octo/b');
++    const damaged=fs.readFileSync(t.auditFile,'utf8').replace('octo/a','octo/x')+'torn';
++    fs.writeFileSync(t.auditFile,damaged);
++    t.save({workers:{alpha:{repos:['octo/a']}}});
++    assert.ok(inspectGrantAudit(t.file).integrity_error);
++    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/c');
++    const repaired=fs.readFileSync(t.auditFile,'utf8');
++    assert.ok(repaired.startsWith(damaged+'\n'));
++    assert.equal(t.events().filter(event=>event.source==='authority-reset').length,1);
++    t.save({workers:{alpha:{repos:['octo/c']},beta:{repos:['octo/b']}}});
++    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('beta','octo/b'),false);
++    assert.equal(t.load().allowsRepo('beta','octo/b'),false);
++    assert.equal(t.load().allowsRepo('alpha','octo/c'),true);
++    assert.equal(fs.readFileSync(t.auditFile,'utf8'),repaired);
++    assert.equal(inspectGrantAudit(t.file).integrity_error,null);
++  }
++
++  // With an intact checkpoint and malformed tail, only the named grant changes.
++  {
++    const t=fresh();dirs.push(t.dir);
++    t.save({workers:{alpha:{repos:[]}}});
++    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/a');
++    fs.appendFileSync(t.auditFile,'torn');
++    t.save({workers:{alpha:{repos:['octo/a','octo/b']}}});
++    const before=fs.readFileSync(t.auditFile,'utf8');
++    const sidecar=path.join(t.dir,'workers-audit-checkpoint.sqlite');
++    const checkpoint=fs.readFileSync(sidecar);
++    assert.equal(inspectGrantAudit(t.file).integrity_error,null);
++    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),false);
++    assert.equal(fs.readFileSync(t.auditFile,'utf8'),before);
++    assert.deepEqual(fs.readFileSync(sidecar),checkpoint);
++    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/c');
++    assert.deepEqual(t.events().at(-1).after.repos,['octo/a','octo/c']);
++    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),false);
++    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.alpha.repos,['octo/a','octo/b','octo/c']);
++    updateWorkerRepoPolicy(t.file,'alpha','allow','octo/b');
++    assert.equal(loadEffectiveOwnerWorkers(t.file).allowsRepo('alpha','octo/b'),true);
++    assert.ok(fs.readFileSync(t.auditFile,'utf8').startsWith(before+'\n'));
++  }
++
+   // A pending seed must not overwrite a later audited revocation when the checkpoint becomes untrustworthy.
+   {
+     const t=fresh();dirs.push(t.dir);
+diff --git a/src/workers.mjs b/src/workers.mjs
+index 3d2259b..ad96164 100644
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -369,13 +369,17 @@ function auditedRepoState(workersFile,db) {
+   // revocation exists in the untrusted log, so discard every event as grant authority until owner recovery.
+   const events=integrity_error?[]:history.events;
+   const state=new Map();
+-  for(const event of events) if(event.after.mode==='exact') state.set(event.worker,event.after.repos);
+-  return {auditFile,history,state,checkpoint,integrity_error};
++  let reset=false;
++  for(const event of events) {
++    if(event.source==='authority-reset') {state.clear();reset=true;}
++    else if(event.after.mode==='exact') state.set(event.worker,event.after.repos);
++  }
++  return {auditFile,history,state,checkpoint,integrity_error,reset};
+ }
+ const repoKey=repo=>repo.toLowerCase();
+ const diffRepos=(from,to)=>{const keys=new Set(from.map(repoKey));return to.filter(repo=>!keys.has(repoKey(repo)));};
+ function evaluateGrants(workersFile,current,write,db) {
+-  const {auditFile,history,state,checkpoint,integrity_error}=auditedRepoState(workersFile,db);
++  const {auditFile,history,state,checkpoint,integrity_error,reset}=auditedRepoState(workersFile,db);
+   const applied=new Map(),unaudited=[];
+   let needsWrite=false;
+   for(const [worker,repos] of current) {
+@@ -383,7 +387,7 @@ function evaluateGrants(workersFile,current,write,db) {
+     const added=diffRepos(audited,repos),removed=diffRepos(repos,audited);
+     if(!added.length&&!removed.length) {applied.set(worker,[...repos]);continue;}
+     let recorded=false;
+-    if(write&&history.complete&&!integrity_error) {
++    if(write&&history.complete&&!integrity_error&&!reset) {
+       needsWrite=true;
+       if(db) {
+         try {appendWorkerRepoAudit(auditFile,worker,{mode:'exact',repos:audited},{mode:'exact',repos},'config-reconcile',db);recorded=true;}
+@@ -534,10 +538,9 @@ export function updateWorkerRepoPolicy(file,name,action,repo) {
+   parseRepoPattern(repo);
+   return withAuditLock(file,db=>{
+     const recovered=db?resetAfterIntegrityFailure(file,db):null;
+-    // A repository added by hand since the last load gets its own reconcile event first, so this command's event
+-    // records only the repository the operator named.
+-    if(db) evaluateGrants(file,currentGrants(file),true,db);
+-    const result=applyWorkerRepoPolicy(file,name,action,repo,db);
++    // Audit the explicit operation against effective grants, not raw intent.
++    const {applied}=evaluateGrants(file,currentGrants(file),!!db,db);
++    const result=applyWorkerRepoPolicy(file,name,action,repo,db,applied.get(name)??[]);
+     return recovered?.length?{...result,reset_to_audited:recovered}:result;
+   });
+ }
+@@ -554,7 +557,7 @@ function currentGrants(file) {
+ // current grant, applies only that explicit change, then records a new baseline. Other grants stay denied until
+ // the operator allows them again.
+ function resetAfterIntegrityFailure(file,db) {
+-  const {auditFile,state,integrity_error,history}=auditedRepoState(file,db);
++  const {auditFile,state,integrity_error}=auditedRepoState(file,db);
+   if(!integrity_error) return null;
+   const dropped=[];
+   const journal=readRepoMigration(file);
+@@ -575,21 +578,31 @@ function resetAfterIntegrityFailure(file,db) {
+     }
+     if(dropped.length) writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n');
+   }
+-  if(history.raw) recordCheckpoint(db,auditFile);
+-  else db.prepare('DELETE FROM checkpoint').run();
++  // Keep damaged history as evidence, not authority. The reset and the
++  // requested event share the enclosing checkpoint transaction.
++  const empty={mode:'exact',repos:[]};
++  appendWorkerRepoAudit(auditFile,'unknown',empty,empty,'authority-reset',db);
+   return dropped;
+ }
+-function applyWorkerRepoPolicy(file,name,action,repo,db) {
++function applyWorkerRepoPolicy(file,name,action,repo,db,effective) {
++  const before={mode:'exact',repos:effective};
++  const changed=repos=>{
++    const next=new Map(repos.map(value=>[repoKey(value),value]));
++    if(action==='allow') next.set(repoKey(repo),repo); else next.delete(repoKey(repo));
++    return [...next.values()];
++  };
++  const afterRepos=changed(effective);
++  const same=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
+   if(!fs.existsSync(file)) {
+     const journal=readRepoMigration(file),entry=journal?.entries.find(item=>item.worker===name&&item.kind==='legacy');
+     if(!entry)fail('no workers.json and no seeded repos-only policy; see docs/operations.md#legacy-repository-policy-migration (existing installs: dalan worker migrate-repos; new installs: dalan init --worker NAME)');
+-    const before={mode:'exact',repos:[...entry.repos]},repos=new Map(entry.repos.map(repo=>[repo.toLowerCase(),repo]));
+-    if(action==='allow')repos.set(repo.toLowerCase(),repo);else repos.delete(repo.toLowerCase());
+-    entry.repos=[...repos.values()];
+-    const after={mode:'exact',repos:[...entry.repos]};
+-    if(JSON.stringify(before.repos)===JSON.stringify(after.repos))return after;
+-    commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,
+-      ()=>writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n'),db);
++    const rawBefore=entry.repos;
++    entry.repos=changed(rawBefore);
++    const rawChanged=!same(rawBefore,entry.repos);
++    const after={mode:'exact',repos:afterRepos};
++    if(!rawChanged&&same(before.repos,after.repos))return after;
++    commitRepoPolicyChange(action,auditFileOf(file),name,before,after,
++      ()=>{if(rawChanged)writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n');},db);
+     return after;
+   }
+   const stat=fs.lstatSync(file);
+@@ -600,13 +613,13 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
+   const profile=parseProfile();
+   if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+   const selected=raw.workers[name];
+-  const before=normalizeRepoSettings(selected,name);
+-  const repos=new Map(before.repos.map(r=>[r.toLowerCase(),r]));
+-  if(action==='allow') repos.set(repo.toLowerCase(),repo); else repos.delete(repo.toLowerCase());
+-  selected.repos=[...repos.values()];
+-  const after=parseProfile().repoPolicy(name);
+-  if(JSON.stringify(before.repos)===JSON.stringify(after.repos)) return after;
+-  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,{mode:'exact',repos:before.repos},after,()=>{
++  const rawBefore=normalizeRepoSettings(selected,name).repos;
++  selected.repos=changed(rawBefore);
++  const rawChanged=!same(rawBefore,selected.repos);
++  const after={...parseProfile().repoPolicy(name),repos:afterRepos};
++  if(!rawChanged&&same(before.repos,after.repos)) return after;
++  commitRepoPolicyChange(action,auditFileOf(file),name,before,after,()=>{
++    if(!rawChanged) return;
+     const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+     try {
+       fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
+@@ -619,12 +632,15 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
+ function appendWorkerRepoAudit(auditFile,worker,before,after,source,db) {
+   const event={event_id:randomUUID(),at:new Date().toISOString(),actor:{host_uid:typeof process.getuid==='function'?process.getuid():null},worker,before,after,...(source?{source}:{})};
+   try {
+-    const flags=fs.constants.O_APPEND|fs.constants.O_CREAT|fs.constants.O_WRONLY|(fs.constants.O_NOFOLLOW??0);
++    const flags=fs.constants.O_APPEND|fs.constants.O_CREAT|fs.constants.O_RDWR|(fs.constants.O_NOFOLLOW??0);
+     const fd=fs.openSync(auditFile,flags,0o600);
+     try {
+-      if(!fs.fstatSync(fd).isFile()) throw new Error('audit path is not a regular file');
++      const stat=fs.fstatSync(fd);
++      if(!stat.isFile()) throw new Error('audit path is not a regular file');
+       fs.fchmodSync(fd,0o600);
+-      const bytes=Buffer.from(JSON.stringify(event)+'\n');
++      const tail=Buffer.alloc(1);
++      if(stat.size&&fs.readSync(fd,tail,0,1,stat.size-1)!==1) throw new Error('audit tail could not be read');
++      const bytes=Buffer.from((stat.size&&tail[0]!==10?'\n':'')+JSON.stringify(event)+'\n');
+       for(let offset=0;offset<bytes.length;) {
+         const written=fs.writeSync(fd,bytes,offset,bytes.length-offset);
+         if(!Number.isSafeInteger(written)||written<=0||written>bytes.length-offset) throw new Error('audit append made no valid progress');
+@@ -662,7 +678,9 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
+         if(!/^[0-9a-f-]{36}$/.test(event?.event_id)||typeof event.at!=='string'||!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(event.at)||!Number.isFinite(Date.parse(event.at))||
+           !/^[a-z][a-z0-9_-]{0,31}$/.test(event.worker)||!event.actor||!(event.actor.host_uid===null||Number.isSafeInteger(event.actor.host_uid)&&event.actor.host_uid>=0)||!snapshot(event.before)||!snapshot(event.after)) throw new Error('invalid record');
+         const project=value=>({mode:value.mode,repos:value.repos});
+-        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(event.source==='config-reconcile'?{source:event.source}:{})});
++        const reset=event.source==='authority-reset'&&event.worker==='unknown'&&
++          event.before.mode==='exact'&&event.after.mode==='exact'&&!event.before.repos.length&&!event.after.repos.length;
++        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(reset||event.source==='config-reconcile'?{source:event.source}:{})});
+       } catch {complete=false;error='invalid audit record; history counts are unknown';}
+     }
+     return {events:[...seeded,...events],complete:complete&&!seedError,error:error??seedError,...(keepRaw&&offset===0?{raw:bytes.subarray(0,read)}:{})};

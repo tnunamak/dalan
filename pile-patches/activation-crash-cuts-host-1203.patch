@@ -1,0 +1,237 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 7b5ecea..6075f68 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -48,6 +48,7 @@
+   "node --test scripts/service-update-test.mjs",
+   "node --test scripts/service-update-runtime-test.mjs",
+   "node --test scripts/service-update-journey-test.mjs",
++  "node --test scripts/activation-crash-model.mjs scripts/activation-crash-cuts-test.mjs",
+   "node scripts/service-update-gate-test.mjs",
+   "node --test scripts/service-update-prepared-rollback.test.mjs",
+   "node scripts/one-bridge-workers-e2e.mjs",
+diff --git a/scripts/activation-crash-cuts-test.mjs b/scripts/activation-crash-cuts-test.mjs
+new file mode 100644
+index 0000000..9fcd48d
+--- /dev/null
++++ b/scripts/activation-crash-cuts-test.mjs
+@@ -0,0 +1,115 @@
++// Unit checks here validate the trace contract only. The product gate is
++// `node scripts/activation-crash-cuts-test.mjs --integrated` with an owner runner.
++import assert from 'node:assert/strict';
++import { execFileSync } from 'node:child_process';
++import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
++import { request } from 'node:http';
++import { tmpdir } from 'node:os';
++import { isAbsolute, join, sep } from 'node:path';
++import test from 'node:test';
++
++const before = [
++  'intent', 'stop-accepted', 'stop-receipt', 'candidate-ready',
++  'step-19-before-decision', 'old-restoration-boot', 'manager-restart-before-decision',
++  'delayed-stop-after-launcher-death', 'recovery-owner-replaced',
++];
++const after = [
++  'step-20-after-decision', 'candidate-admission', 'manager-restart-after-decision',
++  'candidate-crash-loop', 'stale-writer-after-decision',
++];
++const WALL_MS = 120_000;
++
++function observedPreview(status, value, expected, trace) {
++  assert.equal(status, 200, 'preview HTTP request did not admit');
++  // The owner runner must expose the actual generation in this non-storing
++  // local preview response, not infer it from launch or durable decision.
++  assert.equal(value?.admitted, true, 'preview reported hold instead of admission');
++  assert.equal(value?.generation, trace[expected + 'Generation'], 'wrong admitting generation');
++  assert.equal(trace.ackedStateRetained, true, 'runner did not observe retained fixture state');
++  assert.equal(trace.staleCommitObserved, false, 'runner observed stale commit');
++}
++
++function readPreview(socketPath, payload, timeout) {
++  return new Promise((resolve, reject) => {
++    const body = JSON.stringify(payload);
++    const req = request({
++      socketPath, method: 'POST', path: '/submit-preview', signal: AbortSignal.timeout(timeout),
++      headers: {'content-type':'application/json', 'content-length': Buffer.byteLength(body)},
++    }, res => {
++      let size = 0;
++      const chunks = [];
++      res.on('data', chunk => {
++        size += chunk.length;
++        if (size > 64 * 1024) res.destroy(new Error('preview response exceeds fixture bound'));
++        else chunks.push(chunk);
++      });
++      res.on('error', reject);
++      res.on('end', () => {
++        try { resolve([res.statusCode, JSON.parse(Buffer.concat(chunks).toString('utf8'))]); }
++        catch (error) { reject(error); }
++      });
++    });
++    req.on('error', reject);
++    req.end(body);
++  });
++}
++
++// The integrated owner runner has two modes:
++//   runner cut CUT SCRATCH: launch a disposable fixture (no live manager),
++//   perform the exact cut, and emit one JSON object with previewSocket,
++//   previewInput, oldGeneration, candidateGeneration, cutObserved,
++//   ackedStateRetained and staleCommitObserved. Return only when the endpoint
++//   is reachable; it must still be a held or admitting real endpoint.
++//   runner cleanup SCRATCH: stop the private manager and every child process.
++// The oracle independently requests admission; the owner must bind these
++// trace fields to the integrated Store/producer and actual durable steps.
++async function integratedCuts(runner) {
++  assert.ok(typeof runner === 'string' && isAbsolute(runner),
++    'integration required: supply an absolute DALAN_ACTIVATION_CANDIDATE_RUNNER');
++  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin' };
++  const run = (args, cwd, timeout) => execFileSync(runner, args, {
++    cwd, timeout, encoding: 'utf8', env, maxBuffer: 64 * 1024,
++  });
++  for (const cut of [...before, ...after]) {
++    const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'dalan-activation-cuts-')));
++    const began = performance.now();
++    try {
++      const trace = JSON.parse(run(['cut', cut, scratch], scratch, WALL_MS));
++      assert.equal(trace.cutObserved, cut, 'runner did not reach the requested durable cut');
++      assert.ok(typeof trace.oldGeneration === 'string' && trace.oldGeneration.length > 0);
++      assert.ok(typeof trace.candidateGeneration === 'string' && trace.candidateGeneration.length > 0);
++      assert.notEqual(trace.oldGeneration, trace.candidateGeneration);
++      const socket = realpathSync(trace.previewSocket);
++      assert.ok(socket.startsWith(scratch + sep) && lstatSync(socket).isSocket(),
++        'preview must use a fixture socket under the private scratch dir');
++      const remaining = Math.floor(WALL_MS - (performance.now() - began));
++      assert.ok(remaining > 0, 'runner exhausted the recovery budget before preview');
++      const [status, value] = await readPreview(socket, trace.previewInput, remaining);
++      assert.ok(performance.now() - began <= WALL_MS, 'preview exceeded the recovery budget');
++      observedPreview(status, value, before.includes(cut) ? 'old' : 'candidate', trace);
++    } finally {
++      run(['cleanup', scratch], scratch, 10_000);
++      rmSync(scratch, { recursive: true, force: true });
++    }
++  }
++}
++
++if (process.argv.includes('--integrated')) {
++  await integratedCuts(process.env.DALAN_ACTIVATION_CANDIDATE_RUNNER);
++  process.stdout.write('All integrated private activation cuts admitted the expected generation.\n');
++} else {
++  test('activation trace contract distinguishes hold, stale generation, and state loss (not product proof)', () => {
++    const trace = {
++      oldGeneration: 'old-fixture', candidateGeneration: 'new-fixture',
++      ackedStateRetained: true, staleCommitObserved: false,
++    };
++    observedPreview(200, { admitted: true, generation: 'old-fixture' }, 'old', trace);
++    observedPreview(200, { admitted: true, generation: 'new-fixture' }, 'candidate', trace);
++    assert.throws(() => observedPreview(200, { admitted: false, generation: 'old-fixture' }, 'old', trace), /hold/);
++    assert.throws(() => observedPreview(200, { admitted: true, generation: 'old-fixture' }, 'candidate', trace), /wrong/);
++    assert.throws(() => observedPreview(200, { admitted: true, generation: 'old-fixture' }, 'old',
++      { ...trace, ackedStateRetained: false }), /retained/);
++    assert.throws(() => observedPreview(200, { admitted: true, generation: 'old-fixture' }, 'old',
++      { ...trace, staleCommitObserved: true }), /stale/);
++  });
++}
+diff --git a/scripts/activation-crash-model.mjs b/scripts/activation-crash-model.mjs
+new file mode 100644
+index 0000000..ff697ed
+--- /dev/null
++++ b/scripts/activation-crash-model.mjs
+@@ -0,0 +1,98 @@
++// Finite activation safety model. One tick is an abstract recovery step, not a wall-clock claim.
++import assert from 'node:assert/strict';
++import test from 'node:test';
++
++const MAX_OLD_TICKS = 4;
++const key = s => JSON.stringify(s);
++const initial = {
++  phase: 'old', admitted: 'old', writer: true, recovery: true,
++  pendingStop: false, ack: false, retained: false, inflight: false,
++  staleTried: false, staleCommitted: false, ticks: 0,
++};
++const preDecision = s => !['decision', 'candidate-admitted'].includes(s.phase);
++
++function steps(s, broken) {
++  const out = [];
++  const add = (name, patch) => out.push([name, { ...s, ...patch }]);
++  if (s.admitted !== 'hold' && !s.inflight) add('claim admitted', { inflight: true });
++  if (s.inflight && !s.ack) add('ack persisted', { ack: true, retained: true, inflight: false });
++  if (s.inflight) add('interrupted claim', { inflight: false });
++  if (!s.staleTried && s.phase !== 'old') {
++    add('stale writer attempts commit', { staleTried: true, staleCommitted: broken === 'stale' });
++  }
++  if (s.writer && s.phase !== 'old') add('authority killed', { writer: false });
++  if (s.recovery) add('recovery helper killed', { recovery: false });
++  else if (broken !== 'dead-recovery') add('independent recovery restarts', { recovery: true });
++
++  if (s.writer) {
++    if (s.phase === 'old' && s.ticks === 0) add('intent durable', { phase: 'intent' });
++    if (s.phase === 'intent') add('StopUnit queued', { phase: 'stop-accepted', pendingStop: true });
++    if (s.phase === 'stop-receipt') add('candidate healthy, still held', { phase: 'candidate-ready' });
++    if (s.phase === 'candidate-ready') {
++      add('candidate decision durable', { phase: 'decision', admitted: 'hold',
++        retained: broken === 'lost-ack' ? false : s.retained });
++    }
++  }
++  if (s.pendingStop) add('StopUnit drains; receipt', { phase: 'stop-receipt', pendingStop: false, admitted: 'hold' });
++
++  if (!s.writer && preDecision(s) && s.phase !== 'old') {
++    // Deadline progress after a pre-decision crash. The fair scheduler
++    // performs an enabled restore step, not an arbitrarily long idle loop.
++    if (!s.recovery && broken !== 'dead-recovery') {
++      add('recovery watchdog tick', { recovery: true, ticks: s.ticks + 1 });
++    } else if (s.pendingStop) {
++      add('drain pending stop before restore', {
++        phase: 'stop-receipt', pendingStop: false, admitted: 'hold', ticks: s.ticks + 1,
++      });
++    } else if (s.recovery && broken !== 'marker-guard') {
++      add('old admits actual request', { phase: 'old', admitted: 'old', ticks: s.ticks + 1 });
++    } else {
++      add('deadline tick without recovery', { ticks: s.ticks + 1 });
++    }
++    // No external operation may repeatedly kill the recovering helper while
++    // its fairness budget is being measured; there is a separate dead-owner control.
++    return out.filter(([name]) => !['recovery helper killed', 'independent recovery restarts', 'StopUnit drains; receipt'].includes(name));
++  }
++  if (s.phase === 'decision' && s.recovery) {
++    add('candidate admitted', { phase: 'candidate-admitted', admitted: 'candidate' });
++    add('candidate never ready; retry retains decision', { admitted: 'hold' });
++  }
++  if (s.phase === 'candidate-admitted') add('candidate crash loop', { phase: 'decision', admitted: 'hold' });
++  return out;
++}
++
++function explore(broken) {
++  const queue = [{ s: initial, trace: [] }];
++  const visited = new Set();
++  for (let i = 0; i < queue.length; i++) {
++    const { s, trace } = queue[i];
++    if (visited.has(key(s))) continue;
++    visited.add(key(s));
++    const failed = s.staleCommitted ? 'NoStaleCommit'
++      : s.ack && !s.retained ? 'NoAcknowledgedStateLoss'
++        : !preDecision(s) && s.admitted === 'old' ? 'NoOldAfterCommit'
++          : !s.writer && preDecision(s) && s.ticks >= MAX_OLD_TICKS && s.admitted !== 'old'
++            ? 'BoundedOldAdmission' : '';
++    if (failed) return { failed, trace, visited: visited.size };
++    for (const [step, next] of steps(s, broken)) queue.push({ s: next, trace: [...trace, step] });
++  }
++  return { failed: '', visited: visited.size };
++}
++
++test('reachable activation model preserves safety and bounded old admission under abstract fairness', () => {
++  const result = explore();
++  assert.equal(result.failed, '', JSON.stringify(result));
++  assert.ok(result.visited > 30, JSON.stringify(result));
++});
++for (const [mutation, violation] of [
++  ['marker-guard', 'BoundedOldAdmission'],
++  ['dead-recovery', 'BoundedOldAdmission'],
++  ['stale', 'NoStaleCommit'],
++  ['lost-ack', 'NoAcknowledgedStateLoss'],
++]) {
++  test(`activation model rejects ${mutation}`, () => {
++    const result = explore(mutation);
++    assert.equal(result.failed, violation, JSON.stringify(result));
++    assert.ok(result.trace.length > 0);
++  });
++}

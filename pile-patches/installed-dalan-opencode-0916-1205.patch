@@ -1,0 +1,51 @@
+diff --git a/integrations/harnesses/opencode/QUALIFICATION.md b/integrations/harnesses/opencode/QUALIFICATION.md
+new file mode 100644
+index 0000000..6df482e
+--- /dev/null
++++ b/integrations/harnesses/opencode/QUALIFICATION.md
+@@ -0,0 +1,24 @@
++# OpenCode custom agent qualification
++
++Pin the exact Dalan package, the installed host executable/version and the
++private disposable service home. The package-only preflight is:
++
++```sh
++node --test scripts/native-opencode-qualification.test.mjs
++```
++
++Once the separate disposable bridge harness is present, first run
++`node --test scripts/disposable-native-bridge.test.mjs` on a host with Unix socket
++support. That proves the controlled Dalan stdio path, not this host. Do not reuse
++ambient production configuration, launch a paid/model-backed run without the
++owner's approval, or interpret a loopback echo or a mock as installed evidence.
++
++At the owner console, select the shipped @dalan agent with only the intended MCP binding and capture its structured offer and recover outputs. Capture host session identity on the same child if available; otherwise record same Dalan handle and do not claim native child persistence.
++
++Complete one inert original job using the fixture's own worker; compare the
++host's structured report receipt and byte digest to the original stored report.
++On an uncertain reply, recover the original. Then complete one explicit follow-up
++with a distinct request/result receipt linked to the same handle or context.
++Record the exact entry, worker and identifiers, native capability observed
++(or explicit unknown), and cleanup. Any absent prerequisite is unqualified,
++not a failing product verdict.
+diff --git a/scripts/native-opencode-qualification.test.mjs b/scripts/native-opencode-qualification.test.mjs
+new file mode 100644
+index 0000000..032c11e
+--- /dev/null
++++ b/scripts/native-opencode-qualification.test.mjs
+@@ -0,0 +1,15 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++const read=path=>readFileSync(new URL('../integrations/harnesses/'+path,import.meta.url),'utf8');
++const contract=JSON.parse(read('shared/contract.json'));
++
++test('OpenCode custom agent: package configuration and original receipt protocol, not installed qualification',()=>{
++  assert.deepEqual(contract.terminal,['report.receipt_id','report.result']);
++  assert.deepEqual(contract.follow,['subagent_id','prior_request_id','assignment.request_id']);
++  const mcp=JSON.parse(read('opencode/mcp.example.json')).mcp;
++  assert.deepEqual(Object.keys(mcp),['dalan']);
++  assert.deepEqual(mcp.dalan.command,['dalan','mcp']);
++  assert.equal(mcp.dalan.type,'local');
++  assert.match(read('opencode/dalan.md'),/mode: subagent/);
++});

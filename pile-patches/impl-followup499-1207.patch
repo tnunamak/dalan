@@ -1,0 +1,228 @@
+diff --git a/scripts/submission-lint-test.mjs b/scripts/submission-lint-test.mjs
+index 8cf0579..78e4317 100644
+--- a/scripts/submission-lint-test.mjs
++++ b/scripts/submission-lint-test.mjs
+@@ -191,7 +191,7 @@ await test('explicit local text is lossless in an ordinary repository-less brief
+     assert.deepEqual(decodeRequesterLocalContext(projected.brief),cap);
+     assert.throws(()=>decodeRequesterLocalContext(projected.brief+'!'),{code:'context_digest_mismatch'});
+     assert.throws(()=>withRequesterLocalContext({...original,objective:'rewrite'},cap),{code:'context_requires_literal_brief'});
+-    assert.throws(()=>captureRequesterLocalContext({...args,root:'/no/such/path',localRequester:false}),{code:'context_local_requester_required'});
++    assert.throws(()=>captureRequesterLocalContext({...args,localRequester:false}),{code:'context_local_requester_required'});
+     assert.throws(()=>captureRequesterLocalContext({...args,selection:file}),{code:'context_invalid_selection'});
+     assert.throws(()=>captureRequesterLocalContext({...args,selection:'../planning.md'}),{code:'context_invalid_selection'});
+     assert.throws(()=>captureRequesterLocalContext({...args,policy:{excludedPaths:['private-folder'],credentialPathTerms:[]}}),{code:'context_path_withheld'});
+@@ -212,7 +212,7 @@ await test('explicit local text is lossless in an ordinary repository-less brief
+     registerSecret(marker);
+     try {
+       fs.writeFileSync(file,marker);
+-      assert.equal(captureRequesterLocalContext(args).text,marker);
++      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_sensitive_content_withheld'});
+     } finally { unregisterSecret?.(marker); }
+     fs.writeFileSync(file,'before');
+     const previous=fs.readSync;
+diff --git a/src/requester-local-context.mjs b/src/requester-local-context.mjs
+index eab60ab..e266f11 100644
+--- a/src/requester-local-context.mjs
++++ b/src/requester-local-context.mjs
+@@ -1,7 +1,8 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
+ import { createHash } from 'node:crypto';
+-import { isLiteralScopePath, withheldRepoPath } from './submission-policy.mjs';
++import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
++import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+ 
+ export const requesterLocalContextMaxBytes = 64 * 1024;
+ const maxBytes = requesterLocalContextMaxBytes;
+@@ -12,8 +13,10 @@ const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+ const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
+ const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
+   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
+-function scan(text) {
++function scan(text, bytes) {
+   if (controls.test(text)) fail('context_not_plain_text');
++  if (artifactSecretRule(bytes) || hasSecretContent(text) || hasCredentialFieldText(text))
++    fail('context_sensitive_content_withheld');
+ }
+ function checkedPolicy(policy) {
+   if (!policy || policy.error || !Array.isArray(policy.excludedPaths) ||
+@@ -33,7 +36,9 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
+     fail('context_invalid_selection');
+   const display_name=path.posix.basename(selection).normalize('NFC');
+   if (!nameOK(display_name)) fail('context_unsupported_document');
+-  if (withheldRepoPath(selection,policy.excludedPaths)) fail('context_path_withheld');
++  if (withheldRepoPath(selection,policy.excludedPaths) ||
++      matchesCredentialPathTerm(selection,policy.credentialPathTerms) ||
++      hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
+   let fd;
+   try {
+     if (fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory()) fail('context_invalid_selection');
+@@ -63,7 +68,7 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
+     let text;
+     try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(selected); }
+     catch { fail('context_invalid_utf8'); }
+-    scan(text);
++    scan(text,selected);
+     return {manifest:{version:1,kind:'requester_text',display_name,encoding:'utf-8',
+       byte_length:selected.length,sha256:digest(selected)},text};
+   } catch(e) {
+@@ -81,8 +86,8 @@ function validate({manifest,text}={}) {
+   if (bytes.length>maxBytes) fail('context_too_large');
+   if (bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
+       new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)!==text) fail('context_digest_mismatch');
+-  scan(manifest.display_name);
+-  scan(text);
++  scan(manifest.display_name,Buffer.from(manifest.display_name));
++  scan(text,bytes);
+   return {manifest:{version:1,kind:'requester_text',display_name:manifest.display_name,encoding:'utf-8',
+     byte_length:bytes.length,sha256:manifest.sha256},text};
+ }
+diff --git a/src/requester-usable-briefs.test.mjs b/src/requester-usable-briefs.test.mjs
+index c8edbf3..91c618a 100644
+--- a/src/requester-usable-briefs.test.mjs
++++ b/src/requester-usable-briefs.test.mjs
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
++import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+ import {captureRequesterLocalContext,decodeRequesterLocalContext,withRequesterLocalContext} from './requester-local-context.mjs';
+@@ -20,6 +20,7 @@ test('64 KiB exact selection and inert filename references preserve authorized o
+     const seed='This is a note about /home/example/example.md and .env, not files to open.\r\n';
+     const text=seed+'z'.repeat(65536-Buffer.byteLength(seed));
+     writeFileSync(join(root,'example.md'),text);writeFileSync(join(root,'secrets.txt'),'benign fixture');
++    mkdirSync(join(root,'vendor.secrets'));writeFileSync(join(root,'vendor.secrets','token-store.md'),'benign fixture');
+     writeFileSync(join(root,'too-large.md'),text+'z');
+     const snap=make('example.md');
+     assert.equal(snap.text,text);
+@@ -63,3 +64,42 @@ test('owner prose cannot grow repository permissions; explicit sensitive scope i
+   assert.deepEqual(validated.scope_paths,['docs/scoped.md']);
+   assert.throws(()=>validateSubmission({...selected,scope_paths:['.env']},{privateOwnerProse:true,scanInput}),/sensitive/);
+ });
++
++test('local context rejects confirmed credential values and honours owner path exclusions',()=>{
++  const root=mkdtempSync(join(tmpdir(),'dalan-context-policy-'));
++  try{
++    writeFileSync(join(root,'notes.md'),'fixture token ghp_'+'A'.repeat(36));
++    writeFileSync(join(root,'planning.md'),'benign fixture');
++    const capture=(selection,policy)=>captureRequesterLocalContext({root,selection,localRequester:true,policy});
++    assert.throws(()=>capture('notes.md',{excludedPaths:[],credentialPathTerms:[]}),
++      x=>x.code==='context_sensitive_content_withheld');
++    assert.throws(()=>capture('planning.md',{excludedPaths:[],credentialPathTerms:['planning']}),
++      x=>x.code==='context_path_withheld');
++    assert.throws(()=>capture('planning.md',{excludedPaths:['planning.md'],credentialPathTerms:[]}),
++      x=>x.code==='context_path_withheld');
++  }finally{rmSync(root,{recursive:true,force:true});}
++});
++
++test('trusted-worker exception covers only ordinary source text under an exact scope',()=>{
++  const secret='ghp_'+'A'.repeat(36);
++  const scanInput=()=>({files:['src/app.js','src/other.js'],diff:'',diffFiles:[],regularFiles:['src/app.js','src/other.js']});
++  const assignment={schema_version:1,request_id:'fixture-exact-source',brief:'Update src/app.js',
++    expected_output:'A patch',execution_scope:'implementation',
++    inputs:[{github_repo:'example/project',base_sha:'a'.repeat(40)}],scope_paths:['src/app.js']};
++  const options={privateOwnerProse:true,worker:'muse',scanInput};
++  const diffFor=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+const fixture = "${secret}";\n`;
++  // Ordinary source text in a complete diff hunk for the exact scoped file is covered.
++  assert.doesNotThrow(()=>validateSubmission({...assignment,brief:`Update src/app.js\n${diffFor('src/app.js')}`},options));
++  assert.doesNotThrow(()=>validateSubmission({...assignment,
++    inputs:[{...assignment.inputs[0],input_patch:diffFor('src/app.js')}]},options));
++  // The same value anywhere else in the rendered assignment is still refused.
++  assert.throws(()=>validateSubmission({...assignment,brief:`Update src/app.js ${secret}`},options),
++    /hard sensitive content exclusion/);
++  assert.throws(()=>validateSubmission({...assignment,expected_output:`A patch ${secret}`},options),
++    /hard sensitive content exclusion/);
++  assert.throws(()=>validateSubmission({...assignment,brief:`Update src/app.js\n${diffFor('src/other.js')}`},options),
++    /hard sensitive content exclusion/);
++  assert.throws(()=>validateSubmission({...assignment,scope_paths:['src'],
++    brief:`Update src/app.js\n${diffFor('src/app.js')}`},options),
++    /hard sensitive content exclusion/);
++});
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 6c26960..dc441a7 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -441,6 +441,61 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
+       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
+   }
+ }
++// Trusted Dot/Muse work may carry ordinary source text unchanged, but only as a
++// complete diff hunk for a file named exactly in scope_paths. That text is already
++// readable under the exact scope; a confirmed credential value anywhere else in
++// the rendered assignment (prose, expected output, an unscoped diff, other fields)
++// still refuses. A directory scope is not an exact scope.
++function exactOrdinarySourceScope(rendered,policyPaths,denyTerms) {
++  const scope=rendered.scope_paths;
++  if(!Array.isArray(scope)||!scope.length) return null;
++  if(scope.some(file=>typeof file!=='string'||!isLiteralScopePath(file)||!codeFile.test(file)||
++      hardSensitiveRepoPath(file)||ownerSensitiveRepoPath(file,policyPaths)||
++      matchesCredentialPathTerm(file,denyTerms))) return null;
++  return new Set(scope);
++}
++function diffHeaderPaths(line,exact) {
++  if(!line.startsWith('diff --git a/')) return null;
++  const rest=line.slice('diff --git a/'.length);
++  for(let i=rest.indexOf(' b/');i>=0;i=rest.indexOf(' b/',i+1)) {
++    if(exact.has(rest.slice(0,i))&&exact.has(rest.slice(i+3))) return true;
++  }
++  return null;
++}
++function stripExactScopedDiffText(text,exact) {
++  if(typeof text!=='string'||!exact) return text;
++  const out=[];let state='prose',headerExact=false,oldLeft=0,newLeft=0,hunk=null;
++  const closeHunk=complete=>{if(!hunk)return;
++    if(complete&&hunk.exact) out.push(hunk.header,...hunk.lines.map(l=>l[0]==='\\'?l:l[0]));
++    else out.push(hunk.raw,...hunk.lines);
++    hunk=null;};
++  for(const line of text.split('\n')) {
++    if(hunk&&(oldLeft>0||newLeft>0)) {
++      const kind=line[0];
++      if(line==='\\ No newline at end of file') {hunk.lines.push(line);continue;}
++      if(kind===' '&&oldLeft>0&&newLeft>0) {oldLeft--;newLeft--;hunk.lines.push(line);continue;}
++      if(kind==='-'&&oldLeft>0) {oldLeft--;hunk.lines.push(line);continue;}
++      if(kind==='+'&&newLeft>0) {newLeft--;hunk.lines.push(line);continue;}
++      closeHunk(false);state='prose';headerExact=false;
++    } else if(hunk&&line==='\\ No newline at end of file') {hunk.lines.push(line);continue;}
++    else closeHunk(true);
++    const header=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(.*)$/.exec(line);
++    if(line.startsWith('diff --git ')) {state='file';headerExact=!!diffHeaderPaths(line,exact);}
++    else if(header&&state==='file') {hunk={raw:line,header:line.slice(0,line.length-header[3].length),lines:[],exact:headerExact};oldLeft=Number(header[1]??1);newLeft=Number(header[2]??1);continue;}
++    else if(state==='file'&&!diffMeta.test(line)) {state='prose';headerExact=false;}
++    out.push(line);
++  }
++  closeHunk(!(oldLeft>0||newLeft>0));
++  return out.join('\n');
++}
++function renderedWithoutExactScopedSource(rendered,exact) {
++  if(!exact) return rendered;
++  return {...rendered,brief:stripExactScopedDiffText(rendered.brief,exact),
++    ...(Array.isArray(rendered.inputs)
++      ?{inputs:rendered.inputs.map(input=>input&&typeof input.input_patch==='string'
++          ?{...input,input_patch:stripExactScopedDiffText(input.input_patch,exact)}:input)}
++      :{})};
++}
+ // Only the private continuing owner route selects this mode. Inert prose
+ // cannot grow a repository allow-list; actual declarations still use all normal
+ // repository/path policy, input-patch checks, worker authority and exclusions.
+@@ -475,7 +530,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+   };
+   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
+   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
+-  if(hasSecretContent(rendered)&&!(inertOwnerProse&&['dot','muse'].includes(worker))) throw new Error('hard sensitive content exclusion');
++  const exactSourceScope=inertOwnerProse&&['dot','muse'].includes(worker)
++    ?exactOrdinarySourceScope(rendered,p.sensitive_paths,denyTerms):null;
++  if(hasSecretContent(renderedWithoutExactScopedSource(rendered,exactSourceScope))) throw new Error('hard sensitive content exclusion');
+   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
+   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
+   for(const candidate of rendered.inputs??[]) {
+@@ -795,7 +852,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+       }
+     }
+     const patch=[scan.diff,input.input_patch||''].join('\n');
+-    if(secretContent.test(patch)) throw new Error('hard sensitive patch content exclusion');
++    if(secretContent.test(exactSourceScope?stripExactScopedDiffText(patch,exactSourceScope):patch)) throw new Error('hard sensitive patch content exclusion');
+     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
+     codeInDiffFences(patch,inspectCode);
+     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {

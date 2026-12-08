@@ -1,0 +1,189 @@
+diff --git a/scripts/dalan-catalog-test.mjs b/scripts/dalan-catalog-test.mjs
+--- a/scripts/dalan-catalog-test.mjs
++++ b/scripts/dalan-catalog-test.mjs
+@@ -6,8 +6,12 @@
+ import {spawn,spawnSync} from 'node:child_process';
+ import http from 'node:http';
+ import {DatabaseSync} from 'node:sqlite';
+-
+-const root=path.resolve(new URL('..',import.meta.url).pathname);
++import {SOCKET_PATH_LIMIT} from '../src/admin-socket.mjs';
++
++const root=path.resolve(new URL('..',import.meta.url).pathname);
++// Linux's socket path limit is bytes, not characters, and the fixture adds
++// profile folders below HOME. Keep the randomized private root short on Linux.
++const catalogFixturePrefix=(platform=process.platform,tmp=os.tmpdir())=>path.join(platform==='linux'?'/tmp':tmp,'dc-');
+ const packageVersion=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+ // The parent fixture holds the tools that must survive an upgrade. The earlier notification alias is not among them: it was removed,
+ // and `notify_owner` is the only notification tool.
+@@ -27,15 +31,23 @@
+ for(const [index,tool] of parentTools.entries())if(announced[tool.name])parentTools[index]=announced[tool.name](tool);
+ const frozen=schemas(parentTools);
+ 
+-// This is an explicit opt-in upgrade: no claim is made that an unchanged install keeps T3 enabled.
+-test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:45000},async()=>{
+- const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-catalog-')),running=new Set(),notices=[];
++test('Linux catalog fixtures do not inherit a long temporary directory',()=>{
++  const prefix=catalogFixturePrefix('linux','/fixture/'+ 'very-long-'.repeat(20));
++  const longest=path.join(prefix+'ABCDEF','without-t3-capability','.local/share/dot-bridge/admin.sock');
++  assert.ok(Buffer.byteLength(longest)<=107);
++});
++
++// This is an explicit opt-in upgrade: no claim is made that an unchanged install keeps T3 enabled.
++test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:45000},async()=>{
++ const scratch=fs.mkdtempSync(catalogFixturePrefix()),running=new Set(),notices=[];
+  const ntfy=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;notices.push(body);res.end('ok');});
+  await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
+  const t3Stub=path.join(scratch,'t3code');
+  fs.writeFileSync(t3Stub,'#!/usr/bin/env node\nrequire("fs").writeFileSync(require("path").join(process.env.HOME,"t3-called"),"called");process.exit(99);\n',{mode:0o755});
+  const notice=(server,name,text)=>server.rpc('tools/call',{name,arguments:{text},_meta:{'dot-bridge/idempotencyKey':'upgrade-notice'}});
+  async function start(codeRoot,home,profile,enable,extra={}) {
++  if(process.platform==='linux')assert.ok(Buffer.byteLength(path.join(home,'.local/share/dot-bridge/admin.sock'))<=SOCKET_PATH_LIMIT,
++    'Linux catalog fixture should fit the ordinary admin socket path without its production fallback');
+   const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DOT_BRIDGE_T3CODE_BIN:t3Stub,...extra};
+   if(enable!==undefined)env[profile==='questions-v1'?'DOT_BRIDGE_ENABLE_T3_TOOLS':'DALAN_ENABLE_T3_TOOLS']=enable;
+   const child=spawn(process.execPath,['src/server.mjs'],{cwd:codeRoot,env,stdio:['ignore','pipe','pipe']});running.add(child);
+@@ -132,7 +144,7 @@
+ 
+ test('invalid reverse-control values fail before serving',()=>{
+  for(const value of ['yes','']) {
+-  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bad-t3-'));
++  const home=fs.mkdtempSync(catalogFixturePrefix());
+   try {
+    const result=spawnSync(process.execPath,['src/server.mjs'],{cwd:root,env:{HOME:home,DALAN_LEGACY_PROFILE:'1',PATH:process.env.PATH,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1',DALAN_ENABLE_T3_TOOLS:value},encoding:'utf8',timeout:5000});
+    assert.notEqual(result.status,0);assert.match(result.stderr,/DALAN_ENABLE_T3_TOOLS must be 0 or 1/);assert(!result.stdout.includes('MCP listening'));
+diff --git a/scripts/prepared-node-modules-test.mjs b/scripts/prepared-node-modules-test.mjs
+--- a/scripts/prepared-node-modules-test.mjs
++++ b/scripts/prepared-node-modules-test.mjs
+@@ -156,8 +156,14 @@
+     assert.deepEqual(fs.readFileSync(marker2,'utf8').split('\n').slice(0,2),[fs.realpathSync(fake.cli),'ci'],label); fs.rmSync(marker2);
+   }
+   const wrapperOnly = fakeNode('wrapper-only',{});
+-  assert.equal(npmCliPath({ execPath: wrapperOnly.execPath, env: env2 }), path.join(path.dirname(wrapperOnly.execPath),'npm'));
+-  assert.throws(()=>prepareNodeModules(fakeSrc,{ cacheDir: path.join(root,'cache-wrapper-only'), execPath: wrapperOnly.execPath, env: env2 }), error => error.code==='dependencies_install_failed');
++  const missingCli = error => error.code==='dependencies_install_failed' && /npm JavaScript entry point not found/.test(error.message);
++  assert.throws(()=>npmCliPath({ execPath: wrapperOnly.execPath, env: env2 }), missingCli);
++  assert.throws(()=>prepareNodeModules(fakeSrc,{ cacheDir: path.join(root,'cache-wrapper-only'), execPath: wrapperOnly.execPath, env: env2 }), missingCli);
++  assert.equal(fs.existsSync(marker2),false,'no npm entry ran without a JavaScript entry point');
++  const sibling=path.join(path.dirname(wrapperOnly.execPath),'npm');
++  fs.writeFileSync(sibling,'#!/usr/bin/env node\n// inert JavaScript npm fixture\n',{mode:0o755});
++  assert.equal(npmCliPath({execPath:wrapperOnly.execPath,env:env2}),fs.realpathSync(sibling),
++    'an ordinary JavaScript npm sibling remains supported');
+   // `npm_execpath` (set when a running npm started this process) wins over the install layout, but only if it is npm's own entry.
+   const running = fakeNode('running',{cli:'lib/node_modules/npm/bin/npm-cli.js'}), other = path.join(root,'other','npm-cli.js');
+   fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other,fakeNpmCli);
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -291,7 +291,7 @@
+   "node --test scripts/terminal-safe-invisible-test.mjs",
+   "node --test scripts/dalan-get-human-test.mjs",
+   "node --test scripts/connect-approve-miss-test.mjs",
+-  "node --test scripts/admin-socket-path-test.mjs",
++  "node --test scripts/admin-socket-path-test.mjs src/as-files.test.mjs",
+   "node --test scripts/owner-report-credential-mask-test.mjs",
+   "node scripts/cancel-if-queued-test.mjs",
+   "node scripts/narrow-supersede-test.mjs",
+diff --git a/src/as-files.mjs b/src/as-files.mjs
+--- a/src/as-files.mjs
++++ b/src/as-files.mjs
+@@ -53,7 +53,15 @@
+   if(createOnly) {
+     try { fs.linkSync(temp, file); }
+     finally { fs.rmSync(temp, { force: true }); }
+-  } else fs.renameSync(temp, file);
++  } else {
++    try { fs.renameSync(temp, file); }
++    catch (error) {
++      // Publication failed: remove only our unpublished sibling, without
++      // replacing the original file or masking the rename failure.
++      try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
++      throw error;
++    }
++  }
+   const dirFd = fs.openSync(path.dirname(file), 'r');
+   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+ }
+diff --git a/src/as-files.test.mjs b/src/as-files.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/as-files.test.mjs
+@@ -0,0 +1,39 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { writeAtomic } from './as-files.mjs';
++
++for(const cleanupFails of [false,true]) test(
++  cleanupFails?'atomic publication reports the original rename error even if cleanup cannot remove the sibling':'atomic publication removes its sibling after rename fails and leaves the original intact',
++  t=>{
++    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-atomic-fixture-'));
++    const remove=fs.rmSync.bind(fs), file=path.join(dir,'value');
++    t.after(()=>remove(dir,{recursive:true,force:true}));
++    fs.writeFileSync(file,'old',{mode:0o600});
++    const failure=Object.assign(new Error('fixture rename refused'),{code:'EIO'});
++    let staged=null;
++    t.mock.method(fs,'renameSync',(temp,destination)=>{
++      assert.equal(destination,file);
++      assert.equal(path.dirname(temp),dir);
++      assert.equal(fs.readFileSync(temp,'utf8'),'new');
++      assert.equal(fs.statSync(temp).mode&0o777,0o600);
++      staged=temp;
++      throw failure;
++    });
++    let cleanupAttempted=false;
++    const originalRemove=fs.rmSync;
++    t.mock.method(fs,'rmSync',(target,...args)=>{
++      if(target===staged) {
++        cleanupAttempted=true;
++        if(cleanupFails)throw Object.assign(new Error('fixture cleanup refused'),{code:'EACCES'});
++      }
++      return originalRemove(target,...args);
++    });
++    assert.throws(()=>writeAtomic(file,'new'),error=>error===failure);
++    assert.equal(fs.readFileSync(file,'utf8'),'old');
++    assert.equal(cleanupAttempted,true);
++    assert.equal(fs.existsSync(staged),cleanupFails);
++    if(!cleanupFails)assert.deepEqual(fs.readdirSync(dir),['value']);
++  });
+diff --git a/src/prepared-node-modules.mjs b/src/prepared-node-modules.mjs
+--- a/src/prepared-node-modules.mjs
++++ b/src/prepared-node-modules.mjs
+@@ -187,17 +187,30 @@
+ }
+ // The `npm` file beside Node is not always JavaScript: mise installs a Bash wrapper there, and
+ // running that wrapper under Node fails before npm starts. Find npm's own JavaScript entry point:
+-// the running npm (`npm_execpath`), then the layouts Node installers use, then the sibling file.
++// the running npm (`npm_execpath`), then the layouts Node installers use, then a JavaScript sibling.
++// Do not execute or parse shell wrappers: npm always runs under the selected Node binary.
+ export function npmCliPath({ execPath = process.execPath, env = process.env } = {}) {
+   const binDir = path.dirname(execPath);
+   const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
+   const entry = file => { const resolved = real(file); return resolved && fs.statSync(resolved).isFile() ? resolved : null; };
+   const fromEnv = env.npm_execpath && path.basename(env.npm_execpath) === 'npm-cli.js' ? entry(env.npm_execpath) : null;
+   const sibling = path.join(binDir, 'npm');
+-  return fromEnv
+-    ?? entry(path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+-    ?? entry(path.join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+-    ?? (path.basename(real(sibling) ?? '') === 'npm-cli.js' ? real(sibling) : sibling);
++  const known = fromEnv
++    ?? entry(path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'))
++    ?? entry(path.join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
++  if(known)return known;
++  const direct = entry(sibling);
++  if(direct && path.basename(direct)==='npm-cli.js')return direct;
++  if(direct) {
++    const fd=fs.openSync(direct,'r');
++    try {
++      const prefix=Buffer.alloc(128);
++      const count=fs.readSync(fd,prefix,0,prefix.length,0);
++      if(/^#!\/usr\/bin\/env node\r?\n/.test(prefix.subarray(0,count).toString('utf8')))return direct;
++    } finally { fs.closeSync(fd); }
++  }
++  throw failure('dependencies_install_failed',
++    'npm JavaScript entry point not found for the selected Node; use a Node installation with npm-cli.js');
+ }
+ export function resolvePreparedNodeModules(sourceDir, options = {}) {
+   const input = inputs(sourceDir);

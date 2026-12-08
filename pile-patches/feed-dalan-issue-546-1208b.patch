@@ -1,0 +1,200 @@
+diff --git a/scripts/check-test-paths-test.mjs b/scripts/check-test-paths-test.mjs
+index dcff52f..cf06e00 100644
+--- a/scripts/check-test-paths-test.mjs
++++ b/scripts/check-test-paths-test.mjs
+@@ -13,7 +13,7 @@ process.env.HOME = home;
+ process.env.DOT_BRIDGE_WORKSPACE_ROOT = path.join(home, 'work');
+ const checksFile = path.join(home, 'checks.json');
+ process.env.DOT_BRIDGE_CHECKS_FILE = path.join(home, 'none.json');
+-const { availableChecks, detectCheck, argvNamesPath, argvTestFiles } = await import('../src/projects.mjs');
++const { availableChecks, detectCheck, argvNamesPath, argvTestFiles, normalizeCheck, selectCheckTestFiles } = await import('../src/projects.mjs');
+ const { filesNamedById } = await import('../src/check-lint.mjs');
+ const { Store } = await import('../src/store.mjs');
+ const { Workspace } = await import('../src/workspace.mjs');
+@@ -36,6 +36,18 @@ try {
+   const drifted = fixture({ focused: { argv: [NODE, '--test', 'tests/a.test.mjs'], test_paths: ['tests/a.test.mjs', 'tests/b.test.mjs'] } });
+   assert.throws(() => availableChecks('o/r', drifted), /invalid check metadata/);
+   assert.throws(() => detectCheck('o/r', drifted, 'focused'), /invalid check metadata/);
++  const template=normalizeCheck({argv:[NODE,'--test','{test_files}'],test_path_globs:['tests/**/*.test.mjs']},'changed-tests');
++  const present=p=>['tests/a.test.mjs','tests/deep/b.test.mjs','docs/c.test.mjs'].includes(p);
++  const selected=selectCheckTestFiles(template,undefined,['README.md','docs/c.test.mjs','tests/a.test.mjs','tests/deep/b.test.mjs'],present);
++  assert.deepEqual(selected.argv,[NODE,'--test','--','./tests/a.test.mjs','./tests/deep/b.test.mjs']);
++  assert.deepEqual(selected.test_paths,['tests/a.test.mjs','tests/deep/b.test.mjs']);
++  assert.deepEqual(selectCheckTestFiles(template,['tests/deep/b.test.mjs'],[],present).test_paths,['tests/deep/b.test.mjs']);
++  for(const invalid of [[],['docs/c.test.mjs'],['tests/../tests/a.test.mjs'],['tests/*.mjs'],['tests/a.test.mjs','tests/a.test.mjs']])
++    assert.throws(()=>selectCheckTestFiles(template,invalid,[],present),/check_test_files_invalid/);
++  assert.throws(()=>selectCheckTestFiles(template,undefined,[],present),/check_test_files_invalid/);
++  assert.throws(()=>selectCheckTestFiles(detectCheck('o/r',ok,'focused'),['tests/a.test.mjs'],[],present),/check_test_files_not_supported/);
++  assert.throws(()=>normalizeCheck({argv:['bash','-c','{test_files}'],test_path_globs:['tests/*.mjs']},'unsafe'),/invalid test-file template/);
++  assert.throws(()=>normalizeCheck({argv:[NODE,'--test','{test_files}'],test_path_globs:['tests/*.mjs']}),/invalid test-file template/);
+   await import('./require-host-checks.mjs');
+ 
+   // Run: the declared file is missing from the checkout, so nothing runs.
+diff --git a/src/projects.mjs b/src/projects.mjs
+index e4474ff..875364a 100644
+--- a/src/projects.mjs
++++ b/src/projects.mjs
+@@ -327,6 +327,34 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
+   }, id);
+ }
+ 
++const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
++const segments=p=>p.split('/').every(x=>x&&x!=='.'&&x!=='..'&&x.toLowerCase()!=='.git');
++const testPath=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_][A-Za-z0-9_.@/-]*\.(?:[cm]?[jt]s)$/.test(p)&&segments(p);
++const testGlob=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_*][A-Za-z0-9_.@/*?-]*$/.test(p)&&segments(p);
++
++function normalizeTestTemplate(check,id) {
++  if(check.test_path_globs===undefined&&!check.argv.some(a=>a.includes(TEST_SLOT))) return {};
++  const globs=check.test_path_globs;
++  // Only direct Node test execution. The owner controls options; the slot is a final argv element.
++  if(id==='default'||check.test_paths!==undefined||!['node','/runtime/node'].includes(check.argv[0])||
++      !check.argv.includes('--test')||check.argv.at(-1)!==TEST_SLOT||check.argv.slice(0,-1).some(a=>a.includes(TEST_SLOT))||
++      !Array.isArray(globs)||!globs.length||globs.length>MAX_SELECTED_TESTS||!globs.every(testGlob))
++    throw new Error(`invalid test-file template ${id}`);
++  return {test_path_globs:[...new Set(globs)]};
++}
++export function selectCheckTestFiles(spec,named,changed,present) {
++  if(!spec.test_path_globs) {
++    if(named!==undefined) throw new Error('check_test_files_not_supported');
++    return spec;
++  }
++  const permitted=p=>testPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
++  const candidates=named===undefined?changed.filter(p=>permitted(p)&&present(p)):named;
++  if(!Array.isArray(candidates)||!candidates.length||candidates.length>MAX_SELECTED_TESTS||
++      new Set(candidates).size!==candidates.length||!candidates.every(p=>permitted(p)&&present(p)))
++    throw new Error('check_test_files_invalid: choose 1 to 16 existing permitted test files');
++  return {...spec,argv:[...spec.argv.slice(0,-1),'--',...candidates.map(p=>'./'+p)],test_paths:[...candidates],test_paths_reason:null};
++}
++
+ export function normalizeCheck(check, id = 'default', derived = {}) {
+   if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
+   if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
+@@ -348,6 +376,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
+     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
+     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
+     readiness_argv: check.readiness_argv || null,
++    ...normalizeTestTemplate(check,id),
+     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
+   };
+ }
+diff --git a/src/server.mjs b/src/server.mjs
+index ae46c2f..f72dd2c 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -661,7 +661,7 @@ const tools = [
+   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
+   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
+   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
+-  { name:'run_check',description:'Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:schema({request_id:string,claim_id:string,check_id:string},['request_id','claim_id','check_id']) },
++  { name:'run_check',description:'Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:schema({request_id:string,claim_id:string,check_id:string,test_files:{type:'array',minItems:1,maxItems:16,items:{type:'string',maxLength:384}}},['request_id','claim_id','check_id']) },
+   { name:'workspace_result',description:'Read the current diff, available_checks, check receipts, and artifact references.',inputSchema:schema({request_id:string,claim_id:string},['request_id','claim_id']) },
+   { name:'artifact_chunk',description:'Upload a sealed artifact for any claimed assignment, including read-only assignments.',inputSchema:schema({request_id:string,claim_id:string,artifact_id:string,offset:{type:'integer',minimum:0},data_base64:string,final:{type:'boolean'},sha256:{type:'string',pattern:'^[a-fA-F0-9]{64}$'}},['request_id','claim_id','artifact_id','offset','data_base64']) },
+   { name:'t3_thread_list',description:'List T3 threads across projects or filter by project/cwd and status.',inputSchema:schema({projectId:threadId,cwd:short,workspaceMode:short,status:{type:'string',enum:['active','settled','all']}}) },
+@@ -1934,7 +1934,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+       return patchResult;
+     }
+-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
++    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,a.test_files);
+     case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
+     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
+   }
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index 75d45d3..a0626ad 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
+ import { checkOutcome } from './lifecycle.mjs';
+ import { checkResponse } from './check-response.mjs';
+ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
+-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
++import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
+ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
+ import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+ import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
+@@ -1195,7 +1195,7 @@ export class Workspace {
+       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
+     return evidence;
+   }
+-  async check(requestId,claimId,subject,checkId,worker='dot') {
++  async check(requestId,claimId,subject,checkId,worker='dot',testFiles) {
+     const context=this.context(requestId,claimId,subject,false,worker);
+     const filtered=isFilteredHostRead(context.a.assignment);
+     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
+@@ -1215,6 +1215,9 @@ export class Workspace {
+     const readiness=hostReadiness();
+     if(!readiness.ready) return refuse(`host_execution (${readiness.reason})`);
+     if(this.activeChecks.has(requestId)) {
++      // A template run's ID cannot be reused for a different test selection.
++      if(testFiles!==undefined||hostCheckAuthorization(inputForPolicy.github_repo,checkId,null,context.a.assignment).spec?.test_path_globs)
++        throw new Error('check already running; poll workspace_result');
+       const row=this.store.db.prepare("SELECT * FROM check_jobs WHERE request_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId);
+       const workspace=this.store.db.prepare('SELECT path,base_sha FROM workspaces WHERE request_id=?').get(requestId);
+       if(row?.claim_id===claimId&&row.check_id===checkId&&workspace&&row.diff_sha256===this.diff(workspace.path,workspace.base_sha).sha256) return {check_run_id:row.id,status:'running'};
+@@ -1224,15 +1227,26 @@ export class Workspace {
+     const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
+     const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
+     if(namedAuthorization?.refusal) return refuse(namedAuthorization.refusal);
+-    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),spec=origin?.spec;
+-    if(!spec) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
++    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),template=origin?.spec;
++    if(!template) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
+     let currentAvailable;
+     try { currentAvailable=availableChecks(input.github_repo,dir); }
+     catch { return refuse('host_check_metadata_unavailable: current check metadata cannot be read'); }
+     if(!named&&!currentAvailable.includes(checkId)) return refuse('host_check_not_available: this check is not in the current metadata catalog');
+-    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,spec,a.assignment);
++    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,template,a.assignment);
+     if((!named&&origin.from!=='owner_config')||ownerAuthorization.refusal) return refuse(ownerAuthorization.refusal||'host_check_owner_definition_required: this check has no current owner-configured definition');
+     // A declared test path that is not in this checkout would make the command run a different set than the check promises: refuse before anything runs.
++    let preDiff=null,preDiffError=null,spec;
++    try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
++    try {
++      const policy=template.test_path_globs?sensitivePolicyPaths():null;
++      const root=template.test_path_globs?fs.realpathSync(dir):null;
++      spec=selectCheckTestFiles(template,testFiles,preDiff?.paths??[],rel=>{
++        if(policy.error||isSensitiveRepoPath(rel,policy.paths)||a.assignment.scope_excluded?.some(entry=>rel===entry.path||rel.startsWith(entry.path+'/'))) return false;
++        const target=path.join(root,rel);
++        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
++      });
++    } catch(error) {return refuse(error.message);}
+     const missingTestPath=missingDeclaredTestPath(dir,spec,origin);
+     if(missingTestPath) {
+       const error=`check_test_path_missing: ${missingTestPath}`;
+@@ -1253,7 +1267,6 @@ export class Workspace {
+     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
+     const checkRunId=`check_${randomUUID()}`;
+     // A diff that git cannot produce (an unreadable path) is recorded as unavailable; the check still runs and its row is kept.
+-    let preDiff=null,preDiffError=null;try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
+     const diffSha=preDiff?.sha256??'unavailable';
+     let baseTree=null;try{baseTree=git(['-C',dir,'rev-parse','--verify',`${input.base_sha}^{tree}`]).trim();}catch{}
+     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
+@@ -1281,10 +1294,10 @@ export class Workspace {
+       // One service reservation and one cumulative envelope cover preparation,
+       // install and check. Mutations stay in the private tmpfs execution copy.
+       assertCurrentAuthority();
+-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,spec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
++      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+       if(launchRefusal) throw new Error(launchRefusal);
+       await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
+-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:spec,cancelled:()=>{
++      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
+         try { assertCurrentAuthority(); return false; } catch { return true; }
+       }});
+       hostInvoked=!hosted.notStarted;
+@@ -1458,6 +1471,15 @@ export class Workspace {
+       const missing=missingNamedTarget(dir,expectedSpec);
+       if(missing) throw new Error(`check_test_path_missing: ${missing}`);
+     }
++    if(expectedSpec?.test_path_globs) {
++      const checkout=fs.realpathSync(dir), policy=sensitivePolicyPaths();
++      const candidate=selectCheckTestFiles(expectedSpec,spec.test_paths,[],rel=>{
++        if(policy.error||isSensitiveRepoPath(rel,policy.paths)) return false;
++        const target=path.join(checkout,rel);
++        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
++      });
++      if(JSON.stringify(candidate.argv)!==JSON.stringify(command)) throw new Error('check_test_files_changed_before_launch');
++    }
+     const budgets=parseHostBudget(spec.host_budget);
+     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
+     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);

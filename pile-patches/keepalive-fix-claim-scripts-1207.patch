@@ -1,0 +1,160 @@
+diff --git a/scripts/claim-hint-test.mjs b/scripts/claim-hint-test.mjs
+--- a/scripts/claim-hint-test.mjs
++++ b/scripts/claim-hint-test.mjs
+@@ -19,7 +19,10 @@
+   now=START;
+   return s;
+ };
+-const claim=(s,id)=>s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
++const claim=(s,id)=>{
++  const held=s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
++  assert.equal(s.recordSuccessfulClaimWork(id,held.claim_id,'subject','dot'),true,'synthetic work frees an unstarted slot, not a lane');
++};
+ const suggested=s=>s.nextQueued(s.freeLanes('subject','dot',CAP,CAP),null,'dot').next_queued?.length??0;
+ 
+ try {
+diff --git a/scripts/claims-admin-e2e.mjs b/scripts/claims-admin-e2e.mjs
+--- a/scripts/claims-admin-e2e.mjs
++++ b/scripts/claims-admin-e2e.mjs
+@@ -71,16 +71,33 @@
+   assert.equal(liveGet.error,undefined);
+   assert.equal(liveGet.request_id,id);
+   assert.equal(liveGet.status,'claimed');
+-  const renewed=claimRow(id);
+-  assert.deepEqual(authority(renewed).slice(0,4),authority(beforePassive).slice(0,4));
+-  assert.equal(renewed.lease_ms,beforePassive.lease_ms);
+-  assert.ok(Date.parse(renewed.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
+-  assert.ok(Date.parse(renewed.lease_deadline_at)>Date.parse(beforePassive.lease_deadline_at),'worker get did not renew the exact lease');
+-  backdate(id,30*60000);let lease=claimRow(id).last_claim_activity_at;
+-  const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
+-  assert.equal(progressed.recorded,true,JSON.stringify(progressed));
+-  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(lease),'progress did not extend the lease');
+-  pass('operator claims is passive; exact worker get and progress renew activity');
++  const touched=claimRow(id);
++  assert.deepEqual(authority(touched).slice(0,4),authority(beforePassive).slice(0,4));
++  assert.equal(touched.lease_ms,beforePassive.lease_ms);
++  assert.ok(Date.parse(touched.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
++  assert.equal(liveGet.claim_lease.renewed,false);
++  assert.equal(touched.lease_deadline_at,beforePassive.lease_deadline_at,'worker get must not extend the exact lease');
++
++  backdate(id,30*60000);
++  const beforePing=claimRow(id);
++  const progressed=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working'});
++  assert.equal(progressed.recorded,true,JSON.stringify(progressed));
++  assert.ok(Date.parse(claimRow(id).last_claim_activity_at)>Date.parse(beforePing.last_claim_activity_at),'progress did not record activity');
++  assert.equal(claimRow(id).lease_deadline_at,beforePing.lease_deadline_at,'progress without work evidence must not extend the lease');
++
++  assert.equal(side.recordSuccessfulClaimWork(id,c1.claim_id,'local-principal','dot'),true,'record inert successful work on the exact fixture grant');
++  const worked=claimRow(id);
++  assert.ok(Date.parse(worked.lease_deadline_at)>Date.parse(beforePing.lease_deadline_at),'successful work did not extend the lease');
++  const getAfterWork=await tool('get',{request_id:id,claim_id:c1.claim_id});
++  assert.equal(getAfterWork.claim_lease.renewed,false);
++  assert.equal(claimRow(id).lease_deadline_at,worked.lease_deadline_at,'worker get still must not extend the lease after work');
++
++  backdate(id,30*60000);
++  const beforeWorkingProgress=claimRow(id);
++  const workingProgress=await tool('progress',{request_id:id,claim_id:c1.claim_id,note:'working after fixture work'});
++  assert.equal(workingProgress.recorded,true,JSON.stringify(workingProgress));
++  assert.ok(Date.parse(claimRow(id).lease_deadline_at)>Date.parse(beforeWorkingProgress.lease_deadline_at),'progress with recent work did not extend the lease');
++  pass('operator claims is passive; worker get and unsupported progress record activity without extending the lease; work-backed progress renews');
+ 
+   // expired lease: listed as expired, then another claimant takes over; the stale holder is fenced at the MCP boundary
+   backdate(id,3600000+1000);
+@@ -92,7 +109,7 @@
+   if(listed.length===0)assert.equal(side.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status,'queued');
+   const taken=await tool('claim',{request_id:id,claimant:'second-process'});
+   assert.equal(taken.epoch,2);assert.notEqual(taken.claim_id,c1.claim_id);
+-  backdate(id,10*60000);lease=claimRow(id).last_claim_activity_at;
++  backdate(id,10*60000);const lease=claimRow(id).last_claim_activity_at;
+   const beforeStaleRead=authority(claimRow(id));
+   const staleGet=await tool('get',{request_id:id,claim_id:c1.claim_id});
+   assert.equal(staleGet.error,undefined);
+diff --git a/scripts/claim-hint-server-test.mjs b/scripts/claim-hint-server-test.mjs
+--- a/scripts/claim-hint-server-test.mjs
++++ b/scripts/claim-hint-server-test.mjs
+@@ -139,7 +139,13 @@
+ }
+ const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+ const ids=['req_claim_hint_1','req_claim_hint_2','req_claim_hint_3'];
+-const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});
++const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});
++const recordFixtureWork=grant=>{
++  const side=new Store(path.join(home,'.local/share/dalan/bridge.db'));
++  try {
++    assert.equal(side.recordSuccessfulClaimWork(grant.request_id,grant.claim_id,'local-principal','dot'),true,'record synthetic successful work on the exact fixture grant');
++  } finally {side.db.close();}
++};
+ try {
+   const deadline=Date.now()+10000;
+   while(!port&&!exited&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
+@@ -269,13 +275,16 @@
+     assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
+     assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
+     assert.match(inconsistent.content[1].text,/The job is still queued/);
+-    const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
+-    const batch=parse(await rpc('claim',args));
+-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,3));
+-    assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
+-    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1800,'three grants fit under 600 bytes each');
+-    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,3);
+-    assert.equal(batch.free_lanes,0);
++    recordFixtureWork(two);
++    const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
++    const batch=parse(await rpc('claim',args));
++    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,2),'only two fresh unstarted grants despite three physical lanes');
++    assert.equal(batch.acquisition_receipt.slots[2].status,'not_granted');
++    assert.equal(parse(await rpc('get',{request_id:readyIds[2]})).status,'queued','the ungranted job remains queued');
++    assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
++    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1200,'two grants fit under 600 bytes each');
++    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,2);
++    assert.equal(batch.free_lanes,1,'an unstarted limit is not a physical lane limit');
+     assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+     const grant=batch.claims[0];
+     const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
+@@ -284,20 +293,28 @@
+     const exactLease=parse(await rpc('get',{request_id:grant.request_id,claim_id:grant.claim_id})).claim_lease;
+     assert.equal(exactLease.mode,'current');
+     assert.equal(exactLease.epoch,grant.epoch);
+-    assert.equal(typeof exactLease.renewed,'boolean');
+-    assert.ok(Date.parse(exactLease.lease_expires_at)>=Date.parse(grant.lease_expires_at));
++    assert.equal(exactLease.renewed,false,'exact get observes but does not renew');
++    assert.equal(exactLease.lease_expires_at,grant.lease_expires_at);
+     assert.ok(Date.parse(exactLease.lease_expires_at)<=Date.parse(grant.run_deadline_at));
+     const changedTiming=await rpc('claim',{...args,run_timeout_ms:50000});
+     assert.equal(changedTiming.isError,true);
+     assert.match(changedTiming.content[0].text,/parameters changed/);
+     assert.equal(changedTiming.structuredContent.claim_state,'unknown');
+     assert.match(changedTiming.content[1].text,/Reconcile the original call/);
+-    assertBatchInstruction(batch,4,{expectsWork:false});
+-    const again=parse(await rpc('claim',args));
++    assertBatchInstruction(batch,3);
++    const again=parse(await rpc('claim',args));
+     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
+     assert.equal(again.retry,true,'a retry is marked as one');
+-    assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
+-    // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
++    assert.equal(Object.hasOwn(batch,'retry'),false,'a first batch is not marked as a retry');
++    recordFixtureWork(grant);
++    const oldReceipt=parse(await rpc('claim',args));
++    assert.deepEqual(oldReceipt.acquisition_receipt,batch.acquisition_receipt,'work cannot reopen a settled acquisition');
++    assert.deepEqual(oldReceipt.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
++    const lastLane=parse(await rpc('claim',{...args,next:1,acquisition_id:'fixture-final-lane'}));
++    assert.deepEqual(lastLane.claims.map(x=>x.assignment.request_id),[readyIds[2]]);
++    assert.equal(lastLane.free_lanes,0);
++    assertBatchInstruction(lastLane,4,{expectsWork:false});
++    // A full worker gets a sealed no-grant receipt; replay preserves the original decision.
+     const empty=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
+     assert.deepEqual(empty.claims,[]);
+     const reused=parse(await rpc('claim',{next:2,claimant:'batch-worker',acquisition_id:'reused-batch'}));
+@@ -326,7 +343,10 @@
+     const extras=Array.from({length:6},(_,i)=>`req_plain_${i}`);
+     for(const id of extras)await submit(id);
+     let last;
+-    for(const id of [...ids.slice(1),...extras])last=await claim(id);
++    for(const id of [...ids.slice(1),...extras]) {
++      last=await claim(id);
++      recordFixtureWork(last);
++    }
+     assert.match(last.guidance,/All your lanes are busy\. Finish a job before you claim another\./);
+     console.log('PASS no claim hint: concrete free, waiting, full and finish guidance');
+   } else {

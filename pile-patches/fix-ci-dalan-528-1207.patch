@@ -1,0 +1,20 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,4 +503,5 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+-  "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs"
++  "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
++  "node scripts/finish-patch-association-test.mjs"
+ ]
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "0f68dab4642b16e4d5f4cdfa744aef13b95437c1118c1adf11767dcb1b50c545",
++  "manifest_sha256": "7d33398a04d4d7950a30db1871226a7024bb69b5403815d129190f6816c9542a",
+   "local_lanes": 3,
+   "host": [
+     85,
