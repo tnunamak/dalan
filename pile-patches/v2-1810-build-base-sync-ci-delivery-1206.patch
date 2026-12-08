@@ -1,0 +1,55 @@
+diff --git a/src/destinations/index.mjs b/src/destinations/index.mjs
+--- a/src/destinations/index.mjs
++++ b/src/destinations/index.mjs
+@@ -33,12 +33,14 @@
+   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
+   load:createNoneDestination,
+ });
+-registerDestination('t3',{
++// Keep the persisted legacy thread route identifier at its adapter boundary.
++export const legacyThreadDestinationName='t3';
++registerDestination(legacyThreadDestinationName,{
+   version:'1',
+   form:'t3:<thread-id>',
+   // Persisted rows predate strict admission parsing and can carry an opaque short ID.
+   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
+-  parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
++  parse:address=>validT3ThreadId(address)?{mode:legacyThreadDestinationName,threadId:address}:null,
+   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
+ });
+ 
+diff --git a/src/result-delivery-metrics.mjs b/src/result-delivery-metrics.mjs
+--- a/src/result-delivery-metrics.mjs
++++ b/src/result-delivery-metrics.mjs
+@@ -1,11 +1,13 @@
+ // Operator projection of persisted terminal delivery identities. A report or
+ // transport response establishes no host receipt. Expose neither content nor
+ // destination addresses, and do not consult adapters or attempt delivery.
++import {legacyThreadDestinationName} from './destinations/index.mjs';
++
+ const categories=()=>({receipt_observed:0,uncertain:0,evidence_missing:0});
+ const detailLimit=100;
+ const routeKind=(route,fallback)=>{
+   const kind=route?.split(':',1)[0];
+-  return ['t3','mcp','a2a','cli'].includes(kind)?kind:kind==='none'?'inbox':fallback;
++  return [legacyThreadDestinationName,'mcp','a2a','cli'].includes(kind)?kind:kind==='none'?'inbox':fallback;
+ };
+ 
+ export function resultDeliveryMetrics(db,since,until) {
+@@ -15,13 +17,13 @@
+   const legacy=db.prepare(`SELECT r.request_id,r.receipt_id,r.created_at,a.delivery,n.id,n.state,n.attempts,
+       ack.acknowledged_at
+     FROM reports r JOIN assignments a USING(request_id)
+-    LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL
++    LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN (?,'wait') AND n.body IS NULL
+     LEFT JOIN legacy_result_acks ack ON ack.request_id=r.request_id AND ack.event_id=n.id
+       AND ack.report_receipt_id=r.receipt_id AND ack.thread_id=a.thread_id AND ack.environment_id=a.environment_id
+-      AND a.delivery_adapter='t3'
++      AND a.delivery_adapter=?
+     WHERE r.late=0 AND r.created_at BETWEEN ? AND ? AND a.status='finished'
+       AND NOT EXISTS (SELECT 1 FROM protocol_jobs p WHERE p.request_id=r.request_id)
+-    ORDER BY r.request_id,n.id`).iterate(since,until);
++    ORDER BY r.request_id,n.id`).iterate(legacyThreadDestinationName,legacyThreadDestinationName,since,until);
+   const legacyWorks=new Map();
+   for(const row of legacy) {
+     const item=legacyWorks.get(row.request_id)??{

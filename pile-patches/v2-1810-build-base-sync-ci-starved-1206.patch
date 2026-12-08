@@ -1,0 +1,61 @@
+diff --git a/scripts/durable-waiters-store-test.mjs b/scripts/durable-waiters-store-test.mjs
+index 76905f3..63a12a1 100644
+--- a/scripts/durable-waiters-store-test.mjs
++++ b/scripts/durable-waiters-store-test.mjs
+@@ -163,7 +163,8 @@ try {
+ {
+   const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+   const begin=src.indexOf('const terminalWaiters=new Map();');
+-  const end=src.indexOf('// Put the next acquisition',begin);
++  // Stop at the next subsystem's state, before production-only worker admission sampling.
++  const end=src.indexOf('const lastOwnerOffer=new Map();',begin);
+   assert.ok(begin>=0&&end>begin);
+   const breakBegin=src.indexOf('function activeBreakWait(row) {');
+   const breakEnd=src.indexOf('function waitSummary(',breakBegin);
+diff --git a/scripts/full-snapshot-oracle-test.mjs b/scripts/full-snapshot-oracle-test.mjs
+index 85f6dd4..f08d2da 100644
+--- a/scripts/full-snapshot-oracle-test.mjs
++++ b/scripts/full-snapshot-oracle-test.mjs
+@@ -2,6 +2,7 @@ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import {DatabaseSync} from 'node:sqlite';
+ import {changedColumns,fullSnapshot} from '../src/test-support/full-snapshot.mjs';
++import {starvationSchema} from '../src/worker-starvation.mjs';
+ 
+ test('changedColumns distinguishes absent and own undefined values',()=>{
+   assert.deepEqual(changedColumns({},{v:undefined}),['v']);
+@@ -66,6 +67,18 @@ test('ordinary scoped tables retain rowid order',t=>{
+   assert.deepEqual(fullSnapshot(db,'r1').w.map(row=>row.v),[20,10]);
+ });
+ 
++test('worker starvation samples do not mask changes in the request snapshot',t=>{
++  const db=memory(t);
++  db.exec(starvationSchema);
++  db.exec("CREATE TABLE assignment_rows(request_id TEXT PRIMARY KEY,v INTEGER); INSERT INTO assignment_rows VALUES('r1',1),('r2',2)");
++  const before=fullSnapshot(db,'r1');
++  assert.deepEqual(before.assignment_rows.map(row=>[row.request_id,row.v]),[['r1',1]]);
++  db.exec("INSERT INTO worker_starvation_intervals VALUES('dot',0,5000,'starved'); UPDATE assignment_rows SET v=3 WHERE request_id='r2'");
++  assert.deepEqual(fullSnapshot(db,'r1'),before);
++  db.exec("UPDATE assignment_rows SET v=4 WHERE request_id='r1'");
++  assert.deepEqual(changedColumns(before.assignment_rows[0],fullSnapshot(db,'r1').assignment_rows[0]),['v']);
++});
++
+ test('unlisted unscoped tables still fail closed',t=>{
+   const db=memory(t);
+   db.exec('CREATE TABLE unknown(v BLOB)');
+diff --git a/src/test-support/full-snapshot.mjs b/src/test-support/full-snapshot.mjs
+index da89e1d..1a36067 100644
+--- a/src/test-support/full-snapshot.mjs
++++ b/src/test-support/full-snapshot.mjs
+@@ -10,9 +10,10 @@ import {isDeepStrictEqual} from 'node:util';
+ // Not scoped to one assignment, and written by background timers or by call accounting that runs before any claim
+ // check. An authenticated call can record activity and end its own worker's break even if the claim is refused.
+ // ordinary_rewake_capacity is keyed by worker, subject and connection, and gets pruned independently of jobs.
++// worker_starvation_intervals records worker-wide samples from the background timer, not effects of one request.
+ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
+   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
+-  'subscription_storage_meta','worker_activity','worker_calls']);
++  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals']);
+ // Not scoped to one assignment, but a claim-bound tool call must never write them.
+ const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',

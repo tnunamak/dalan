@@ -1,0 +1,141 @@
+diff --git a/scripts/cli-forecast-preview.test.mjs b/scripts/cli-forecast-preview.test.mjs
+index fa1c323..428390d 100644
+--- a/scripts/cli-forecast-preview.test.mjs
++++ b/scripts/cli-forecast-preview.test.mjs
+@@ -27,8 +27,18 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job',
+     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+     paths.push({url:req.url,method:req.method,id:body?.assignment?.request_id,dryRun:body?.dry_run});
+     const preview = req.url === '/submit-preview' && req.method === 'POST';
+-    res.writeHead(preview ? 200 : 404, {'content-type':'application/json'});
+-    res.end(JSON.stringify(preview ? (body.assignment.request_id === deniedId ? denied : accepted) : {error:'fixture has no saved request'}));
++    const ownerStates = req.url === '/owner-states' && req.method === 'POST';
++    if (ownerStates) {
++      // A fresh home must have no owner receipts, and the current CLI still
++      // sends one empty page to distinguish a functioning inbox from a legacy bridge.
++      if (!Array.isArray(body?.items) || body.items.length !== 0) {
++        res.writeHead(400, {'content-type':'application/json'});
++        return res.end(JSON.stringify({error:'forecast unexpectedly produced an inbox receipt'}));
++      }
++    }
++    res.writeHead(preview || ownerStates ? 200 : 404, {'content-type':'application/json'});
++    res.end(JSON.stringify(preview ? (body.assignment.request_id === deniedId ? denied : accepted)
++      : ownerStates ? {states:[]} : {error:'fixture has no saved request'}));
+   });
+   const env = {PATH:process.env.PATH, HOME:home, DALAN_HOME:home, DOT_ACP_SECRET_FILE:credential};
+   const cli = (...args) => promisify(execFile)(process.execPath,['bin/dalan.mjs',...args,'--json'],{env,timeout:6000});
+@@ -57,6 +67,13 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job',
+     assert.deepEqual(await readdir(join(data,'receipts')).catch(error => {if(error.code === 'ENOENT') return []; throw error;}), []);
+     await assert.rejects(cli('get', id, '--peek'), e => e.code === 1 && !e.stdout.includes(id));
+     const inbox = await cli('inbox','--all');
++    const inboxValue = JSON.parse(inbox.stdout);
++    assert.equal(inboxValue.scope, 'all');
++    assert.equal(inboxValue.total, 0);
++    assert.deepEqual(inboxValue.items, []);
++    assert.equal(inboxValue.partial_read, undefined);
++    assert.equal(inbox.stderr, '');
++    assert.equal(paths.filter(x=>x.url==='/owner-states' && x.method==='POST').length, 1);
+     assert.ok(!inbox.stdout.includes(id) && !inbox.stdout.includes(deniedId));
+     assert.ok(!paths.some(x=>x.url==='/submit'));
+   } finally {
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index dd6b3cf..4b9fe02 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -55,6 +55,8 @@ try {
+   const refused=await tool('run_check',{request_id:id,claim_id:claim.claim_id,check_id:'missing'});
+   assert.equal(refused.status,'capability_not_available'); assert.match(refused.reason,/execution=none/);
+   assert.equal(db.prepare('SELECT count(*) n FROM check_jobs WHERE request_id=?').get(id).n,0);
++  assert.equal(db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n,0,
++    'a capability refusal does not count as a substantive start');
+   assert.equal((await cli('accept',id,'--json')).value,null,'accept before finish succeeded');
+   assert.match((await cli('accept',id,'--json')).err,/only a finished assignment/);
+   const waiting=cli('wait',id,'--timeout','30','--json');
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index e4a0577..24de99a 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "09dc670bf5e7b72ea4430e59264c4a7723e967743ff68dcf684ea269a6fd0c7a",
++  "manifest_sha256": "ee00d1343e77ca45e42db5d2b80011f36e6a6a193e28a8a9c6977750cb7a2d05",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 97ce0b6..8eaf863 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -498,5 +498,6 @@
+   "node --test src/worker-rewake.test.mjs src/batch-acquisition.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
+   "node --test src/owner-pull-advice.test.mjs src/owner-wait-identity.test.mjs scripts/acp-selection-refusal.test.mjs integrations/harnesses/request-id-contract.test.mjs",
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+-  "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs"
++  "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
++  "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs"
+ ]
+diff --git a/src/check-response.mjs b/src/check-response.mjs
+index f101db8..33fadf8 100644
+--- a/src/check-response.mjs
++++ b/src/check-response.mjs
+@@ -20,3 +20,10 @@ export async function checkResponse(work, running, {
+     if (timer !== undefined) cancel(timer);
+   }
+ }
++
++// A refused/skipped tool call is diagnostic activity, not executed work.
++export function skippedCheckActivity(tool,result) {
++  if (tool!=='run_check') return null;
++  if (result?.status==='capability_not_available') return 'capability_not_available';
++  return result?.skipped===true ? 'check_skipped' : null;
++}
+diff --git a/src/server.mjs b/src/server.mjs
+index e8ee74e..2cb3ea1 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,4 +1,5 @@
+ import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
++import {skippedCheckActivity} from './check-response.mjs';
+ import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+ import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
+@@ -1521,6 +1522,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
+     }
+     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
+     if(typeof result?.error==='string') error=redactNote(result.error);
++    else error=skippedCheckActivity(name,result);
+     return result;
+   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
+   finally {
+diff --git a/src/work-timing.test.mjs b/src/work-timing.test.mjs
+index cd81b53..62d170c 100644
+--- a/src/work-timing.test.mjs
++++ b/src/work-timing.test.mjs
+@@ -50,3 +50,28 @@ test('a later completed job does not invent the missing end of an older attempt'
+   ]);
+   assert.deepEqual(summarizeWorkTiming(t,'j','finished').attempts.map(x=>x.ended_at),[null,clock(3)]);
+ });
++
++test('soft refusal and unconfigured checks do not journal a start, but an actual completed check does',async t=>{
++  const {Store}=await import('./store.mjs');
++  const {skippedCheckActivity}=await import('./check-response.mjs');
++  let now=Date.parse('2030-01-01T00:00:00Z');
++  const store=new Store(':memory:',{now:()=>now});
++  t.after(()=>store.db.close());
++  const id='check-activity-fixture', worker='dot', subject='local-principal';
++  store.submit({schema_version:1,request_id:id,execution_scope:'implementation',brief:'Synthetic fixture',
++    inputs:[],expected_output:'Synthetic result'},{mode:'none'},null,worker);
++  const {claim_id:claimId}=store.claim(id,'fixture',subject,worker);
++  const startCount=()=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n;
++  const call=result=>store.recordToolActivity(id,subject,worker,'run_check',{workspace:true,claimId,
++    error:skippedCheckActivity('run_check',result)});
++  now+=1000;
++  call({status:'capability_not_available',reason:'execution=none'});
++  assert.equal(startCount(),0);
++  call({skipped:true,reason:'no_check_configured'});
++  assert.equal(startCount(),0);
++  now+=1000;
++  call({status:'completed',check_run_id:'fixture-run'});
++  call({status:'completed',check_run_id:'fixture-run'});
++  assert.equal(startCount(),1);
++  assert.equal(store.get(id).timing.first_substantive_at,new Date(now).toISOString());
++});

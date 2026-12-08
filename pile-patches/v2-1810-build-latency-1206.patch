@@ -1,0 +1,210 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index c8b37af..5d204b2 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -121,6 +121,8 @@ A request to something outside the store is `unknown` until an observation says
+ 
+ `dalan metrics [--since RFC3339] [--json]` (default window: 30 days) derives queue latency, claim-to-first-activity, working/blocked/waiting/idle time against claimed time, lane utilization (see below), completed reports per day by kind, rework, duplicates and objective coverage, orphaned claims, check outcomes and owner acceptance from the lifecycle event table; `dalan status --explain` adds a one-line summary. A value the events cannot show is `{"value":null,"unknown_reason":"..."}`, never zero.
+ 
++The JSON report also groups `work_latency` by priority class and work kind. Each submission in the half-open report window contributes once to each milestone: first live claim, first substantive start on a matching grant, and first recorded terminal worker result (not delivery or acceptance). The p50 and p90 are nearest-rank milliseconds from observed samples only; each milestone also shows its right-censored and unknown counts. Work still open or known cancelled before a milestone is censored; missing historical evidence remains unknown.
++
+ **Lane utilization** uses `worker_lane_capacity` in limits.json (integer 1..10, default 6; shown in `dalan status --json`; independent of `max_claimed_outer_assignments`) as an explicit denominator, over the last 24 hours and the last 7 days, always ending now (`--since` governs only the other metrics). `utilization` = working lane time / (`worker_lane_capacity` x covered wall time); the JSON states `numerator_ms`, `denominator_ms` and `lanes`. Working time follows the event-gap rules in [Lifecycle events and metrics](operations.md#lifecycle-events-and-metrics), clipped to the window. Three shares of covered time add up to 1: `idle_while_queued` (work queued and fewer active claims than lanes), `queue_empty`, and `all_lanes_busy`. `idle_while_queued` splits in two (`idle_while_queued` stays their sum): `idle_while_fresh_queued` (every queued item has waited at most `pickup_budget_ms`, 180 s) is the normal pickup window after a submit, and `idle_while_waiting_queued` (some queued item has waited longer) indicates a wake-up or claiming gap, not a supply gap. `idle_while_waiting_by_cause` splits it into `owner_break` (an owner-confirmed usage break was active), `worker_inactive` (no claim event by the worker in the last 20 min: the worker is silent or away) and `worker_active` (the worker was working claims but left a free lane unused); `status --explain` prints them as `iwq_waiting24h=X%(break:..,worker_inactive:..,worker_active:..)`.
+ 
+ Each window also reports `pickup_wait` (p50/p90 of queued-to-claimed time for assignments claimed in the window), `max_concurrent_claims`, and `throughput_by_concurrency`: for each number of claims held at once, `time_ms` at that level, `completions` that finished while it held, `completions_per_hour` and `per_claim_per_hour`. Levels with less than 10 minutes of time are omitted. A per-claim rate that stays flat up to N claims and then falls shows the real parallel capacity, which is how `worker_lane_capacity` is checked.
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index dd6b3cf..96ca8fc 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -88,7 +88,7 @@ try {
+   const metrics=await cli('metrics','--json');
+   assert.equal(metrics.code,0,metrics.err);
+   const m=metrics.value, n=x=>({value:x,unit:'count'});
+-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
++  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window','work_latency']);
+   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
+   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
+   assert.ok(m.time.claimed.value>0&&m.time.working.value===m.time.claimed.value,'a short claim with steady activity should be all working time');
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 97ce0b6..c022b0e 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -232,6 +232,7 @@
+   "node scripts/destination-adapter-test.mjs",
+   "node scripts/typed-control-events-test.mjs",
+   "node scripts/t3-process-bound-test.mjs",
++  "node --test src/work-latency-report.test.mjs",
+   "node scripts/lifecycle-events-test.mjs",
+   "node scripts/metrics-e2e.mjs",
+   "node scripts/objectives-test.mjs",
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+index a4e03f1..1521797 100644
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -1,6 +1,7 @@
+ // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
+ // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
+ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
++import {workLatencyReport} from './work-latency-report.mjs';
+ // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
+ // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
+ // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
+@@ -346,6 +347,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
+     resume_wake:{by_worker:resumeByWorker,duplicate_epoch_claims:metric(duplicateEpochs,'count')},
+     window:{since:sinceText,until:new Date(nowMs).toISOString(),wall_ms:wallMs,rolled_up:rolledUp},
+     queue_latency:rolledUp?rolled('rolled up'):{...distribution(queueLatency,'no queued event in the window was claimed'),still_queued:metric(stillQueued,'count'),earlier_epoch_unknown:metric(earlierEpochUnknown,'count')},
++    work_latency:workLatencyReport(db,timelines,{since:sinceText,until:new Date(nowMs).toISOString()}),
+     claim_to_first_activity:rolledUp?rolled('rolled up'):{...distribution(firstActivityMs,'no claim in the window has recorded activity'),closed_without_activity:metric(noActivity,'count'),awaiting_activity:metric(awaitingActivity,'count')},
+     time:{claimed:duration(totals.claimed),working:duration(totals.working),blocked:duration(totals.blocked),waiting:duration(totals.waiting),idle:duration(totals.idle),open_claims:metric(openClaims,'count')},
+     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},
+diff --git a/src/work-latency-report.mjs b/src/work-latency-report.mjs
+new file mode 100644
+index 0000000..368ed05
+--- /dev/null
++++ b/src/work-latency-report.mjs
+@@ -0,0 +1,51 @@
++import {attemptKey,collectWorkTiming} from './work-timing.mjs';
++import {canonicalKindSql} from './objectives.mjs';
++
++const kindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
++const stat=()=>({observed:[],right_censored:0,unknown:0});
++const summary=({observed,right_censored,unknown})=>{
++  observed.sort((a,b)=>a-b);
++  const n=observed.length;
++  return {n,p50_ms:n?observed[Math.ceil(n*.5)-1]:null,p90_ms:n?observed[Math.ceil(n*.9)-1]:null,right_censored,unknown};
++};
++function record(stat,delay,censored) {
++  if(Number.isFinite(delay)&&delay>=0) stat.observed.push(delay);
++  else stat[censored?'right_censored':'unknown']++;
++}
++
++export function workLatencyReport(db,timelines,{since,until}) {
++  const rows=db.prepare(`SELECT a.request_id,a.status,a.created_at,a.priority,${kindSql} kind,
++      r.claim_id result_claim,r.worker result_worker,r.created_at result_at
++    FROM assignments a LEFT JOIN reports r ON r.request_id=a.request_id AND r.late=0 AND r.created_at<?
++    WHERE a.created_at>=? AND a.created_at<?`).all(until,since,until);
++  const groups=new Map(), limit=Date.parse(until);
++  for(const a of rows) {
++    const priority_class=a.priority??'unknown', kind=a.kind, key=JSON.stringify([priority_class,kind]);
++    const group=groups.get(key)??{priority_class,kind,jobs:0,claimed:stat(),started:stat(),result:stat()};
++    groups.set(key,group);
++    group.jobs++;
++    const created=Date.parse(a.created_at);
++    const events=(timelines.get(a.request_id)??[]).filter(e=>e.source==='live'&&e.ms>=created&&e.ms<limit);
++    const queued=events.some(e=>e.type==='queued'&&e.actor==='owner'&&e.reason==null);
++    const timing=collectWorkTiming(events), jobEnd=timing.jobCloses.get(a.request_id)??Infinity;
++    const attempts=(timing.byJob.get(a.request_id)??[]).filter(e=>e.claimed<=jobEnd)
++      .sort((a,b)=>a.claimed-b.claimed||a.epoch-b.epoch);
++    const first=attempts[0];
++    const firstClaim=first?.epoch===1?first.claimed:Infinity;
++    // A missing earlier grant makes the first start unknowable, even if a later grant did start.
++    let firstStart=Infinity;
++    for(let i=0;i<attempts.length&&attempts[i].epoch===i+1;i++) firstStart=Math.min(firstStart,attempts[i].started);
++    const resultAt=Date.parse(a.result_at);
++    const boundResult=Number.isFinite(resultAt)&&events.some(e=>e.type==='completed'&&e.claim_id===a.result_claim&&
++      e.worker===a.result_worker&&e.ms>=resultAt&&attempts.some(x=>x.key===attemptKey(e)&&x.claimed<=resultAt&&x.end===e.ms));
++    // An observed live submission without a result is censored if still in flight or known cancelled.
++    // Finished legacy work with a missing milestone is unknown, not a slow or zero observation.
++    const censored=queued&&(a.status!=='finished'&&(a.status!=='cancelled'||Number.isFinite(jobEnd)));
++    record(group.claimed,firstClaim-created,censored&&!first);
++    record(group.started,firstStart-created,censored&&(!first||first.epoch===1));
++    record(group.result,boundResult?resultAt-created:Infinity,censored);
++  }
++  return {window:{since,until},cohort:'work_submitted_in_window',result_evidence:'non_late_report_bound_to_live_completion',
++    by_class_and_kind:[...groups.values()].sort((a,b)=>a.priority_class.localeCompare(b.priority_class)||a.kind.localeCompare(b.kind))
++      .map(({claimed,started,result,...group})=>({...group,claimed:summary(claimed),started:summary(started),result:summary(result)}))};
++}
+diff --git a/src/work-latency-report.test.mjs b/src/work-latency-report.test.mjs
+new file mode 100644
+index 0000000..70bea90
+--- /dev/null
++++ b/src/work-latency-report.test.mjs
+@@ -0,0 +1,89 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from './store.mjs';
++import {lifecycleMetrics} from './lifecycle.mjs';
++
++const origin=Date.parse('2026-12-01T00:00:00Z');
++const at=n=>new Date(origin+n*1000).toISOString();
++test('operator metrics separate claim, substantive start and result for each logical job',t=>{
++  const s=new Store(':memory:',{now:()=>origin+100000,capacity:8});
++  t.after(()=>s.db.close());
++  const insert=s.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,priority,task_kind)
++    VALUES(?, '{}','fixture','owner','test',?,?,?,?)`);
++  const event=s.db.prepare(`INSERT INTO lifecycle_events(request_id,type,claim_id,epoch,at,actor,worker,source)
++    VALUES(?,?,?,?,?,?,'dot',?)`);
++  const report=s.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,worker)
++    VALUES(?,?,'completed','omitted','private report body',?,?,?, 'dot')`);
++  const put=(id,type,time,epoch=1,source='live')=>event.run(id,type,epoch==null?null:`${id}-${epoch}`,epoch,at(time),type==='queued'?'owner':'worker:operator-fixture',source);
++  const job=(id,status='finished',kind='implementation',priority='normal',source='live',created=0)=>{
++    insert.run(id,status,at(created),priority,kind);
++    put(id,'queued',created,null,source);
++  };
++  for(const n of [1,2,3,4,5]) {
++    const id=`build-${n}`;
++    job(id);
++    put(id,'claimed',n);
++    if(n===1) {
++      put(id,'working',2); // not evidence of a substantive start
++      put(id,'abandoned',3);
++      put(id,'work_started',4); // stale former live epoch
++      put(id,'claimed',5,2);
++      put(id,'work_started',6,2);
++      put(id,'work_started',6,2); // replay
++    } else put(id,'work_started',n*6);
++    const epoch=n===1?2:1;
++    put(id,'completed',n*10,epoch);
++    report.run(id,`${id}-${epoch}`,`receipt-${id}`,at(n*10),0);
++  }
++  job('heartbeat','claimed');
++  put('heartbeat','claimed',7);
++  put('heartbeat','working',8);
++  job('cancelled','cancelled');
++  put('cancelled','cancelled',9,null);
++  report.run('cancelled','cancelled-1','late-receipt',at(11),1);
++  job('legacy','finished','implementation','normal','backfill');
++  put('legacy','claimed',3,2,'backfill');
++  put('legacy','completed',10,2,'backfill');
++  report.run('legacy','legacy-2','legacy-receipt',at(10),0);
++  job('no-result','finished');
++  put('no-result','claimed',11);
++  put('no-result','work_started',12);
++  put('no-result','completed',13); // orphan completion isn't persisted report evidence
++  job('review','queued','review','background');
++  job('background-build','queued','implementation','background');
++  job('outside','queued','review','normal','live',-1);
++  job('future','queued','review','normal','live',101);
++  const r=lifecycleMetrics(s,{since:at(0)}).work_latency;
++  assert.equal(r.window.since,at(0));
++  assert.equal(r.window.until,at(100));
++  assert.deepEqual(r.by_class_and_kind.map(x=>[x.priority_class,x.kind,x.jobs]),[
++    ['background','implementation',1],['background','review',1],['normal','implementation',9],
++  ]);
++  const row=r.by_class_and_kind.at(-1);
++  assert.deepEqual(row.claimed,{n:7,p50_ms:4000,p90_ms:11000,right_censored:1,unknown:1});
++  assert.deepEqual(row.started,{n:6,p50_ms:12000,p90_ms:30000,right_censored:2,unknown:1});
++  assert.deepEqual(row.result,{n:5,p50_ms:30000,p90_ms:50000,right_censored:2,unknown:2});
++  assert.deepEqual(r.by_class_and_kind[0].result,{n:0,p50_ms:null,p90_ms:null,right_censored:1,unknown:0});
++  assert.ok(!JSON.stringify(r).includes('private report body'));
++});
++
++test('real store lifecycle on different submission and journal ticks stays in the live cohort',t=>{
++  let clock=origin;
++  const s=new Store(':memory:',{now:()=>clock++,capacity:8});
++  t.after(()=>s.db.close());
++  const submit=id=>s.submit({schema_version:1,request_id:id,brief:'latency fixture',inputs:[],
++    expected_output:'one result',execution_scope:'read-only'},{mode:'none'},null,'owner');
++  submit('done');
++  submit('waiting');
++  const claim=s.claim('done','dot','fixture-subject',8);
++  s.recordToolActivity('done','fixture-subject','dot','read_file',{workspace:true,claimId:claim.claim_id});
++  s.finish('done',claim.claim_id,'completed','done','result','fixture-subject');
++  const row=lifecycleMetrics(s,{since:at(0)}).work_latency.by_class_and_kind[0];
++  assert.equal(row.jobs,2);
++  for(const key of ['claimed','started','result']){
++    assert.equal(row[key].n,1);
++    assert.equal(row[key].right_censored,1);
++    assert.equal(row[key].unknown,0);
++  }
++  assert.ok(row.claimed.p50_ms<row.started.p50_ms&&row.started.p50_ms<row.result.p50_ms);
++});

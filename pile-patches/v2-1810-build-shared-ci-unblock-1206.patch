@@ -1,0 +1,326 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c8a3fc..e4a0577 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "e7ae9cc98256eb2329a6592d23f14a10ca114dc90d067c113a92fcf90e54d095",
++  "manifest_sha256": "09dc670bf5e7b72ea4430e59264c4a7723e967743ff68dcf684ea269a6fd0c7a",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -12,25 +12,25 @@
+     96,
+     118,
+     119,
+-    151,
+-    180,
+-    200,
+-    250,
+-    311,
++    152,
++    181,
++    201,
++    251,
+     312,
+     313,
+     314,
+     315,
+     316,
+     317,
+-    321,
+-    368,
++    318,
++    322,
+     369,
+-    373,
+-    376,
+-    404,
++    370,
++    374,
++    377,
+     405,
+-    450
++    406,
++    451
+   ],
+   "local": [
+     25,
+@@ -58,23 +58,23 @@
+     91,
+     92,
+     93,
+-    164,
+     165,
+     166,
+     167,
+     168,
+     169,
+     170,
+-    324,
++    171,
+     325,
+-    338,
+-    342,
++    326,
++    339,
+     343,
+     344,
+-    349,
+-    351,
+-    353,
+-    474
++    345,
++    350,
++    352,
++    354,
++    475
+   ],
+   "loopback": [
+     1,
+@@ -185,7 +185,6 @@
+     148,
+     149,
+     150,
+-    152,
+     153,
+     154,
+     155,
+@@ -197,7 +196,7 @@
+     161,
+     162,
+     163,
+-    171,
++    164,
+     172,
+     173,
+     174,
+@@ -206,7 +205,7 @@
+     177,
+     178,
+     179,
+-    181,
++    180,
+     182,
+     183,
+     184,
+@@ -215,14 +214,14 @@
+     187,
+     188,
+     189,
+-    193,
++    190,
+     194,
+     195,
+     196,
+     197,
+     198,
+     199,
+-    201,
++    200,
+     202,
+     203,
+     204,
+@@ -271,7 +270,7 @@
+     247,
+     248,
+     249,
+-    251,
++    250,
+     252,
+     253,
+     254,
+@@ -331,12 +330,12 @@
+     308,
+     309,
+     310,
+-    318,
++    311,
+     319,
+     320,
+-    322,
++    321,
+     323,
+-    326,
++    324,
+     327,
+     328,
+     329,
+@@ -348,16 +347,16 @@
+     335,
+     336,
+     337,
+-    339,
++    338,
+     340,
+     341,
+-    345,
++    342,
+     346,
+     347,
+     348,
+-    350,
+-    352,
+-    354,
++    349,
++    351,
++    353,
+     355,
+     356,
+     357,
+@@ -371,12 +370,12 @@
+     365,
+     366,
+     367,
+-    370,
++    368,
+     371,
+     372,
+-    374,
++    373,
+     375,
+-    377,
++    376,
+     378,
+     379,
+     380,
+@@ -403,7 +402,7 @@
+     401,
+     402,
+     403,
+-    406,
++    404,
+     407,
+     408,
+     409,
+@@ -447,7 +446,7 @@
+     447,
+     448,
+     449,
+-    451,
++    450,
+     452,
+     453,
+     454,
+@@ -470,9 +469,10 @@
+     471,
+     472,
+     473,
+-    475,
++    474,
+     476,
+     477,
+-    478
++    478,
++    479
+   ]
+ }
+diff --git a/src/pin-offer-readiness.test.mjs b/src/pin-offer-readiness.test.mjs
+index 1e2a6d3..4046149 100644
+--- a/src/pin-offer-readiness.test.mjs
++++ b/src/pin-offer-readiness.test.mjs
+@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
+ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+ import { homedir } from 'node:os';
+ import { join } from 'node:path';
+-import { setTimeout as wait } from 'node:timers/promises';
++import { setImmediate as yieldToWorker } from 'node:timers/promises';
+ import { test } from 'node:test';
+ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
+ import { mirrorPath } from './projects.mjs';
+@@ -29,7 +29,7 @@ test('offers warm off-thread; a fresh grant still requires the exact worker mirr
+     const assignment = { execution_scope:'read-only', inputs:[{github_repo:repository,base_sha:pin}] };
+     assert.equal(offers.ready(assignment,'dot'),false);
+     const deadline = performance.now()+5000;
+-    while (!offers.ready(assignment,'dot') && performance.now()<deadline) await wait(10);
++    while (!offers.ready(assignment,'dot') && performance.now()<deadline) await yieldToWorker();
+     assert.equal(offers.ready(assignment,'dot'),true);
+     assert.equal(offers.ready(assignment,'muse'),false);
+     renameSync(mirror,join(root,'removed-mirror'));
+diff --git a/src/work-timing.test.mjs b/src/work-timing.test.mjs
+index 249a9ef..cd81b53 100644
+--- a/src/work-timing.test.mjs
++++ b/src/work-timing.test.mjs
+@@ -3,12 +3,12 @@ import {test} from 'node:test';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {releaseAdoptionReport} from './worker-adoption-report.mjs';
+ const clock=h=>'2026-12-05T'+String(h).padStart(2,'0')+':00:00.000Z';
+-const timed=(j,c,epoch,type,h,worker='dot')=>({request_id:j,claim_id:c,epoch,type,at:clock(h),worker,source:'live'});
++const timed=(j,c,epoch,type,h,worker='worker-a')=>({request_id:j,claim_id:c,epoch,type,at:clock(h),worker,source:'live'});
+ const job=request_id=>({request_id,caller_waiting:1,owner_bound:true});
+ const a=[
+   timed('regrant','a',1,'claimed',0),timed('regrant','a',1,'work_started',1),timed('regrant','a',1,'work_started',1),
+   timed('regrant','a',1,'abandoned',2),timed('regrant','b',2,'claimed',3),timed('regrant','b',2,'work_started',4),
+-  timed('regrant','b',2,'completed',5),timed('regrant','b',2,'work_started',4,'muse'),
++  timed('regrant','b',2,'completed',5),timed('regrant','b',2,'work_started',4,'worker-b'),
+ ];
+ test('start and end are separate, and an abandoned attempt is not the job end',()=>{
+   const t=collectWorkTiming(a);
+@@ -28,11 +28,15 @@ test('window clips work, two concurrently occupied slots both count, and failed
+   const events=[...a,
+     timed('parallel','p',1,'claimed',1),timed('parallel','p',1,'work_started',2),
+     timed('missing','m',1,'claimed',1),timed('missing','m',1,'cancelled',2)];
+-  const r=releaseAdoptionReport({day:'2026-12-05',now:Date.parse(clock(4)),jobs:['regrant','parallel','missing'].map(job),events,
+-    claims:[{request_id:'parallel',worker:'dot',claim_id:'p',epoch:1,state:'active',lease_deadline_at:clock(6)}]});
+-  assert.equal(r.workers.dot.claimed_slot_hours,7);
+-  assert.equal(r.workers.dot.observed_substantive_slot_hours,3);
+-  assert.equal(r.workers.dot.unknown_substantive_starts,1);
++  // This compatibility report only accepts the existing durable worker IDs.
++  const reportWorker={ 'worker-a':'dot', 'worker-b':'muse' };
++  const r=releaseAdoptionReport({day:'2026-12-05',now:Date.parse(clock(4)),jobs:['regrant','parallel','missing'].map(job),
++    events:events.map(e=>({...e,worker:reportWorker[e.worker]})),
++    claims:[{request_id:'parallel',worker:reportWorker['worker-a'],claim_id:'p',epoch:1,state:'active',lease_deadline_at:clock(6)}]});
++  const primary=r.workers[reportWorker['worker-a']];
++  assert.equal(primary.claimed_slot_hours,7);
++  assert.equal(primary.observed_substantive_slot_hours,3);
++  assert.equal(primary.unknown_substantive_starts,1);
+ });
+ test('cancellation with no claim remains a known job end but no start',()=>{
+   const t=collectWorkTiming([timed('c',null,null,'cancelled',2,'unknown')]);
+diff --git a/scripts/rebind-test-qualification-policy.mjs b/scripts/rebind-test-qualification-policy.mjs
+new file mode 100644
+index 0000000..d972fa6
+--- /dev/null
++++ b/scripts/rebind-test-qualification-policy.mjs
+@@ -0,0 +1,41 @@
++// Rebind the existing lane decisions to a changed manifest. This never
++// qualifies a new or changed command: the existing reviewed commands must match exactly.
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { readFileSync } from 'node:fs';
++
++const [previousManifest, currentManifest, currentPolicy, ...extra] = process.argv.slice(2);
++assert(previousManifest && currentManifest && currentPolicy && !extra.length,
++  'usage: rebind-test-qualification-policy.mjs PREVIOUS_MANIFEST CURRENT_MANIFEST POLICY');
++const previous = readFileSync(previousManifest, 'utf8');
++const current = readFileSync(currentManifest, 'utf8');
++const policy = JSON.parse(readFileSync(currentPolicy, 'utf8'));
++const sha256 = text => createHash('sha256').update(text).digest('hex');
++assert.equal(sha256(previous), policy.manifest_sha256, 'previous manifest does not match the reviewed policy');
++const before = JSON.parse(previous);
++const after = JSON.parse(current);
++for (const commands of [before, after]) {
++  assert(Array.isArray(commands) && commands.length && commands.every(command => typeof command === 'string' && command.trim()),
++    'test manifest must contain commands');
++}
++const ordinals = new Map();
++for (const [index, command] of after.entries()) {
++  ordinals.set(command, ordinals.has(command) ? null : index + 1);
++}
++
++const seen = new Set();
++const updated = new Set();
++for (const lane of ['host', 'local', 'loopback']) {
++  assert(Array.isArray(policy[lane]), `invalid qualification lane: ${lane}`);
++  policy[lane] = policy[lane].map(ordinal => {
++    assert(Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= before.length && !seen.has(ordinal),
++      `invalid or repeated previous ordinal ${ordinal}`);
++    seen.add(ordinal);
++    const next = ordinals.get(before[ordinal - 1]);
++    assert(next && !updated.has(next), `review removed, changed, or ambiguous ${lane} command at ordinal ${ordinal}: ${before[ordinal - 1]}`);
++    updated.add(next);
++    return next;
++  });
++}
++policy.manifest_sha256 = sha256(current);
++process.stdout.write(JSON.stringify(policy, null, 2) + '\n');

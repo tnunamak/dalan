@@ -1,0 +1,342 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index 5b57397..07f4a72 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -278,7 +278,7 @@ async function acquire(s, parsed, ctl) {
+       const {assignment, repositoryContext} = correction
+         ? {assignment:{...correction.row.assignment,request_id:rid,brief:parsed.brief,valid_until:validUntil,acp_brief_hash:briefHash},repositoryContext:await correctionRepositoryContext(s.cwd, correction.row.assignment)}
+         : await prepareAssignmentWithContext({ cwd: s.cwd, requestId: rid, brief: parsed.brief, validUntil });
+-      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
++      const body = { ...(parsed.priority === 'background' ? {background:true} : {}), required_capabilities: parsed.requirements ?? [], max_queued: IN_FLIGHT_CAP, caller_waiting: true, requester_route: 't3_child', delivery: 'none', ...(WORKER ? { worker: WORKER } : {}), assignment, owner_token: tokenFor(rid), meta: { source: 'agent', ...(assignment.execution_scope === 'implementation' ? { task_kind: 'build' } : {}) }, ...(assignment.execution_scope === 'implementation' && buildExecution() ? { execution: buildExecution() } : {}), ...(assignment.inputs.length && assignment.execution_scope !== 'implementation' ? { exclude_sensitive: true } : {}) };
+       if(correction) {
+         // The bridge derives inherited exclusions after checking the prior owner capability.
+         delete assignment.scope_excluded;
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 3d1c45e..f7f39fe 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -640,7 +640,7 @@ async function main() {
+       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
+       const revisesId=revisesGiven??saved.revises??null;
+       const followsId=followsGiven??saved.follows??null;
+-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
++      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, requester_route:process.env.DALAN_REQUESTER_ADAPTER==='mcp'?'mcp':'cli', assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
+       try {
+         try { result=await send(); }
+         catch(error) {
+diff --git a/docs/usage.md b/docs/usage.md
+index c8b37af..94c708e 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -121,6 +121,8 @@ A request to something outside the store is `unknown` until an observation says
+ 
+ `dalan metrics [--since RFC3339] [--json]` (default window: 30 days) derives queue latency, claim-to-first-activity, working/blocked/waiting/idle time against claimed time, lane utilization (see below), completed reports per day by kind, rework, duplicates and objective coverage, orphaned claims, check outcomes and owner acceptance from the lifecycle event table; `dalan status --explain` adds a one-line summary. A value the events cannot show is `{"value":null,"unknown_reason":"..."}`, never zero.
+ 
++**Route share** in `dalan metrics --json` reports separate denominators: submitted work by original submission time and result deliveries by their report's acceptance time, within the same window. T3 child, MCP and CLI identify the submitting adapter when it recorded its route; older and unlabelled requests stay unknown. Availability wakes show a retained, transport-accepted subscription event naming the work, an explicit pull-only order, or unknown. A subscription event does not prove that the worker ran. Result rows count a terminal outbox event or distinct native waiter delivery, not each transport retry, and do not prove receipt. Reports with no matching delivery record are shown separately. A pull order and its execution child count as one work item.
++
+ **Lane utilization** uses `worker_lane_capacity` in limits.json (integer 1..10, default 6; shown in `dalan status --json`; independent of `max_claimed_outer_assignments`) as an explicit denominator, over the last 24 hours and the last 7 days, always ending now (`--since` governs only the other metrics). `utilization` = working lane time / (`worker_lane_capacity` x covered wall time); the JSON states `numerator_ms`, `denominator_ms` and `lanes`. Working time follows the event-gap rules in [Lifecycle events and metrics](operations.md#lifecycle-events-and-metrics), clipped to the window. Three shares of covered time add up to 1: `idle_while_queued` (work queued and fewer active claims than lanes), `queue_empty`, and `all_lanes_busy`. `idle_while_queued` splits in two (`idle_while_queued` stays their sum): `idle_while_fresh_queued` (every queued item has waited at most `pickup_budget_ms`, 180 s) is the normal pickup window after a submit, and `idle_while_waiting_queued` (some queued item has waited longer) indicates a wake-up or claiming gap, not a supply gap. `idle_while_waiting_by_cause` splits it into `owner_break` (an owner-confirmed usage break was active), `worker_inactive` (no claim event by the worker in the last 20 min: the worker is silent or away) and `worker_active` (the worker was working claims but left a free lane unused); `status --explain` prints them as `iwq_waiting24h=X%(break:..,worker_inactive:..,worker_active:..)`.
+ 
+ Each window also reports `pickup_wait` (p50/p90 of queued-to-claimed time for assignments claimed in the window), `max_concurrent_claims`, and `throughput_by_concurrency`: for each number of claims held at once, `time_ms` at that level, `completions` that finished while it held, `completions_per_hour` and `per_claim_per_hour`. Levels with less than 10 minutes of time are omitted. A per-claim rate that stays flat up to N claims and then falls shows the real parallel capacity, which is how `worker_lane_capacity` is checked.
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index dd6b3cf..221736b 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -88,6 +88,11 @@ try {
+   const metrics=await cli('metrics','--json');
+   assert.equal(metrics.code,0,metrics.err);
+   const m=metrics.value, n=x=>({value:x,unit:'count'});
++  assert.equal(m.route_share.work.total,1);
++  assert.equal(m.route_share.work.by_route_and_wake.cli.unknown,1);
++  assert.equal(m.route_share.result_deliveries.total,1);
++  assert.equal(m.route_share.result_deliveries.by_route_and_delivery.cli.wait_or_inbox,1);
++
+   assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
+   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
+   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+index a4e03f1..7a712ea 100644
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -1,6 +1,7 @@
+ // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
+ // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
+ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
++import {routeShare} from './route-share.mjs';
+ // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
+ // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
+ // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
+@@ -369,6 +370,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
+       acceptance:{...Object.fromEntries(Object.entries(row.acceptance).map(([key,value])=>[key,metric(value,'count')])),
+         accept_rate:ratio(row.acceptance.accepted,row.acceptance.accepted+row.acceptance.rejected,'ratio','no owner accept or reject in the window')},
+     }])),
++    route_share:routeShare(db,sinceText,new Date(nowMs).toISOString()),
+     notes,
+   };
+ }
+@@ -377,8 +379,10 @@ const show=(m,format=x=>x)=>m?.value==null?'unknown':format(m.value);
+ const minutes=ms=>ms<60000?`${Math.round(ms/1000)}s`:`${Math.round(ms/6000)/10}m`, percent=x=>`${Math.round(x*1000)/10}%`;
+ const laneText=l=>['24h','7d'].map(w=>{ const x=l[`last_${w}`], cover=x.window.covered_fraction<1?`,covered ${percent(x.window.covered_fraction)}`:''; return `util${w}=${show(x.utilization,percent)}(of ${l.lanes.value} lanes${cover}) idle_while_queued${w}=${show(x.idle_while_queued,percent)} iwq_waiting${w}=${show(x.idle_while_waiting_queued,percent)}(break:${show(x.idle_while_waiting_by_cause.owner_break,percent)},worker_inactive:${show(x.idle_while_waiting_by_cause.worker_inactive,percent)},worker_active:${show(x.idle_while_waiting_by_cause.worker_active,percent)}) idle_no_queue${w}=${show(x.queue_empty,percent)}`; }).join(' ');
+ export function explainMetrics(m) {
++  const share=m.route_share;
++  const routeSummary=share?` route_share=work:${share.work.total}/result_deliveries:${share.result_deliveries.total}/reports_without_delivery_evidence:${share.result_deliveries.reports_without_delivery_evidence}`:'';
+   return `metrics(since=${m.window.since}) queue_latency=p50:${show(m.queue_latency.p50,minutes)},p90:${show(m.queue_latency.p90,minutes)},n=${show(m.queue_latency.n)} claim_to_activity=p50:${show(m.claim_to_first_activity.p50,minutes)} `+
+     `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
+     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
+-    `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`;
++    `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}${routeSummary}`;
+ }
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index a786e55..2861513 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -322,7 +322,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
+   if (args.priority_class === 'background') flags.push('--background');
+   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
+   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
+-  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
++  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment),env:{...process.env,DALAN_REQUESTER_ADAPTER:'mcp'} });
+   const value = run.code === null ? undefined : parseJson(run.stdout);
+   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
+   if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+@@ -508,7 +508,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         // On an older /submit, an unknown field might be ignored and work would
+         // still be queued. Prove the owner endpoint first; do not fall back.
+         await history(handle,token,0,prior===undefined);
+-        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
++        const payload={assignment:a,requester_route:'mcp',subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
+           ...(args.priority_class==='background'?{background:true}:{}),
+           ...(args.requirements?{required_capabilities:args.requirements}:{}),
+diff --git a/src/pull-queue.mjs b/src/pull-queue.mjs
+index d635459..0699743 100644
+--- a/src/pull-queue.mjs
++++ b/src/pull-queue.mjs
+@@ -166,7 +166,7 @@ export class PullQueue {
+       admit(worker,payload,options.execution,approval);
+       // Both insert and ordinary claim join this transaction. A failed capacity,
+       // destination or preflight check leaves no child and no consumed slot.
+-      this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash);
++      this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash,undefined,undefined,undefined,undefined,undefined,undefined,options.requesterRoute);
+       const claimed=this.store.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs??this.store.limits.leaseMs,connectionId);
+       if(!claimed.claim_id) throw new Error('policy child admission refused');
+       const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+diff --git a/src/server.mjs b/src/server.mjs
+index e8ee74e..5081ad8 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -11,6 +11,7 @@ import { adminRequest } from './admin-http-client.mjs';
+ import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
++import {normalizeRequesterRoute} from './route-share.mjs';
+ import {inspect} from 'node:util';
+ import { loopbackRequestAllowed } from './loopback.mjs';
+ import { normalizeRequestHost } from './gozar-routes.mjs';
+@@ -1431,6 +1432,8 @@ async function submitPolicy(body,req,dryRun) {
+   const approvals=body.destination_revisions??{};
+   if(!approvals||typeof approvals!=='object'||Array.isArray(approvals)||Object.keys(approvals).some(worker=>!routing.allowed_workers.includes(worker)))throw new Error('invalid destination_revisions');
+   const options={delivery,environmentId:oldOptions?.environmentId??'',execution,review:body.review===true,priority,meta};
++  const requesterRoute=normalizeRequesterRoute(old?oldOptions?.requesterRoute:body.requester_route);
++  if(requesterRoute) options.requesterRoute=requesterRoute;
+   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
+   if(old)return store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun});
+   let payload=identity,preflight=null;
+@@ -2421,7 +2424,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         commitTarget=store.get(payload.request_id).target_worker;
+       }
+       mutationMayHaveCommitted=true;
+-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions);
++      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,body.requester_route);
+       // Only a committed first replacement wakes the TARGET's already-attached waiter.
+       if(supersedes&&!result.duplicate) {
+         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
+diff --git a/src/store.mjs b/src/store.mjs
+index 77344ee..7844006 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -18,6 +18,7 @@ import { TRUST } from './execution.mjs';
+ import { inferWorkerReport, observeTransition } from './failure-type.mjs';
+ import { ownerAccessError } from './requester-advice.mjs';
+ import { DatabaseSync } from 'node:sqlite';
++import {normalizeRequesterRoute} from './route-share.mjs';
+ import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
+ import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+ import fs from 'node:fs';
+@@ -1150,6 +1151,8 @@ export class Store {
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+       setupContinuingEvents(this.db);
++      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())
++        this.db.exec("ALTER TABLE assignments ADD COLUMN requester_route TEXT CHECK(requester_route IN ('t3_child','mcp','cli'))");
+       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+         event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
+@@ -1894,7 +1897,7 @@ export class Store {
+       throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+   }
+   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
+-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined) {
++  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, requesterRoute=null) {
+     if(!this.db.isTransaction) throw new Error('transaction_required');
+     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
+     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
+@@ -1962,6 +1965,8 @@ export class Store {
+     this.requireRepositoryReady(payload,targetWorker??'dot');
+     // The target is a column, not payload: an omitted worker means 'dot'.
+     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0);
++    const recordedRoute=normalizeRequesterRoute(requesterRoute);
++    if(recordedRoute) this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(recordedRoute,id);
+     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
+     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
+     if(subagent) {
+diff --git a/src/route-share.mjs b/src/route-share.mjs
+new file mode 100644
+index 0000000..6ed190f
+--- /dev/null
++++ b/src/route-share.mjs
+@@ -0,0 +1,73 @@
++// These are bounded telemetry labels, never routing or authority inputs.
++const requesterRoutes=['t3_child','mcp','cli','unknown'];
++const wakePaths=['subscription_event','poll_no_wake','unknown'];
++const deliveryPaths=['t3_notification','wait_or_inbox','durable_waiter'];
++export const normalizeRequesterRoute=x=>requesterRoutes.slice(0,-1).includes(x)?x:null;
++const route=x=>normalizeRequesterRoute(x)??'unknown';
++const counts=labels=>Object.fromEntries(labels.map(label=>[label,0]));
++function cohort(paths) {
++  return {total:0,by_requester_route:counts(requesterRoutes),
++    by_path:counts(paths),by_route_and_path:Object.fromEntries(requesterRoutes.map(r=>[r,counts(paths)]))};
++}
++function count(bucket,r,path) {
++  bucket.total++;
++  bucket.by_requester_route[r]++;
++  bucket.by_path[path]++;
++  bucket.by_route_and_path[r][path]++;
++}
++
++// Use one stable request ID for a submitted work item, including a routed
++// order before acquisition. Its child never changes that cohort's timestamp.
++export function routeShare(db,since,until) {
++  const work=cohort(wakePaths), deliveries=cohort(deliveryPaths);
++  const rows=db.prepare(`SELECT a.request_id, a.requester_route AS route, 0 AS pull
++    FROM assignments a WHERE a.created_at>=? AND a.created_at<?
++      AND NOT EXISTS (SELECT 1 FROM policy_work_orders p WHERE p.child_request_id=a.request_id)
++    UNION ALL
++    SELECT request_id, json_extract(options,'$.requesterRoute'), 1
++      FROM policy_work_orders WHERE created_at>=? AND created_at<?`).all(since,until,since,until);
++  // A named queue-head wake can be attached to a different submission, so use
++  // the persisted event's named work, not the triggering notification row.
++  // Only transport-accepted availability events are evidence of this path.
++  const named=new Set(db.prepare(`SELECT DISTINCT json_extract(
++      CASE WHEN json_valid(body) THEN body ELSE NULL END,'$.data.request_id') AS request_id
++    FROM notifications
++    WHERE kind='event' AND wake_kind IN ('submit','rewake') AND state='delivered'
++      AND created_at>=? AND created_at<?`).all(since,until).map(x=>x.request_id));
++  for (const item of rows) count(work,route(item.route),
++    item.pull?'poll_no_wake':named.has(item.request_id)?'subscription_event':'unknown');
++  let missing=0;
++  // Reports form their own time cohort. The terminal outbox row was inserted
++  // alongside the report; blocker rows carry bodies and aren't result traffic.
++  // Retry counters/attempt IDs do not create deliveries. The first terminal
++  // row per report is authoritative, matching Store.get's projection.
++  const reports=db.prepare(`SELECT a.request_id,a.requester_route,r.receipt_id,
++      p.request_id AS protocol,
++      (SELECT n.kind FROM notifications n
++        WHERE n.request_id=r.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL
++        ORDER BY n.rowid LIMIT 1) AS notice_kind
++    FROM reports r JOIN assignments a ON a.request_id=r.request_id
++    LEFT JOIN protocol_jobs p ON p.request_id=r.request_id
++    WHERE r.late=0 AND r.created_at>=? AND r.created_at<?`).all(since,until);
++  const native=db.prepare(`SELECT DISTINCT d.delivery_id
++    FROM durable_waiter_deliveries d
++    JOIN protocol_events e ON e.request_id=d.job AND e.seq=d.event_seq
++    WHERE d.job=? AND e.event_type='finished'
++      AND json_extract(e.details,'$.receipt_id')=?`);
++  for (const report of reports) {
++    const r=route(report.requester_route);
++    if(report.protocol) {
++      const facts=native.all(report.request_id,report.receipt_id);
++      for (const _ of facts) count(deliveries,r,'durable_waiter');
++      if(!facts.length) missing++;
++    } else if(report.notice_kind) {
++      count(deliveries,r,report.notice_kind==='t3'?'t3_notification':'wait_or_inbox');
++    } else missing++;
++  }
++  const {by_path:by_wake_path,by_route_and_path:by_route_and_wake,...workTotals}=work;
++  const {by_path:by_delivery_path,by_route_and_path:by_route_and_delivery,...deliveryTotals}=deliveries;
++  return {
++    work:{...workTotals,by_wake_path,by_route_and_wake},
++    result_deliveries:{...deliveryTotals,by_delivery_path,by_route_and_delivery,reports_without_delivery_evidence:missing},
++  };
++}
+diff --git a/src/route-share.test.mjs b/src/route-share.test.mjs
+new file mode 100644
+index 0000000..fac0071
+--- /dev/null
++++ b/src/route-share.test.mjs
+@@ -0,0 +1,66 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {lifecycleMetrics} from './lifecycle.mjs';
++import {Store} from './store.mjs';
++
++const assignment = id => ({schema_version:1,request_id:id,brief:'Metrics fixture',inputs:[],
++  expected_output:'Metrics fixture',execution_scope:'read-only'});
++const owner = 'fixture-owner';
++const now = Date.parse('2026-12-06T17:00:00Z');
++const since = new Date(now - 60000).toISOString();
++
++test('operator route share separates work, availability paths and logical result deliveries', () => {
++  let clock = now-10000;
++  const store = new Store(':memory:',{now:()=>clock});
++  const {db}=store;
++  try {
++    const submit=(id,route,delivery={mode:'none'})=>store.submit(assignment(id),delivery,'env-fixture',owner,
++      ...Array(21).fill(undefined),route);
++    const finish=id=>{
++      const claim=store.claim(id,'fixture-worker','fixture-subject',20);
++      const args=[id,claim.claim_id,'completed','INERT_SUMMARY','INERT_BODY','fixture-subject',null,'dot'];
++      const first=store.finish(...args);
++      assert.equal(store.finish(...args).receipt_id,first.receipt_id);
++    };
++    submit('fixture-t3','t3_child',{mode:'t3',threadId:'fixture-thread'});
++    submit('fixture-mcp','mcp');
++    submit('fixture-cli','cli');
++    submit('fixture-legacy',undefined);
++    assert.equal(submit('fixture-cli','mcp').duplicate,true);
++    finish('fixture-t3');
++    finish('fixture-mcp');
++    finish('fixture-legacy');
++    db.prepare('DELETE FROM notifications WHERE request_id=?').run('fixture-legacy');
++    // The same terminal notification was attempted three times. A historical
++    // duplicate outbox row is still for the same immutable report receipt.
++    db.exec(`UPDATE notifications SET attempts=3 WHERE request_id='fixture-t3';
++      INSERT INTO notifications(id,kind,request_id,created_at)
++      SELECT 'second-t3-notice',kind,request_id,created_at FROM notifications WHERE request_id='fixture-t3'`);
++    // Availability can be recorded against a newer submission but name an older queue head.
++    db.prepare(`INSERT INTO notifications(id,kind,request_id,body,state,wake_kind,created_at)
++      VALUES(?,'event','fixture-cli',?,'delivered','submit',?)`).run('availability-fixture',
++      JSON.stringify({name:'assignment.available',data:{request_id:'fixture-mcp'}}),new Date(clock).toISOString());
++    const routeOption={mode:'none'};
++    store.pullQueue.submit(assignment('fixture-poll'),assignment('fixture-poll'),{
++      delivery:routeOption,environmentId:'',execution:'none',priority:'normal',review:false,meta:null,requesterRoute:'cli',
++    },{allowed_workers:['dot'],deadline_at:new Date(now+60000).toISOString()},{},owner);
++    const claim=store.pullQueue.acquire('fixture-poll',{
++      worker:'dot',subject:'fixture-subject',connectionId:null,claimant:'fixture-worker',
++      acquisitionId:'poll-fixture',capacity:20,preflight:null,admit:()=>{},
++    });
++    assert.equal(claim.child_request_id,'fixture-poll');
++    assert.equal(db.prepare('SELECT requester_route FROM assignments WHERE request_id=?').get('fixture-poll').requester_route,'cli');
++    clock=now;
++    const got=lifecycleMetrics(store,{since}).route_share;
++    assert.equal(got.work.total,5);
++    assert.equal(got.result_deliveries.total,2);
++    assert.equal(got.result_deliveries.reports_without_delivery_evidence,1);
++    assert.deepEqual(got.work.by_requester_route,{t3_child:1,mcp:1,cli:2,unknown:1});
++    assert.deepEqual(got.work.by_wake_path,{subscription_event:1,poll_no_wake:1,unknown:3});
++    assert.deepEqual(got.result_deliveries.by_requester_route,{t3_child:1,mcp:1,cli:0,unknown:0});
++    assert.deepEqual(got.result_deliveries.by_delivery_path,{t3_notification:1,wait_or_inbox:1,durable_waiter:0});
++    assert.equal(got.work.by_route_and_wake.mcp.subscription_event,1);
++    assert.equal(got.work.by_route_and_wake.cli.unknown,1);
++    assert.doesNotMatch(JSON.stringify(got),/fixture-|INERT_/);
++  } finally {db.close();}
++});

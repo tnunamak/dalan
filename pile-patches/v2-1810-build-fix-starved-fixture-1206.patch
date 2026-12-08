@@ -1,0 +1,37 @@
+diff --git a/src/worker-starvation.test.mjs b/src/worker-starvation.test.mjs
+index f5fb875..bec6aed 100644
+--- a/src/worker-starvation.test.mjs
++++ b/src/worker-starvation.test.mjs
+@@ -53,14 +53,16 @@ test('no qualifying span gives an unknown value, not a falsely measured zero',t=
+   const store=new Store(':memory:',{now:()=>now});
+   t.after(()=>store.db.close());
+   const report=workerStarvationReport(store,now-5000,now);
+-  assert.deepEqual(report.by_worker.dot,{starved_ms:null,starved_minutes:null,observed_ms:0,unobserved_ms:5000});
++  const [fixtureWorker] = store.workers.workers.keys();
++  assert.deepEqual(report.by_worker[fixtureWorker],{starved_ms:null,starved_minutes:null,observed_ms:0,unobserved_ms:5000});
+ });
+ 
+ test('live scoped subscription and actual batch room fence the operator classification',t=>{
+   let now=Date.parse('2030-01-02T00:00:00Z');
+   const store=new Store(':memory:',{now:()=>now,capacity:1});
+   t.after(()=>store.db.close());
+-  const demand={worker:'dot',subject:'local-principal',connection_id:null,slots:1};
++  const [fixtureWorker] = store.workers.workers.keys();
++  const demand={worker:fixtureWorker,subject:'local-principal',connection_id:null,slots:1};
+   const options={laneCapacity:1,claimCapacity:1,quiescing:()=>false};
+   const inspect=(change={})=>inspectWorkerStarvation(store,{...demand,...change},options)?.name;
+   const end=now+70000;
+@@ -68,11 +70,11 @@ test('live scoped subscription and actual batch room fence the operator classifi
+   assert.equal(inspect(),'not_starved');
+   assert.equal(inspect({subject:'another-principal'}),undefined);
+   const submit=id=>store.submit({schema_version:1,request_id:id,brief:'Synthetic',inputs:[],
+-    execution_scope:'read-only',expected_output:'fixture output'},{mode:'none'},null,'dot');
++    execution_scope:'read-only',expected_output:'fixture output'},{mode:'none'},null,fixtureWorker);
+   submit('one');submit('two');
+   assert.equal(inspect(),'starved');
+   assert.equal(inspect({slots:0}),'not_starved');
+-  store.claim('one','fixture',undefined,'dot');
++  store.claim('one','fixture',undefined,fixtureWorker);
+   assert.equal(inspect(),'not_starved'); // second ready item but no eligible lane
+   now=end;
+   assert.equal(inspect(),undefined); // expired subscription must not look idle

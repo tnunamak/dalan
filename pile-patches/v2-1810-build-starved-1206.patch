@@ -1,0 +1,320 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index c8b37af..53295a3 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -121,6 +121,8 @@ A request to something outside the store is `unknown` until an observation says
+ 
+ `dalan metrics [--since RFC3339] [--json]` (default window: 30 days) derives queue latency, claim-to-first-activity, working/blocked/waiting/idle time against claimed time, lane utilization (see below), completed reports per day by kind, rework, duplicates and objective coverage, orphaned claims, check outcomes and owner acceptance from the lifecycle event table; `dalan status --explain` adds a one-line summary. A value the events cannot show is `{"value":null,"unknown_reason":"..."}`, never zero.
+ 
++JSON `worker_starvation` is separate from global lane utilization. It reports per-worker minutes with eligible work and room on a live, explicitly polling worker. It measures elapsed intervals between closely spaced matching observations; time across missing or changed observations, pauses, stale demand, and unverified subscriptions stays unobserved rather than idle. Each worker shows observed and unobserved milliseconds; absent qualifying observations produce null, not zero. The report does not prove what happened between observations.
++
+ **Lane utilization** uses `worker_lane_capacity` in limits.json (integer 1..10, default 6; shown in `dalan status --json`; independent of `max_claimed_outer_assignments`) as an explicit denominator, over the last 24 hours and the last 7 days, always ending now (`--since` governs only the other metrics). `utilization` = working lane time / (`worker_lane_capacity` x covered wall time); the JSON states `numerator_ms`, `denominator_ms` and `lanes`. Working time follows the event-gap rules in [Lifecycle events and metrics](operations.md#lifecycle-events-and-metrics), clipped to the window. Three shares of covered time add up to 1: `idle_while_queued` (work queued and fewer active claims than lanes), `queue_empty`, and `all_lanes_busy`. `idle_while_queued` splits in two (`idle_while_queued` stays their sum): `idle_while_fresh_queued` (every queued item has waited at most `pickup_budget_ms`, 180 s) is the normal pickup window after a submit, and `idle_while_waiting_queued` (some queued item has waited longer) indicates a wake-up or claiming gap, not a supply gap. `idle_while_waiting_by_cause` splits it into `owner_break` (an owner-confirmed usage break was active), `worker_inactive` (no claim event by the worker in the last 20 min: the worker is silent or away) and `worker_active` (the worker was working claims but left a free lane unused); `status --explain` prints them as `iwq_waiting24h=X%(break:..,worker_inactive:..,worker_active:..)`.
+ 
+ Each window also reports `pickup_wait` (p50/p90 of queued-to-claimed time for assignments claimed in the window), `max_concurrent_claims`, and `throughput_by_concurrency`: for each number of claims held at once, `time_ms` at that level, `completions` that finished while it held, `completions_per_hour` and `per_claim_per_hour`. Levels with less than 10 minutes of time are omitted. A per-claim rate that stays flat up to N claims and then falls shows the real parallel capacity, which is how `worker_lane_capacity` is checked.
+diff --git a/scripts/metrics-e2e.mjs b/scripts/metrics-e2e.mjs
+index dd6b3cf..8669fba 100644
+--- a/scripts/metrics-e2e.mjs
++++ b/scripts/metrics-e2e.mjs
+@@ -88,7 +88,7 @@ try {
+   const metrics=await cli('metrics','--json');
+   assert.equal(metrics.code,0,metrics.err);
+   const m=metrics.value, n=x=>({value:x,unit:'count'});
+-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window']);
++  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','utilization','window','worker_starvation']);
+   assert.equal(m.queue_latency.n.value,1); assert.equal(m.queue_latency.p50.unit,'ms'); assert.ok(m.queue_latency.p50.value>=0);
+   assert.equal(m.claim_to_first_activity.n.value,1); assert.ok(m.claim_to_first_activity.p50.value>=0);
+   assert.ok(m.time.claimed.value>0&&m.time.working.value===m.time.claimed.value,'a short claim with steady activity should be all working time');
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 97ce0b6..9a419a5 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -232,6 +232,7 @@
+   "node scripts/destination-adapter-test.mjs",
+   "node scripts/typed-control-events-test.mjs",
+   "node scripts/t3-process-bound-test.mjs",
++  "node --test src/worker-starvation.test.mjs",
+   "node scripts/lifecycle-events-test.mjs",
+   "node scripts/metrics-e2e.mjs",
+   "node scripts/objectives-test.mjs",
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+index a4e03f1..0308f0b 100644
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -1,6 +1,7 @@
+ // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
+ // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
+ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
++import {workerStarvationReport} from './worker-starvation.mjs';
+ // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
+ // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
+ // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
+@@ -350,6 +351,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
+     time:{claimed:duration(totals.claimed),working:duration(totals.working),blocked:duration(totals.blocked),waiting:duration(totals.waiting),idle:duration(totals.idle),open_claims:metric(openClaims,'count')},
+     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},
+     lane_utilization:laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore),
++    worker_starvation:workerStarvationReport(store,sinceMs,nowMs),
+     throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
+     rework:repeated('rework'),
+     duplicates:repeated('duplicates'),
+diff --git a/src/server.mjs b/src/server.mjs
+index e8ee74e..3a049c6 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -63,6 +63,7 @@ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
+ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
+ import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
+ import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
++import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
+ import { normalizeMeta } from './objectives.mjs';
+ import { createRequestLog } from './request-log.mjs';
+ import { createLoopbackProbe } from './loopback-probe.mjs';
+@@ -1065,6 +1066,14 @@ const lastOwnerOffer=new Map();
+ const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
+ const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
+   .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
++// Measure the same admission intersection we advertise, never learned/hosted
++// advice. A verified subscription is required for this historical metric.
++const workerStarvation=createWorkerStarvation(store,demand=>inspectWorkerStarvation(store,demand,{
++  laneCapacity:redeliveryLimits.laneCapacity,claimCapacity,quiescing,
++}));
++function recordStarvation(step) {
++  try {step();} catch {workerStarvation.reset(); log({kind:'worker_starvation_observation_unavailable'});}
++}
+ function ownerOfferStatus(){
+   if(!as||!batchClaimProfile)return {};
+   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
+@@ -1116,6 +1125,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
+       inbox_action:'Use get with a message request_id to read its contents.',
+     }:{})};
+   }
++  // A granted lane, including a finish handoff, spends the outstanding demand.
++  // Wait for its next explicit declaration rather than reusing stale credit.
++  if((name==='claim'&&(reply.claim_id||reply.claims?.some(claim=>claim.claim_id)))||
++      (name==='finish'&&(reply.next_job?.claim_id||reply.handoff_claims?.length)))
++    workerStarvation.forget(principal.worker);
+   if(name==='claim')
+     reply=Array.isArray(reply.claims)?{...reply,claims:reply.claims.map(compactClaimGrant)}:compactClaimGrant(reply);
+   const {worker,subject}=principal;
+@@ -1150,6 +1164,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
+   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,guidance,...(name==='list_pending'?{claim_offer:evidence}:{})};
+   if(recordListing) {
+     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
++    recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-handoffs.length)));
+     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
+     if(ownerBoundOffer(principal)) {
+       // Discard a previous connection's receipt rather than crediting its successor.
+@@ -2967,6 +2982,10 @@ if(workspace) {
+ }
+ setInterval(()=>{if(!sealing()&&t3PostHandler.hasHeld())void trackRestartEffect(()=>t3PostHandler.flushDue()).catch(()=>{});},60000).unref();
+ setInterval(maintain,500).unref(); maintain();
++setInterval(()=>{
++  if(sealing()||updateWindowOpen()) {workerStarvation.reset();return;}
++  recordStarvation(()=>workerStarvation.sample());
++},starvationSampleMs).unref();
+ setInterval(runDrain,500).unref(); runDrain();
+ // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
+ let releasingHeld=false;
+@@ -2980,7 +2999,7 @@ setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000)
+ const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
+ reconcile();
+ setInterval(reconcile,60000).unref();
+-const retain=()=>{if(sealing())return;try{const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
++const retain=()=>{if(sealing())return;try{store.db.prepare('DELETE FROM worker_starvation_intervals WHERE end_ms<?').run(store.nowMs()-90*86400000);const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
+ retain(); setInterval(retain,3600000).unref();
+ const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
+ const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
+diff --git a/src/store.mjs b/src/store.mjs
+index 77344ee..ff84e73 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {starvationSchema} from './worker-starvation.mjs';
+ import {checkFinishResult} from './finish-result.mjs';
+ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+@@ -1150,6 +1151,7 @@ export class Store {
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+       setupContinuingEvents(this.db);
++      this.db.exec(starvationSchema);
+       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+         event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
+diff --git a/src/worker-starvation.mjs b/src/worker-starvation.mjs
+new file mode 100644
+index 0000000..b4d58a3
+--- /dev/null
++++ b/src/worker-starvation.mjs
+@@ -0,0 +1,87 @@
++// Keep confirmed demand process-local: a replacement process must see a fresh
++// authenticated declaration. Persist only the bounded metric intervals, not identities.
++export const starvationSampleMs=5_000;
++const maxGap=2*starvationSampleMs, demandLifetime=60_000;
++export const starvationSchema=`CREATE TABLE IF NOT EXISTS worker_starvation_intervals(
++  worker TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
++  state TEXT NOT NULL CHECK(state IN ('starved','not_starved')),
++  PRIMARY KEY(worker,start_ms), CHECK(end_ms>start_ms));
++  CREATE INDEX IF NOT EXISTS worker_starvation_end ON worker_starvation_intervals(end_ms);`;
++
++// Use the same scoped claim-room and ready-queue policy as list_pending.
++export function inspectWorkerStarvation(store,demand,{laneCapacity,claimCapacity,quiescing}) {
++  const {worker,subject,connection_id,slots}=demand;
++  if(quiescing()||store.paused()||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
++  const live=store.activeSubscriptions().find(sub=>sub.worker===worker&&sub.principal===subject&&
++    (store.subscriptionConnection(sub)?.connection_id??null)===(connection_id??null)&&store.admissionSubscriptionReady(sub));
++  if(!live)return null;
++  const {ready,available}=store.batchClaimRoom(subject,worker,laneCapacity,claimCapacity);
++  const head=ready[0]?.request_id??null;
++  return {name:slots>0&&available>0&&head!==null?'starved':'not_starved',
++    key:JSON.stringify([live.id,live.verified_at,head,available,slots])};
++}
++
++export function createWorkerStarvation(store,inspect) {
++  const demands=new Map(), previous=new Map();
++  const latest=store.db.prepare('SELECT start_ms,end_ms,state FROM worker_starvation_intervals WHERE worker=? ORDER BY start_ms DESC LIMIT 1');
++  const insert=store.db.prepare('INSERT INTO worker_starvation_intervals VALUES(?,?,?,?)');
++  const extend=store.db.prepare('UPDATE worker_starvation_intervals SET end_ms=? WHERE worker=? AND start_ms=?');
++  function persist(worker,start,end,state) {
++    store.inTransaction(()=>{
++      const last=latest.get(worker);
++      if(last&&last.end_ms>start)return; // clock rollback must not double-count
++      if(last?.end_ms===start&&last.state===state)extend.run(end,worker,last.start_ms);
++      else insert.run(worker,start,end,state);
++    });
++  }
++  function sample() {
++    const now=store.nowMs();
++    for(const [worker,demand] of demands) {
++      if(now<demand.at||now>=demand.at+demandLifetime) {
++        demands.delete(worker); previous.delete(worker); continue;
++      }
++      const state=inspect(demand);
++      const before=previous.get(worker);
++      // Exclude gaps, changed evidence, interruptions and demand replacement.
++      // Equality includes the actual ready head, so replacing work at an endpoint
++      // cannot create a fictitious duration with the same queue size.
++      if(before&&before.state&&state&&before.state.key===state.key&&before.state.name===state.name&&
++          now>before.at&&now-before.at<=maxGap) persist(worker,before.at,now,state.name);
++      previous.set(worker,{at:now,state});
++    }
++  }
++  return {
++    observe(principal,slots) {
++      const {worker,subject,connection_id}=principal;
++      if(typeof worker!=='string'||typeof subject!=='string')return;
++      const prior=demands.get(worker);
++      if(!Number.isInteger(slots)||slots<0) {
++        demands.delete(worker); previous.delete(worker); return;
++      }
++      if(prior&&(prior.subject!==subject||prior.connection_id!==connection_id||prior.slots!==slots)) previous.delete(worker);
++      demands.set(worker,{worker,subject,connection_id,slots,at:store.nowMs()});
++      sample();
++    },
++    forget(worker){demands.delete(worker);previous.delete(worker);},
++    sample,
++    reset(){demands.clear();previous.clear();},
++  };
++}
++
++export function workerStarvationReport(store,since,until) {
++  const {db}=store;
++  const totals=db.prepare(`SELECT worker,
++    sum(min(end_ms,?2)-max(start_ms,?1)) observed_ms,
++    sum(CASE WHEN state='starved' THEN min(end_ms,?2)-max(start_ms,?1) ELSE 0 END) starved_ms
++    FROM worker_starvation_intervals WHERE end_ms>?1 AND start_ms<?2 GROUP BY worker`).all(since,until);
++  const known=new Map(totals.map(row=>[row.worker,row]));
++  const workers=[...new Set([...store.workers.workers.keys(),...known.keys()])].sort();
++  return {window:{since:new Date(since).toISOString(),until:new Date(until).toISOString()},method:'bounded_matching_observations',
++    max_sample_gap_ms:maxGap,demand_lifetime_ms:demandLifetime,
++    by_worker:Object.fromEntries(workers.map(worker=>{
++      const row=known.get(worker), observed_ms=row?.observed_ms??0;
++      const starved_ms=row?.starved_ms??null;
++      return [worker,{starved_ms,starved_minutes:starved_ms===null?null:starved_ms/60_000,
++        observed_ms,unobserved_ms:Math.max(0,until-since-observed_ms)}];
++    }))};
++}
+diff --git a/src/worker-starvation.test.mjs b/src/worker-starvation.test.mjs
+new file mode 100644
+index 0000000..f5fb875
+--- /dev/null
++++ b/src/worker-starvation.test.mjs
+@@ -0,0 +1,79 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from './store.mjs';
++import {lifecycleMetrics} from './lifecycle.mjs';
++import {createWorkerStarvation,inspectWorkerStarvation,workerStarvationReport} from './worker-starvation.mjs';
++
++test('two workers measure elapsed evidence, not poll count or unobserved time',t=>{
++  const start=Date.parse('2030-01-02T00:00:00Z');
++  let now=start;
++  const store=new Store(':memory:',{now:()=>now});
++  t.after(()=>store.db.close());
++  const state=new Map([['reviewer-a',{live:true,ready:'eligible-a',free:1}],['reviewer-b',{live:true,ready:null,free:2}]]);
++  const monitor=createWorkerStarvation(store,({worker,slots})=>{
++    const s=state.get(worker);
++    if(!s.live)return null;
++    return {name:s.ready&&s.free>0&&slots>0?'starved':'not_starved',key:JSON.stringify([s,slots])};
++  });
++  const poll=(worker,slots)=>monitor.observe({worker,subject:'synthetic',connection_id:worker},slots);
++  const sample=sec=>{now=start+sec*1000;monitor.sample();};
++  poll('reviewer-a',1);
++  poll('reviewer-a',1); // a duplicate poll does not add time
++  poll('reviewer-b',1); // pending but ineligible work is not in the ready set
++  sample(5);
++  assert.deepEqual(workerStarvationReport(store,start,now).by_worker['reviewer-a'],
++    {starved_ms:5000,starved_minutes:1/12,observed_ms:5000,unobserved_ms:0});
++  state.get('reviewer-a').free=0; // lane filled
++  state.get('reviewer-b').ready='eligible-b';
++  sample(10); sample(15); // each now accumulates independently
++  state.get('reviewer-b').live=false; // confirmed outage
++  state.get('reviewer-a').ready=null; // eligible request expired
++  sample(20);
++  state.get('reviewer-a').ready='eligible-a-other';
++  state.get('reviewer-a').free=1;
++  poll('reviewer-a',0); // no demand even though queue and service allow work
++  poll('reviewer-c',undefined); // hosted advice or no authenticated demand
++  sample(25); sample(30);
++  const report=lifecycleMetrics(store,{since:new Date(start).toISOString()});
++  assert.ok(report.lane_utilization.last_24h);
++  assert.deepEqual(report.worker_starvation.by_worker['reviewer-a'],
++    {starved_ms:5000,starved_minutes:1/12,observed_ms:20000,unobserved_ms:10000});
++  assert.deepEqual(report.worker_starvation.by_worker['reviewer-b'],
++    {starved_ms:5000,starved_minutes:1/12,observed_ms:10000,unobserved_ms:20000});
++  assert.equal(report.worker_starvation.by_worker['reviewer-c'],undefined);
++  assert.equal(workerStarvationReport(store,start+2000,start+4000).by_worker['reviewer-a'].starved_ms,2000);
++  sample(61); sample(100); // missed sampling and stale demand don't accumulate duration
++  monitor.reset(); // process replacement cannot bridge observations
++  sample(105);
++  assert.equal(workerStarvationReport(store,start,now).by_worker['reviewer-a'].observed_ms,20000);
++});
++
++test('no qualifying span gives an unknown value, not a falsely measured zero',t=>{
++  const now=Date.parse('2030-01-02T00:00:00Z');
++  const store=new Store(':memory:',{now:()=>now});
++  t.after(()=>store.db.close());
++  const report=workerStarvationReport(store,now-5000,now);
++  assert.deepEqual(report.by_worker.dot,{starved_ms:null,starved_minutes:null,observed_ms:0,unobserved_ms:5000});
++});
++
++test('live scoped subscription and actual batch room fence the operator classification',t=>{
++  let now=Date.parse('2030-01-02T00:00:00Z');
++  const store=new Store(':memory:',{now:()=>now,capacity:1});
++  t.after(()=>store.db.close());
++  const demand={worker:'dot',subject:'local-principal',connection_id:null,slots:1};
++  const options={laneCapacity:1,claimCapacity:1,quiescing:()=>false};
++  const inspect=(change={})=>inspectWorkerStarvation(store,{...demand,...change},options)?.name;
++  const end=now+70000;
++  store.subscribe('fixture-route','https://example.invalid/callback','fixture-token',new Date(end).toISOString());
++  assert.equal(inspect(),'not_starved');
++  assert.equal(inspect({subject:'another-principal'}),undefined);
++  const submit=id=>store.submit({schema_version:1,request_id:id,brief:'Synthetic',inputs:[],
++    execution_scope:'read-only',expected_output:'fixture output'},{mode:'none'},null,'dot');
++  submit('one');submit('two');
++  assert.equal(inspect(),'starved');
++  assert.equal(inspect({slots:0}),'not_starved');
++  store.claim('one','fixture',undefined,'dot');
++  assert.equal(inspect(),'not_starved'); // second ready item but no eligible lane
++  now=end;
++  assert.equal(inspect(),undefined); // expired subscription must not look idle
++});
