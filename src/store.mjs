@@ -10,6 +10,7 @@ import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
 import { redactOutput } from './redaction.mjs';
 import { statusEvidence } from './status-evidence.mjs';
+import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight } from './pr-preflight.mjs';
 import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
@@ -4316,6 +4317,7 @@ export class Store {
     }
     if(captureEvidence) evidence=captureEvidence();
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+    evidence=associateFinishPatch(evidence,this.db,id,claimId,claim.epoch);
     const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
     // Authorize and timestamp the report at the insert, after evidence capture.
     const recordedAt=this.nowMs();
