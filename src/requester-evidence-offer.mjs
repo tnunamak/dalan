@@ -23,7 +23,7 @@ export function parseEvidenceOffer(argv) {
     !['none','worker'].includes(options.get('--execution'))||!workerName.test(options.get('--worker')))return null;
   return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:options.get('--execution')};
 }
-const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json';
+const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] [--execution none|worker] --json';
 export function parseEvidenceFollow(argv) {
   const [handle,prior,...rest]=argv;
   if(!subagentId.test(handle??'')||!requestId.test(prior??''))return null;
@@ -38,10 +38,12 @@ export function parseEvidenceFollow(argv) {
     if(typeof value!=='string'||!value.trim()||value.startsWith('-')||value.includes('\0'))return null;
     flags.set(flag,value);
   }
-  if(!flags.has('--json')||(flags.has('--execution')&&flags.get('--execution')!=='none'))return null;
-  const file=flags.get('--file'), id=flags.get('--request-id'), brief=flags.get('--brief');
+  const execution=flags.get('--execution')??'none';
+  if(!flags.has('--json')||!['none','worker'].includes(execution))return null;
+  const file=flags.get('--file'), id=flags.get('--request-id'), brief=flags.get('--brief'), local_context_file=flags.get('--context-file');
   if(file?(id!==undefined||brief!==undefined):(!requestId.test(id??'')||!brief||id===prior))return null;
-  return {handle,prior,file,id,brief,local_context_file:flags.get('--context-file'),execution:'none'};
+  if(execution==='worker'&&(!file||!local_context_file))return null;
+  return {handle,prior,file,id,brief,local_context_file,execution};
 }
 function readAssignment(file) {
   const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
@@ -71,12 +73,12 @@ export async function requesterEvidenceOffer(argv, {
 }={}) {
   const linked=follow||correct;
   const flags=linked?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
-  if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
+  if(!flags||(correct&&(flags.local_context_file||flags.execution!=='none')))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
   let assignment;
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
-    if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
+    if(!correct&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
       return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
   } catch {
     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};

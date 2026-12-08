@@ -473,11 +473,12 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
       }
 
-      if(name==='dalan_work_offer'&&a?.execution_scope==='implementation'&&
+      if((name==='dalan_work_offer'||name==='dalan_work_follow')&&a?.execution_scope==='implementation'&&
          (args.local_context_file!==undefined||args.require_local_context===true)) {
         const [source]=a.inputs, sha=/^[a-f0-9]{40}$/i;
         const repo=/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-        if(typeof args.worker!=='string'||!args.worker)
+        // Follow uses the owner-bound worker, not a new caller-selected worker.
+        if(name==='dalan_work_offer'&&(typeof args.worker!=='string'||!args.worker))
           throw unavailable('implementation_worker_required','Name the worker authorized to implement this assignment.');
         if(a.inputs.length!==1||!source||typeof source.github_repo!=='string'||!repo.test(source.github_repo)||
            typeof source.base_sha!=='string'||!sha.test(source.base_sha)||

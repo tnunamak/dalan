@@ -35,6 +35,37 @@ test('file and optional evidence are explicit; no output copies the evidence',as
   assert.equal(r.exitCode,0);
   assert.ok(!JSON.stringify(r).includes('do not expose fixture'));
 });
+test('implementation follow selects evidence, keeps the owner-bound worker and replays exact intent',async()=>{
+  const assignment={schema_version:1,request_id:next,brief:'Implement the approved change.',
+    expected_output:'one patch',execution_scope:'implementation',scope_paths:['src/allowed'],
+    inputs:[{github_repo:'fixture/allowed',base_sha:'a'.repeat(40)}]};
+  const args=[handle,prior,'--file','assignment.json','--context-file','plan.md','--execution','worker','--json'];
+  const calls=[];
+  for(const duplicate of [false,true]){
+    const r=await requesterEvidenceOffer(args,{follow:true,read:()=>assignment,work:async(name,body)=>{
+      calls.push({name,body});return success(duplicate);
+    }});
+    assert.equal(r.value.selected_worker,'muse');
+    assert.equal(r.value.duplicate,duplicate||undefined);
+  }
+  assert.deepEqual(calls,[0,1].map(()=>({name:'dalan_work_follow',body:{
+    assignment,execution:'worker',subagent_id:handle,prior_request_id:prior,
+    local_context_file:'plan.md',require_local_context:true,
+  }})));
+  for(const invalid of [args.filter(x=>x!=='--context-file'&&x!=='plan.md'),[
+    ...briefArgs.slice(0,-1),'--context-file','plan.md','--execution','worker','--json',
+  ]]){
+    const r=await requesterEvidenceOffer(invalid,{follow:true,work:()=>assert.fail('must not offer')});
+    assert.equal(r.value.code,'invalid_follow_arguments');
+    assert.equal(r.value.request_certainty,'not_sent');
+  }
+  const readOnly=await requesterEvidenceOffer(args,{follow:true,read:()=>({...assignment,execution_scope:'read-only'}),
+    work:()=>assert.fail('must not offer')});
+  assert.equal(readOnly.value.code,'implementation_scope_required');
+  assert.equal(readOnly.value.request_certainty,'not_sent');
+  const correction=await requesterEvidenceOffer(args,{correct:true,read:()=>assignment,work:()=>assert.fail('must not correct')});
+  assert.equal(correction.value.code,'invalid_active_correction_arguments');
+});
 test('malformed or self-follow fails locally; mismatched receipt stays uncertain',async()=>{
   for(const args of [['invalid',...briefArgs.slice(1)],[handle,prior,'--request-id',prior,'--brief','again','--json']]){
     const r=await requesterEvidenceOffer(args,{follow:true,work:async()=>assert.fail('must not offer')});

@@ -141,6 +141,56 @@ test('selected local text through actual stdio and owner socket survives replay 
   } finally { await h.close(); }
 });
 
+test('evidence implementation follow validates before capture and leaves scope decisions to the owner',async()=>{
+  const handle='sg_'+'a'.repeat(43), prior='fixture_prior', next='fixture_impl_follow';
+  const assignment={request_id:next,schema_version:1,brief:'Implement the scoped change.',
+    inputs:[{github_repo:'fixture/project',base_sha:'a'.repeat(40)}],scope_paths:['src/allowed'],
+    execution_scope:'implementation',expected_output:'one patch'};
+  const args={assignment,subagent_id:handle,prior_request_id:prior,execution:'worker',local_context_file:'Chosen.md'};
+  const submitted=[], calls=[];
+  let deny=false;
+  const selectedText='This selected text may not change the assigned scope.';
+  const run=createRequesterWorkRoute({
+    credential:()=> 'fixture owner',
+    capture:()=>({text:selectedText,manifest:{version:1,kind:'requester_text',display_name:'Chosen.md',
+      encoding:'utf-8',byte_length:Buffer.byteLength(selectedText),sha256:createHash('sha256').update(selectedText).digest('hex')}}),
+    call:async(route,{payload}={})=>{
+      calls.push(route);
+      if(route==='/requester-capabilities')return {selected_context_max_bytes:262144};
+      if(route.startsWith('/subagent?'))return {subagent_id:handle,work:[]};
+      assert.equal(route,'/submit');
+      submitted.push(payload);
+      if(deny)throw Object.assign(new Error('owner declined scope'),{status:403,code:'owner_access_unavailable'});
+      return {request_id:payload.assignment.request_id,subagent_id:handle,status:'queued',selected_worker:'muse',
+        duplicate:submitted.length===2};
+    },
+  });
+  for(const [patch,code] of [
+    [{inputs:[]},'implementation_source_required'],
+    [{inputs:[{...assignment.inputs[0],head_sha:'b'.repeat(40)}]},'implementation_source_required'],
+    [{scope_paths:[]},'implementation_writable_scope_required'],
+    [{scope_paths:['../outside']},'implementation_writable_scope_required'],
+  ]){
+    const r=await run('dalan_work_follow',{...args,assignment:{...assignment,...patch}});
+    assert.equal(r.structuredContent.code,code);
+    assert.equal(r.structuredContent.request_certainty,'not_sent');
+  }
+  assert.deepEqual(calls,[],'invalid inputs must not capture or contact the owner');
+  assert.equal((await run('dalan_work_follow',args)).structuredContent.selected_worker,'muse');
+  assert.equal((await run('dalan_work_follow',args)).structuredContent.duplicate,true);
+  assert.deepEqual(submitted[0],submitted[1]);
+  assert.equal(submitted[0].worker,undefined);
+  assert.equal(submitted[0].execution,'worker');
+  assert.equal(submitted[0].follows.prior_id,prior);
+  assert.deepEqual(submitted[0].assignment.scope_paths,assignment.scope_paths);
+  assert.equal(decodeRequesterLocalContext(submitted[0].assignment.brief).text,selectedText);
+  deny=true;
+  const refused=await run('dalan_work_follow',{...args,assignment:{...assignment,request_id:'fixture_owner_denied',scope_paths:['src/other']}});
+  assert.equal(refused.isError,true);
+  assert.equal(refused.structuredContent.selected_worker,null);
+  assert.equal(submitted.length,3,'owner refusal does not try another worker or a wider scope');
+});
+
 // One requester factory stays alive while the owner advertisement changes.
 test('selected text fetches the current owner capability before each capture or submission', async()=>{
   const assignment={request_id:'negotiated_evidence_1206',schema_version:1,brief:'Review fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
