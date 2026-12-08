@@ -1,0 +1,350 @@
+diff --git a/package-lock.json b/package-lock.json
+index 0fc6094..51a9c7c 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -26,7 +26,8 @@
+         "acorn": "8.15.0",
+         "ajv": "8.17.1",
+         "ajv-formats": "3.0.1",
+-        "marked": "15.0.12"
++        "marked": "15.0.12",
++        "standardwebhooks": "1.4.2"
+       },
+       "engines": {
+         "node": ">=24"
+@@ -537,6 +538,13 @@
+       "integrity": "sha512-E5LDX7Wrp85Kil5bhZv46j8jOeboKq5JMmYM3gVGdGH8xFpPWXUMsNrlODCrkoxMEeNi/XZIwuRvY4XNwYMJpw==",
+       "license": "ISC"
+     },
++    "node_modules/standardwebhooks": {
++      "version": "1.4.2",
++      "resolved": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.4.2.tgz",
++      "integrity": "sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==",
++      "dev": true,
++      "license": "MIT"
++    },
+     "node_modules/statuses": {
+       "version": "2.0.2",
+       "resolved": "https://registry.npmjs.org/statuses/-/statuses-2.0.2.tgz",
+diff --git a/package.json b/package.json
+index c82f9bc..253edf7 100644
+--- a/package.json
++++ b/package.json
+@@ -64,7 +64,8 @@
+     "acorn": "8.15.0",
+     "ajv": "8.17.1",
+     "ajv-formats": "3.0.1",
+-    "marked": "15.0.12"
++    "marked": "15.0.12",
++    "standardwebhooks": "1.4.2"
+   },
+   "license": "Apache-2.0",
+   "publishConfig": {
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..fd352e2 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -181,6 +181,8 @@
+   "node scripts/submission-policy-e2e.mjs",
+   "node --test scripts/scanner-stderr-test.mjs",
+   "node scripts/status-evidence-test.mjs",
++  "node --test src/webhooks-reference.test.mjs src/owner-http-contract.test.mjs",
++  "node --test scripts/owner-http-v1-e2e.test.mjs",
+   "node --test scripts/status-running-version-test.mjs",
+   "node scripts/db-read-volume-test.mjs",
+   "node scripts/loopback-probe-test.mjs",
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..f51f56a 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -523,7 +524,7 @@ function publicWorkerGet(response) {
+ function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point && (!readEnv('DALAN_CRASH_REQUEST_ID') || readEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
+ const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
+ // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
+-function json(res, status, value, eventStream = null) { if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
++function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
+   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
+   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
+   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
+@@ -1724,7 +1725,16 @@ const adminServer=http.createServer(async(req,res)=>{
+   const requestStartedAt=Date.now();
+   let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false;
+   try {
+-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{},url=new URL(req.url,'http://localhost');
++    const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
++    if(operation){
++      bindOwnerProblemResponse(res);
++      if(operation.status){
++        if(operation.allow)res.setHeader('Allow',operation.allow);
++        return json(res,operation.status,{error:'owner routing refusal'});
++      }
++      url.pathname=operation.legacy;
++    }
++    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
+     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+     if(url.pathname.startsWith('/protocol/service/')) {
+       if(!protocolServices||req.method!=='POST')return json(res,404,{error:'not found'});
+@@ -1931,8 +1941,11 @@ const adminServer=http.createServer(async(req,res)=>{
+     }
+     if(url.pathname==='/get') {
+       const requestId=id(url.searchParams.get('id'));
+-      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+-      const operatorPeek=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
++      if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
++        if(operation)return json(res,404,{error:'not found'});
++        return json(res,200,{kind:'message',message:store.getMessage(requestId)});
++      }
++      const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
+       if(operatorPeek) adminOperator(req);
+       else adminOwner(req,requestId);
+       store.assertProtocolAvailable(requestId);
+diff --git a/docs/api/owner-v1.openapi.json b/docs/api/owner-v1.openapi.json
+new file mode 100644
+index 0000000..a214220
+--- /dev/null
++++ b/docs/api/owner-v1.openapi.json
+@@ -0,0 +1,85 @@
++{
++  "openapi": "3.1.1",
++  "info": {
++    "title": "Dalan owner API",
++    "version": "1.0.0",
++    "description": "Private Unix admin socket only; not a public HTTP listener. Requests and receipts reuse the existing owner operations. No authority is conferred by this prefix."
++  },
++  "servers": [{"url": "http://localhost", "description": "Logical HTTP base over the existing private owner Unix socket."}],
++  "paths": {
++    "/owner/v1/status": {
++      "get": {
++        "operationId": "ownerStatus",
++        "description": "Advisory bridge status, no new authority.",
++        "responses": {"200": {"$ref":"#/components/responses/OwnerJson"}, "default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    },
++    "/owner/v1/job": {
++      "get": {
++        "operationId":"ownerJob",
++        "security":[{"ownerCapability":[]}],
++        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"}],
++        "description": "Read a job owned by the supplied original capability; use peek=1 to avoid marking it consumed.",
++        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    },
++    "/owner/v1/job/wait": {
++      "get": {
++        "operationId":"ownerWait",
++        "security":[{"ownerCapability":[]}],
++        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"},{"name":"timeout","in":"query","schema":{"type":"integer","minimum":1,"maximum":3600,"default":300}}],
++        "description":"Wait for existing work to reach an observable stop. Timeout does not cancel the job.",
++        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    },
++    "/owner/v1/job/preview": {
++      "post": {
++        "operationId":"ownerPreview",
++        "description":"Validate one work order and report an admission verdict. A refusal verdict is a successful preview (HTTP 200) and stores no job.",
++        "requestBody":{"$ref":"#/components/requestBodies/Submit"},
++        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    },
++    "/owner/v1/job/submit": {
++      "post": {
++        "operationId":"ownerSubmit",
++        "description":"Submit authorized work with the existing owner's work order. Reconcile an uncertain reply under the original identity before retrying.",
++        "requestBody":{"$ref":"#/components/requestBodies/Submit"},
++        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    },
++    "/owner/v1/job/withdraw": {
++      "post": {
++        "operationId":"ownerWithdrawQueued",
++        "security":[{"ownerCapability":[]}],
++        "description":"Request atomic queued withdrawal using the original job identity and stable command key; not cancellation of an accepted job.",
++        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["id","command_key"],"properties":{"id":{"$ref":"#/components/schemas/JobId"},"command_key":{"type":"string","minLength":1,"maxLength":128}}}}}},
++        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
++      }
++    }
++  },
++  "components": {
++    "securitySchemes":{"ownerCapability":{"type":"apiKey","in":"header","name":"x-owner-capability"}},
++    "parameters":{
++      "JobId":{"name":"id","in":"query","required":true,"schema":{"$ref":"#/components/schemas/JobId"}},
++      "Peek":{"name":"peek","in":"query","schema":{"type":"string","enum":["1"]}}
++    },
++    "requestBodies":{"Submit":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["assignment","owner_token"],
++      "properties":{"owner_token":{"type":"string","minLength":1,"maxLength":128,"writeOnly":true},
++        "command_key":{"type":"string","minLength":1,"maxLength":128},
++        "assignment":{"type":"object","required":["schema_version","request_id","brief","inputs","expected_output","execution_scope"],
++          "properties":{"schema_version":{"const":1},"request_id":{"$ref":"#/components/schemas/JobId"},"brief":{"type":"string"},
++            "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"}}}}}}}}},
++    "responses":{
++      "OwnerJson":{"description":"The corresponding existing owner result or non-mutating preview verdict.","content":{"application/json":{"schema":{"type":"object"}}}},
++      "OwnerProblem":{"description":"Fixed safe request, unavailable resource, wrong method, or unavailable service problem.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}}
++    },
++    "schemas":{
++      "JobId":{"type":"string","pattern":"^[A-Za-z0-9_-]{8,128}$"},
++      "Problem":{"type":"object","required":["type","title","status","detail"],"properties":{
++        "type":{"type":"string","enum":["urn:dalan:owner-problem:owner-not-found","urn:dalan:owner-problem:unsupported-method","urn:dalan:owner-problem:owner-store-unavailable","urn:dalan:owner-problem:invalid-owner-request"]},
++        "title":{"type":"string"},"status":{"type":"integer","enum":[400,404,405,503]},"detail":{"type":"string"}
++      },"additionalProperties":false}
++    }
++  }
++}
+diff --git a/scripts/owner-http-v1-e2e.test.mjs b/scripts/owner-http-v1-e2e.test.mjs
+new file mode 100644
+index 0000000..75532c5
+--- /dev/null
++++ b/scripts/owner-http-v1-e2e.test.mjs
+@@ -0,0 +1,30 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {harness} from './fault-cancel-finish-e2e.mjs';
++
++test('owner v1 routes reuse job authority and preserve withdrawal and legacy behavior', {timeout:35000}, async()=>{
++  const h=await harness('owner-v1',{legacyHome:true,isolatedServiceHome:true});
++  try{
++    await h.start();
++    const job='fixture_owner_v1', owner='synthetic scoped owner';
++    const submitted={assignment:{schema_version:1,request_id:job,brief:'Inert owner fixture',inputs:[],
++      expected_output:'A short observation',execution_scope:'read-only'},owner_token:owner};
++    const good={'x-owner-capability':owner};
++    const preview=await h.admin('/owner/v1/job/preview',submitted);
++    assert.equal(preview.status,200);
++    assert.equal(preview.body.stored,false);
++    assert.equal((await h.admin('/owner/v1/job/submit',submitted)).status,200);
++    const missing=await h.admin('/owner/v1/job?id=missing_job',null,good);
++    const other=await h.admin('/owner/v1/job?id='+job,null,{'x-owner-capability':'wrong owner'});
++    assert.equal(missing.status,404);assert.equal(other.status,404);assert.deepEqual(missing.body,other.body);
++    assert.equal(other.body.type,'urn:dalan:owner-problem:owner-not-found');
++    const legacy=await h.admin('/get?id='+job+'&peek=1',null,good);
++    const versioned=await h.admin('/owner/v1/job?id='+job+'&peek=1',null,good);
++    assert.equal(versioned.status,200);assert.equal(legacy.status,200);
++    assert.equal(versioned.body.request_id,legacy.body.request_id);
++    const withdrawal={id:job,command_key:'fixture-key-v1'};
++    const first=await h.admin('/owner/v1/job/withdraw',withdrawal,good);
++    const again=await h.admin('/owner/v1/job/withdraw',withdrawal,good);
++    assert.equal(first.status,200);assert.equal(first.body.disposition,'withdrawn_while_queued');assert.deepEqual(again.body,first.body);
++  }finally{await h.close();}
++});
+diff --git a/src/owner-http-contract.test.mjs b/src/owner-http-contract.test.mjs
+new file mode 100644
+index 0000000..6d682d0
+--- /dev/null
++++ b/src/owner-http-contract.test.mjs
+@@ -0,0 +1,35 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++import {ownerOperation,ownerOperations,ownerProblem,bindOwnerProblemResponse,tryWriteOwnerProblem} from './owner-http-problems.mjs';
++
++const api=JSON.parse(readFileSync(new URL('../docs/api/owner-v1.openapi.json',import.meta.url)));
++test('OpenAPI 3.1 operations match the versioned private socket aliases and problem media type',()=>{
++  assert.match(api.openapi,/^3\.1\./);
++  assert.deepEqual(Object.keys(api.paths).sort(),Object.keys(ownerOperations).sort());
++  for(const [path,route] of Object.entries(ownerOperations)){
++    const op=api.paths[path][route.method.toLowerCase()];
++    assert(op.operationId);
++    assert.equal(ownerOperation(path,route.method).legacy,route.legacy);
++    assert.deepEqual(ownerOperation(path,'DELETE'),{status:405,allow:route.method});
++    assert.equal(ownerOperation(route.legacy,route.method),null);
++  }
++  assert.equal(ownerOperation('/mcp','POST'),null);
++  assert.equal(ownerOperation('/owner/v2/status','GET'),null);
++  assert.deepEqual(ownerOperation('/owner/v1/unknown','GET'),{status:404});
++  assert(api.components.responses.OwnerProblem.content['application/problem+json']);
++});
++test('versions only, fixed safe error; owner mismatch indistinguishable from nonexistent job',()=>{
++  const calls=[];
++  const res={writeHead:(...args)=>calls.push(args),end:data=>calls.push(data)};
++  assert.equal(tryWriteOwnerProblem(res,400,{error:'unchanged legacy RPC'}),false);
++  bindOwnerProblemResponse(res);
++  assert.equal(tryWriteOwnerProblem(res,200,{verdict:'reject'}),false);
++  assert.equal(tryWriteOwnerProblem(res,400,{error:'invalid owner capability'}),true);
++  assert.equal(calls[0][0],404);
++  assert.equal(calls[0][1]['content-type'],'application/problem+json');
++  assert.deepEqual(JSON.parse(calls[1]),ownerProblem(404,{error:'not found'}));
++  const payload=ownerProblem(503,{error:'private fixture text',url:'https://example.invalid/?q=not-for-logs'});
++  assert.doesNotMatch(JSON.stringify(payload),/private fixture text|not-for-logs/);
++  assert.equal(payload.status,503);
++});
+diff --git a/src/owner-http-problems.mjs b/src/owner-http-problems.mjs
+new file mode 100644
+index 0000000..8464252
+--- /dev/null
++++ b/src/owner-http-problems.mjs
+@@ -0,0 +1,39 @@
++const prefix='/owner/v1/';
++export const ownerOperations=Object.freeze({
++  '/owner/v1/status':{method:'GET',legacy:'/status'},
++  '/owner/v1/job':{method:'GET',legacy:'/get'},
++  '/owner/v1/job/wait':{method:'GET',legacy:'/wait'},
++  '/owner/v1/job/submit':{method:'POST',legacy:'/submit'},
++  '/owner/v1/job/preview':{method:'POST',legacy:'/submit-preview'},
++  '/owner/v1/job/withdraw':{method:'POST',legacy:'/cancel-if-queued'},
++});
++const versioned=new WeakSet();
++export function ownerOperation(path,method){
++  if(!path.startsWith(prefix))return null;
++  const row=ownerOperations[path];
++  if(!row)return {status:404};
++  return method===row.method?{...row,path}:{status:405,allow:row.method};
++}
++export const bindOwnerProblemResponse=res=>versioned.add(res);
++export const isOwnerProblemResponse=(res,status)=>versioned.has(res)&&status>=400;
++const descriptions={
++  'owner-not-found':{status:404,title:'Owner resource not found',detail:'The named resource is unavailable under the supplied owner capability.'},
++  'unsupported-method':{status:405,title:'HTTP method not allowed',detail:'Use the documented method for this versioned owner operation.'},
++  'owner-store-unavailable':{status:503,title:'Owner store unavailable',detail:'The operation did not return a receipt. Reconcile the original request before retrying.'},
++  'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
++};
++export function ownerProblem(status,raw={}){
++  const hidden=typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
++  const key=hidden||status===404?'owner-not-found':status===405?'unsupported-method':
++    status>=500?'owner-store-unavailable':'invalid-owner-request';
++  // Fixed strings only: do not expose submitted text, keys, URL/query, or
++  // enough refusal detail to distinguish wrong-owner from unknown.
++  return {type:'urn:dalan:owner-problem:'+key,...descriptions[key]};
++}
++export function tryWriteOwnerProblem(res,status,value){
++  if(!isOwnerProblemResponse(res,status))return false;
++  const problem=ownerProblem(status,value),text=JSON.stringify(problem);
++  res.writeHead(problem.status,{'content-type':'application/problem+json','cache-control':'no-store','content-length':Buffer.byteLength(text)});
++  res.end(text);
++  return true;
++}
+diff --git a/src/webhooks-reference.test.mjs b/src/webhooks-reference.test.mjs
+new file mode 100644
+index 0000000..6abc173
+--- /dev/null
++++ b/src/webhooks-reference.test.mjs
+@@ -0,0 +1,26 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Webhook} from 'standardwebhooks';
++import {signature} from './webhooks.mjs';
++test('reference verifies exact Dalan UTF-8 body, including replay ID, not changed bytes',()=>{
++  const secret='whsec_'+Buffer.alloc(32,7).toString('base64');
++  const reference=new Webhook(secret);
++  const id='evt_synthetic_body', seconds=Math.floor(Date.now()/1000);
++  const wire='{ "name": "café ☕", "line": "\\n", "combining":"e\u0301" }\r\n';
++  const bytes=Buffer.from(wire,'utf8');
++  assert.notEqual(bytes.length,wire.length);
++  const headers={'webhook-id':id,'webhook-timestamp':String(seconds),'webhook-signature':signature(secret,id,seconds,wire)};
++  assert.equal(reference.sign(id,new Date(seconds*1000),bytes),headers['webhook-signature']);
++  assert.deepEqual(reference.verify(bytes,headers),JSON.parse(wire));
++  assert.throws(()=>reference.verify(Buffer.from(wire.normalize('NFC')),headers));
++  assert.throws(()=>reference.verify(bytes,{...headers,'webhook-id':'evt_wrong'}));
++  // A correctly signed retry authenticates the same immutable ID. The
++  // verifier proves authenticity, not exactly-once handling by receivers.
++  const later=seconds+1,retry={...headers,'webhook-timestamp':String(later),'webhook-signature':signature(secret,id,later,wire)};
++  const handled=new Set();
++  for(const message of [headers,retry]){
++    assert.deepEqual(reference.verify(bytes,message),JSON.parse(wire));
++    handled.add(message['webhook-id']);
++  }
++  assert.deepEqual([...handled],[id]);
++});

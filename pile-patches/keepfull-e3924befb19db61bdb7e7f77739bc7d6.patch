@@ -1,0 +1,110 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..0e6788c 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "cce8782b1d5bfa437ae5a533231c16706749730b1ac47593d738b581f2083b07",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..0763d07 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/release-test-evidence-journey.test.mjs"
+ ]
+diff --git a/scripts/release-test-evidence-journey.test.mjs b/scripts/release-test-evidence-journey.test.mjs
+new file mode 100644
+index 0000000..44ee3f4
+--- /dev/null
++++ b/scripts/release-test-evidence-journey.test.mjs
+@@ -0,0 +1,81 @@
++import assert from 'node:assert/strict';
++import {spawnSync} from 'node:child_process';
++import {createHash} from 'node:crypto';
++import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import {buildTestDependencies, untrackedTestReads} from './test-dependencies.mjs';
++import {validateQualificationReceipts} from './test-segments.mjs';
++
++const sha256 = value => createHash('sha256').update(value).digest('hex');
++const fixture = String.raw`
++import {closeSync, openSync, readFileSync, realpathSync} from 'node:fs';
++const target = realpathSync(process.env.JOURNEY_READ);
++const fd = openSync(target, 'r');
++try {
++  // Read real source before recording this successful open; model only the
++  // strace fd suffix so this also runs inside the suite's own Linux tracer.
++  if (!readFileSync(fd, 'utf8').includes('fixture marker')) throw new Error('wrong fixture bytes');
++  console.log('openat(...) = ' + fd + '<' + target + '>');
++} finally {
++  closeSync(fd);
++}
++`;
++const command = 'node scripts/reader.mjs';
++
++function makeFixture(t) {
++  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'dalan-release-evidence-')));
++  t.after(() => rmSync(root, {recursive:true, force:true}));
++  mkdirSync(path.join(root, 'scripts'));
++  const manifest = JSON.stringify([command]) + '\n';
++  writeFileSync(path.join(root, 'scripts/test-segments.json'), manifest);
++  writeFileSync(path.join(root, 'package.json'), JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
++  copyFileSync(new URL('./test-segments.mjs', import.meta.url), path.join(root,'scripts/test-segments.mjs'));
++  for (const file of ['declared.mjs', 'undeclared.mjs']) {
++    writeFileSync(path.join(root, 'scripts', file), '// fixture marker\n');
++  }
++  writeFileSync(path.join(root, 'scripts/reader.mjs'),
++    fixture + '\n// Static dependency is declared below as an actual import.\nimport "./declared.mjs";\n');
++  return {root, manifest};
++}
++
++test('a green segment that opens undeclared source is not clean source-read evidence', t => {
++  const {root} = makeFixture(t);
++  const graph = buildTestDependencies(root, [command]);
++  assert.ok(graph);
++  assert.deepEqual(graph.unresolved, []);
++  const reachable = graph.bySegment.get(1);
++  assert.deepEqual([...reachable].sort(), ['scripts/declared.mjs', 'scripts/reader.mjs']);
++
++  for (const [name, expected] of [['declared.mjs', []], ['undeclared.mjs', ['scripts/undeclared.mjs']]]) {
++    const run = spawnSync(process.execPath, ['scripts/reader.mjs'], {
++      cwd:root, env:{...process.env, JOURNEY_READ:path.join(root,'scripts',name)}, encoding:'utf8', timeout:10000,
++    });
++    assert.ifError(run.error);
++    assert.equal(run.status, 0, run.stderr);
++    assert.match(run.stdout, / = \d+<[^>\n]+>\n$/);
++    assert.deepEqual(untrackedTestReads(run.stdout, root, reachable), expected);
++  }
++});
++
++test('release qualification receives a receipt for the exact command and manifest, not a stale green result', t => {
++  const {root, manifest} = makeFixture(t);
++  const profile = path.join(root, 'receipts.jsonl');
++  const hash = sha256(manifest);
++  const run = spawnSync(process.execPath, ['scripts/test-segments.mjs','--ordinals','1','--manifest-sha256',hash], {
++    cwd:root, encoding:'utf8', timeout:20000,
++    env:{...process.env, HOME:root, DALAN_TEST_PROFILE_JSONL:profile, JOURNEY_READ:path.join(root,'scripts/declared.mjs')},
++  });
++  assert.ifError(run.error);
++  assert.equal(run.status, 0, run.stderr + run.stdout);
++  assert.match(run.stdout, /SEGMENT 1\/1: node scripts\/reader\.mjs/);
++  const rows = readFileSync(profile,'utf8').trim().split('\n').map(JSON.parse);
++  const [row] = rows;
++  assert.equal(validateQualificationReceipts(rows, [1], [command], hash), row.run_id);
++  assert.equal(row.exit_code, 0);
++  assert.equal(row.skipped_checks, 0);
++  assert.throws(() => validateQualificationReceipts([], [1], [command], hash), /missing or extra ordinal/);
++  assert.throws(() => validateQualificationReceipts(rows, [1], [command], sha256(manifest + ' ')), /wrong lane or manifest/);
++  assert.throws(() => validateQualificationReceipts(rows, [1], [command + ' --different'], hash), /wrong command at original ordinal/);
++});

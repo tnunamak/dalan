@@ -1,0 +1,111 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..6892b0f 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "4e11cda02e4a30a893ade2df666ea73139bee615cabc52276d39142880783e1d",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..b5aec57 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/adoption-release-journey.test.mjs"
+ ]
+diff --git a/scripts/adoption-release-journey.test.mjs b/scripts/adoption-release-journey.test.mjs
+new file mode 100644
+index 0000000..5f8899c
+--- /dev/null
++++ b/scripts/adoption-release-journey.test.mjs
+@@ -0,0 +1,82 @@
++import assert from 'node:assert/strict';
++import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {Store} from '../src/store.mjs';
++import {collectReleaseAdoption} from '../src/worker-adoption-report.mjs';
++
++const subject = 'fixture-subject';
++const requester = 'fixture-owner';
++
++function submit(store, id, callerWaiting) {
++  const assignment = {
++    schema_version:1, request_id:id, inputs:[], brief:'The private fixture prompt',
++    expected_output:'One answer', execution_scope:'read-only',
++  };
++  store.submit(assignment, {mode:'none'}, null, requester, false, null, 'normal', null, assignment,
++    null, 'dot', 'worker', 'worker', null, null, `submission-${id}`, null, null, null, null, null, null, null, callerWaiting);
++  return store.claim(id, 'fixture-worker', subject, 4);
++}
++
++// The lane's current export projects claim time and observed routes. Check that
++// the durable typed use evidence is ready for the subscriber to count, rather
++// than pretending that its route aggregate is a use count.
++function countedUseEvidence(db, from, to) {
++  return db.prepare(`SELECT count(*) AS count FROM decisions d
++    JOIN reports r ON r.request_id = d.request_id
++    JOIN assignments a ON a.request_id = d.request_id
++    WHERE d.actor='owner' AND d.decision IN ('applied','useful_no_change','useful_negative')
++      AND d.at >= ? AND d.at < ? AND r.created_at <= d.at
++      AND d.id = (SELECT max(last.id) FROM decisions last WHERE last.request_id = d.request_id AND last.at < ?)
++      AND r.outcome='completed' AND COALESCE(r.late,0)=0 AND a.owner_hash IS NOT NULL`).get(from, to, to).count;
++}
++
++test('exact requester use and unknown-route evidence survive reopening at the UTC boundary', () => {
++  const root = mkdtempSync(join(tmpdir(), 'adoption-release-'));
++  const dbFile = join(root, 'owner.db'), observations = join(root, 'handoffs.json');
++  const id = 'fixture_caller_original', acceptedOnly = 'fixture_accepted_only';
++  const midnight = '2026-12-06T00:00:00.000Z', later = '2026-12-07T00:00:00.000Z';
++  let now = Date.parse('2026-12-05T23:59:30.000Z'), store;
++  try {
++    store = new Store(dbFile, {now:()=>now});
++    const original = submit(store,id,true);
++    now += 60_000;
++    const exact = 'Fixture result. Keep the second line.\nSecond line.\n';
++    const completion = store.finish(id,original.claim_id,'completed','Fixture summary',exact,subject);
++    assert.equal(store.get(id).report.receipt_id, completion.receipt_id);
++    const accepted = submit(store,acceptedOnly,false);
++    now += 1000;
++    store.finish(acceptedOnly,accepted.claim_id,'completed','Accepted but not used','Other fixture result',subject);
++    store.decide(acceptedOnly,'accepted');
++    assert.equal(countedUseEvidence(store.db, midnight, later),0,'completion, delivery and acceptance are not use');
++    store.decide(id,'useful_no_change',{note:'Private fixture decision note'});
++    assert.equal(store.decide(id,'useful_no_change').duplicate,true);
++    assert.equal(countedUseEvidence(store.db, midnight,later),1);
++    assert.equal(countedUseEvidence(store.db,'2026-12-05T00:00:00.000Z',midnight),0);
++    const route = {id:'fixture unknown route',at:new Date(now).toISOString(),eligible:true,route:'dalan'};
++    writeFileSync(observations,JSON.stringify([route,route]));
++    const get = (db,day) => collectReleaseAdoption(db,{day,now:now+1000,handoffs:JSON.parse(readFileSync(observations,'utf8'))});
++    const prior = get(store.db,'2026-12-05'), used = get(store.db,'2026-12-06');
++    assert.equal(prior.workers.dot.claimed_ms,30_000);
++    assert.equal(used.workers.dot.claimed_ms,30_000);
++    assert.equal(used.handoffs.observed_eligible,1);
++    assert.equal(used.handoffs.unknown_route,1);
++    assert.equal(used.handoffs.verified_dalan,0);
++    assert.equal(used.handoffs.denominator,null);
++    store.db.close();
++    store = null;
++    store = new Store(dbFile,{now:()=>now});
++    assert.deepEqual(get(store.db,'2026-12-05'),prior);
++    assert.deepEqual(get(store.db,'2026-12-06'),used);
++    assert.equal(countedUseEvidence(store.db, midnight,later),1);
++    assert.equal(store.latestDecision(id).decision,'useful_no_change');
++    assert.equal(store.latestDecision(acceptedOnly).decision,'accepted');
++    assert.equal(store.get(id).report.receipt_id,completion.receipt_id);
++    assert.equal(store.get(id).report.result,exact);
++    assert.doesNotMatch(JSON.stringify(used),/fixture_caller_original|private fixture|fixture unknown route|second line/iu);
++  } finally {
++    try { store?.db.close(); }
++    finally { rmSync(root,{recursive:true,force:true}); }
++  }
++});

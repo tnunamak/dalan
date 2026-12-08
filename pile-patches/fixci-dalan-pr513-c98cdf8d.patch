@@ -1,0 +1,62 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 942c551..0e797f3 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -355,7 +355,7 @@ After reading a finished result, record your decision with `dalan decide ID WORD
+ 
+ ## Directory scopes and sensitive files
+ 
+-A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Large read scopes use paged access when eligible. The submission response and stored assignment record exclusions, and the workspace tools refuse the excluded paths. An explicitly named protected path still refuses submission. A retry returns the exclusions from the original submission.
++A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Large read scopes use paged access when eligible, including repositories with several thousand files. The submission response and stored assignment record exclusions, and the workspace tools refuse the excluded paths. An explicitly named protected path still refuses submission. A retry returns the exclusions from the original submission.
+ 
+ 
+ **Allow-list in the brief.** The bridge documents the authorized read allow-list in the brief: it appends `Read allow-list (scope_paths; ...)` with every scope path to a free-form brief (structured briefs already have one), subject to the size limits. A brief that mentions an excluded file without naming it gets a submission warning. A retry with the original assignment still matches.
+diff --git a/scripts/scope-exclude-test.mjs b/scripts/scope-exclude-test.mjs
+index 9a2ea12..8528da8 100644
+--- a/scripts/scope-exclude-test.mjs
++++ b/scripts/scope-exclude-test.mjs
+@@ -73,6 +73,22 @@ await test('a pinned PR review pages ordinary source without revealing known sec
+   }
+ });
+ 
++await test('a whole-repository read of a large repository is admitted with secret files withheld',()=>{
++  const sources=Array.from({length:7000},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/handler.test.ts`);
++  const credentialNamed=Array.from({length:39},(_,i)=>`src/auth/credentials-${i}/token-store.ts`);
++  const secrets=['.env','deploy/id_rsa',...Array.from({length:300},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/.env.local`)];
++  const all=[...sources,...credentialNamed,...secrets,'README.md'];
++  const assignment=task(['.'],{brief:'Audit the test suite and run the tests.',inputs:[{github_repo:'o/big',base_sha:'a'.repeat(40)}]});
++  for(const [excludeSensitive,submitted] of [[true,assignment],[false,{...assignment,scope_paths:undefined}]]) {
++    const effective=validateSubmission(submitted,{worker:'dot',excludeSensitive,allowPagedReadScope:true,
++      scanInput:()=>({files:all,regularFiles:all,diffFiles:[],diff:'',symlinks:[]})});
++    assert.equal(effective.paged_read_scope,true);
++    for(const file of [...sources,...credentialNamed,'README.md']) assert(effective.scope_paths.includes(file),file);
++    for(const secret of secrets) assert(!effective.scope_paths.includes(secret),secret);
++    assert(Buffer.byteLength(JSON.stringify(effective.scope_paths))>256*1024);
++  }
++});
++
+ await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
+   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
+   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 12975d8..28b59e4 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -846,6 +846,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+ // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
+ // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
+ const maxNarrowedEntries=200;
++// Large monorepos list thousands of files: 6,000 paths is about 390 KB. 1 MiB matches the other stored-assignment ceiling.
++const pagedReadListLimit=1024*1024;
+ function pagedReadFiles(regularFiles,scope,dropped) {
+   const key=path=>path.normalize('NFC').toLowerCase();
+   const excluded=new Set(dropped.map(entry=>key(entry.path)));
+@@ -861,7 +863,7 @@ function pagedReadFiles(regularFiles,scope,dropped) {
+   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
+   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
+   // Bound the persisted and machine-readable list independently of the brief.
+-  return bytes(JSON.stringify(files))<=256*1024?files:null;
++  return bytes(JSON.stringify(files))<=pagedReadListLimit?files:null;
+ }
+ export function narrowScope(scope,files,bad) {
+   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};

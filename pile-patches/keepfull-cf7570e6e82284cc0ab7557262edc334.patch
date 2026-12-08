@@ -1,0 +1,193 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..28efeac 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "29e0fcd665ab7064a6def321ea05ec060d59f86a4d7ed9df918f41123e4b269c",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..b7b755b 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/native-wait-release-journey.test.mjs"
+ ]
+diff --git a/scripts/native-wait-release-journey.test.mjs b/scripts/native-wait-release-journey.test.mjs
+new file mode 100644
+index 0000000..9f98a44
+--- /dev/null
++++ b/scripts/native-wait-release-journey.test.mjs
+@@ -0,0 +1,164 @@
++import assert from 'node:assert/strict';
++import { spawn } from 'node:child_process';
++import { once } from 'node:events';
++import { join } from 'node:path';
++import { createInterface } from 'node:readline';
++import { test } from 'node:test';
++import { claudeFiles } from '../integrations/harnesses/generate-claude.mjs';
++import { codexFiles } from '../integrations/harnesses/codex/generate.mjs';
++import { harness } from './fault-cancel-finish-e2e.mjs';
++
++const wrappers=[
++  {name:'Claude Code fixture',key:'claude',files:()=>claudeFiles({waitSeconds:20})},
++  {name:'Codex fixture',key:'codex',files:()=>codexFiles({toolTimeoutSec:67})},
++];
++
++function requester(t,h,fixture,config) {
++  // Launch the actual CLI entry point the generated wrapper requests; the
++  // commercial clients themselves are not installed or invoked in this test.
++  assert.equal(config.command,'dalan');
++  assert.deepEqual(config.args,['mcp']);
++  const child=spawn(process.execPath,['bin/dalan.mjs',...config.args],{
++    env:{PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SECRET_FILE:join(h.home,'journey-owner-secret')},
++    stdio:['pipe','pipe','pipe'],
++  });
++  const frames=new Map(), lines=createInterface({input:child.stdout});
++  let counter=0, invalid=false, stderr='';
++  child.stderr.setEncoding('utf8').on('data',chunk=>{stderr=(stderr+chunk).slice(-4096);});
++  lines.on('line',line=>{
++    try { const value=JSON.parse(line); if(value.id!==undefined)frames.set(value.id,value); }
++    catch { invalid=true; }
++  });
++  const closed=once(child,'close');
++  let closing;
++  function stop() {
++    return closing??=(async()=>{
++      child.stdin.end();
++      const timer=setTimeout(()=>child.kill('SIGKILL'),3000);
++      timer.unref();
++      try {
++        const [code,signal]=await closed;
++        assert.equal(signal,null,'requester should exit after its wait was detached');
++        assert.equal(code,0,stderr);
++      } finally { clearTimeout(timer); lines.close(); }
++    })();
++  }
++  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null) child.kill('SIGKILL');await closed.catch(()=>{});lines.close();});
++  function send(frame) {child.stdin.write(JSON.stringify({jsonrpc:'2.0',...frame})+'\n');}
++  function request(method,params={}) {
++    const id=++counter;
++    send({id,method,params});
++    return id;
++  }
++  async function response(id) {
++    await h.waitFor(()=>{
++      assert.equal(invalid,false,'stdout must be MCP JSON frames only');
++      if(frames.has(id))return true;
++      assert.equal(child.exitCode,null,stderr);
++      return false;
++    },fixture.name+' reply '+id,12000);
++    const value=frames.get(id);
++    assert.equal(value.error,undefined,JSON.stringify(value.error));
++    return value.result;
++  }
++  function beginCall(name,args) { return request('tools/call',{name,arguments:args}); }
++  async function call(name,args) {
++    const result=await response(beginCall(name,args));
++    assert.notEqual(result.isError,true,JSON.stringify(result.structuredContent));
++    assert.ok(result.structuredContent,'requester should return structured content');
++    return result.structuredContent;
++  }
++  async function initialize() {
++    const value=await response(request('initialize',{protocolVersion:'2025-11-25',
++      capabilities:{},clientInfo:{name:fixture.name,version:'0.0.0-fixture'}}));
++    assert.equal(value.protocolVersion,'2025-11-25');
++    send({method:'notifications/initialized'});
++    const toolList=(await response(request('tools/list'))).tools.map(tool=>tool.name);
++    for(const name of ['dalan_work_offer','dalan_wait','dalan_work_recover','dalan_work_follow']) {
++      assert.ok(toolList.includes(name));
++      if(config.enabled_tools)assert.ok(config.enabled_tools.includes(name));
++    }
++  }
++  return {initialize,beginCall,call,send,response,request,stop,frames};
++}
++
++const assignment=id=>({request_id:id,schema_version:1,brief:'Recover an interrupted wait for this fixture.',
++  inputs:[],execution_scope:'read-only',expected_output:'Exact fixture report'});
++
++for(const fixture of wrappers) {
++  test(fixture.name+' resumes the original handle after an interrupted pending native wait',
++    {timeout:60_000},async t=>{
++      const files=fixture.files(), config=JSON.parse(files['.mcp.json']).mcpServers.dalan;
++      if(fixture.key==='claude') {
++        assert.match(files['agents/dalan.md'],/original subagent_id/);
++        assert.match(files['agents/dalan.md'],/timeout is not cancellation/);
++      } else {
++        assert.equal(config.tool_timeout_sec,67);
++        assert.match(files['.codex/agents/dalan.toml'],/never infer cancellation/);
++      }
++      const h=await harness('native-wait-release-'+fixture.key,{legacyHome:true,isolatedServiceHome:true});
++      try {
++        await h.start();
++        const first=requester(t,h,fixture,config);
++        await first.initialize();
++        const id='fixture_native_wait_'+fixture.key, nextId=id+'_follow';
++        const offered=await first.call('dalan_work_offer',{assignment:assignment(id)});
++        const handle=offered.subagent_id;
++        assert.match(handle,/^sg_/u);
++        assert.equal(offered.request_id,id);
++        assert.equal(offered.cli_receipt,'saved');
++
++        // A real CLI timeout is observation, not a failed tool or a receipt.
++        const timeout=await first.call('dalan_wait',{request_id:id,timeout_seconds:1});
++        assert.equal(timeout.status,'timeout');
++        assert.equal(timeout.request_id,id);
++        assert.equal(Object.hasOwn(timeout,'receipt_id'),false);
++        assert.equal(Object.hasOwn(timeout,'report_result'),false);
++        const claim=await h.tool('claim',{request_id:id,claimant:'journey-fixture-worker'});
++        assert.ok(claim.claim_id,JSON.stringify(claim));
++
++        // Interrupt the MCP call only, after observing the actual owner
++        // waiter on the service. No timing sleeps, no job cancellation.
++        const waiting=first.beginCall('dalan_wait',{request_id:id,timeout_seconds:20});
++        const count=async()=> (await h.admin('/status')).body.owner_waiter_count;
++        await h.waitFor(async()=>await count()===1,'native wait is attached',10000);
++        first.send({method:'notifications/cancelled',params:{requestId:waiting,reason:'requester interrupted the wait'}});
++        await first.response(first.request('tools/list'));
++        await h.waitFor(async()=>await count()===0,'interrupted native wait detaches',10000);
++        assert.equal(first.frames.has(waiting),false,'an interrupted call must not deliver a report');
++        const during=h.inspect(s=>s.get(id));
++        assert.equal(during.status,'claimed');
++        assert.equal(during.report,null);
++        await first.stop();
++
++        // Finish after disconnect. A fresh requester process reads the same
++        // job and ownership binding; it must not submit the assignment again.
++        const result='Exact original fixture answer: café.\r\n';
++        const finished=await h.tool('finish',{request_id:id,claim_id:claim.claim_id,
++          outcome:'completed',summary:'Fixture result',result});
++        assert.ok(finished.receipt_id,JSON.stringify(finished));
++        const resumed=requester(t,h,fixture,config);
++        await resumed.initialize();
++        const recovered=await resumed.call('dalan_work_recover',{subagent_id:handle,request_id:id});
++        assert.equal(recovered.subagent_id,handle);
++        assert.equal(recovered.request_id,id);
++        assert.equal(recovered.report.receipt_id,finished.receipt_id);
++        assert.equal(recovered.report.result,result);
++        const completed=await resumed.call('dalan_wait',{request_id:id,timeout_seconds:2});
++        assert.equal(completed.request_id,id);
++        assert.equal(completed.receipt_id,finished.receipt_id);
++        assert.equal(completed.report_result,result);
++        const history=await resumed.call('dalan_work_recover',{subagent_id:handle});
++        assert.deepEqual(history.work.map(row=>row.request_id),[id]);
++        const follow=await resumed.call('dalan_work_follow',{
++          subagent_id:handle,prior_request_id:id,assignment:assignment(nextId),
++        });
++        assert.equal(follow.subagent_id,handle);
++        assert.equal(follow.request_id,nextId);
++        const later=await resumed.call('dalan_work_recover',{subagent_id:handle});
++        assert.deepEqual(later.work.map(row=>row.request_id),[id,nextId]);
++        assert.deepEqual(await h.sends(),[],'quiet native work never sent to an external destination');
++        await resumed.stop();
++      } finally { await h.close(); }
++    });
++}

@@ -1,0 +1,71 @@
+diff --git a/scripts/dalan-mcp-test.mjs b/scripts/dalan-mcp-test.mjs
+index 8c90cc1..443166b 100644
+--- a/scripts/dalan-mcp-test.mjs
++++ b/scripts/dalan-mcp-test.mjs
+@@ -656,17 +656,20 @@ try {
+   }
+   assert.equal(textOf(await call('dalan_result', { request_id: revisedId })).status, 'queued');
+ 
+-  // Redaction and the size cap apply to a finished report.
++  // The original owner can recover exact bytes; a worker read remains redacted.
+   const bigId = `req_${randomUUID()}`;
+   await call('dalan_submit', { assignment: { ...assignment, request_id: bigId }, execution: 'none' });
+   const bigClaim = await workerCall('claim', { request_id: bigId, claimant: 'acme-agent' });
+   const secretLine = `token ${'ghp_'}${'a1B2c3D4e5F6g7H8i9J0k1L2'}`;
+-  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: `${secretLine}\n${'x'.repeat(60_000)}` });
++  const exactReport=`${secretLine}\n${'x'.repeat(60_000)}`;
++  await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: exactReport });
+   const big = await call('dalan_result', { request_id: bigId });
+   assert.notEqual(big.isError, true, JSON.stringify(big).slice(0, 500));
+-  assert.ok(!big.content[0].text.includes('a1B2c3D4e5F6g7H8i9J0k1L2'), 'secrets are redacted');
+-  assert.ok(big.content[0].text.length <= 34_000, `capped: ${big.content[0].text.length}`);
+-  assert.match(big.content[0].text, /truncated/);
++  assert.equal(textOf(big).owner_report_exact,true);
++  assert.equal(textOf(big).report.result,exactReport,'original owner retains the exact report');
++  const workerView=await workerCall('get',{request_id:bigId});
++  assert.notEqual(workerView.owner_report_exact,true);
++  assert.ok(!JSON.stringify(workerView).includes('a1B2c3D4e5F6g7H8i9J0k1L2'),'non-owner view stays redacted');
+   const rejected = await call('dalan_accept', { request_id: bigId, verdict: 'reject', note: 'fixture rejects' });
+   assert.notEqual(rejected.isError, true, JSON.stringify(rejected));
+ 
+diff --git a/scripts/service-update-journey-test.mjs b/scripts/service-update-journey-test.mjs
+index 671b5b4..86fefd6 100644
+--- a/scripts/service-update-journey-test.mjs
++++ b/scripts/service-update-journey-test.mjs
+@@ -185,8 +185,11 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
+     });
+     assert.equal(denied.status, 400);
+     const deniedData = JSON.parse(denied.body);
+-    assert.match(deniedData.error, /invalid owner capability/i);
+-    assert.deepEqual(Object.keys(deniedData), ['error'], 'refusal must not include assignment fields');
++    assert.equal(deniedData.error, 'The original work is unavailable to this requester.');
++    assert.equal(deniedData.code, 'owner_access_unavailable');
++    assert.equal(deniedData.requester_advice?.[0]?.code, 'owner_access_unavailable');
++    assert.deepEqual(Object.keys(deniedData).sort(), ['cause_code','code','error','request_certainty','requester_advice'],
++      'coarse refusal must not include assignment fields');
+     assert(!denied.body.includes(requestId), 'refusal must not include the retained request');
+     assertOwnedJob(observeOwnedJob());
+     // An obstructed optional record keeps the real outcome, on the check path and on the update path, and says so.
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 31cae50..268de00 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "d47509b0b2f68a553430eadd3f20f4cb2d086f92e5e7d4ee065da5c6038f7e00",
++  "manifest_sha256": "e5f0e2a46a8bed637c1fd2659ca5b443ac208f54e0eb722de7f0dd9966625411",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 7e0200b..99d29ef 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -483,5 +483,6 @@
+   "node --test scripts/continuing-checkpoint-journey.test.mjs",
+   "node --test scripts/continuing-requester-cli.test.mjs",
+   "node --test src/requester-usable-briefs.test.mjs",
+-  "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs"
++  "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
++  "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs"
+ ]

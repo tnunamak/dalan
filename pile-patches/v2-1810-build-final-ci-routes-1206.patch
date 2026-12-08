@@ -1,0 +1,118 @@
+diff --git a/scripts/objectives-test.mjs b/scripts/objectives-test.mjs
+index 9642e6c..9c16421 100644
+--- a/scripts/objectives-test.mjs
++++ b/scripts/objectives-test.mjs
+@@ -154,7 +154,7 @@ try {
+     assert.deepEqual(m.rework,{value:3,unit:'count',n:6,by_source:{drainer:2,unknown:1}});
+     assert.deepEqual(m.duplicates,{value:2,unit:'count',n:6,by_source:{drainer:1,'fix-loop':1}});
+     assert.deepEqual(m.objective_coverage,{value:0.75,unit:'ratio',keyed:6,total:8,by_source:{drainer:{keyed:2,total:2},'fix-loop':{keyed:2,total:2},agent:{keyed:0,total:2},unknown:{keyed:2,total:2}}});
+-    assert.match(explainMetrics(m),/rework=3 duplicates=2 objective_coverage=6\/8$/);
++    assert.match(explainMetrics(m),/rework=3 duplicates=2 objective_coverage=6\/8 route_share=work:8\/result_deliveries:0\/reports_without_delivery_evidence:0$/);
+     // A window whose assignments carry no key: unknown with the reason and the count, never zero.
+     const late=lifecycleMetrics(s,{since:new Date(T0+5*HOUR-1).toISOString()});
+     assert.equal(late.rework.value,3-2,'window start excludes earlier rows from counting but keeps them as history');
+@@ -162,7 +162,7 @@ try {
+     const bare=lifecycleMetrics(s,{since:new Date(T0+18*HOUR).toISOString()});
+     assert.equal(bare.rework.value,null); assert.match(bare.rework.unknown_reason,/none of the 1 assignments submitted in the window has an objective_key/);
+     assert.equal(bare.duplicates.value,null); assert.deepEqual(bare.objective_coverage,{value:0,unit:'ratio',keyed:0,total:1,by_source:{agent:{keyed:0,total:1}}});
+-    assert.match(explainMetrics(bare),/rework=unknown duplicates=unknown objective_coverage=0\/1$/);
++    assert.match(explainMetrics(bare),/rework=unknown duplicates=unknown objective_coverage=0\/1 route_share=work:1\/result_deliveries:0\/reports_without_delivery_evidence:0$/);
+     s.db.close();
+   }
+   pass('metrics: rework, duplicates and coverage from columns with payload fallback, per source, earlier rows as history, unknown with reason');
+diff --git a/src/destinations/index.mjs b/src/destinations/index.mjs
+index 7b71236..1ac2409 100644
+--- a/src/destinations/index.mjs
++++ b/src/destinations/index.mjs
+@@ -33,12 +33,15 @@ registerDestination('none',{
+   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
+   load:createNoneDestination,
+ });
+-registerDestination('t3',{
++// Persisted legacy thread destination and its labels belong at the adapter boundary.
++export const legacyThreadDestinationName='t3';
++export const legacyThreadTelemetry=Object.freeze({requesterRoute:'t3_child',notificationPath:'t3_notification'});
++registerDestination(legacyThreadDestinationName,{
+   version:'1',
+   form:'t3:<thread-id>',
+   // Persisted rows predate strict admission parsing and can carry an opaque short ID.
+   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
+-  parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
++  parse:address=>validT3ThreadId(address)?{mode:legacyThreadDestinationName,threadId:address}:null,
+   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
+ });
+ 
+diff --git a/src/route-share.mjs b/src/route-share.mjs
+index 6ed190f..67e3b81 100644
+--- a/src/route-share.mjs
++++ b/src/route-share.mjs
+@@ -1,7 +1,9 @@
++import {legacyThreadDestinationName,legacyThreadTelemetry} from './destinations/index.mjs';
++
+ // These are bounded telemetry labels, never routing or authority inputs.
+-const requesterRoutes=['t3_child','mcp','cli','unknown'];
++const requesterRoutes=[legacyThreadTelemetry.requesterRoute,'mcp','cli','unknown'];
+ const wakePaths=['subscription_event','poll_no_wake','unknown'];
+-const deliveryPaths=['t3_notification','wait_or_inbox','durable_waiter'];
++const deliveryPaths=[legacyThreadTelemetry.notificationPath,'wait_or_inbox','durable_waiter'];
+ export const normalizeRequesterRoute=x=>requesterRoutes.slice(0,-1).includes(x)?x:null;
+ const route=x=>normalizeRequesterRoute(x)??'unknown';
+ const counts=labels=>Object.fromEntries(labels.map(label=>[label,0]));
+@@ -44,11 +46,11 @@ export function routeShare(db,since,until) {
+   const reports=db.prepare(`SELECT a.request_id,a.requester_route,r.receipt_id,
+       p.request_id AS protocol,
+       (SELECT n.kind FROM notifications n
+-        WHERE n.request_id=r.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL
++        WHERE n.request_id=r.request_id AND n.kind IN (?,'wait') AND n.body IS NULL
+         ORDER BY n.rowid LIMIT 1) AS notice_kind
+     FROM reports r JOIN assignments a ON a.request_id=r.request_id
+     LEFT JOIN protocol_jobs p ON p.request_id=r.request_id
+-    WHERE r.late=0 AND r.created_at>=? AND r.created_at<?`).all(since,until);
++    WHERE r.late=0 AND r.created_at>=? AND r.created_at<?`).all(legacyThreadDestinationName,since,until);
+   const native=db.prepare(`SELECT DISTINCT d.delivery_id
+     FROM durable_waiter_deliveries d
+     JOIN protocol_events e ON e.request_id=d.job AND e.seq=d.event_seq
+@@ -61,7 +63,7 @@ export function routeShare(db,since,until) {
+       for (const _ of facts) count(deliveries,r,'durable_waiter');
+       if(!facts.length) missing++;
+     } else if(report.notice_kind) {
+-      count(deliveries,r,report.notice_kind==='t3'?'t3_notification':'wait_or_inbox');
++      count(deliveries,r,report.notice_kind===legacyThreadDestinationName?legacyThreadTelemetry.notificationPath:'wait_or_inbox');
+     } else missing++;
+   }
+   const {by_path:by_wake_path,by_route_and_path:by_route_and_wake,...workTotals}=work;
+diff --git a/src/route-share.test.mjs b/src/route-share.test.mjs
+index fac0071..6d24a44 100644
+--- a/src/route-share.test.mjs
++++ b/src/route-share.test.mjs
+@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+ import {lifecycleMetrics} from './lifecycle.mjs';
+ import {Store} from './store.mjs';
++import {legacyThreadDestinationName,legacyThreadTelemetry} from './destinations/index.mjs';
+ 
+ const assignment = id => ({schema_version:1,request_id:id,brief:'Metrics fixture',inputs:[],
+   expected_output:'Metrics fixture',execution_scope:'read-only'});
+@@ -22,7 +23,7 @@ test('operator route share separates work, availability paths and logical result
+       const first=store.finish(...args);
+       assert.equal(store.finish(...args).receipt_id,first.receipt_id);
+     };
+-    submit('fixture-t3','t3_child',{mode:'t3',threadId:'fixture-thread'});
++    submit('fixture-t3',legacyThreadTelemetry.requesterRoute,{mode:legacyThreadDestinationName,threadId:'fixture-thread'});
+     submit('fixture-mcp','mcp');
+     submit('fixture-cli','cli');
+     submit('fixture-legacy',undefined);
+@@ -55,10 +56,10 @@ test('operator route share separates work, availability paths and logical result
+     assert.equal(got.work.total,5);
+     assert.equal(got.result_deliveries.total,2);
+     assert.equal(got.result_deliveries.reports_without_delivery_evidence,1);
+-    assert.deepEqual(got.work.by_requester_route,{t3_child:1,mcp:1,cli:2,unknown:1});
++    assert.deepEqual(got.work.by_requester_route,{[legacyThreadTelemetry.requesterRoute]:1,mcp:1,cli:2,unknown:1});
+     assert.deepEqual(got.work.by_wake_path,{subscription_event:1,poll_no_wake:1,unknown:3});
+-    assert.deepEqual(got.result_deliveries.by_requester_route,{t3_child:1,mcp:1,cli:0,unknown:0});
+-    assert.deepEqual(got.result_deliveries.by_delivery_path,{t3_notification:1,wait_or_inbox:1,durable_waiter:0});
++    assert.deepEqual(got.result_deliveries.by_requester_route,{[legacyThreadTelemetry.requesterRoute]:1,mcp:1,cli:0,unknown:0});
++    assert.deepEqual(got.result_deliveries.by_delivery_path,{[legacyThreadTelemetry.notificationPath]:1,wait_or_inbox:1,durable_waiter:0});
+     assert.equal(got.work.by_route_and_wake.mcp.subscription_event,1);
+     assert.equal(got.work.by_route_and_wake.cli.unknown,1);
+     assert.doesNotMatch(JSON.stringify(got),/fixture-|INERT_/);

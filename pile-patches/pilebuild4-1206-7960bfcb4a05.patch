@@ -1,0 +1,59 @@
+diff --git a/scripts/owner-report-artifact-e2e.mjs b/scripts/owner-report-artifact-e2e.mjs
+index 32661c6..57fbce7 100644
+--- a/scripts/owner-report-artifact-e2e.mjs
++++ b/scripts/owner-report-artifact-e2e.mjs
+@@ -196,7 +196,12 @@ try {
+     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
+     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
+     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker archive exclusion after finish');
+-    const ownerGet=async()=>{const response=await admin(`/get?id=${httpId}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
++    const consumption=(id=httpId)=>{
++      const reader=new Store(join(data,'bridge.db'));
++      try { return reader.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='consumed' ORDER BY id").all(id).map(row=>row.reason); }
++      finally { reader.db.close(); }
++    };
++    const ownerGet=async(peek=true)=>{const response=await admin(`/get?id=${httpId}${peek?'&peek=1':''}`,httpOwner);assert.equal(response.status,200);return JSON.parse(response.bytes.toString());};
+     const firstOwner=await ownerGet(),archiveRef=firstOwner.artifacts.find(item=>item.kind==='owner-report');
+     assert(archiveRef,'owner GET omitted archive');assert.equal(firstOwner.artifacts.filter(item=>item.kind==='owner-report').length,1);
+     const download=(token=httpOwner)=>admin(`/artifact?id=${archiveRef.id}`,token);
+@@ -206,6 +211,9 @@ try {
+     assert.equal(document.summary,'Short investigation summary');assert.equal(document.result,'Short final result');
+     assert.deepEqual(document.progress.map(note=>note.text),[part1,part2.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]')]);
+     assert(!bytes.toString().includes(canaryToken),'secret canary leaked');
++    assert.deepEqual(consumption(),[],'passive owner read and exact download cannot record consumption');
++    assert.notEqual((await admin(`/get?id=${httpId}`,'wrong-owner')).status,200);
++    assert.deepEqual(consumption(),[],'wrong owner cannot consume');
+     await stop();await start();
+     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
+     assert.equal(replay.receipt_id,done.receipt_id);const afterRestart=await ownerGet();
+@@ -242,6 +250,30 @@ try {
+     assert(!archived.includes(longOpen)&&!archived.includes(longClose),`split armor fragments kept: ${JSON.stringify(archived)}`);
+     assert.equal(archived.length,5);
+     assert(splitDoc.progress.every(row=>!row.text.includes(nestedArmorBody)),'archived nested armor body must be absent');
++    assert.deepEqual(consumption(splitId),['get'],'unrelated owner receipt reached the consuming path');
++    assert.deepEqual(consumption(),[],'unrelated use cannot establish original use or route activation');
++    assert.equal((await ownerGet(false)).report.receipt_id,done.receipt_id);
++    assert.deepEqual(consumption(),['get'],'explicit exact owner read counts once');
++    await stop();await start();
++    assert.equal((await ownerGet(false)).report.receipt_id,done.receipt_id);
++    assert.deepEqual(consumption(),['get'],'restart retry cannot add a second consumption');
++    // Test-only control: passive read, intact receipt/archive recovery and the
++    // explicit consuming read each prove only their own effect. None of them,
++    // and no wrong-route read, stands in for activation.
++    const recovered=await ownerGet();
++    assert.equal(recovered.report.receipt_id,done.receipt_id,'receipt recovery stays intact');
++    const recoveredArchive=recovered.artifacts.find(item=>item.kind==='owner-report');
++    assert.equal(recoveredArchive.sha256,archiveRef.sha256,'archive recovery stays intact');
++    assert.notEqual((await admin(`/artifact?id=${splitRef.id}`,'wrong-owner')).status,200,
++      'exact wrong-route negative: another result archive does not open for this owner route');
++    assert.deepEqual(consumption(splitId),['get'],'the other route consumption stays on its own result');
++    assert.notEqual((await admin(`/get?id=${splitId}&peek=1`,'wrong-owner')).status,200);
++    assert.deepEqual(consumption(),['get'],'passive and wrong-route reads add no consumption');
++    const events=new Store(join(data,'bridge.db'));
++    const kinds=events.db.prepare('SELECT type,reason FROM lifecycle_events WHERE request_id=?').all(httpId);
++    events.db.close();
++    assert(!kinds.some(row=>/activat/i.test(`${row.type} ${row.reason}`)),
++      'owner reads and receipt recovery never record activation');
+     console.log('PASS HTTP read-only finish, owner-only archive/download, worker exclusion and restart replay');
+   } finally {await stop();await new Promise(resolve=>jwks.close(resolve));}
+   console.log('PASS owner report archive bytes, ordering, digest, metadata and single-row storage');

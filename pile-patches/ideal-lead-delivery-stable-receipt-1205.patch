@@ -1,0 +1,68 @@
+diff --git a/src/store.mjs b/src/store.mjs
+index 4374f4a..0504b90 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -2917,13 +2917,22 @@ export class Store {
+       WHERE p.request_id=? ORDER BY p.id`).all(id).map(({worker,message_id,...event})=>
+         message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker});
+     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
++    // The durable terminal notification (no blocker/question body) is inserted
++    // with the report. Its stable ID is not an attempt ID or consumer ACK.
++    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at FROM notifications
++      WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
++    const resultDelivery=terminalNotice?{
++      report_receipt_id:report.receipt_id,event_id:terminalNotice.id,accepted_at:report.created_at,
++      attempt_state:terminalNotice.attempts>0||terminalNotice.attempt_started_at!==null?'attempt_observed':'not_attempted',
++      delivery_state:terminalNotice.state,acknowledgment:'not_observed',
++    }:null;
+     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
+     const supersedes=this.db.prepare('SELECT target_id AS request_id,created_at FROM submit_supersedes WHERE request_id=?').get(id)??null;
+     const superseded_by=this.db.prepare('SELECT request_id,created_at FROM submit_supersedes WHERE target_id=?').get(id)??null;
+     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
+     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
+     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
+-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
++    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+   }
+   // D9: store the worker's own run receipts in the report transaction.
+   recordWorkerRuns(id,claimId,{runs,run_limit}) {
+diff --git a/scripts/result-delivery-evidence.test.mjs b/scripts/result-delivery-evidence.test.mjs
+new file mode 100644
+index 0000000..145aa50
+--- /dev/null
++++ b/scripts/result-delivery-evidence.test.mjs
+@@ -0,0 +1,34 @@
++import assert from 'node:assert/strict';
++import {mkdtemp,rm} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {Store} from '../src/store.mjs';
++
++test('result delivery identity survives reopen and never invents an attempt or explicit acknowledgment',async()=>{
++  const dir=await mkdtemp(join(tmpdir(),'dalan-result-delivery-fixture-'));
++  const db=join(dir,'data.db'),id='fixture_result_delivery';
++  let store=new Store(db,{resumeIdleMs:0});
++  try {
++    store.submit({schema_version:1,request_id:id,brief:'Read an inert fixture.',inputs:[],expected_output:'Fixture result',execution_scope:'read-only'},
++      {mode:'none'},null,'fixture-owner');
++    const {claim_id}=store.claim(id,'fixture-worker');
++    const report=store.finish(id,claim_id,'completed','Fixture summary','Fixture result');
++    const first=store.get(id);
++    assert.equal(first.result_delivery.report_receipt_id,report.receipt_id);
++    assert.equal(first.result_delivery.event_id,first.delivery.find(({kind})=>kind==='wait').id);
++    assert.equal(first.result_delivery.attempt_state,'not_attempted');
++    assert.equal(first.result_delivery.acknowledgment,'not_observed');
++    store.db.close();store=new Store(db,{resumeIdleMs:0});
++    assert.deepEqual(store.get(id).result_delivery,first.result_delivery);
++    // Model an unrecoverable or expired notification that never started.
++    store.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE id=?").run(first.result_delivery.event_id);
++    const suppressed=store.get(id).result_delivery;
++    assert.equal(suppressed.event_id,first.result_delivery.event_id);
++    assert.equal(suppressed.attempt_state,'not_attempted');
++    assert.equal(suppressed.delivery_state,'suppressed');
++    assert.equal(suppressed.acknowledgment,'not_observed');
++  } finally {
++    store.db.close();await rm(dir,{recursive:true,force:true});
++  }
++});
