@@ -549,6 +549,25 @@ await row('reconcile: passes marker outcome through, error → ambiguous',async(
 });
 
 
+await row('explicit T3 CLI override must be an absolute executable file without running it',async()=>{
+  const {t3Available,t3Bin}=await import('../src/t3.mjs');
+  const originalEnv=process.env.NODE_ENV, key='DALAN_T3CODE_BIN', originalBin=process.env[key];
+  try {
+    process.env.NODE_ENV='test';
+    for(const invalid of ['t3code', './fixtures/t3code', path.dirname(process.execPath)]) {
+      process.env[key]=invalid;
+      assert.throws(t3Bin,{code:'DALAN_T3_INVALID_BINARY'});
+      assert.equal(t3Available(),false);
+    }
+    process.env[key]=process.execPath;
+    assert.equal(t3Bin(),process.execPath);
+    assert.equal(t3Available(),true);
+  } finally {
+    if(originalEnv===undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV=originalEnv;
+    if(originalBin===undefined) delete process.env[key]; else process.env[key]=originalBin;
+  }
+});
+
 await row('metadata process: inspect only, fail-closed identity and lifecycle; transcript reconciliation stays read',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'t3-inspect-test-'));
   const bin=path.join(dir,'fake-t3'), input=path.join(dir,'metadata.json'), log=path.join(dir,'calls.jsonl');

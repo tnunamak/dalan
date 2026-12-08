@@ -18,11 +18,18 @@ export function textSummary(text) {
   return { sha256: createHash('sha256').update(text).digest('hex'), first200: text.slice(0, 200) };
 }
 
-// The one place that decides which binary talks to T3 (test mode may point at a fake).
-export const t3Bin = () => (process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')&&readEnv('DALAN_T3CODE_BIN')?readEnv('DALAN_T3CODE_BIN'):'t3code';
-// Is T3 usable on this host: the binary resolves (an absolute path as-is, else a PATH search for an executable file). No spawn, no T3 call.
-export function t3Available(bin=t3Bin(),pathVar=process.env.PATH??'') {
-  const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+// The production default still uses PATH. An explicit fixture override must name one executable file.
+export function t3Bin() {
+  const configured=(process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')?readEnv('DALAN_T3CODE_BIN'):null;
+  if(!configured) return 't3code';
+  if(!path.isAbsolute(configured)||!executable(configured))
+    throw Object.assign(new Error('The configured T3 CLI must be an absolute path to an executable file.'),{code:'DALAN_T3_INVALID_BINARY'});
+  return configured;
+}
+// No spawn or T3 call is needed to check availability.
+export function t3Available(bin,pathVar=process.env.PATH??'') {
+  try { bin??=t3Bin(); } catch(error) { if(error.code==='DALAN_T3_INVALID_BINARY')return false; throw error; }
   return bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
 }
 
