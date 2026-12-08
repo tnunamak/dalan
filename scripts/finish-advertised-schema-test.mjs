@@ -62,6 +62,14 @@ async function main() {
       }, 'finish with structured run evidence');
     }
     accepts(progress, { ...base, note: 'n'.repeat(5000) }, 'progress with a 5000-character note');
+    if (profile === 'batch-claim-v1') {
+      const completed={...base,outcome:'completed',result:'fixture complete'};
+      accepts(finish, {...completed,runs:[{kind:'check',command:'node --test fixture.test.mjs',exit_code:0}],
+        session:{fixture:'session metadata'},run_limit:'fixture time budget'},'finish with worker run, session and limit evidence');
+      assert(!finish({...completed,runs:[0]}),'batch run evidence must be structured');
+      assert(!finish({...completed,session:'fixture'}),'batch session evidence must be structured');
+      assert(!finish({...completed,run_limit:5}),'batch limit evidence must be text');
+    }
     // Everything else stays required: a call without a result or an outcome is still invalid.
     assert(!finish({ ...base, outcome: 'completed' }), `${profile}: finish without result must stay invalid`);
     assert(!finish({ ...base, result: 'done' }), `${profile}: finish without outcome must stay invalid`);
