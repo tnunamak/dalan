@@ -270,6 +270,8 @@ The service checks subscription lapse, missing active subscriptions, repeated ca
 
 Optional self-check timers are deployment-specific, so review their endpoint, issuer, TLS and repository assumptions before enabling them. For token and subscription lifetime guidance, see [connection longevity](connection-longevity.md).
 
+`dalan rejections` summarizes rejected job submissions by reason and compares them with accepted submissions over the same window (the past 24 hours by default).
+
 ## Scoped-file grants for one assignment
 
 Use the operator-authenticated local admin endpoint `POST /tools/grant` with
