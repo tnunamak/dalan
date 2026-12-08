@@ -117,7 +117,16 @@ test('source feedback follows imports, spawned scripts and grouped commands', t 
   write(b, "import { execFileSync } from 'node:child_process'; execFileSync('git', ['ls-files']);");
   assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3], 'a whole-tree scan is selected and never read-traced');
   write(b, "'dalan-test: reads sources found at run time';\nimport { readdirSync } from 'node:fs'; readdirSync('src');");
-  assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3], 'a test that reads sources found at run time is selected and never read-traced');
+  const independent = 'scripts/independent-test.mjs';
+  write(independent, "console.log('unrelated');");
+  const declared = pick([edited('src/value.mjs')], JSON.stringify([
+    ...JSON.parse(source), `node ${independent}`,
+  ]));
+  assert.equal(declared.selection, 'affected', 'a full-suite fallback cannot prove the declaration was recognized');
+  assert.equal(declared.reason, 'source-dependencies');
+  assert.deepEqual(declared.ordinals, [1, 2, 3], 'the declaring test stays selected without running the unrelated segment');
+  assert.deepEqual(declared.graph?.unresolved, [2, 3],
+    'every segment containing the declaring test is excluded from read tracing');
   write(b, "await import(process.env.TEST_MODULE);");
   assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3]);
 });
