@@ -1,0 +1,41 @@
+diff --git a/src/worker-push-status.test.mjs b/src/worker-push-status.test.mjs
+index 058d263..2a49b9f 100644
+--- a/src/worker-push-status.test.mjs
++++ b/src/worker-push-status.test.mjs
+@@ -55,3 +55,17 @@ test('unmanaged route labels the observation without naming a provider failure',
+   assert.equal(s.alert,'queued_without_known_live_push');
+   assert.equal(s.last_verified_at,null);
+ });
++
++test('owner worker adapter status does not fabricate negotiation or expose private route fields',async()=>{
++  const {workerAdapterStatus}=await import('./worker-adapter-status.mjs');
++  assert.deepEqual(workerAdapterStatus(),{adapter:null,registered:false,negotiated_version:null,qualification_readiness:'unknown'});
++  assert.deepEqual(workerAdapterStatus({adapter:'mcp'}),{adapter:'mcp',registered:false,negotiated_version:null,qualification_readiness:'unknown'});
++  const registration={adapter:'mcp',registered:true,negotiated_version:'1.0',qualification_readiness:'ready',
++    destination:'https://private.invalid',connection_id:'not for display',secret:'not for display'};
++  assert.deepEqual(workerAdapterStatus({adapter:'mcp',registration}),
++    {adapter:'mcp',registered:true,negotiated_version:'1.0',qualification_readiness:'ready'});
++  assert.equal(workerAdapterStatus({adapter:'registry-questions-v1',registration}).qualification_readiness,'unknown');
++  assert.equal(workerAdapterStatus({adapter:'mcp',registration:{...registration,negotiated_version:null}}).qualification_readiness,'unknown');
++  assert.equal(workerAdapterStatus({adapter:'mcp',registration:{...registration,qualification_readiness:'unqualified'}}).qualification_readiness,'unqualified');
++  assert.equal(workerAdapterStatus({adapter:'unregistered',registration}).adapter,null);
++});
+diff --git a/src/worker-adapter-status.mjs b/src/worker-adapter-status.mjs
+new file mode 100644
+index 0000000..650f4bd
+--- /dev/null
++++ b/src/worker-adapter-status.mjs
+@@ -0,0 +1,13 @@
++import {ADAPTER_QUALIFICATIONS} from './execution.mjs';
++
++// Owner by-worker status projection only. The calling registry supplies
++// observed metadata from its qualified side. This never grants a capability.
++export function workerAdapterStatus({adapter,registration,known=ADAPTER_QUALIFICATIONS}={}){
++  const name=typeof adapter==='string'&&Object.hasOwn(known,adapter)?adapter:null;
++  const registered=name!==null&&registration?.adapter===name&&registration.registered===true;
++  const version=registered&&typeof registration?.negotiated_version==='string'&&
++    /^[0-9]+(?:\.[0-9]+){1,2}$/.test(registration.negotiated_version)?registration.negotiated_version:null;
++  const readiness=registered&&version&&registration.qualification_readiness==='ready'?'ready':
++    registered&&registration.qualification_readiness==='unqualified'?'unqualified':'unknown';
++  return {adapter:name,registered,negotiated_version:version,qualification_readiness:readiness};
++}

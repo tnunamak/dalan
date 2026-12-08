@@ -1,0 +1,77 @@
+diff --git a/scripts/acp-e2e.mjs b/scripts/acp-e2e.mjs
+index 461632e..ac81c8b 100644
+--- a/scripts/acp-e2e.mjs
++++ b/scripts/acp-e2e.mjs
+@@ -62,7 +62,7 @@ function assertFixtureGitIsolation() {
+ }
+ 
+ env.DOT_BRIDGE_GITHUB_URL_ACME_PACKER = join(workDirs, 'origin.git');
+-let service; const adapters = [];
++let service, serviceClosed; const adapters = [];
+ const adapter = (extra = {}, cwd) => { const a = startAdapter({ ...adapterGitEnv(), ...adapterEnv, ...extra }, cwd); adapters.push(a); return a; };
+ 
+ try {
+@@ -181,12 +181,25 @@ else if(args.includes('send')) { process.stdin.on('data',()=>{}); process.stdin.
+ else console.log(JSON.stringify({ok:true,data:{}}));
+ `, { mode: 0o755 });
+   async function startFixtureBridge() {
+-    let output='';
++    let output='', stderr='', startupError;
+     port=null;
+-    service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+-    service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);});
+-    service.stderr.on('data',b=>process.stderr.write(b));
+-    await waitFor(()=>port!==null && port!==undefined,'bridge');
++    const child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
++    service=child;
++    let closed;
++    serviceClosed=new Promise(resolve=>child.once('close',(code,signal)=>{
++      closed={code,signal};
++      resolve(closed);
++    }));
++    child.once('error',error=>{startupError=error;});
++    child.stdout.on('data',b=>{output=(output+String(b)).slice(-4096);port=portFromListeningBanner(output)??port;});
++    child.stderr.on('data',b=>{stderr=(stderr+String(b)).slice(-4096);process.stderr.write(b);});
++    await waitFor(()=>{
++      if(startupError||closed) {
++        const reason=startupError?.message??(closed.signal?`signal ${closed.signal}`:`exit ${closed.code}`);
++        throw new Error(`ACP fixture bridge did not start (${reason})${stderr ? `:\n${stderr.trim()}` : ''}`);
++      }
++      return port!==null && port!==undefined;
++    },'bridge to publish its listening banner');
+   }
+   process.once('exit', () => service?.kill('SIGTERM'));
+   await startFixtureBridge();
+@@ -253,8 +266,22 @@ else console.log(JSON.stringify({ok:true,data:{}}));
+   assert.ok(!existsSync(stateFile), 'an idle session leaves no state file');
+   const secretFile = join(home, '.config/dot-bridge/acp-secret');
+   const root1 = 'dec_roundtrip_1';
+-  const p1 = a.prompt(sess.sessionId, `[dot-decision:${root1}]\nresearch the thing\n`);
+-  await waitFor(() => status(root1) === 'queued', 'queued row');
++  let earlyPrompt;
++  const p1 = a.prompt(sess.sessionId, `[dot-decision:${root1}]\nresearch the thing\n`).then(result=>{
++    earlyPrompt=result;
++    return result;
++  });
++  await waitFor(() => {
++    if(status(root1)==='queued') return true;
++    const parserFailure=a.errors[0];
++    if(earlyPrompt||parserFailure) {
++      const cause=earlyPrompt?.error
++        ? `${earlyPrompt.error.code}: ${earlyPrompt.error.message}`
++        : parserFailure??a.rawText('agent_message_chunk').slice(-600).trim()??'';
++      throw new Error(`ACP first prompt ${root1} ended before its queue row: ${cause || earlyPrompt?.result?.stopReason || 'no refusal message'}`);
++    }
++    return false;
++  }, `queued row for ${root1}`);
+   assert.equal(statSync(secretFile).mode & 0o777, 0o600, 'secret mode');
+   assert.equal(JSON.parse(rows(root1)[0].payload).brief, 'research the thing', 'the token line is not sent to the worker');
+   await waitFor(() => existsSync(stateFile), 'round-trip state persisted');
+@@ -932,6 +959,6 @@ exec "$FIXTURE_REAL_GIT" "$@"
+ 
+ } finally {
+   for (const x of adapters) x.child.kill('SIGKILL');
+-  service?.kill('SIGTERM'); if (service) await new Promise(r => service.once('exit', r));
++  if (service) { service.kill('SIGTERM'); await serviceClosed; }
+   await rm(home, { recursive: true, force: true }); await rm(workDirs, { recursive: true, force: true });
+ }

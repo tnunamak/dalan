@@ -1,0 +1,50 @@
+diff --git a/integrations/harnesses/pi/QUALIFICATION.md b/integrations/harnesses/pi/QUALIFICATION.md
+new file mode 100644
+index 0000000..7eeec40
+--- /dev/null
++++ b/integrations/harnesses/pi/QUALIFICATION.md
+@@ -0,0 +1,24 @@
++# Pi native extension qualification
++
++Pin the exact Dalan package, the installed host executable/version and the
++private disposable service home. The package-only preflight is:
++
++```sh
++node --test scripts/native-pi-qualification.test.mjs
++```
++
++Once the separate disposable bridge harness is present, first run
++`node --test scripts/disposable-native-bridge.test.mjs` on a host with Unix socket
++support. That proves the controlled Dalan stdio path, not this host. Do not reuse
++ambient production configuration, launch a paid/model-backed run without the
++owner's approval, or interpret a loopback echo or a mock as installed evidence.
++
++At the owner console, use the pinned Pi CLI with the native extension and exactly one approved MCP entry. Record extension registration and the normal tool call in the original Pi session. Pi does not qualify a separate native Dalan-typed child; record the same session and Dalan handle for recovery and follow-up.
++
++Complete one inert original job using the fixture's own worker; compare the
++host's structured report receipt and byte digest to the original stored report.
++On an uncertain reply, recover the original. Then complete one explicit follow-up
++with a distinct request/result receipt linked to the same handle or context.
++Record the exact entry, worker and identifiers, native capability observed
++(or explicit unknown), and cleanup. Any absent prerequisite is unqualified,
++not a failing product verdict.
+diff --git a/scripts/native-pi-qualification.test.mjs b/scripts/native-pi-qualification.test.mjs
+new file mode 100644
+index 0000000..7d52e27
+--- /dev/null
++++ b/scripts/native-pi-qualification.test.mjs
+@@ -0,0 +1,14 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++const read=path=>readFileSync(new URL('../integrations/harnesses/'+path,import.meta.url),'utf8');
++const contract=JSON.parse(read('shared/contract.json'));
++
++test('Pi native extension: package configuration and original receipt protocol, not installed qualification',()=>{
++  assert.deepEqual(contract.terminal,['report.receipt_id','report.result']);
++  assert.deepEqual(contract.follow,['subagent_id','prior_request_id','assignment.request_id']);
++  const extension=read('pi/dalan.mjs');
++  assert.match(extension,/pi\.registerTool\(/);
++  assert.match(extension,/return ctx\.executeTool\(target\(action\), input, \{signal\}\)/);
++  assert.match(extension,/mcp__dalan__/);
++});

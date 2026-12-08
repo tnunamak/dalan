@@ -1,0 +1,133 @@
+diff --git a/src/mcp-stdio-transport.test.mjs b/src/mcp-stdio-transport.test.mjs
+index ca3f345..005c38c 100644
+--- a/src/mcp-stdio-transport.test.mjs
++++ b/src/mcp-stdio-transport.test.mjs
+@@ -115,3 +115,39 @@ test('terminal owner receipt can return before the long deadline',async t=>{
+   assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
+   assert.deepEqual(kills,[]);
+ });
++
++test('two exact owner waits keep their job identity across timeout and interruption',async t=>{
++  const waits=new Map(), prior=childProcess.spawn;
++  childProcess.spawn=(_file,args)=>{
++    const child=new EventEmitter();
++    child.stdin=new EventEmitter();child.stdin.end=()=>{};
++    child.stdout=new EventEmitter();child.stderr=new EventEmitter();
++    child.kill=s=>{child.emit('close',null,s);return true;};
++    assert.equal(args[1],'wait');
++    waits.set(args[2],child);
++    return child;
++  };
++  syncBuiltinESMExports();
++  t.after(()=>{childProcess.spawn=prior;syncBuiltinESMExports();});
++  const wait=(id,key,signal)=>handleFrame({jsonrpc:'2.0',id:key,method:'tools/call',
++    params:{name:'dalan_wait',arguments:{request_id:id,timeout_seconds:1}}},{signal});
++  const a='req_first_fixture',b='req_other_fixture', abort=new AbortController();
++  const pa=wait(a,1),pb=wait(b,2,abort.signal);
++  waits.get(a).stdout.emit('data','{"status":"timeout"}\n');
++  waits.get(a).emit('close',124,null);
++  abort.abort();
++  assert.deepEqual((await pa).result.structuredContent,{status:'timeout',request_id:a});
++  const interrupted=(await pb).result.structuredContent;
++  assert.equal(interrupted.request_id,b);assert.equal(interrupted.cancellation_requested,false);
++  const after=wait(a,3);
++  waits.get(a).stdout.emit('data','{"status":"question","blocker_text":"Pick one."}\n');
++  waits.get(a).emit('close',3,null);
++  assert.equal((await after).result.structuredContent.request_id,a);
++  const wrong=wait(a,4);
++  waits.get(a).stdout.emit('data',JSON.stringify({status:'finished',request_id:b,report_result:'must not escape'}));
++  waits.get(a).emit('close',0,null);
++  const wrongReply=(await wrong).result;
++  assert.equal(wrongReply.isError,true);
++  assert.equal(wrongReply.structuredContent.code,'wait_identity_mismatch');
++  assert(!JSON.stringify(wrongReply).includes('must not escape'));
++});
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 70fefd4..88c392d 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -220,6 +220,7 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
+ // stderr may hold warnings before the final error JSON line.
+ const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
+ 
++const OWNER_WAIT_EXIT={finished:0,question:3,blocker:3,cancelled:4,worker_break:5,timeout:124};
+ const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
+ export function cliError(run, label, requestId) {
+   const mutation=!RETRYABLE_CLI_READS.has(label);
+@@ -349,7 +350,12 @@ const handlers = {
+     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
+     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
+     const value = run.code === null ? undefined : parseJson(run.stdout);
+-    return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait', args.request_id));
++    if(!value||!Object.hasOwn(OWNER_WAIT_EXIT,value.status)||OWNER_WAIT_EXIT[value.status]!==run.code)
++      return asResult(cliError(run,'wait',args.request_id));
++    if(Object.hasOwn(value,'request_id')&&value.request_id!==args.request_id)
++      return asResult({isError:true,value:{code:'wait_identity_mismatch',error:'The wait reply did not match the requested job. Recover the original job separately.'}});
++    // Older trusted local owner CLI replies may omit the ID after an exact scoped wait.
++    return asResult({value:{...value,request_id:args.request_id},allowOwnerExact:true});
+   },
+   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
+   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
+diff --git a/src/server.mjs b/src/server.mjs
+index 1c1d8c0..2587811 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -850,20 +850,20 @@ function breakWaitReply(breakId,requestIds,note) {
+ function activeBreakWait(row) {
+   if(!row||!['queued','claimed'].includes(row.status)) return null;
+   const active=store.holdingBreak(row.target_worker??'dot');
+-  return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),...store.continuingAttribution(row.request_id)}:null;
++  return active?{request_id:row.request_id,...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),...store.continuingAttribution(row.request_id)}:null;
+ }
+ function waitSummary(requestId, attention=null) {
+   const row=store.get(requestId);
+   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
+   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
+-  if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note),...store.continuingAttribution(requestId)};
++  if(body?.break_id) return {request_id:requestId,...breakWaitReply(body.break_id,body.request_ids,note),...store.continuingAttribution(requestId)};
+   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
+   const failure=store.failureFields(requestId);
+   // Only /wait registers these response handles, after exact owner auth.
+   const report = status==='finished' ? row.report : null;
+   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
+   const advice=lifecycleAdvice({...row,...failure,status});
+-  return {status,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
++  return {status,request_id:requestId,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+ }
+ function notifyAttachedWaiter(requestId) {
+   const waiter=waiters.get(requestId);
+@@ -959,14 +959,14 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
+         store.recordFetched(requestId);if(consume)store.recordConsumed(requestId,'wait');
+         return json(res,200,waitSummary(requestId));
+       } catch { /* the finished row may no longer be readable */ }
+-      return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
++      return json(res,200,{status:'timeout',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
+     }
+     const left=deadline-performance.now();
+     if(left<=0) {
+       detach();
+       let workerBreak=null;
+       try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
+-      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
++      return json(res,200,workerBreak??{status:'timeout',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],...store.continuingAttribution(requestId)});
+     }
+     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
+   };
+@@ -979,7 +979,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+   if(['finished','cancelled'].includes(immediate.status)) { store.recordFetched(requestId);if(consume) store.recordConsumed(requestId,'wait'); return json(res,200,waitSummary(requestId)); }
+   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
+   const queueBlocker=queuedRepositoryBlocker(immediate);
+-  if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,...store.continuingAttribution(requestId)});
++  if(queueBlocker) return json(res,200,{status:'blocker',request_id:requestId,report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,...store.continuingAttribution(requestId)});
+   // `none` has no fallback delivery channel, so a newly attached waiter must
+   // also observe attention recorded before it attached.
+   const destination=await destinations.for(immediate.delivery_mode);
+@@ -1012,7 +1012,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+       const workerBreak=!blocker&&activeBreakWait(row);
+       if(workerBreak) return json(res,200,workerBreak);
+     } catch { /* the request may have expired while waiting */ }
+-    json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),...store.continuingAttribution(requestId)});
++    json(res,200,{request_id:requestId,...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),...store.continuingAttribution(requestId)});
+   },timeoutMs);
+   waiter.timer.unref();
+   waiters.set(requestId,waiter);

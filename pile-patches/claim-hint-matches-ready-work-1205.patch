@@ -1,0 +1,420 @@
+diff --git a/scripts/claim-hint-server-test.mjs b/scripts/claim-hint-server-test.mjs
+index 2ed9d53..0e6975e 100644
+--- a/scripts/claim-hint-server-test.mjs
++++ b/scripts/claim-hint-server-test.mjs
+@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
+ import { DatabaseSync } from 'node:sqlite';
+ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+ import { Store } from '../src/store.mjs';
+-import { createPullPacing, describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
++import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
+ import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
+ 
+ function test_H0338() {
+@@ -37,7 +37,7 @@ test_H0338();
+   assert.ok(start>=0&&end>start);
+   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
+     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
+-    slots,describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
++    slots,describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
+   });
+   assert.match(capacity(3,0),/declared zero free slots/);
+@@ -70,7 +70,7 @@ test_H0338();
+   const logged=[];
+   const reply=runInNewContext(source.slice(start,end)
+     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
+-    describePullOffer,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
++    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+     visible:waiting.map(request_id=>({request_id})),
+     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
+       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
+diff --git a/scripts/signal-endpoint-test.mjs b/scripts/signal-endpoint-test.mjs
+index 0e225e8..f643751 100644
+--- a/scripts/signal-endpoint-test.mjs
++++ b/scripts/signal-endpoint-test.mjs
+@@ -178,18 +178,15 @@ try {
+     assert.equal(res.headers.get('cache-control'), 'no-store');
+     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+     assert.match(res.headers.get('content-type'), /^application\/json/);
+-    assert.equal(await res.text(), '{"work":false}');
++    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
+   });
+-  // Check both sides of the real 10 s cache boundary using the owned server clock.
++  // A commit is visible on the first permitted signal read.
+   const reqId = `req_sig_${randomUUID().slice(0, 8)}`;
+-  await check('submitting a job for the worker makes work true within 10 s', async () => {
++  await check('submitting a job for the worker is visible on the next read', async () => {
+     assert.equal(main.submit(reqId).code, 0);
+-    main.advanceClock(9999);
+-    assert.equal(await signalBody(url), '{"work":false}', 'cached empty answer stays fresh before 10 s');
+-    main.advanceClock(1);
+-    assert.equal(await signalBody(url), '{"work":true}', 'queued work appears when the cache expires');
++    assert.equal(await signalBody(url), '{"work":true,"ready_queued":1}', 'first poll sees the commit');
+   });
+-  await check('claiming it makes work false within 10 s', async () => {
++  await check('claiming it is visible on the next read', async () => {
+     const vendor = new Vendor(main);
+     assert.equal(main.cli(['connect', 'allow-callback', CALLBACK]).code, 0);
+     main.start_window('lark');
+@@ -197,10 +194,7 @@ try {
+     const lark = await vendor.connect('lark', { windowOpen: true });
+     const claim = await main.tool(lark.access, 'claim', { request_id: reqId, claimant: 'lark' });
+     assert.equal(claim.ok, true, JSON.stringify(claim));
+-    main.advanceClock(9999);
+-    assert.equal(await signalBody(url), '{"work":true}', 'cached queued answer stays fresh before 10 s');
+-    main.advanceClock(1);
+-    assert.equal(await signalBody(url), '{"work":false}', 'claimed work disappears when the cache expires');
++    assert.equal(await signalBody(url), '{"work":false,"ready_queued":0}', 'first poll sees the claim');
+   });
+   await check('wrong, missing and look-alike tokens answer 404 with an empty body', async () => {
+     for (const bad of ['b'.repeat(64), token.slice(0, 63), `${token}0`, token.toUpperCase(), `${token}/x`, 'x']) {
+@@ -291,9 +285,9 @@ try {
+   });
+   await check("work for beta only: alpha's URL stays false, beta's turns true", async () => {
+     assert.equal(pair.submit(`req_sig_${randomUUID().slice(0, 8)}`, 'beta').code, 0);
+-    assert.equal(await (await valid(bUrl)).text(), '{"work":true}');
++    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
+     const res = await valid(aUrl);
+-    assert.equal(await res.text(), '{"work":false}');
++    assert.equal(await res.text(), '{"work":false,"ready_queued":0}');
+   });
+   await check('the signal log names the worker whose token answered: alpha false, beta true', async () => {
+     await valid(aUrl); await valid(bUrl);
+@@ -309,8 +303,8 @@ try {
+     assert.notEqual(tokenOf(fresh), tokenOf(aUrl));
+     assert.equal((await fetch(aUrl)).status, 404, 'old alpha URL still works');
+     assert.equal(fs.readFileSync(tokenFile(pair, 'beta'), 'utf8'), before);
+-    assert.equal(await (await valid(bUrl)).text(), '{"work":true}');
+-    assert.equal(await (await valid(fresh)).text(), '{"work":false}');
++    assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
++    assert.equal(await (await valid(fresh)).text(), '{"work":false,"ready_queued":0}');
+   });
+   await pair.stop();
+ 
+@@ -329,7 +323,7 @@ try {
+       assert.equal(solo.cli(['connect', 'signal-token', '--worker', 'lark']).stdout.trim(), privateUrl);
+       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
+       assert.equal(fs.existsSync(tokenFile(solo, 'lark')), false);
+-      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false}');
++      assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
+       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
+       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();
+       assert.notEqual(tokenOf(rotated), legacyToken);
+diff --git a/src/pull-pacing.mjs b/src/pull-pacing.mjs
+index 7b98e68..ca613b5 100644
+--- a/src/pull-pacing.mjs
++++ b/src/pull-pacing.mjs
+@@ -31,6 +31,20 @@ export function createPullPacing({ now, log }) {
+   };
+ }
+ 
++
++// Only a verified built-in principal with a current, owner-established grant
++// qualifies. A worker label, external identity or copied id alone cannot opt in.
++export function ownerBoundPullWorker(principal, targets) {
++  return principal?.builtin===true&&!principal.local&&principal.scopes?.has('dalan.work')===true&&
++    !!principal.connection_id&&targets.some(pin=>['worker','subject','issuer','client_id','connection_id']
++      .every(key=>typeof pin[key]==='string'&&pin[key].length>0&&pin[key]===principal[key]));
++}
++
++export function pullAdvice({declared, available, ownerBound, pacing}) {
++  if(declared!==undefined)return null;
++  return ownerBound?available:pacing();
++}
++
+ // Evidence is descriptive only. It uses the same intersection as the live offer; absent demand uses advice, not the service limit.
+ export function describePullOffer({declared,advised,free,available,ready}) {
+   const chosen=declared??advised, next=Math.min(chosen,available,ready,maxBatchPull);
+diff --git a/src/server.mjs b/src/server.mjs
+index 1c1d8c0..ff94707 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -7,7 +7,7 @@ import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTarge
+ import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+ import { createA2aRequester } from './a2a-requester.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+-import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
++import { createPullPacing, describePullOffer, maxBatchPull, ownerBoundPullWorker, pullAdvice } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+ import {inspect} from 'node:util';
+@@ -1018,6 +1018,18 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+   waiters.set(requestId,waiter);
+   notifyAttachedWaiter(requestId);
+ }
++// Stored only for this process and only for the currently verified grant.
++const lastOwnerOffer=new Map();
++const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
++const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
++  .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
++function ownerOfferStatus(){
++  if(!as||!batchClaimProfile)return {};
++  return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
++    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
++    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
++  }));
++}
+ function logPendingReply(reply,{worker,subject},callId,batch={}) {
+   log({kind:'list_pending_result',call_id:callId,worker,subject,free_lanes:reply.free_lanes,claims_accepted:reply.claims_accepted,
+     total:reply.assignments.length,request_ids:reply.assignments.slice(0,20).map(item=>item.request_id),...batch});
+@@ -1028,7 +1040,8 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
+ function batchRoom(principal,freeSlots) {
+   const {worker,subject}=principal;
+   const {free_lanes,ready,available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+-  const advised=freeSlots===undefined?pullPacing.free(principal,store.activeClaims(subject,worker).length):null;
++  const advised=pullAdvice({declared:freeSlots,available,ownerBound:freeSlots===undefined&&ownerBoundOffer(principal),
++    pacing:()=>pullPacing.free(principal,store.activeClaims(subject,worker).length)});
+   const {next,evidence}=describePullOffer({declared:freeSlots,advised,free:free_lanes,available,ready:ready.length});
+   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence};
+ }
+@@ -1056,6 +1069,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
+   if(recordListing) {
+     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
++    if(ownerBoundOffer(principal)) {
++      // Discard a previous connection's receipt rather than crediting its successor.
++      for(const key of lastOwnerOffer.keys())if(JSON.parse(key)[0]===worker&&key!==offerKey(principal))lastOwnerOffer.delete(key);
++      lastOwnerOffer.set(offerKey(principal),{recommended_claims,dispatch_reason:reason,demand_source,observed_at:new Date().toISOString()});
++    }
+     if(readyIds.length) onOffer?.({worker,subject,callId,readyIds});
+   }
+   return response;
+@@ -2258,7 +2276,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse'],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/signal.mjs b/src/signal.mjs
+index 35b3955..67f64e2 100644
+--- a/src/signal.mjs
++++ b/src/signal.mjs
+@@ -3,13 +3,12 @@ import path from 'node:path';
+ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+ import { writeAtomic } from './as-files.mjs';
+ 
+-// Public wake signal for hook-driven workers (built-in mode only). GET /signal/<token> answers {"work":true|false}: is a
++// Capability wake signal for hook-driven workers (built-in mode only). The existing work bit answers: is a
+ // queued, live assignment waiting for the one worker the token belongs to. The token is its own 256-bit secret, never the MCP path secret.
+-// The response reveals one bit: no ids, titles or counts. Work is a queued job for the worker, or (resume wake, DALAN_RESUME_IDLE_MS)
+-// one of the worker's own claims that has gone idle.
++// The response also counts eligible queued work for the token's worker, without ids, titles or other workers.
++// The existing work bit includes an idle own claim during resume wake.
+ const PREFIX = '/signal/';
+ const TOKEN = /^[a-f0-9]{64}$/;
+-const CACHE_MS = 10000;
+ const IP_BURST = 3, IP_REFILL_MS = 5000; // about one request per 5 s with a small burst
+ const GLOBAL_PER_MINUTE = 30;
+ const MAX_TRACKED_IPS = 4096;
+@@ -56,14 +55,6 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
+     return { url: new URL(`${PREFIX}${token}`, publicUrl).href, worker: name, rotated: !!rotate };
+   }
+ 
+-  const cached = new Map(); // worker -> { at, work }
+-  const work = worker => {
+-    const at = now(), hit = cached.get(worker);
+-    if (hit && at >= hit.at && at - hit.at < CACHE_MS) return hit.work;
+-    const fresh = { at, work: store.hasWakeFor(worker) };
+-    cached.set(worker, fresh);
+-    return fresh.work;
+-  };
+   // Hash both sides so the compare takes the same time for any input length; a worker without a token matches nothing.
+   // Every configured worker is compared, so timing does not reveal which worker matched.
+   const workerFor = given => {
+@@ -107,8 +98,11 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
+     if (req.method !== 'GET') { log({ kind: 'signal', status: 405 }); res.writeHead(405, { allow: 'GET' }); res.end(); return true; }
+     const wait = admit(req.socket.remoteAddress ?? 'unknown');
+     if (wait) { log({ kind: 'signal', status: 429 }); res.writeHead(429, { 'retry-after': String(wait), 'cache-control': 'no-store' }); res.end(); return true; }
+-    const answer = work(worker);
+-    const body = JSON.stringify({ work: answer });
++    // Compute after rate admission from current SQLite state. A committed
++    // enqueue, claim, pause or expiry is visible on the next admitted poll.
++    const answer = store.hasWakeFor(worker);
++    const ready_queued = store.signalPendingCount(worker);
++    const body = JSON.stringify({ work: answer, ready_queued });
+     log({ kind: 'signal', status: 200, worker, work: answer });
+     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) });
+     res.end(body);
+diff --git a/src/status-summary.mjs b/src/status-summary.mjs
+index ea898b7..2855b35 100644
+--- a/src/status-summary.mjs
++++ b/src/status-summary.mjs
+@@ -47,6 +47,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
+   const paused = status?.paused === true;
+   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
+     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
++  for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
++    const hint = offer.last_observed_hint?.recommended_claims;
++    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
++  }
+   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
+   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
+   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
+diff --git a/src/store.mjs b/src/store.mjs
+index ee39437..4374f4a 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -3301,6 +3301,10 @@ export class Store {
+   }
+   // Wake bit: queued work, or an expired own claim ready for regrant.
+   hasWakeFor(worker) { return this.hasQueuedFor([worker])||this.idleClaims(worker).length>0; }
++  signalPendingCount(worker) {
++    if(this.paused())return 0;
++    return this.listPending(worker,{batch:true,signalCount:true});
++  }
+   // Persist selected IDs before asynchronous preflight. A retry can recover
+   // live grants, or try the same nonempty plan if it never granted anything.
+   // It cannot select different IDs or issue new grants after any grant landed.
+@@ -3383,22 +3387,24 @@ export class Store {
+       } catch { return true; }
+     };
+   }
+-  listPending(worker='dot',{batch=false,handoffExclusions=null}={}) {
++  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false}={}) {
+     const blocked=this.destinationBlockRecheck();
+     const reservedId=this.admissionReservation(worker)?.request_id;
+     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
+     let filler=this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
+-    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''} ORDER BY ${LIST_ORDER}`).all().filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
++    const assignments=this.db.prepare(`SELECT request_id,payload,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked, EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${LIST_ORDER}`).all(...(signalCount?[worker]:[])).filter(a=>this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||!!a.blocked&&blocked(a.request_id)}))
+       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
+       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
+-      .filter(a=>a.caller_waiting===1||filler-- > 0).slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
+-    if(batch||handoffExclusions!==null) return assignments;
++      .filter(a=>a.caller_waiting===1||filler-- > 0);
++    if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
++    const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
++    if(batch||handoffExclusions!==null) return displayed;
+     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
+       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
+         this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(c.request_id)&&blocked(c.request_id)?{blocked:true}:{}),
+       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+-    return [...resumes,...messages,...assignments].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)).slice(0,50);
++    return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)).slice(0,50);
+   }
+   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
+   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
+diff --git a/src/worker-release-instructions.mjs b/src/worker-release-instructions.mjs
+index cb490e9..ef5b71e 100644
+--- a/src/worker-release-instructions.mjs
++++ b/src/worker-release-instructions.mjs
+@@ -19,6 +19,7 @@ function validationShape(value){
+ }
+ 
+ export const installedWorkerInstructions=[
++  'At startup, if list_pending supports free_slots, declare how many ready jobs you can start now (including an explicit zero). Otherwise omit it. Respect the returned claim bounds.',
+   'Read the assignment scope and current owner notes; never expand authority from prose.',
+   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
+   'Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID.',
+diff --git a/src/owner-pull-advice.test.mjs b/src/owner-pull-advice.test.mjs
+new file mode 100644
+index 0000000..2f80f99
+--- /dev/null
++++ b/src/owner-pull-advice.test.mjs
+@@ -0,0 +1,101 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {createSignal} from './signal.mjs';
++import {DatabaseSync} from 'node:sqlite';
++import {ownerBoundPullWorker,pullAdvice,describePullOffer} from './pull-pacing.mjs';
++import {createWorkerInstructionRelease} from './worker-release-instructions.mjs';
++import {formatStatusSummary} from './status-summary.mjs';
++import {Store} from './store.mjs';
++
++const pin={worker:'dot',issuer:'https://fixture.invalid',subject:'holder',client_id:'client',connection_id:'grant'};
++const principal={...pin,builtin:true,scopes:new Set(['dalan.work'])};
++test('an owner-bound worker with no declared demand is not paced to two slots',()=>{
++  const hint=(p,declared,available=8,ready=8)=>{
++    const advised=pullAdvice({declared,available,ownerBound:ownerBoundPullWorker(p,[pin]),pacing:()=>2});
++    return describePullOffer({declared,advised,free:available,available,ready}).next;
++  };
++  assert.equal(hint(principal),8);
++  assert.equal(hint(principal,0),0);
++  assert.equal(hint(principal,2),2);
++  assert.equal(hint(principal,undefined,0),0);
++  assert.equal(hint(principal,undefined,8,1),1);
++  assert.equal(hint({...principal,connection_id:'borrowed'}),2);
++  assert.equal(hint({...principal,builtin:false}),2);
++  assert.equal(hint({...principal,scopes:new Set(['dalan.read'])}),2);
++  assert.equal(hint({...principal,client_id:'rotated'}),2);
++});
++
++test('the signal count sees fresh committed rows, excludes withdrawn or expired rows, and does not count held work',()=>{
++  let now=Date.parse('2030-04-05T00:00:00Z');
++  const store=new Store(':memory:',{now:()=>now});
++  const req=(id,extra={})=>({schema_version:1,request_id:id,brief:'synthetic',inputs:[],expected_output:'result',execution_scope:'read-only',...extra});
++  try{
++    assert.equal(store.signalPendingCount('dot'),0);
++    store.submit(req('count_recent',{valid_until:new Date(now+100).toISOString()}),{mode:'none'},null,'dot');
++    store.submit(req('count_claimable'),{mode:'none'},null,'dot');
++    assert.equal(store.signalPendingCount('dot'),2);
++    assert.equal(store.signalPendingCount('muse'),0);
++    assert.equal(store.signalPendingCount('dot'),2);
++    store.claim('count_claimable','worker');
++    assert.equal(store.signalPendingCount('dot'),1);
++    now+=101;
++    assert.equal(store.signalPendingCount('dot'),0);
++  }finally{store.db.close();}
++});
++
++test('each owned signal is fresh and a different token gets no worker data',()=>{
++  const dir=mkdtempSync(join(tmpdir(),'dalan-owned-signal-'));
++  let at=0,ready=0,reads=0;
++  const store={hasWakeFor:worker=>worker==='dot'&&ready>0,signalPendingCount:worker=>{
++    reads++;
++    return worker==='dot'?ready:0;
++  }};
++  const log=[];
++  try{
++    const signal=createSignal({dir,store,workerNames:()=>['dot','muse'],publicUrl:'https://fixture.invalid',log:entry=>log.push(entry),now:()=>at});
++    const real=worker=>new URL(signal.tokenUrl({worker}).url).pathname;
++    const dot=real('dot'), muse=real('muse');
++    const get=url=>{
++      let status,body;
++      assert.equal(signal.handle({url,method:'GET',socket:{remoteAddress:'fixture'}},{
++        writeHead(code){status=code;},end(text){body=text;},
++      }),true);
++      return {status,body:body===undefined?null:JSON.parse(body)};
++    };
++    assert.deepEqual(get(dot),{status:200,body:{work:false,ready_queued:0}});
++    ready=3;at+=5500;
++    assert.deepEqual(get(dot),{status:200,body:{work:true,ready_queued:3}});
++    at+=5500;
++    assert.deepEqual(get(muse),{status:200,body:{work:false,ready_queued:0}});
++    assert.deepEqual(get('/signal/'+'0'.repeat(64)),{status:404,body:null});
++    assert.equal(reads,3);
++    assert.ok(log.every(row=>!('ready_queued' in row)));
++  }finally{rmSync(dir,{recursive:true,force:true});}
++});
++
++test('new guidance changes the instruction digest, not the declared tool schema',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    const options={version:'0.9.16',tools:[{name:'list_pending',inputSchema:{type:'object',properties:{free_slots:{type:'integer'}}}}]};
++    const current=createWorkerInstructionRelease(db,options);
++    for(const worker of ['dot','muse']){
++      const owner={...principal,worker};
++      assert.match(current.pending(owner).instructions,/list_pending supports free_slots/);
++      const prior=current.pending(owner).instructions.split('\n').slice(1).join('\n');
++      const old=createWorkerInstructionRelease(db,{...options,instructions:prior});
++      assert.notEqual(old.metadata.instructions_sha256,current.metadata.instructions_sha256);
++      assert.equal(old.metadata.schema_sha256,current.metadata.schema_sha256);
++      assert.equal(current.refusal(owner,old.metadata,'list_pending'),null);
++    }
++  }finally{db.close();}
++});
++
++test('local status separates last hint, ready jobs and free lanes',()=>{
++  const status={worker_pull_offers:{dot:{free_lanes:8,ready_queued:3,last_observed_hint:null},muse:{free_lanes:8,ready_queued:8,last_observed_hint:{recommended_claims:2}}}};
++  const text=formatStatusSummary(status,{home:'/synthetic'});
++  assert.match(text,/dot pull: 8 free lanes, 3 ready, last hint unknown/);
++  assert.match(text,/muse pull: 8 free lanes, 8 ready, last hint 2/);
++});

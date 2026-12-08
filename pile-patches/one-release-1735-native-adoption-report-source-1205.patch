@@ -1,0 +1,156 @@
+diff --git a/src/worker-adoption-report.mjs b/src/worker-adoption-report.mjs
+index c7b0169..2a58870 100644
+--- a/src/worker-adoption-report.mjs
++++ b/src/worker-adoption-report.mjs
+@@ -91,3 +91,63 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
+   const claims=db.prepare("SELECT request_id,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
+   return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
+ }
++
++const nativeRoutes=new Set(['claude_code','codex','t3_acp','gemini_cli','pi','opencode','goose','amp','kiro','factory','cursor','copilot']);
++const present=value=>typeof value==='string'&&value.length>0;
++const handoffRecord=row=>JSON.stringify([row.request_id??null,row.route??null,row.worker??null,row.receipt_id??null,
++  row.owner_turn_id,row.used===true]);
++
++/** Metadata-only, detached observations from one owner turn. Nothing here attributes from a claim alone. */
++export function nativeOwnerAdoption({day,now=Date.now(),ownerTurnId,jobs,events,claims,handoffs=[],terminalReceipts=[],coverage=null}){
++  if(!present(ownerTurnId))throw Error('one exact owner turn is required');
++  const start=Date.parse(day+'T00:00:00.000Z'),end=Math.min(start+dayMs,now);
++  const jobById=new Map(jobs.map(j=>[j.request_id,j]));
++  const receiptById=new Map();
++  for(const row of terminalReceipts){
++    if(!present(row.receipt_id))continue;
++    const marker=JSON.stringify([row.request_id,row.worker,row.authoritative===true,row.outcome,row.late===true]);
++    if(receiptById.has(row.receipt_id)&&receiptById.get(row.receipt_id)!==marker)receiptById.set(row.receipt_id,null);
++    else receiptById.set(row.receipt_id,marker);
++  }
++  const unique=new Map(),keys=new Map(),eligibleIds=new Map();let excluded=0,badCoverage=false;
++  const conflicting=new Set();
++  for(const row of handoffs){
++    const at=ms(row.at);
++    if(row.owner_turn_id!==ownerTurnId||row.eligible!==true||!present(row.handoff_id)||at<start||!(at<end))continue;
++    const job=jobById.get(row.request_id);
++    if(isProbe(row.request_id??'')||row.kind==='probe'||row.kind==='fleet_filler'||job?.classification==='fleet_filler'){excluded++;continue;}
++    const key=present(row.request_id)?'job:'+row.request_id:'turn:'+row.handoff_id;
++    if(eligibleIds.has(row.handoff_id)&&eligibleIds.get(row.handoff_id)!==key)badCoverage=true;
++    eligibleIds.set(row.handoff_id,key);
++    const marker=handoffRecord(row);
++    if(unique.has(key)&&keys.get(key)!==marker){unique.set(key,null);conflicting.add(key);}
++    else if(!unique.has(key)){unique.set(key,row);keys.set(key,marker);}
++  }
++  const workerRoutes=Object.fromEntries(workers.map(worker=>[worker,{}]));
++  const asked=new Set();let verified=0,local=0,unknown=0;
++  for(const [k,row] of unique){
++    const job=jobById.get(row?.request_id);
++    if(row?.route==='local'&&!row.request_id&&row.used===true){local++;continue;}
++    const expected=JSON.stringify([row?.request_id,row?.worker,true,'completed',false]);
++    if(row&&nativeRoutes.has(row.route)&&workerSet.has(row.worker)&&
++      job?.caller_waiting===1&&job?.owner_bound&&job?.durable_offer&&!conflicting.has(k)){
++      asked.add(row.request_id);
++      if(row.used===true&&receiptById.get(row.receipt_id)===expected){
++        const routes=workerRoutes[row.worker];
++        routes[row.route]=(routes[row.route]??0)+1;
++        verified++;
++        continue;
++      }
++    }
++    unknown++;
++  }
++  const supplied=coverage?.eligible_handoff_ids;
++  const covered=coverage?.complete===true&&coverage.owner_turn_id===ownerTurnId&&coverage.day===day&&
++    Array.isArray(supplied)&&supplied.length===eligibleIds.size&&new Set(supplied).size===eligibleIds.size&&
++    supplied.every(id=>eligibleIds.has(id))&&!badCoverage&&unknown===0;
++  const intervals=releaseAdoptionReport({day,now,jobs:jobs.filter(row=>asked.has(row.request_id)),
++    events:events.filter(row=>asked.has(row.request_id)),claims:claims.filter(row=>asked.has(row.request_id))});
++  return {day,workers:Object.fromEntries(workers.map(w=>[w,{...intervals.workers[w],verified_native_handoffs:workerRoutes[w]}])),
++    handoffs:{observed_eligible:unique.size,verified_native_dalan:verified,observed_local:local,unknown_origin_or_use:unknown,
++      excluded_observations:excluded,denominator:covered?unique.size:null,observed_share:covered&&unique.size?verified/unique.size:null}};
++}
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+index eb86dbe..072f73c 100644
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -52,3 +52,36 @@ test('historical report counts the in-day portion of a claim that completed just
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+ });
++
++test('one owner turn counts separately observed use and exact terminal receipt, clips time and refuses ambiguous denominators',async()=>{
++  const {nativeOwnerAdoption}=await import('./worker-adoption-report.mjs');
++  const jobRows=['one','two','filler'].map(request_id=>({request_id,caller_waiting:1,owner_bound:true,durable_offer:true,
++    classification:request_id==='filler'?'fleet_filler':null}));
++  const used=(request_id,worker,receipt_id,route)=>({
++    owner_turn_id:'private-turn-fixture',handoff_id:'private-handoff-'+request_id,at:b,eligible:true,
++    worker,request_id,receipt_id,route,used:true,
++  });
++  const one=used('one','dot','r1','claude_code'),two=used('two','muse','r2','codex');
++  const setup={day:'2026-12-05',now:Date.parse(e),ownerTurnId:'private-turn-fixture',jobs:jobRows,claims:[],
++    events:[event('one','x',1,'claimed',a),event('one','x',1,'completed',b),
++      event('two','y',1,'claimed',c,'muse'),event('two','y',1,'completed',d,'muse')],
++    handoffs:[one,{...one,at:c},two,used('filler','dot','rf','codex'),{...two,owner_turn_id:'other-turn'}],
++    terminalReceipts:[
++      {receipt_id:'r1',request_id:'one',worker:'dot',authoritative:true,outcome:'completed'},
++      {receipt_id:'r2',request_id:'two',worker:'muse',authoritative:true,outcome:'completed'},
++    ],
++  };
++  const without=nativeOwnerAdoption(setup);
++  assert.equal(without.handoffs.verified_native_dalan,2);
++  assert.equal(without.handoffs.observed_eligible,2);
++  assert.equal(without.handoffs.denominator,null);
++  assert.equal(without.workers.dot.claimed_slot_hours,1);
++  assert.equal(without.workers.muse.claimed_slot_hours,1);
++  assert.deepEqual(without.workers.dot.verified_native_handoffs,{claude_code:1});
++  const coverage={complete:true,owner_turn_id:setup.ownerTurnId,day:setup.day,eligible_handoff_ids:[one.handoff_id,two.handoff_id]};
++  assert.equal(nativeOwnerAdoption({...setup,coverage}).handoffs.observed_share,1);
++  const conflict=nativeOwnerAdoption({...setup,coverage,handoffs:[...setup.handoffs,{...one,receipt_id:'wrong-private-receipt'}]});
++  assert.equal(conflict.handoffs.denominator,null);
++  assert.equal(conflict.handoffs.unknown_origin_or_use,1);
++  assert.doesNotMatch(JSON.stringify(conflict),/private|request_id|receipt_id/);
++});
+diff --git a/docs/native-owner-adoption.md b/docs/native-owner-adoption.md
+new file mode 100644
+index 0000000..b0856b3
+--- /dev/null
++++ b/docs/native-owner-adoption.md
+@@ -0,0 +1,28 @@
++# One owner turn's native Dalan adoption
++
++Run `node scripts/native-owner-adoption.mjs DETACHED_METADATA.json` from this
++checkout. Supply one UTC `day`, observation clock `now` (milliseconds), an
++opaque `ownerTurnId`, and the existing metadata-only `jobs`, `events`, and
++`claims` arrays from the worker adoption collector. Do not export any prompt,
++report body, note, account secret, or path. The command does not discover the
++installed bridge or modify it.
++
++A hand-off supplies the opaque `owner_turn_id`, `handoff_id`, time `at`,
++explicit `eligible`, original native `route`, `request_id`, `worker`, and
++`receipt_id`. Set `used` only if the authenticated owner-side observation
++actually used that result. A terminal effect is corroborated independently
++against metadata in `terminalReceipts`: exact request, worker, receipt,
++authoritative completion and no late report. A claim, acceptance, or rendered
++summary cannot populate this list. Do not substitute the latest follow-up
++route for the original native caller. A local hand-off uses the original
++`local` route without a Dalan work ID.
++
++Only an independently complete coverage inventory for the same UTC day and
++owner turn enables share: supply `coverage.complete`, `coverage.day`,
++`coverage.owner_turn_id`, and all eligible `coverage.eligible_handoff_ids`.
++A missing, conflicting, or partially observed inventory yields null. Results
++deduplicate repeated observations of one Dalan work request and exclude
++automatic fleet work and release probes. Claimed slot-hours are in-day
++intervals for observed caller-asked work, not model compute or token counts.
++All output is aggregate only. The CLI consumes evidence supplied by the
++operator; it does not promise a live host can produce a complete inventory.
+diff --git a/scripts/native-owner-adoption.mjs b/scripts/native-owner-adoption.mjs
+new file mode 100644
+index 0000000..9bfa5f4
+--- /dev/null
++++ b/scripts/native-owner-adoption.mjs
+@@ -0,0 +1,7 @@
++// Read only an explicitly supplied, detached metadata file. No bridge/profile discovery.
++import { readFileSync } from 'node:fs';
++import { nativeOwnerAdoption } from '../src/worker-adoption-report.mjs';
++
++if(process.argv.length!==3)throw Error('usage: node scripts/native-owner-adoption.mjs DETACHED_METADATA.json');
++const source=JSON.parse(readFileSync(process.argv[2],'utf8'));
++console.log(JSON.stringify(nativeOwnerAdoption(source),null,2));

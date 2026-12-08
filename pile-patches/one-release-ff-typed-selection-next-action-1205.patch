@@ -1,0 +1,138 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index 71124d6..67ebaec 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -2,7 +2,7 @@
+ // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
+ // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
+ // Shared ACP support lives in integrations/t3/acp-kit/.
+-import { safeRequesterAdvice, requesterErrorFields } from '../src/requester-advice.mjs';
++import { safeRequesterAdvice, requesterErrorFields, isContinuingSelectionCode } from '../src/requester-advice.mjs';
+ import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
+ import { Readable, Writable } from 'node:stream';
+ import fs from 'node:fs';
+@@ -353,7 +353,12 @@ async function acquire(s, parsed, ctl) {
+       if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
+       const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
+       if (size) throw new Refusal(size);
+-      const info=requesterErrorFields(e,{mutationSent:true});
++      // A refusal after an uncertain transport attempt cannot prove the first submit did not land.
++      const info=requesterErrorFields(submitRetries>0&&e.request_certainty==='declined'&&isContinuingSelectionCode(e.code)?null:e,{mutationSent:true});
++      if(info.request_certainty==='declined'&&info.requester_advice?.[0]?.code===info.code)
++        throw new Refusal(info.error,'admission_refused',{code:info.code,action:info.action,
++          request_certainty:info.request_certainty,requester_advice:info.requester_advice,
++          failure_type_source:'bridge_work_order_verdict'});
+       if(info.code==='owner_result_unconfirmed')
+         throw new Refusal(info.requester_advice.at(-1).fix,'transport_error',{
+           request_certainty:info.request_certainty,requester_advice:info.requester_advice,
+@@ -1007,7 +1012,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+         if (ctl.cancelled) outcome = { cancelled: true };
+         else if (e instanceof Refusal) {
+           const data={};
+-          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty']) if(e[key]!==undefined) data[key]=e[key];
++          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty','code','action']) if(e[key]!==undefined) data[key]=e[key];
+           throw refuse(`worker refused: ${e.message}`,data);
+         }
+         else if (e instanceof acp.RequestError) throw e;
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index 7964246..51be656 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -114,7 +114,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
+           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+-            isContinuingSelectionCode(value.code)?{code:value.code}:{},
++            isContinuingSelectionCode(value.code)?{code:value.code,...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
+             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+         }
+         else resolve(value);
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 70fefd4..25fc90a 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -522,7 +522,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
+         ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})}});
+       if(e instanceof SafeError)throw e;
+-      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent})}});
++      return asResult({isError:true,value:{selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'?'submit':undefined})}});
+     }
+   };
+ }
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index 29566cb..364c4f3 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -28,6 +28,9 @@ const facts = new Map(Object.entries({
+   expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],
+   owner_cancelled:['activation','The job was cancelled.','Recover the original outcome; cancellation alone is not proof that it never started.'],
+   skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
++  worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
++  no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],
++  continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
+   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
+   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+   usage_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+@@ -90,9 +93,12 @@ const continuingSelectionMessages=Object.freeze({
+ });
+ export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
+ 
+-export function requesterErrorFields(error,{mutationSent=false}={}) {
+-  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code))
+-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code]};
++export function requesterErrorFields(error,{mutationSent=false, action}={}) {
++  if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
++    const item=adviceFor(error.code);
++    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],
++      ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
++  }
+ 
+   const advice=adviceFromVerdict(error);
+   const access=error?.owner_access_unavailable===true||
+diff --git a/src/requester-advice.test.mjs b/src/requester-advice.test.mjs
+index 4f75d5a..29e82bd 100644
+--- a/src/requester-advice.test.mjs
++++ b/src/requester-advice.test.mjs
+@@ -123,3 +123,41 @@ test('shared native HTTP client carries typed advice alongside response certaint
+     e.verdict==='defer'&&e.request_certainty==='unconfirmed'&&e.requester_advice[0].stage==='runner'&&
+     !JSON.stringify(e.requester_advice).includes('private'));
+ });
++
++test('definitive continuing selection refusals carry actionable advice and create no work',async()=>{
++  for(const code of ['worker_pin_required','no_eligible_worker','continuing_worker_conflict']) {
++    const admitted=new Map(), follow={...assignment,request_id:'fixture_corrected_follow'};
++    const work=route(async(path,{payload})=>{
++      if(path.startsWith('/subagent'))return {subagent_id:handle,work:[{request_id:id,selected_worker:'bound'}]};
++      assert.equal(path,'/submit');
++      if(payload.worker!=='bound')throw http(400,{code,request_certainty:'declined'});
++      admitted.set(payload.assignment.request_id,payload);
++      return {request_id:payload.assignment.request_id,subagent_id:handle,selected_worker:'bound',status:'queued'};
++    });
++    const args={subagent_id:handle,prior_request_id:id,assignment:follow,worker:'other'};
++    const refused=(await work('dalan_work_follow',args)).structuredContent;
++    assert.equal(refused.code,code);
++    assert.equal(refused.request_certainty,'declined');
++    assert.equal(refused.action,'submit');
++    assert.equal(refused.requester_advice[0].code,code);
++    assert.ok(refused.requester_advice[0].fix);
++    assert.doesNotMatch(JSON.stringify(refused),/untrusted private detail/);
++    assert.equal(admitted.size,0);
++    const corrected=(await work('dalan_work_follow',{...args,worker:'bound'})).structuredContent;
++    assert.equal(corrected.request_id,follow.request_id);
++    assert.equal(admitted.size,1);
++  }
++});
++
++test('a selection-shaped transport interruption is still unconfirmed',async()=>{
++  let sends=0;
++  const work=route(async path=>{
++    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
++    sends++;
++    throw Object.assign(new Error('untrusted private detail'),{kind:'transport',code:'worker_pin_required',request_certainty:'declined'});
++  });
++  const refused=(await work('dalan_work_offer',offer)).structuredContent;
++  assert.equal(sends,1);
++  assert.equal(refused.request_certainty,'unconfirmed');
++  assert.deepEqual(refused.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
++});

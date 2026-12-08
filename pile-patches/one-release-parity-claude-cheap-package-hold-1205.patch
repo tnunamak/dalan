@@ -1,0 +1,102 @@
+diff --git a/integrations/harnesses/claude-contract.test.mjs b/integrations/harnesses/claude-contract.test.mjs
+index 3fffa49..1b90080 100644
+--- a/integrations/harnesses/claude-contract.test.mjs
++++ b/integrations/harnesses/claude-contract.test.mjs
+@@ -28,3 +28,18 @@ test('a bounded wait does not imply cancellation or fallback',()=>{
+   assert.match(a,/timeout is not cancellation/);
+   for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
+ });
++
++test('opt-in Haiku hold changes only wait wording and the Dalan MCP timeout',()=>{
++  const regular=claudeFiles(),long=claudeFiles({longHold:true}),agent='agents/dalan.md';
++  assert.equal(long[agent].split('---')[1],regular[agent].split('---')[1]);
++  assert.match(long[agent],/one dalan_wait.*timeout_seconds: 1800/);
++  assert.match(long[agent],/SendMessage/);
++  assert.match(long[agent],/exact decoded report.result/);
++  assert.match(regular[agent],/slices no greater than 120 seconds/);
++  const config=JSON.parse(long['.mcp.json']);
++  assert.equal(config.mcpServers.dalan.timeout,1831000);
++  delete config.mcpServers.dalan.timeout;
++  assert.deepEqual(config,JSON.parse(regular['.mcp.json']));
++  assert.throws(()=>claudeFiles({longHold:true,waitSeconds:300}),/cannot be combined/);
++  assert.throws(()=>claudeFiles({waitSeconds:1800}),/1..300/);
++});
+diff --git a/integrations/harnesses/generate-claude.mjs b/integrations/harnesses/generate-claude.mjs
+index 336b37a..6c8025a 100644
+--- a/integrations/harnesses/generate-claude.mjs
++++ b/integrations/harnesses/generate-claude.mjs
+@@ -1,18 +1,23 @@
++import {requesterWaitMaxSec,requesterWaitHostMaxSec} from '../../src/requester-wait-budget.mjs';
+ import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+ import {join,resolve} from 'node:path';
+ import {pathToFileURL} from 'node:url';
+ 
+ const root=import.meta.dirname;
+ const read=name=>readFileSync(join(root,'shared',name),'utf8');
+-export function claudeFiles({waitSeconds=120}={}){
++export function claudeFiles({waitSeconds=120,longHold=false}={}){
+   if(!Number.isInteger(waitSeconds)||waitSeconds<1||waitSeconds>300)throw Error('waitSeconds must be 1..300');
++  if(typeof longHold!=='boolean'||(longHold&&waitSeconds!==120))throw Error('long hold cannot be combined with a custom wait slice');
++  const wait=longHold
++    ? 'Use one dalan_wait on the saved request_id with timeout_seconds: '+requesterWaitMaxSec+' for the approved inert hold; do not split or restart that wait to manufacture a proof. On timeout or interruption, stop the measurement and recover the original request separately.'
++    : 'Wait using dalan_wait on the saved request_id in slices no greater than '+waitSeconds+' seconds; honor a shorter parent deadline and native host timeout.';
+   const c=JSON.parse(read('contract.json'));
+   const json=value=>JSON.stringify(value,null,2)+'\n';
+   const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
+   if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
+   return {
+     '.claude-plugin/plugin.json':json({name:t,description:'Continue authorized Dalan work in one native background agent.',version:'1.0.0'}),
+-    '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
++    '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp'],...(longHold?{timeout:requesterWaitHostMaxSec*1000}:{})}}}),
+     'skills/dalan/SKILL.md':read('SKILL.md'),
+     'agents/dalan.md':`---
+ name: ${t}
+@@ -26,14 +31,17 @@ You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and re
+ 
+ For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
+ 
+-For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than ${waitSeconds} seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
++For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. ${wait} If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
+ 
+ For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.
+ `};
+ }
+ if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
+   const output=resolve(process.argv[2]??join(root,'claude'));
+-  const options=process.argv[3]===undefined?{}:{waitSeconds:Number(process.argv[3])};
++  const option=process.argv[3];
++  if(process.argv.length>4||(option==='--long-hold'&&process.argv[2]===undefined))
++    throw Error('usage: generate-claude.mjs OUTPUT [SECONDS | --long-hold]');
++  const options=option===undefined?{}:option==='--long-hold'?{longHold:true}:{waitSeconds:Number(option)};
+   for(const [file,body] of Object.entries(claudeFiles(options))){
+     const to=join(output,file);
+     mkdirSync(resolve(to,'..'),{recursive:true});
+diff --git a/integrations/harnesses/claude/long-hold.md b/integrations/harnesses/claude/long-hold.md
+new file mode 100644
+index 0000000..7359856
+--- /dev/null
++++ b/integrations/harnesses/claude/long-hold.md
+@@ -0,0 +1,23 @@
++# Opt into one Haiku Dalan hold
++
++In an authorized scratch project, generate a separate plugin copy:
++`node integrations/harnesses/generate-claude.mjs SCRATCH_PLUGIN --long-hold`.
++The installed-shape fixture keeps `dalan:dalan`, Haiku, background Agent,
++the same plugin-wide MCP server and its allowlist. Only that server gets
++a tool timeout of 1,831,000 ms, and the wrapper requests one 1,800-second
++ordinary `dalan_wait` on the original work. Leave the normal generated
++plugin and user configuration alone. Check the installed client honors
++the per-server timeout before interpreting the result. [Claude MCP timeouts](https://code.claude.com/docs/en/mcp#time-limits-on-mcp-tool-calls).
++
++Use the reusable synthetic delayed-result fixture when available or a
++separately approved scratch setup with no live work. Bind it only through
++the scratch plugin’s Dalan MCP environment. Observe the original native
++completion and its exact report and receipt; use SendMessage on that
++same child for a linked second request. If the deadline or host interrupts
++the wait, record pending or interrupted and recover the same original IDs
++separately. Never substitute recovery for an observed native completion.
++The package does not prove activation, usage, or a 30-minute interval.
++An ordinary MCP tool return or background task notification does not
++establish negotiated native MCP Tasks support.
++
++Offline check: `node --test integrations/harnesses/claude-contract.test.mjs`.

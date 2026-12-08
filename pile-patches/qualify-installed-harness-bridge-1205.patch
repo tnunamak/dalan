@@ -1,0 +1,152 @@
+diff --git a/scripts/fault-cancel-finish-e2e.mjs b/scripts/fault-cancel-finish-e2e.mjs
+index 0856321..d485c65 100644
+--- a/scripts/fault-cancel-finish-e2e.mjs
++++ b/scripts/fault-cancel-finish-e2e.mjs
+@@ -12,6 +12,7 @@ import { randomBytes, randomUUID, createHmac } from 'node:crypto';
+ import { Store } from '../src/store.mjs';
+ import { completeJsonLines } from './jsonl.mjs';
+ import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
++import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+ const repo=resolve(new URL('..',import.meta.url).pathname);
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ function listeningPort(stdout) {
+@@ -21,14 +22,15 @@ function listeningPort(stdout) {
+   assert.ok(Number.isInteger(port)&&port>0&&port<=65535,'server reported an invalid bound port');
+   return port;
+ }
+-export async function harness(label,{legacyHome=false,isolatedServiceHome=false}={}) {
++export async function harness(label,{legacyHome=false,isolatedServiceHome=false,cleanEnvironment=false}={}) {
+   const home=await mkdtemp(join(tmpdir(),'dalan-bridge-'+label+'-'));
+   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
+   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
+   const thread='00000000-0000-4000-8000-000000000001';
+-  const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
++  const inherited=cleanEnvironment?fixtureEnv(home):process.env;
++  const env={...inherited,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
+     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
+-    PATH:join(home,'bin')+':'+process.env.PATH};
++    PATH:join(home,'bin')+':'+inherited.PATH};
+   // Bind in the child, rather than releasing a probe's port before startup.
+   if(isolatedServiceHome)env.DALAN_HOME=home;
+   env.DOT_BRIDGE_PORT='0';
+diff --git a/scripts/disposable-native-bridge.mjs b/scripts/disposable-native-bridge.mjs
+new file mode 100644
+index 0000000..831626f
+--- /dev/null
++++ b/scripts/disposable-native-bridge.mjs
+@@ -0,0 +1,89 @@
++import assert from 'node:assert/strict';
++import {join,resolve} from 'node:path';
++import {randomUUID} from 'node:crypto';
++import {Client} from '@modelcontextprotocol/client';
++import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
++import {adminSocketPath} from '../src/admin-socket.mjs';
++import {defaultPath} from '../src/paths.mjs';
++import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
++import {harness} from './fault-cancel-finish-e2e.mjs';
++
++const repo=resolve(new URL('..',import.meta.url).pathname);
++const assignment=request_id=>({request_id,schema_version:1,brief:'Inert qualification fixture only.',
++  expected_output:'One exact result.',inputs:[],execution_scope:'read-only'});
++
++export function verifyDisposableJourney({original,follow,firstReceipt,followReceipt,recovered,recoveredFollow}) {
++  assert.match(original.subagent_id,/^sg_/);
++  assert.equal(follow.subagent_id,original.subagent_id);
++  assert.notEqual(follow.request_id,original.request_id);
++  assert.equal(recovered.report.receipt_id,firstReceipt);
++  assert.equal(recoveredFollow.report.receipt_id,followReceipt);
++  assert.notEqual(firstReceipt,followReceipt);
++  assert.ok(firstReceipt&&followReceipt);
++}
++
++// Installs no callers, uses no credentials and starts no model. A probe entry
++// chooses the native transport; the default uses Dalan's real local MCP stdio.
++export async function withDisposableNativeBridge(caller, exercise) {
++  if(typeof caller!=='string'||!/^[a-z0-9][a-z0-9-]{0,47}$/.test(caller))throw Error('unknown installed caller selector');
++  const h=await harness('native-probe',{legacyHome:true,isolatedServiceHome:true,cleanEnvironment:true});
++  const socket=adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge'));
++  const env=fixtureEnv(h.home,{DALAN_HOME:h.home,DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:join(h.home,'synthetic-capability')});
++  const open=new Set();
++  async function client(socketPath=socket) {
++    // The only negative target is a non-existent socket inside this same fixture.
++    if(socketPath!==socket&&socketPath!==join(h.home,'wrong.sock'))throw Error('fixture endpoint not allowed');
++    const c=new Client({name:'dalan-owner-qualification',version:'0'});
++    open.add(c);
++    try{
++      await c.connect(new StdioClientTransport({command:process.execPath,args:[join(repo,'bin/dalan.mjs'),'mcp'],
++        cwd:h.home,env:{...env,DOT_ACP_SOCKET:socketPath},stderr:'pipe'}),{timeout:5000});
++      return {call:(name,args)=>c.callTool({name,arguments:args},undefined,{timeout:12000})};
++    }catch(error){await c.close().catch(()=>{});open.delete(c);throw error;}
++  }
++  const complete=async(request_id,result)=>{
++    const claim=await h.tool('claim',{request_id,claimant:'synthetic-qualification'});
++    assert.ok(claim.claim_id,'fixture job was not claimable');
++    const finished=await h.tool('finish',{request_id,claim_id:claim.claim_id,outcome:'completed',summary:'Fixture done',result});
++    assert.ok(finished.receipt_id,'fixture produced no original receipt');
++    return finished.receipt_id;
++  };
++  try{
++    await h.start();
++    // Assert the actual owned admin socket is serving, not a loopback echo.
++    assert.equal((await h.admin('/status')).status,200);
++    return await exercise({caller,home:h.home,env,client,complete,hasJob:id=>h.inspect(s=>s.hasAssignment(id)),
++      wrongSocket:join(h.home,'wrong.sock')});
++  }finally{
++    await Promise.allSettled([...open].map(c=>c.close()));
++    await h.close();
++  }
++}
++
++export async function runStdioFixture(caller='fixture-stdio') {
++  return withDisposableNativeBridge(caller,async fixture=>{
++    const one=assignment('fixture_'+randomUUID()), two=assignment('fixture_'+randomUUID());
++    const bad=await fixture.client(fixture.wrongSocket);
++    const refused=await bad.call('dalan_work_offer',{assignment:one});
++    assert.equal(refused.isError,true);
++    assert.equal(fixture.hasJob(one.request_id),false);
++    const owner=await fixture.client();
++    const request=async(name,args)=>{
++      const reply=await owner.call(name,args);
++      assert.notEqual(reply.isError,true,name+' was refused');
++      return reply.structuredContent;
++    };
++    const original=await request('dalan_work_offer',{assignment:one});
++    assert.equal(original.request_id,one.request_id);
++    const exact='original fixture ☕\r\n', next='linked fixture ☕\r\n';
++    const firstReceipt=await fixture.complete(one.request_id,exact);
++    const recovered=await request('dalan_work_recover',{subagent_id:original.subagent_id,request_id:one.request_id});
++    const follow=await request('dalan_work_follow',{subagent_id:original.subagent_id,prior_request_id:one.request_id,assignment:two});
++    const followReceipt=await fixture.complete(two.request_id,next);
++    const recoveredFollow=await request('dalan_work_recover',{subagent_id:original.subagent_id,request_id:two.request_id});
++    verifyDisposableJourney({original,follow,firstReceipt,followReceipt,recovered,recoveredFollow});
++    assert.equal(recovered.report.result,exact);
++    assert.equal(recoveredFollow.report.result,next);
++    return {caller,transport:'dalan-stdio-fixture',exact_original:true,linked_follow:true,qualified_installed_caller:false,home:fixture.home};
++  });
++}
+diff --git a/scripts/disposable-native-bridge.test.mjs b/scripts/disposable-native-bridge.test.mjs
+new file mode 100644
+index 0000000..34a3a9b
+--- /dev/null
++++ b/scripts/disposable-native-bridge.test.mjs
+@@ -0,0 +1,20 @@
++import assert from 'node:assert/strict';
++import {access} from 'node:fs/promises';
++import {test} from 'node:test';
++import {runStdioFixture,verifyDisposableJourney} from './disposable-native-bridge.mjs';
++
++test('qualification oracle refuses a substituted receipt or second handle',()=>{
++  const fixture={original:{subagent_id:'sg_fixture',request_id:'one'},follow:{subagent_id:'sg_fixture',request_id:'two'},
++    firstReceipt:'r1',followReceipt:'r2',recovered:{report:{receipt_id:'r1'}},recoveredFollow:{report:{receipt_id:'r2'}}};
++  assert.doesNotThrow(()=>verifyDisposableJourney(fixture));
++  assert.throws(()=>verifyDisposableJourney({...fixture,recovered:{report:{receipt_id:'substitute'}}}));
++  assert.throws(()=>verifyDisposableJourney({...fixture,follow:{...fixture.follow,subagent_id:'sg_substitute'}}));
++});
++
++test('exact supported stdio and owner socket run in disposable state, not an installed caller', {timeout:45_000}, async()=>{
++  const outcome=await runStdioFixture();
++  assert.equal(outcome.exact_original,true);
++  assert.equal(outcome.linked_follow,true);
++  assert.equal(outcome.qualified_installed_caller,false);
++  await assert.rejects(access(outcome.home),{code:'ENOENT'});
++});

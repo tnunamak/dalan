@@ -1,0 +1,109 @@
+diff --git a/src/worker-adoption-report.mjs b/src/worker-adoption-report.mjs
+index c7b0169..130f68e 100644
+--- a/src/worker-adoption-report.mjs
++++ b/src/worker-adoption-report.mjs
+@@ -8,7 +8,39 @@ const dayMs=86_400_000;
+ const elapsed=(a,b)=>Math.max(0,b-a);
+ const clean=Math.round;
+ 
+-export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[]}){
++const nativeCallers=new Set(['claude-code','codex','gemini-cli','pi','opencode','amp','copilot-cli','aider']);
++const usefulDecisions=new Set(['accepted','applied','useful_no_change','useful_negative']);
++function nativeUseCounts({start,end,byJob,handoffs,receipts,decisions}){
++  const reports=new Map(receipts.map(r=>[r.request_id,r]));
++  const verdicts=new Map(decisions.map(d=>[d.decision_id,d]));
++  const used=new Map(); // one observed use per sealed report, regardless of repeated decisions
++  const conflicts=new Set();
++  let incomplete_candidates=0;
++  for(const row of handoffs){
++    if(row.kind!=='native_result_use'||row.eligible!==true||isProbe(row.request_id??''))continue;
++    const at=ms(row.at);
++    if(!(at>=start&&at<end))continue;
++    const job=byJob.get(row.request_id),report=reports.get(row.request_id),decision=verdicts.get(row.use_decision_id);
++    const reportedAt=ms(report?.created_at),decidedAt=ms(decision?.at);
++    if(row.route!=='dalan'||row.observation_source!=='installed_native_fixture'||!nativeCallers.has(row.native_caller)||
++      !job?.owner_bound||!job.durable_offer||!job.subagent_id||job.subagent_id!==row.subagent_id||
++      !report||typeof report.receipt_id!=='string'||report.receipt_id!==row.receipt_id||
++      decision?.actor!=='owner'||!usefulDecisions.has(decision.decision)||decision.request_id!==row.request_id||
++      !(reportedAt<=decidedAt&&decidedAt<=at)){
++      incomplete_candidates++;continue;
++    }
++    const prior=used.get(report.receipt_id);
++    if(prior&&prior!==row.native_caller)conflicts.add(report.receipt_id);
++    used.set(report.receipt_id,row.native_caller);
++  }
++  const by_native_caller={};
++  for(const [receipt,caller] of used)if(!conflicts.has(receipt))by_native_caller[caller]=(by_native_caller[caller]??0)+1;
++  return {verified_report_uses:used.size-conflicts.size,by_native_caller,incomplete_candidates,
++    conflicting_report_attributions:conflicts.size,local_baseline:null,denominator:null,
++    coverage:'Supplied native observations joined to retained owner receipts and explicit use decisions; not fleet-wide adoption.'};
++}
++
++export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[],receipts=[],decisions=[]}){
+   const start=Date.parse(day+'T00:00:00.000Z');
+   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
+     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
+@@ -61,7 +93,7 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
+   const unique=new Map();
+   for(const row of handoffs){
+     const at=ms(row.at);
+-    if(row.eligible!==true||typeof row.id!=='string'||!row.id||at<start||!(at<end)||row.kind==='probe'||row.kind==='fleet_filler')continue;
++    if(row.kind==='native_result_use'||row.eligible!==true||typeof row.id!=='string'||!row.id||at<start||!(at<end)||row.kind==='probe'||row.kind==='fleet_filler')continue;
+     const job=byJob.get(row.request_id);
+     const route=row.route==='local'&&!row.request_id?'local':
+       row.route==='dalan'&&job?.owner_bound&&job?.durable_offer&&!isProbe(row.request_id)?'dalan':'unknown';
+@@ -76,6 +108,7 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
+   }
+   return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work',
+     workers:output,excluded_attempts:excluded,unattributed_attempts:unattributed,
++    native_use:nativeUseCounts({start,end,byJob,handoffs,receipts,decisions}),
+     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
+ }
+ 
+@@ -83,11 +116,15 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
+   // No prompt, result, note, token or user text is selected from the database.
+   const jobs=db.prepare(`SELECT a.request_id,a.caller_waiting,a.owner_hash IS NOT NULL AS bound,
+     EXISTS(SELECT 1 FROM owner_submit_commands c WHERE c.request_id=a.request_id)
+-    OR EXISTS(SELECT 1 FROM continuing_subagent_jobs s WHERE s.request_id=a.request_id) AS offer
+-    FROM assignments a`).all().map(j=>({request_id:j.request_id,caller_waiting:j.caller_waiting,owner_bound:j.bound===1,durable_offer:j.offer===1}));
++    OR EXISTS(SELECT 1 FROM continuing_subagent_jobs s WHERE s.request_id=a.request_id) AS offer,
++    (SELECT s.subagent_id FROM continuing_subagent_jobs s WHERE s.request_id=a.request_id) AS subagent_id
++    FROM assignments a`).all().map(j=>({request_id:j.request_id,caller_waiting:j.caller_waiting,owner_bound:j.bound===1,durable_offer:j.offer===1,subagent_id:j.subagent_id}));
+   const events=db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
+     FROM lifecycle_events WHERE source='live' AND type IN ('claimed','completed','cancelled','abandoned','detach','revoke_grant','withdraw_work')
+     AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
+   const claims=db.prepare("SELECT request_id,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
+-  return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
++  const bound=new Date(now).toISOString();
++  const receipts=db.prepare("SELECT request_id,receipt_id,created_at FROM reports WHERE late=0 AND created_at<=?").all(bound);
++  const decisions=db.prepare("SELECT id AS decision_id,request_id,decision,actor,at FROM decisions WHERE actor='owner' AND at<=?").all(bound);
++  return releaseAdoptionReport({day,now,jobs,events,claims,handoffs,receipts,decisions});
+ }
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+index eb86dbe..f006e87 100644
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -52,3 +52,23 @@ test('historical report counts the in-day portion of a claim that completed just
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+ });
++
++test('native use needs the original handle, report, and a dated owner decision; UTC rollover and replays do not invent use',()=>{
++  const job={request_id:'job-one',owner_bound:true,durable_offer:true,subagent_id:'original-handle'};
++  const report={request_id:job.request_id,receipt_id:'exact-receipt',created_at:b};
++  const decision={request_id:job.request_id,decision_id:7,decision:'applied',actor:'owner',at:c};
++  const base={route:'dalan',kind:'native_result_use',eligible:true,request_id:job.request_id,subagent_id:job.subagent_id,
++    receipt_id:report.receipt_id,use_decision_id:7,native_caller:'codex',observation_source:'installed_native_fixture',at:d};
++  const run=handoffs=>releaseAdoptionReport({day:'2026-12-05',now:Date.parse(e),jobs:[job],events:[],claims:[],handoffs,receipts:[report],decisions:[decision]}).native_use;
++  const accepted=run([base,{...base,at:e.replace('04:00','03:05')},{...base,at:'2026-12-06T00:00:00.000Z'},
++    {...base,subagent_id:'other-handle'},{...base,use_decision_id:8},{...base,native_caller:'unknown-client'}]);
++  assert.equal(accepted.verified_report_uses,1);
++  assert.deepEqual(accepted.by_native_caller,{codex:1});
++  assert.equal(accepted.incomplete_candidates,3);
++  assert.equal(accepted.local_baseline,null);
++  assert.equal(accepted.denominator,null);
++  assert.doesNotMatch(JSON.stringify(accepted),/exact-receipt|original-handle|job-one/);
++  const conflict=run([base,{...base,native_caller:'claude-code'}]);
++  assert.equal(conflict.verified_report_uses,0);
++  assert.equal(conflict.conflicting_report_attributions,1);
++});

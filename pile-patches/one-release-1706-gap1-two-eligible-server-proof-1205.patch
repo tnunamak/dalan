@@ -1,0 +1,87 @@
+diff --git a/scripts/claim-binding-followups-e2e.mjs b/scripts/claim-binding-followups-e2e.mjs
+index e0f7d04..0b58202 100644
+--- a/scripts/claim-binding-followups-e2e.mjs
++++ b/scripts/claim-binding-followups-e2e.mjs
+@@ -35,11 +35,11 @@ const assignment=(id,{repo=false,native=false,sha=null,implementation=false}={})
+   ...(repo?{scope_paths:['README.md'],prepared_at:new Date(Date.now()-1000).toISOString(),valid_until:new Date(Date.now()+3600000).toISOString()}:{}),
+   ...(native?{protocol:protocol()}:{})});
+ 
+-function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,resource='https://fixture.invalid/mcp') {
++function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,resource='https://fixture.invalid/mcp',scopes='dot-bridge.read dot-bridge.work') {
+   auth.closeWindow();const window=auth.openWindow(worker,10),client_id='client-'+name;
+   auth.admission.run(window.generation,()=>auth.upsert('Client',client_id,{client_id}));
+   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
+-  const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
++  const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes,interaction_expires_at:Date.now()+600000};
+   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
+   if(!auth.reserve(pairing.code))throw new Error('reserve failed');
+   return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+@@ -126,10 +126,10 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
+   }});
+   const secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1],resource=`http://127.0.0.1:${port}/${secret}/mcp`;
+   auth=new AsStore(path.join(config,'as.sqlite'));
+-  function connect(name,worker='dot',replace=false) {
+-    const c=approve(auth,name,worker,replace,'grant-'+name,resource),iat=Math.floor(Date.now()/1000),token=randomUUID().replaceAll('-','');
++  function connect(name,worker='dot',replace=false,scopes='dot-bridge.read dot-bridge.work') {
++    const c=approve(auth,name,worker,replace,'grant-'+name,resource,scopes),iat=Math.floor(Date.now()/1000),token=randomUUID().replaceAll('-','');
+     auth.upsert('Grant',c.grantId,{jti:c.grantId,kind:'Grant',accountId:'owner',clientId:c.client_id,iat,exp:iat+3600},3600);
+-    auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
++    auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:scopes,iat,exp:iat+3600},3600);
+     return {...c,token};
+   }
+   function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+@@ -783,3 +783,54 @@ for(const native of [false,true]) {
+     assert.deepEqual(f.snapshot(id),before);assert.deepEqual(f.snapshot(id).tables.claims,[]);
+   });
+ }
++
++test('two eligible workers: the first continuing offer uses finite lane evidence and the original binding survives a flip',async t=>{
++  const f=await fixture(t,{workers:{default_execution:'none',workers:{alpha:{},beta:{}}}});
++  const alpha=f.connect('route-alpha','alpha',false,'dalan.read dalan.work');
++  const beta=f.connect('route-beta','beta',false,'dalan.read dalan.work');
++  const owner='owner',bundle='sg_'+'a'.repeat(24);
++  const one='fixture_two_eligible_one',next='fixture_two_eligible_follow',fresh='fixture_two_eligible_fresh';
++  // Unlinked submissions still use the old owner-facing contract.
++  const hold=async(name,worker,connection)=>{
++    const row=await f.ownerPost('/submit',{assignment:assignment(name),worker,execution:'none',owner_token:owner,delivery:'none'});
++    assert.equal(row.request_id,name,JSON.stringify(row));
++    assert.equal(row.selected_worker,undefined);
++    const grant=await f.rpc(connection,'claim',f.claimArgs(name,{acquisition_id:name}));
++    assert(grant.claim_id,JSON.stringify(grant));
++    return {connection,request_id:name,claim_id:grant.claim_id};
++  };
++  const finish=async({connection,request_id,claim_id})=>{
++    const done=await f.rpc(connection,'finish',{request_id,claim_id,outcome:'completed',summary:'Fixture report',result:'Inert fixture result.'});
++    assert(done.receipt_id,JSON.stringify(done));
++  };
++  const lanes=async connection=>{
++    const reply=await f.rpc(connection,'list_pending',{});
++    assert(Number.isInteger(reply.free_lanes),JSON.stringify(reply));return reply.free_lanes;
++  };
++  const offer=(request_id,handle=bundle,follows)=>f.ownerPost('/submit',{
++    assignment:assignment(request_id),execution:'none',owner_token:owner,delivery:'none',
++    subagent_id:handle,command_key:request_id,continuing_worker_selection:true,
++    ...(follows?{follows:{prior_id:follows,prior_token:owner}}:{})
++  });
++  const heldA=await hold('fixture_held_alpha','alpha',alpha);
++  assert((await lanes(beta))>(await lanes(alpha)));
++  const offered=await offer(one);
++  assert.equal(offered.selected_worker,'beta',JSON.stringify(offered));
++  const grant=await f.rpc(beta,'claim',f.claimArgs(one,{acquisition_id:one}));
++  assert(grant.claim_id,JSON.stringify(grant));
++  await finish({connection:beta,request_id:one,claim_id:grant.claim_id});
++  await finish(heldA);
++  await hold('fixture_held_beta','beta',beta);
++  assert((await lanes(alpha))>(await lanes(beta)));
++  const duplicate=await offer(one);
++  assert.equal(duplicate.duplicate,true,JSON.stringify(duplicate));
++  assert.equal(duplicate.selected_worker,'beta');
++  const followed=await offer(next,bundle,one);
++  assert.equal(followed.selected_worker,'beta',JSON.stringify(followed));
++  const independent=await offer(fresh,'sg_'+'b'.repeat(24));
++  assert.equal(independent.selected_worker,'alpha',JSON.stringify(independent));
++  for(const [request_id,target] of [[one,'beta'],[next,'beta'],[fresh,'alpha']]){
++    assert.equal(f.mutationState(request_id).status.length,1);
++    assert.equal(f.mutationState(request_id).status[0].target_worker,target);
++  }
++});
