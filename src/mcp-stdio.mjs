@@ -137,7 +137,7 @@ const continuingAssignment = {
     objective:{type:'string'},stop_rule:{type:'string'},
     inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
       base_sha:{type:'string'},head_sha:{type:'string'}}}},
-    scope_paths:{type:'array',items:{type:'string'},description:'Existing repository files or directories at base_sha the job may read or change. A new file is not allowed here.'},read_paths:{type:'array',items:{type:'string'}},
+    scope_paths:{type:'array',items:{type:'string'},description:'Leave out for a repository change: the worker can then read the whole repository (secret files withheld) and the change\'s tests run. Naming existing files or directories at base_sha here limits what the worker may read or change and turns those tests off; to limit which files change, say so in the brief. A new file is not allowed here.'},read_paths:{type:'array',items:{type:'string'}},
     output_paths:{type:'array',items:{type:'string'},description:'NEW files a build may create (exact repository-relative file paths, at most 10; no directories). Use this, not scope_paths, for a file that does not exist yet.'},valid_until:{type:'string'},
   },
 };
