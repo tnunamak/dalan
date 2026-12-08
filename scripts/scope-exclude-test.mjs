@@ -564,37 +564,8 @@ try {
   // an explicit sensitive scope entry still fails even with the flag
   const named = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], JSON.stringify({ ...JSON.parse(body), request_id: `req_${randomUUID()}`, scope_paths: ['web/credentials.json'] }));
   assert.equal(named.code, 2); assert.match(named.out + named.err, /hard sensitive path exclusion/);
-  // The paged path returns a compact response, persists the exact approved list, and replays the same response shape.
-  {
-    const pagedId=`req_${randomUUID()}`;
-    const pagedBody=JSON.stringify({...JSON.parse(body),request_id:pagedId,brief:'Read the selected source files.',scope_paths:['paged']});
-    const submitPaged=()=>cli(['submit','--stdin','--json','--exclude-sensitive'],pagedBody);
-    const firstPaged=await submitPaged();
-    assert.equal(firstPaged.code,0,firstPaged.err);
-    const receipt=JSON.parse(firstPaged.out);
-    assert.deepEqual(receipt.repository_scope,{github_repo:'test/fixture',base_sha:base,file_count:pagedFiles.length,paged:true});
-    assert.ok(!firstPaged.out.includes(pagedWithheld));
-    assert.equal(receipt.scope_excluded,undefined);
-    const ownerToken=JSON.parse(fs.readFileSync(receiptFor(pagedId),'utf8')).token;
-    const storedRaw=await new Promise((done,fail)=>{
-      const req=http.request({socketPath:adminSocketPath(root),path:`/get?id=${pagedId}`,headers:{'x-owner-capability':ownerToken}},res=>{
-        let text=''; res.setEncoding('utf8'); res.on('data',chunk=>text+=chunk);
-        res.on('error',fail); res.on('end',()=>res.statusCode===200?done(text):fail(new Error(`owner get returned ${res.statusCode}`)));
-      });
-      req.on('error',fail); req.end();
-    });
-    assert.ok(!storedRaw.includes(pagedWithheld));
-    const {assignment}=JSON.parse(storedRaw);
-    assert.equal(assignment.paged_read_scope,true);
-    assert.deepEqual(assignment.scope_paths,pagedFiles);
-    assert.equal(assignment.scope_excluded,undefined);
-    const duplicate=await submitPaged();
-    assert.equal(duplicate.code,0,duplicate.err);
-    const repeat=JSON.parse(duplicate.out);
-    assert.equal(repeat.duplicate,true);
-    assert.deepEqual(repeat.repository_scope,receipt.repository_scope);
-    assert.ok(!duplicate.out.includes(pagedWithheld));
-  }
+  // Paged reads need built-in OAuth mode, which this fixture does not start; src/paged-read-scope.test.mjs and the
+  // large-repository cases above cover the paged list, its size limit and its exclusions.
   // Scope changes are never silent: an implementation brief naming repository files outside scope_paths, or a scope path the tree lacks,
   // is refused with the exact fix and nothing stored; --allow-scope-prune (old spelling --fix-scope) applies the suggestion once.
   { const impl = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Edit docs/guide.md; also read web/app.js and web/ok/x.js.', expected_output: 'A patch', execution_scope: 'implementation', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['docs/guide.md'], ...extra });

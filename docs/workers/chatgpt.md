@@ -6,7 +6,7 @@ This worker runs in ChatGPT. The [manual onboarding](../chatgpt-worker-onboardin
 The client refreshes OAuth and, if subscribed, independently renews Events before `refreshBefore`. The documented smoke uses read-only scope, executor `none`, no repo or T3 grant.
 unknown: repo grants, capabilities, other executor modes and provider limits. Wake mode and measured capacity are below.
 ## How a run starts
-The bridge sends an OpenAI MCP Events webhook (`assignment.available`) to Dot's subscription when a job is queued, and re-sends it at most every 90 s while work waits, backing off to every 20 min once a job has waited 2 h. A new job always gets its own prompt wake; the back-off applies only to jobs that already waited 2 h. `finish_handoff` (`max_jobs` 8, `on_poll`) hands the next queued jobs in the `finish` reply, so a busy Dot refills its lanes without a new wake. Pull stays the authority: a wake only starts a run that calls `list_pending` and `claim`.
+The bridge sends an OpenAI MCP Events webhook (`assignment.available`) to this worker's subscription when a job is queued, and re-sends it at most every 90 s while work waits, backing off to every 20 min once a job has waited 2 h. A new job always gets its own prompt wake; the back-off applies only to jobs that already waited 2 h. `finish_handoff` (`max_jobs` 8, `on_poll`) hands the next queued jobs in the `finish` reply, so a busy worker refills its lanes without a new wake. Pull stays the authority: a wake only starts a run that calls `list_pending` and `claim`.
 ## Measured limits
 Measured on one bridge over the 7 days to 2026-12-08, from lifecycle events; `dalan metrics` shows the same pickup figures per worker (`pickup24h/NAME`, `waited24h/NAME`).
 - Peak of 8 jobs held at once.

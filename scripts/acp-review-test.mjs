@@ -1989,6 +1989,41 @@ registerCase(317, async () => fixture(async f => {
   assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
 }));
 
+registerCase(411, async () => fixture(async f => {
+  const rid = 'review_cancel_observations';
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+    json(res, { status: 'queued', admission: { start: 'queued', ahead: { count: 3, oldest_age_ms: 240000 } } }); return true;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during the admission notice`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  await waitFor(() => a.rawText('agent_message_chunk').includes('Admission:'), 'admission notice emitted');
+  a.cancel(sid);
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_message_chunk'), /patch for .* matches the working tree/,
+    'no observation notice after the cancel');
+}));
+registerCase(412, async () => fixture(async f => {
+  const rid = 'review_cancel_expired', entered = deferred(), release = deferred(); let held = false;
+  f.hook(async ({ url }) => {
+    if (url.pathname !== '/get' || f.rows.get(rid)?.status !== 'cancelled') return false;
+    if (!held) { held = true; entered.resolve(); }
+    await release.promise; return false;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel as the work expires`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  const row = f.rows.get(rid); row.status = 'cancelled'; row.cancelled_reason = 'expired';
+  await bounded(entered.promise);
+  a.cancel(sid); release.resolve();
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_thought_chunk'), /expired unclaimed; resubmitting/,
+    'no expiry notice after the cancel');
+  assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
+}));
+
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;

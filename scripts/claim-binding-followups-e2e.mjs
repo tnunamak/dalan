@@ -803,7 +803,7 @@ for(const native of [false,true]) {
   });
 }
 
-test('free eligible Dot lane takes its first fixture job without changing its tool catalog',{timeout:60000},async t=>{
+test('a free eligible default-worker lane takes its first fixture job without changing its tool catalog',{timeout:60000},async t=>{
   const f=await fixture(t,{workers:baseWorkers(),native:true});
   const a=f.connect('first-eligible'), id='req_first_eligible_positive';
   const catalog=await f.rpc(a,'list_tools');
@@ -821,7 +821,7 @@ test('free eligible Dot lane takes its first fixture job without changing its to
   assert.deepEqual((await f.rpc(a,'list_tools')).tools,catalog.tools);
 });
 
-test('one current Dot release receipt verifies with sealed owner report bytes',()=>{
+test('one current default-worker release receipt verifies with sealed owner report bytes',()=>{
   const config={release_id:'a'.repeat(64),activated_at:'2026-01-01T00:00:00.000Z',
     principals:{dot:{subject:'fixture-dot',connection_id:'fixture-connection'}}};
   const serving={activation_bound:true,release_id:config.release_id,

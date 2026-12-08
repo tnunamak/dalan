@@ -78,10 +78,10 @@ try {
     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
     assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
-    assert.equal(configured.get(next).claim.lease_expires_at,idleDeadline,'holder get leaves the short lease unchanged');
-    assert.equal(configured.recordSuccessfulClaimWork(next,handed.claim_id,'subject','dot'),true);
+    // The holder's first get moves a handed job from its short idle lease to the working lease once.
+    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
     const deadline=configured.get(next).claim.lease_expires_at;
-    assert.equal(Date.parse(deadline),now+480000,'successful work changes the handoff to its working deadline');
+    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
     const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
     assert.equal(retry.claim_id,handed.claim_id);
     assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry reports the due time');
