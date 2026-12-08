@@ -117,6 +117,10 @@ try {
     assert.match(r.stderr, /use --worker NAME; configured: a, b/);
     assert.ok(!/unknown worker "dot"/.test(r.stderr), r.stderr);
     assert.equal(multi.submit('req_gp_multi_001', 'b').code, 0, 'explicit --worker still works');
+    const folded = multi.submit('req_gp_multi_002', 'B');
+    assert.equal(folded.code, 0, `a new job's worker name may differ in capitals: ${folded.stderr}`);
+    assert.equal(JSON.parse(folded.stdout).worker ?? 'b', 'b');
+    assert.notEqual(multi.submit('req_gp_multi_003', 'C').code, 0, 'an unknown name is still refused');
     await multi.stop();
   });
 

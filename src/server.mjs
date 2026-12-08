@@ -2411,7 +2411,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // identity, successor, retained binding, replay, or policy-worker offer.
       const freshExplicit=!continuingSelection&&!retry&&body.worker!==undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&follows===null&&revises===null&&supersedes===null&&
-        body.relationship_id===undefined&&commandKey===undefined&&!Object.hasOwn(payload,'protocol');
+        body.relationship_id===undefined&&commandKey===null&&!Object.hasOwn(payload,'protocol');
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):

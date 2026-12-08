@@ -41,7 +41,7 @@ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-s
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -615,7 +615,9 @@ async function main() {
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
         const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
-        const targets=routing?.allowed_workers??[submitTarget(policy,worker??undefined)??'dot'],inputs=body.inputs;
+        // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
+        const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
+        const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
