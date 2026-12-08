@@ -37,7 +37,7 @@ const take=(store,opts=options)=>(id,acquisition_id,mode)=>
 const impossible=()=>assert.fail('no callback may create more claims');
 const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
 
-test('ordinary progress records liveness but only recent grant work renews its lease',t=>{
+test('substantive progress renews the lease and an exact repeat does not',t=>{
   const a='only_progress_fixture',b='recent_work_fixture';
   const {store,advance}=fixture(t,[a,b]);
   const claim=take(store,{leaseMs:3_600_000});
@@ -47,10 +47,13 @@ test('ordinary progress records liveness but only recent grant work renews its l
   const original=deadline(a);
   advance(16*60_000);
   store.progress(a,held.claim_id,'First note without work',subject,false,worker);
-  assert.equal(deadline(a),original);
+  const first=deadline(a);
+  assert.ok(first>original,'a substantive note must renew the lease');
   advance(43*60_000);
+  store.progress(a,held.claim_id,'First note without work',subject,false,worker);
+  assert.equal(deadline(a),first,'an exact repeat must not renew the lease');
   store.progress(a,held.claim_id,'Still here',subject,false,worker);
-  assert.equal(deadline(a),original);
+  assert.ok(deadline(a)>first);
   assert.equal(store.get(a).progress.at(-1).note,'Still here');
   assert.equal(store.recordSuccessfulClaimWork(b,held.claim_id,subject,worker),false);
   assert.equal(store.recordSuccessfulClaimWork(b,active.claim_id,subject,worker),true);
@@ -60,7 +63,7 @@ test('ordinary progress records liveness but only recent grant work renews its l
   assert.ok(deadline(b)>workDeadline);
   advance(51_000);
   store.sweepStaleLeases();
-  assert.equal(store.get(a).status,'queued');
+  assert.equal(store.get(a).status,'claimed');
   assert.equal(store.get(b).status,'claimed');
 });
 
