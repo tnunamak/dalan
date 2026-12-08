@@ -1403,8 +1403,8 @@ export class Store {
     observed.sort((a,b)=>a-b);
     return {waits_ms:observed,expired_lower_bounds:expiredLowerBounds,samples:observed.length,window_days:days,worker,kind};
   }
-  // A start comes from a successful scoped operation or an ordinary progress event on a live
-  // attempt. The journal survives reclaim; current-claim counters and unfenced notes do not.
+  // Only an explicit work_started event from a live attempt proves a start. Coordination
+  // notes and claim activity alone do not. The journal survives reclaim.
   // Order by journal ID within timestamp ties so a late event cannot reopen a closed attempt.
   admissionEvidence(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
@@ -1422,7 +1422,7 @@ export class Store {
         c.lease_deadline_at,c.lease_deadline_monotonic_ms,c.lease_boot_id,c.request_id has_claim,
         (SELECT min(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request
           WHERE e.request_id=a.request_id AND e.source='live' AND e.worker=a.target_worker
-          AND (e.type='work_started' OR (e.type='working' AND e.actor LIKE 'worker:%' AND e.reason IS NULL))
+          AND e.type='work_started'
           AND EXISTS (SELECT 1 FROM lifecycle_events g INDEXED BY lifecycle_events_request
             WHERE g.request_id=e.request_id AND g.type='claimed' AND g.source='live'
             AND g.worker=e.worker AND g.claim_id=e.claim_id AND g.epoch=e.epoch
