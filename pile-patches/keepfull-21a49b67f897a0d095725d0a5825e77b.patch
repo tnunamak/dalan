@@ -1,0 +1,129 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..408345e 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "ef381ae4d4ff747945d3c544a59a68d82d3dfbe29374799e36f4cb62acea098c",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..05addcc 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/native-gemini-release-journey.test.mjs"
+ ]
+diff --git a/scripts/native-gemini-release-journey.test.mjs b/scripts/native-gemini-release-journey.test.mjs
+new file mode 100644
+index 0000000..f0f541b
+--- /dev/null
++++ b/scripts/native-gemini-release-journey.test.mjs
+@@ -0,0 +1,100 @@
++import assert from 'node:assert/strict';
++import {spawnSync} from 'node:child_process';
++import {randomUUID} from 'node:crypto';
++import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
++import path from 'node:path';
++import {DatabaseSync} from 'node:sqlite';
++import {test} from 'node:test';
++
++const profile=readFileSync(new URL('../integrations/harnesses/gemini/dalan.md',import.meta.url),'utf8');
++const placeholder='https://dalan.example.invalid/a2a/agent-card';
++const optedIn=process.env.DALAN_NATIVE_GEMINI_RUN==='1';
++const resultPattern=/^GEMINI-FIXTURE-RESULT [a-f0-9]{32}$/u;
++
++test('Gemini package has a separate native release gate',()=>{
++  assert.ok(profile.includes('agent_card_url: '+placeholder));
++  assert.match(profile,/^  token: \$DALAN_A2A_REQUESTER_BEARER$/mu);
++});
++
++// Owner-only, on a disposable bridge with the candidate deployed and a dedicated
++// fixture worker. Prepare an isolated, authenticated Gemini home and approve
++// its project parent. The worker must advance the offered task and report
++// "GEMINI-FIXTURE-RESULT " plus 32 fresh hex characters not in the prompt.
++// The default suite never calls Gemini or a bridge. Not opted in = unqualified.
++test('installed Gemini returns the original scoped Dalan result', {
++  skip:optedIn?false:'native Gemini route not qualified; owner fixture opt-in required',
++  timeout:290_000,
++},()=>{
++  const required=name=>{
++    const value=process.env[name];
++    assert.ok(value,'owner fixture missing '+name);
++    return value;
++  };
++  const cli=required('DALAN_GEMINI_FIXTURE_CLI');
++  const home=required('DALAN_GEMINI_FIXTURE_HOME');
++  const projects=required('DALAN_GEMINI_FIXTURE_PROJECT_PARENT');
++  const version=required('DALAN_GEMINI_FIXTURE_VERSION');
++  const database=required('DALAN_GEMINI_FIXTURE_DB');
++  const bearer=required('DALAN_A2A_REQUESTER_BEARER');
++  const card=new URL(required('DALAN_GEMINI_FIXTURE_CARD'));
++  assert.ok([cli,home,projects,database].every(value=>path.isAbsolute(value)),'use absolute fixture paths');
++  assert.ok(card.protocol==='https:'&&!card.username&&!card.password&&!card.search&&!card.hash&&
++    card.pathname.endsWith('/a2a/agent-card')&&!card.hostname.endsWith('.invalid'),
++    'use the explicitly approved fixture HTTPS card');
++  const head=spawnSync('git',['rev-parse','--verify','HEAD'],{encoding:'utf8',timeout:5_000});
++  assert.equal(head.status,0,'run from the candidate checkout');
++  assert.match(head.stdout.trim(),/^[a-f0-9]{40}$/u);
++  assert.equal(head.stdout.trim(),required('DALAN_GEMINI_FIXTURE_DEPLOYED_COMMIT'),
++    'owner fixture must identify the deployed candidate, not a donor or base');
++
++  const project=mkdtempSync(path.join(projects,'dalan-gemini-release-'));
++  const db=new DatabaseSync(database,{readOnly:true});
++  try {
++    const env={...process.env,HOME:home,DALAN_A2A_REQUESTER_BEARER:bearer};
++    delete env.DALAN_GEMINI_FIXTURE_DB;
++    for(const key of ['GEMINI_CLI_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME'])delete env[key];
++    const run=(args,timeout)=>spawnSync(cli,args,{
++      cwd:project,env,encoding:'utf8',timeout,maxBuffer:512*1024,killSignal:'SIGKILL',
++    });
++    const installed=run(['--version'],15_000);
++    assert.equal(installed.status,0,'installed Gemini CLI version query failed');
++    assert.equal(installed.stdout.trim(),version,'installed Gemini CLI version differs from approved fixture');
++    const agents=path.join(project,'.gemini','agents');
++    mkdirSync(agents,{recursive:true,mode:0o700});
++    writeFileSync(path.join(agents,'dalan.md'),profile.replace(placeholder,card.href),{mode:0o600});
++    assert.ok(!readFileSync(path.join(agents,'dalan.md'),'utf8').includes(bearer),'do not write the bearer into the agent profile');
++
++    const nonce='dalan-gemini-release-'+randomUUID();
++    const matches=db.prepare(`
++      SELECT t.task_id, t.context_id, t.submitted, a.status, r.receipt_id, r.result, r.late, r.outcome
++        FROM inbound_a2a_tasks t JOIN assignments a ON a.request_id=t.task_id
++        LEFT JOIN reports r ON r.request_id=a.request_id
++       WHERE instr(json_extract(a.payload,'$.brief'),?) > 0
++    `);
++    assert.equal(matches.all(nonce).length,0,'fixture nonce must be new');
++    const prompt='Delegate exactly one text-only task via the dalan remote agent. Include '+nonce+
++      ' verbatim in the task. Ask the fixture worker to return its fresh independent receipt probe. '+
++      'Wait for that original task to finish; return the returned result text verbatim. Do not guess or submit a replacement.';
++    const completion=run(['--prompt',prompt,'--output-format','json'],240_000);
++    assert.equal(completion.status,0,'installed Gemini CLI did not complete; raw output withheld');
++    let assistant;
++    try {assistant=JSON.parse(completion.stdout).response;}
++    catch {assert.fail('installed Gemini CLI did not emit a JSON response');}
++    assert.equal(typeof assistant,'string','installed Gemini CLI did not return result text');
++    const observations=matches.all(nonce);
++    assert.equal(observations.length,1,'exactly one original task must be recorded by the fixture bridge');
++    const [evidence]=observations;
++    assert.ok(evidence.task_id&&evidence.context_id&&evidence.receipt_id,'original task, context and receipt are required');
++    assert.equal(evidence.submitted,1);
++    assert.equal(evidence.status,'finished');
++    assert.equal(evidence.late,0);
++    assert.equal(evidence.outcome,'completed');
++    assert.ok(resultPattern.test(evidence.result),'authorized fixture worker must generate a fresh independent probe');
++    assert.ok(assistant.trim()===evidence.result,'Gemini response was not the original report bytes');
++    console.log(JSON.stringify({gemini:version,head:head.stdout.trim(),task:evidence.task_id,
++      context:evidence.context_id,receipt:evidence.receipt_id,status:'qualified: original text result'}));
++  } finally {
++    db.close();
++    rmSync(project,{recursive:true,force:true});
++  }
++});
