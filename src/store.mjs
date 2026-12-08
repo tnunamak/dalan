@@ -2695,6 +2695,9 @@ export class Store {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(!c)return false;
     authorize?.(c);
+    // The first call on an idle handoff claim starts the work: it moves to the working lease once. Later
+    // keepalives only record activity; only real work calls renew a claim (recordSuccessfulClaimWork).
+    if(this.handoffWorkLeaseMs(c)!==null) { const deadline=this.refreshClaimActivity(id,claimId); return deadline!==null&&deadline>this.leaseExpiresAt(c); }
     this.observeClaimActivity(id,claimId);
     return false;
   }
@@ -2769,7 +2772,8 @@ export class Store {
     this.markNotesSeen(id,subject,worker);
     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
-    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
+    if(this.handoffWorkLeaseMs(claim)!==null&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
+    else if(claim.epoch===1&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
     return true;
   }); }
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
@@ -3238,7 +3242,8 @@ export class Store {
   }); }
   cancelQueuedPrClaimMismatch(id) {
     if(this.uncertainDeliveries(id)) return false;
-    const reason='pr_head_mismatch';
+    const observed=this.db.prepare('SELECT observed FROM pr_claim_blocks WHERE request_id=?').get(id)?.observed;
+    const reason=observed==='merged'||observed==='closed'?'pr_closed':'pr_head_mismatch';
     this.cancelInTransaction(id,reason,'system');
     if(this.isProtocolJob(id)) this.protocolEventInTransaction(id,'cancelled',{reason});
     return true;
