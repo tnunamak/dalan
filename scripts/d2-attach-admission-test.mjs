@@ -105,7 +105,15 @@ function verifyReservationContention() {
     const wake=store.db.prepare("SELECT id FROM notifications WHERE request_id=? AND wake_kind='submit'").get(blocked).id;
     store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
       .run(blocked,'a'.repeat(40),'b'.repeat(40),new Date(now).toISOString());
+    const queuedCount=()=>store.status().by_worker.dot.counts.find(row=>row.status==='queued')?.count??0;
+    assert.equal(store.hasQueuedFor(['dot']),false,'a PR blocked during delivery reconciliation cannot trigger a public wake');
+    assert.equal(store.hasWakeFor('dot'),false);
+    assert.equal(store.signalPendingCount('dot'),0);
+    assert.equal(queuedCount(),0,'a blocked PR does not occupy the worker queued count');
     submit(eligible,'dot');
+    assert.equal(store.hasWakeFor('dot'),true,'the same worker still wakes for eligible work');
+    assert.equal(store.signalPendingCount('dot'),1);
+    assert.equal(queuedCount(),1);
     assert.equal(answer(eligible).ahead.count,0,'a blocked PR must not count ahead of its eligible peer');
     assert.deepEqual({...store.admissionQueueCounts('dot','normal',true)},{queued:1,queued_same_priority:1});
     assert.equal(store.batchClaimRoom(principal.subject,'dot',6,3).ready[0].request_id,eligible);
