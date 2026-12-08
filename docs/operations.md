@@ -188,6 +188,8 @@ See the [requester reference](usage.md) for the assignment sequence and [T3 and 
 
 ## Recovery and operation
 
+`dalan doctor --json` reports host diagnostics.
+
 `status --json` includes recent terminal unknown deliveries under `uncertain_terminal_deliveries`. Each record names its notification and request IDs, aging time and reason. `get ID --json` also shows the original attempt time and terminal fields, so operators can distinguish aging from confirmed delivery. An aged delivery still blocks a new claim until delivery is reconciled.
 
 The service persists an attempt ID and `sending` before outbound calls. A separate mode 0600 SQLite ledger at `<home>/.local/share/dalan/delivery-acks.db`, independent of `bridge.db` and using `synchronous=FULL`, records only a positive transport acknowledgment: webhook 2xx or successful T3 CLI completion. It stores event IDs, body digests, destination/worker/environment binding digests and acknowledgment times, not URLs, keys, tokens or bodies. Webhook binding uses `DALAN_ENVIRONMENT_ID` when set, else the host name. The ledger is committed before the main outbox becomes `delivered`. A recovered row is suppressed only when all three key parts match and current delivery guards still pass. Missing evidence is unknown; unreadable, corrupt or unwritable evidence fails closed. Keep this file with backups. Restoring only `bridge.db` avoids resending a restored notice only if newer positive ACK proof survives and exactly matches its event ID, body digest and binding digest. Restoring both files to an older snapshot, or losing the ACK after the receiver accepted it, is not exactly-once and can cause an at-least-once duplicate: the receiver and bridge do not share an atomic transaction.
