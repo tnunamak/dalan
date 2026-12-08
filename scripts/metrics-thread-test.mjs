@@ -8,9 +8,44 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { lifecycleMetrics } from '../src/lifecycle.mjs';
-import { createMetricsThread, maxQueuedReports } from '../src/metrics-thread.mjs';
+import { createMetricsThread, maxQueuedReports, snapshotExpiredClaims } from '../src/metrics-thread.mjs';
+import { maxMetricsDeadlineMs, metricsClientTimeoutMs, metricsDeadlineFromEnv } from '../src/metrics-deadline.mjs';
 
 const MIN = 60000, HOUR = 60 * MIN;
+
+test('metrics deadline defaults to ten minutes and the client outlasts every allowed value', () => {
+  assert.equal(metricsDeadlineFromEnv(''), 600_000);
+  assert.equal(metricsDeadlineFromEnv('137000'), 137_000);
+  assert.equal(metricsDeadlineFromEnv('999'), 600_000);
+  assert.equal(metricsDeadlineFromEnv('1e6'), 600_000);
+  assert.equal(metricsDeadlineFromEnv(String(maxMetricsDeadlineMs + 1)), 600_000);
+  assert.equal(metricsDeadlineFromEnv(String(maxMetricsDeadlineMs)), maxMetricsDeadlineMs);
+  assert.ok(metricsClientTimeoutMs > maxMetricsDeadlineMs);
+});
+
+test('metrics snapshot and store agree for wall, same-boot, foreign-boot and invalid leases', () => {
+  const nowMs = Date.parse('2026-01-04T00:00:00.000Z'), monotonic = 50, boot = 'current-fixture';
+  const past = new Date(nowMs - 1).toISOString(), future = new Date(nowMs + 1).toISOString();
+  const storeClock = {
+    leaseBootId: boot, nowMs: () => nowMs, monotonicNow: () => monotonic,
+    leaseMonotonicDeadline: Store.prototype.leaseMonotonicDeadline,
+  };
+  const cases = [
+    ['wall past', past, null, null, true],
+    ['wall future', future, null, null, false],
+    ['same boot ignores past wall', past, boot, 51, false],
+    ['same boot expires at equality', future, boot, 50, true],
+    ['foreign boot uses past wall', past, 'foreign-fixture', 500, true],
+    ['foreign boot uses future wall', future, 'foreign-fixture', 1, false],
+    ['invalid wall fails closed', 'invalid', boot, 500, true],
+  ];
+  for (const [label, wall, leaseBoot, deadline, expired] of cases) {
+    const claim = { lease_deadline_at: wall, lease_boot_id: leaseBoot, lease_deadline_monotonic_ms: deadline };
+    const db = { prepare: () => ({ all: () => [claim] }) };
+    assert.equal(Store.prototype.leaseExpired.call(storeClock, claim), expired, label);
+    assert.equal(snapshotExpiredClaims(db, nowMs, monotonic, boot).length, expired ? 1 : 0, label);
+  }
+});
 
 test('metrics from the thread match the inline report and see writes made before each call', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dalan-metrics-thread-'));

@@ -1,18 +1,18 @@
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import { lifecycleMetrics } from './lifecycle.mjs';
+import { metricsDeadlineFromEnv } from './metrics-deadline.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 
 // Reports run serially on a read-only worker. A caller that arrives after a run starts
 // shares only a later snapshot; disconnected callers do not keep a queued or running report alive.
 export const maxQueuedReports = 8;
 export const maxCallersPerReport = 256;
-export const metricsDeadlineMs = 30_000;
 const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
 const metricsError = (code, message) => Object.assign(new Error(message), { code });
 const spawnThread = (file, clock) => new Worker(new URL(import.meta.url), { workerData: { role: 'dalan-metrics', file, clock }, execArgv: [] });
 
-export function createMetricsThread({ file, clock, createWorker = spawnThread, deadlineMs = metricsDeadlineMs } = {}) {
+export function createMetricsThread({ file, clock, createWorker = spawnThread, deadlineMs = metricsDeadlineFromEnv() } = {}) {
   const queued = new Map();
   let thread, inFlight = null, stopping = null, closed = false;
 
@@ -121,7 +121,7 @@ export function createMetricsThread({ file, clock, createWorker = spawnThread, d
   };
 }
 
-function snapshotExpiredClaims(db, nowMs, monotonic, bootId) {
+export function snapshotExpiredClaims(db, nowMs, monotonic, bootId) {
   const until = new Date(nowMs).toISOString();
   const claims = db.prepare(`SELECT c.lease_deadline_at, c.lease_boot_id, c.lease_deadline_monotonic_ms
     FROM claims c JOIN assignments a USING(request_id)

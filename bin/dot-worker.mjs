@@ -3,6 +3,7 @@ import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } fr
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
+import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -1012,7 +1013,7 @@ async function main() {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');
       // A large bridge computes the report on its own thread for minutes; wait for it.
-      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''),'GET',undefined,{},300000);
+      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''),'GET',undefined,{},metricsClientTimeoutMs);
       if(!json) { result=explainMetrics(result).replace(/ (?=[\w/]+=)/g,'\n  '); plainOutput=true; }
       break;
     }
