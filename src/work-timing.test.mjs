@@ -17,6 +17,14 @@ test('start and end are separate, and an abandoned attempt is not the job end',(
   assert.equal(v.ended_at,clock(5));
   assert.deepEqual(v.attempts.map(x=>[x.claimed_at,x.first_substantive_at,x.ended_at]),[[clock(0),clock(1),clock(2)],[clock(3),clock(4),clock(5)]]);
 });
+test('journal order separates genuine starts from stale starts tied with abandonment',()=>{
+  const before=[timed('before','a',1,'claimed',0),timed('before','a',1,'work_started',1),timed('before','a',1,'abandoned',1)];
+  const after=[timed('after','a',1,'claimed',0),timed('after','a',1,'abandoned',1),timed('after','a',1,'work_started',1)];
+  const timing=collectWorkTiming([...before,...after]);
+  assert.equal(summarizeWorkTiming(timing,'before','queued').first_substantive_at,clock(1));
+  assert.equal(summarizeWorkTiming(timing,'after','queued').first_substantive_at,null);
+  assert.equal(summarizeWorkTiming(timing,'after','queued').attempts[0].ended_at,clock(1));
+});
 test('legacy, active and queued work are not given a fabricated time',()=>{
   const t=collectWorkTiming([timed('live','a',1,'claimed',0),{...timed('live','a',1,'work_started',1),source:'backfill'}]);
   assert.equal(summarizeWorkTiming(t,'live','claimed').first_substantive_at,null);
