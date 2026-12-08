@@ -333,14 +333,13 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       assert.match(questions()[1].params.message, /Which format/);
       assert.equal(rounds(), before, 'the first retry precedes the first later wait heartbeat');
       reject(1, -32603, 'Internal error');
-      await waitFor(() => questions().length === 3, 'retry again on the second later wait');
-      assert.equal(rounds(), before + 1, 'one completed wait separates the retry attempts');
-      client.respond(questions()[2].id, { action: 'accept', content: { answer: 'Markdown' } });
-      await waitFor(() => messages().includes('Answer recorded'), 'accepted answer');
-      assert.equal(hints().length, 1, 'retries do not repeat the manual-answer hint');
-      const answered = rounds();
-      await waitFor(() => rounds() > answered, 'wait after the question is answered');
-      assert.equal(questions().length, 3, 'an answered question is not shown again');
+      // A question the client failed to show twice is asked no more: one retry only. The hint stays shown once.
+      const afterRetry = rounds();
+      await waitFor(() => rounds() >= afterRetry + 2, 'two later waits after the failed retry');
+      assert.equal(questions().length, 2, 'a second failed prompt is not retried again');
+      assert.equal(hints().length, 1, 'the manual-answer hint is shown once');
+      assert.equal((await storedQuestion()).answered_at, null, 'the question stays open for a manual answer');
+      await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
     }
     assert.equal((await storedQuestion()).answer, 'Markdown');
     await rpc('consume_answer', { ...grant, question_id });
@@ -348,7 +347,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     assert.equal((await prompt).result?.stopReason, 'end_turn');
     console.log(unsupported
       ? 'PASS method-not-found keeps the question open and shows one manual-answer hint across later waits'
-      : 'PASS a failed clarification retries on two later waits and stops once answered');
+      : 'PASS a failed clarification is retried once on a later wait, then left for a manual answer');
   }
 
   // T3 wraps the brief in <t3_code_instructions> and <user_request>; the adapter unwraps it before reading the token line
@@ -440,13 +439,15 @@ else console.log(JSON.stringify({ok:true,data:{}}));
 
   // The old ID inside a normal follow-up is context, not a request to replay.
   const followBrief = `Review the next step after ${root4b}.`;
-  const followId = parsePrompt(followBrief).requestRoot;
+  // A native session salts its request roots with its own handle, so find the new work by its brief, not by a computed ID.
+  const followRow = () => rows('acp-%').find(row => JSON.parse(row.payload).brief === followBrief);
   const follow = settled.prompt(s4b, followBrief);
   await Promise.race([
-    waitFor(() => status(followId) === 'queued', 'new follow-up queued'),
+    waitFor(() => followRow()?.status === 'queued', 'new follow-up queued'),
     follow.then(() => assert.fail('ordinary follow-up ended before new work was queued')),
   ]);
-  assert.equal(JSON.parse(rows(followId)[0].payload).brief, followBrief);
+  const followId = followRow().request_id;
+  assert.notEqual(followId, root4b, 'the old ID inside the brief did not replay the old work');
   await finish(followId, await claim(followId), 'NEW FOLLOW-UP RESULT');
   assert.equal((await follow).result.stopReason, 'end_turn');
   assert.match(settled.rawText('agent_message_chunk'), /NEW FOLLOW-UP RESULT/);
