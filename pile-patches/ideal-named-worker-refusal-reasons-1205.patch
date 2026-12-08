@@ -1,0 +1,166 @@
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index 364c4f3..a0ad1b6 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -30,6 +30,10 @@ const facts = new Map(Object.entries({
+   skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
+   worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
+   no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],
++  named_worker_repository_denied:['admission','The named worker cannot read this repository under current policy.','Use a worker with current repository access for this exact work.'],
++  named_worker_destination_unavailable:['admission','The named destination is not currently approved for this exact offer.','Review the current destination disclosure before offering this work again.'],
++  named_worker_capability_unavailable:['runner','The named worker cannot supply a required execution capability.','Use an already authorized worker and execution profile that declares the required capability.'],
++  named_worker_connection_unavailable:['activation','The named worker has no active eligible work connection.','Check the worker connection and recover the original request before retrying.'],
+   continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
+   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
+   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+@@ -91,12 +95,18 @@ const continuingSelectionMessages=Object.freeze({
+   worker_pin_required:'Select an approved worker for work outside the automatic read-only route.',
+   continuing_worker_conflict:'Use the worker already bound to this continuing job.',
+ });
+-export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
++const namedSelectionStages=Object.freeze({
++  repository:'named_worker_repository_denied',destination:'named_worker_destination_unavailable',
++  capability:'named_worker_capability_unavailable',connection:'named_worker_connection_unavailable',
++});
++export const namedSelectionCode = stage => typeof stage==='string'&&Object.hasOwn(namedSelectionStages,stage)?namedSelectionStages[stage]:null;
++export const isContinuingSelectionCode=code=>typeof code==='string'&&
++  (Object.hasOwn(continuingSelectionMessages,code)||Object.values(namedSelectionStages).includes(code));
+ 
+ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
+   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
+     const item=adviceFor(error.code);
+-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],
++    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code]??item.cause,
+       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
+   }
+ 
+diff --git a/src/requester-advice.test.mjs b/src/requester-advice.test.mjs
+index 29e82bd..a3a90f0 100644
+--- a/src/requester-advice.test.mjs
++++ b/src/requester-advice.test.mjs
+@@ -161,3 +161,25 @@ test('a selection-shaped transport interruption is still unconfirmed',async()=>{
+   assert.equal(refused.request_certainty,'unconfirmed');
+   assert.deepEqual(refused.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
+ });
++
++test('named worker eligibility produces closed guidance through the requester offer',async()=>{
++  for(const [code,fix,mode,execution] of [
++    ['named_worker_repository_denied',/current repository access/,'read-only','none'],
++    ['named_worker_capability_unavailable',/required capability/,'implementation','worker'],
++  ]) {
++    let submissions=0;
++    const work=route(async path=>{
++      if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
++      submissions++;
++      throw http(400,{code,request_certainty:'declined',action:'submit'});
++    });
++    const {structuredContent:s}=await work('dalan_work_offer',{...offer,worker:'muse',execution,
++      assignment:{...offer.assignment,execution_scope:mode}});
++    assert.equal(submissions,1);
++    assert.equal(s.code,code);
++    assert.equal(s.request_certainty,'declined');
++    assert.equal(s.selected_worker,null);
++    assert.match(s.requester_advice[0].fix,fix);
++    assert.doesNotMatch(JSON.stringify(s),/untrusted private detail/);
++  }
++});
+diff --git a/src/server.mjs b/src/server.mjs
+index ff94707..cb205e0 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -48,7 +48,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
+ import { createDrainRunner } from './drain-runner.mjs';
+ import { renderAssignment, validateSubmissionAsync } from './submission-policy.mjs';
+ import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+-import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
++import { adviceFor, adviceFromVerdict, lifecycleAdvice, namedSelectionCode, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
+ import { preflightPR } from './pr-preflight.mjs';
+ import { admitImplementation } from './check-readiness.mjs';
+@@ -1266,7 +1266,7 @@ function assertRepoAllowed(worker,assignment) {
+   if(inputs.length!==1) throw new Error('one repository input per job');
+   if(typeof inputs[0]?.github_repo!=='string'||!policy.allowsRepo(worker,inputs[0].github_repo)) {
+     const repo=typeof inputs[0]?.github_repo==='string'?inputs[0].github_repo:'(invalid repository)';
+-    throw new Error(`repository ${repo} is not allowed for worker "${worker}"; update it with dalan worker allow ${worker} OWNER/REPO, or choose another worker${!fs.existsSync(workersFile)?'; no workers.json: see docs/operations.md#legacy-repository-policy-migration':''}`);
++    throw Object.assign(new Error(`repository ${repo} is not allowed for worker "${worker}"; update it with dalan worker allow ${worker} OWNER/REPO, or choose another worker${!fs.existsSync(workersFile)?'; no workers.json: see docs/operations.md#legacy-repository-policy-migration':''}`),{repoAccessDenied:true});
+   }
+ }
+ function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
+@@ -1970,29 +1970,40 @@ const adminServer=http.createServer(async(req,res)=>{
+         body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
+       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
+       const priority=body.background===true?'background':'normal';
++      let namedDecline=null;
+       const candidate=(name,rank=false)=>{
++        let namedStage=null;
++        const recordNamed=stage=>{
++          if(continuingSelection&&privateOwnerProse&&name===body.worker&&workers.workers.has(name))
++            namedDecline=namedSelectionCode(stage);
++          return null;
++        };
+         try{
+           assertTarget(repoPolicyFor(payload),name);
++          namedStage='repository';
+           assertRepoAllowed(name,payload);
++          namedStage=null;
+           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
+-          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
++          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return recordNamed('destination');
++          namedStage='capability';
+           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
+           const adapter=workers.workers.get(name)?.adapter;
+           admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
+             toolRegistry.hasWorkerTools(name,questionDefinitions,{kind:'worker_question'})});
+           if(jobExecution==='host'&&(payload.execution_scope==='implementation'||requiredCapabilities))
+             admitHostExecution(requiredCapabilities?.filter(x=>!ADAPTER_CAPABILITY_NAMES.includes(x)));
++          namedStage=null;
+           const principals=as
+             ? releaseTargets().filter(x=>x.worker===name&&as.store.activeConnection(name)?.scopes?.split(/\s+/).includes('dalan.work'))
+             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
+           // A no-OAuth single local worker needs no remote OAuth registration.
+           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
+-          if(!principals.length)return null;
++          if(!principals.length)return recordNamed('connection');
+           if(!rank)return {worker:name};
+           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
+           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
+             admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
+-        }catch{return null;}
++        }catch(error){return recordNamed(namedStage==='repository'&&!error?.repoAccessDenied?null:namedStage);}
+       };
+       // Ordinary legacy submissions retain their original selection and wire.
+       // Exact continuing replays and successors retain authenticated binding.
+@@ -2001,11 +2012,19 @@ const adminServer=http.createServer(async(req,res)=>{
+       const routingBinding=storedTarget??subagentGrant?.binding?.target_worker;
+       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
+       const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
+-      const target=continuingSelection&&!legacyContinuing
+-        ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,
+-            candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
+-              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
+-        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
++      let target;
++      try {
++        target=continuingSelection&&!legacyContinuing
++          ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,
++              candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
++                autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
++          : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
++      } catch(error) {
++        if(error.continuing_selection_code==='no_eligible_worker'&&namedDecline) {
++          throw Object.assign(new Error(adviceFor(namedDecline).cause),{continuing_selection_code:namedDecline});
++        }
++        throw error;
++      }
+       if(!retry) assertTarget(workers,target??'dot');
+       if(existingRequest) {
+         assertRepoAllowed(storedTarget,existingRequest.assignment);
+@@ -2491,7 +2510,7 @@ const adminServer=http.createServer(async(req,res)=>{
+     if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:e.message.slice(0,300),...(reasons?{verdict,reason_codes:reasons.map(r=>r.code)}:{}),bytes:e.bytes??null,attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
+     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
+     const shown=publicErrorText(e,'admin request');
+-    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
++    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:e.continuing_selection_code?[adviceFor(e.continuing_selection_code)].filter(Boolean):adviceFromVerdict({verdict,reasons});
+     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null}:{}),
+       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+   }

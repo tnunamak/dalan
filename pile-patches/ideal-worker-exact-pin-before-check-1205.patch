@@ -1,0 +1,98 @@
+diff --git a/src/projects.mjs b/src/projects.mjs
+index 7f957d7..fad92c9 100644
+--- a/src/projects.mjs
++++ b/src/projects.mjs
+@@ -477,6 +477,20 @@ export function availableChecks(repo, dir) {
+   return [...ids].sort();
+ }
+ 
++// Availability is local to an already authorized mirror. A branch/resolved
++// symbolic name, a tree hash, or a lazy remote fetch is not an exact pin receipt.
++export function localCheckPinAvailable(mirror, sha) {
++  if(typeof sha!=='string'||!fullSha.test(sha)) return false;
++  try {
++    const gitObject=(ref)=>{
++      const probe=spawnSync('git',['--no-replace-objects','-C',mirror,'cat-file','-t',ref],
++        {encoding:'utf8',timeout:5000,maxBuffer:128,env:{...gitEnv(),GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
++      return probe.status===0?probe.stdout.trim():null;
++    };
++    return gitObject(sha)==='commit'&&gitObject(`${sha}^{tree}`)==='tree';
++  } catch { return false; }
++}
++
+ // Check metadata at a pinned commit, read with `git show` into a temp dir (no worktree). Calls fn(dir).
+ export function withCheckMetadata(mirror, sha, fn) {
+   const caches = path.join(workspaceRoot(), 'caches');
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index a489836..31c32b0 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
+ import { checkOutcome } from './lifecycle.mjs';
+ import { checkResponse } from './check-response.mjs';
+ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
+-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
++import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, localCheckPinAvailable, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
+ import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+ import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
+@@ -1029,7 +1029,16 @@ export class Workspace {
+   // run_check uses the strict reader, so an invalid host check definition still cannot run.
+   availableChecksResponse(assignment,dir=null,execution='host',worker='dot') {
+     try {
+-      const repo=assignment.inputs[0].github_repo;
++      const input=assignmentInput(assignment),repo=input.github_repo;
++      // Readiness must not prepare or consult another destination. A commit
++      // visible to bridge reads is not proof of this execution mirror.
++      if(execution==='host'&&!localCheckPinAvailable(dir??mirrorPath(repo,{worker}),input.base_sha)) {
++        return {available_checks:[],available_check_runnable:{},host_execution_available:false,
++          host_execution_unavailable_reason:'execution_exact_pin_unavailable',
++          host_check_availability:{execution,cause:'execution_exact_pin_unavailable',
++            worker_action:'Do not substitute an older revision; return the patch and exact pin.',
++            owner_action:'Prepare the exact authorized commit in this check workspace and recheck readiness.'}};
++      }
+       const declared=dir?availableChecks(repo,dir):this.availableChecksFor(assignment,worker);
+       if(execution!=='host') return {available_checks:declared,
+         available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}])),
+diff --git a/scripts/exact-check-pin.test.mjs b/scripts/exact-check-pin.test.mjs
+new file mode 100644
+index 0000000..4ca0da2
+--- /dev/null
++++ b/scripts/exact-check-pin.test.mjs
+@@ -0,0 +1,36 @@
++import assert from 'node:assert/strict';
++import {execFileSync} from 'node:child_process';
++import {mkdtemp,rm,writeFile} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {localCheckPinAvailable} from '../src/projects.mjs';
++
++test('bridge-visible exact pin is separately proven in the check repository',async()=>{
++  const root=await mkdtemp(join(tmpdir(),'dalan-check-pin-'));
++  const bridge=join(root,'bridge'),worker=join(root,'worker');
++  const git=(dir,...args)=>execFileSync('git',['-C',dir,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
++    {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
++  const top=(...args)=>git(root,...args);
++  try {
++    top('init','-q',bridge);
++    await writeFile(join(bridge,'fixture.txt'),'first\n');
++    git(bridge,'add','.');
++    git(bridge,'commit','-qm','first');
++    top('clone','-q','--no-local',bridge,worker);
++    const older=git(worker,'rev-parse','HEAD');
++    await writeFile(join(bridge,'fixture.txt'),'second\n');
++    git(bridge,'commit','-qam','second');
++    const exact=git(bridge,'rev-parse','HEAD');
++    assert.equal(localCheckPinAvailable(bridge,exact),true);
++    assert.equal(localCheckPinAvailable(worker,exact),false);
++    assert.equal(localCheckPinAvailable(worker,'HEAD'),false);
++    assert.equal(localCheckPinAvailable(worker,git(worker,'rev-parse','HEAD^{tree}')),false);
++    // Deliberately local fixture preparation, after selecting the exact fixture repository.
++    git(worker,'fetch','--no-tags',bridge,exact);
++    assert.equal(localCheckPinAvailable(worker,exact),true);
++    assert.equal(git(worker,'rev-parse','HEAD'),older,'proof does not substitute or move the checkout');
++  } finally {
++    await rm(root,{recursive:true,force:true});
++  }
++});

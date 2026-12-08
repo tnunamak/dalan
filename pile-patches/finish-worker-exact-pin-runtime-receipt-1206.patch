@@ -1,0 +1,106 @@
+diff --git a/package.json b/package.json
+index 40f5ce8..aa48dac 100644
+--- a/package.json
++++ b/package.json
+@@ -30,6 +30,7 @@
+     "scripts/worker-bridge-setup.mjs",
+     "scripts/upgrade-drain.mjs",
+     "scripts/worker-probe-canary.mjs",
++    "scripts/verify-worker-check-pin.mjs",
+     "scripts/verify-worker-instruction-canary.mjs",
+     "scripts/worker-adoption-report.mjs",
+     "scripts/live-trial/common.mjs",
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index a489836..5e153c8 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -1032,6 +1032,9 @@ export class Workspace {
+       const repo=assignment.inputs[0].github_repo;
+       const declared=dir?availableChecks(repo,dir):this.availableChecksFor(assignment,worker);
+       if(execution!=='host') return {available_checks:declared,
++        ...(execution==='worker'?{worker_check_readiness:{state:'worker_runtime_pin_unverified',
++          requested_commit:assignmentInput(assignment).base_sha,
++          required_observation:'Exact commit and tree in the authorized worker checkout. A bridge mirror is not a worker runtime receipt.'}}:{}),
+         available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}])),
+         host_check_availability:{execution,cause:'job_execution_mode',
+           worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+diff --git a/scripts/verify-worker-check-pin.mjs b/scripts/verify-worker-check-pin.mjs
+new file mode 100644
+index 0000000..1eda9e0
+--- /dev/null
++++ b/scripts/verify-worker-check-pin.mjs
+@@ -0,0 +1,7 @@
++// Run in the already authorized worker environment; this tool does not clone
++// or fetch, verify dependencies, run a check, or attest to another computer.
++import {workerCheckPin} from '../src/worker-check-pin.mjs';
++const [, ,dir,pin]=process.argv;
++const result=workerCheckPin(dir,pin);
++console.log(JSON.stringify(result));
++process.exitCode=result.state==='exact_source_resolved'?0:2;
+diff --git a/src/worker-check-pin.mjs b/src/worker-check-pin.mjs
+new file mode 100644
+index 0000000..193bcc6
+--- /dev/null
++++ b/src/worker-check-pin.mjs
+@@ -0,0 +1,23 @@
++import {spawnSync} from 'node:child_process';
++import {realpathSync} from 'node:fs';
++import {gitEnv} from './git-env.mjs';
++
++const sha=/^[a-f0-9]{40}$/;
++export function workerCheckPin(path,pin) {
++  const state=(name,more={})=>({state:name,source:'worker_local_observation',...more});
++  if(typeof pin!=='string'||!sha.test(pin))return state('invalid_exact_pin');
++  let dir;
++  try { dir=realpathSync(path); } catch { return state('worker_checkout_missing',{requested_commit:pin}); }
++  const git=(...args)=>{
++    const r=spawnSync('git',['--no-replace-objects','-C',dir,...args],
++      {encoding:'utf8',timeout:5000,maxBuffer:4096,env:{...gitEnv(),GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
++    return r.status===0?r.stdout.trim():null;
++  };
++  const top=git('rev-parse','--show-toplevel');
++  if(top!==dir)return state('worker_checkout_missing',{requested_commit:pin});
++  if(git('cat-file','-t',pin)!=='commit'||git('cat-file','-t',`${pin}^{tree}`)!=='tree')
++    return state('worker_pin_missing',{requested_commit:pin});
++  const head=git('rev-parse','--verify','HEAD');
++  if(head!==pin)return state('worker_checkout_mismatch',{requested_commit:pin});
++  return state('exact_source_resolved',{requested_commit:pin,observed_commit:head,observed_tree:git('rev-parse','--verify','HEAD^{tree}')});
++}
+diff --git a/src/worker-check-pin.test.mjs b/src/worker-check-pin.test.mjs
+new file mode 100644
+index 0000000..db69192
+--- /dev/null
++++ b/src/worker-check-pin.test.mjs
+@@ -0,0 +1,32 @@
++import assert from 'node:assert/strict';
++import {execFileSync} from 'node:child_process';
++import {mkdtemp,rm,writeFile} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {workerCheckPin} from './worker-check-pin.mjs';
++
++test('bridge pin does not establish worker readiness; runtime must resolve and use the same commit',async()=>{
++  const root=await mkdtemp(join(tmpdir(),'dalan-worker-check-pin-'));
++  const bridge=join(root,'bridge'),worker=join(root,'worker');
++  const git=(dir,...args)=>execFileSync('git',['-C',dir,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
++    {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
++  try {
++    git(root,'init','-q',bridge);
++    await writeFile(join(bridge,'fixture.txt'),'first\n');git(bridge,'add','.');git(bridge,'commit','-qm','one');
++    git(root,'clone','-q','--no-local',bridge,worker);
++    await writeFile(join(bridge,'fixture.txt'),'second\n');git(bridge,'commit','-qam','two');
++    const pin=git(bridge,'rev-parse','HEAD');
++    assert.equal(workerCheckPin(bridge,pin).state,'exact_source_resolved');
++    assert.equal(workerCheckPin(worker,pin).state,'worker_pin_missing');
++    git(worker,'fetch','--no-tags',bridge,pin);
++    assert.equal(workerCheckPin(worker,pin).state,'worker_checkout_mismatch');
++    git(worker,'checkout','-q','--detach',pin);
++    const proof=workerCheckPin(worker,pin);
++    assert.equal(proof.state,'exact_source_resolved');
++    assert.equal(proof.observed_commit,pin);
++    assert.equal(proof.observed_tree,git(worker,'rev-parse','HEAD^{tree}'));
++    assert.equal(proof.source,'worker_local_observation');
++    assert.equal(workerCheckPin(worker,'HEAD').state,'invalid_exact_pin');
++  } finally { await rm(root,{recursive:true,force:true}); }
++});

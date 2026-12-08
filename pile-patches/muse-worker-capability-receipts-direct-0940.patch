@@ -1,0 +1,85 @@
+diff --git a/src/server.mjs b/src/server.mjs
+index 8ec1965..6436ec2 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -32,6 +32,7 @@ import {resolveContinuingWorker} from './workers.mjs';
+ import { parsePublishGrant } from './publication-authority.mjs';
+ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
+ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
++import { ownerWorkerCheckCapability } from './owner-worker-check-capability.mjs';
+ import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+ import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
+ import { sendWebhook, validSecret } from './webhooks.mjs';
+@@ -520,7 +521,8 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
+   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
+   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
+   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
+-  const enriched={...response,...questionGuidance,...pinReadiness,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
++  const ownerCapability=workerSurface?{}:ownerWorkerCheckCapability(response,execution);
++  const enriched={...response,...questionGuidance,...pinReadiness,...ownerCapability,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+   if(!workspaceEnabled||response.assignment?.execution_scope!=='implementation') return enriched;
+   if(workerSurface&&workspaceAllowed===null) {
+     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
+diff --git a/src/owner-worker-check-capability.mjs b/src/owner-worker-check-capability.mjs
+new file mode 100644
+index 0000000..f2cb6fa
+--- /dev/null
++++ b/src/owner-worker-check-capability.mjs
+@@ -0,0 +1,23 @@
++// A worker receipt is not bridge-host verification. A pin or read scope is
++// never evidence that the worker is allowed to execute a selector.
++export function ownerWorkerCheckCapability(response, execution) {
++  const assignment = response.assignment;
++  if (execution !== 'worker' || !assignment?.inputs?.some(input => input?.github_repo)) return {};
++  const reportedPins = response.report?.workspace_evidence?.worker_pin_checks;
++  const pins = Array.isArray(reportedPins)
++    ? reportedPins.filter(pin => pin?.source === 'worker_reported' && pin.bridge_verified === false)
++    : [];
++  const workerRuns = Array.isArray(response.worker_runs) ? response.worker_runs : [];
++  const limited = typeof response.worker_run_limit === 'string' && response.worker_run_limit.trim().length > 0;
++  return { worker_check_capability: {
++    requested_source_access: assignment.execution_scope === 'read-only'
++      ? 'read_only' : 'implementation_scope',
++    execution_route: 'worker_environment_only',
++    worker_execution_permission: 'not_asserted_by_bridge',
++    worker_runtime: limited ? 'limitation_reported' : pins.length || workerRuns.length ? 'attempt_reported' : 'not_attested',
++    exact_checkout: pins.length ? 'worker_reported_with_check' : 'not_attested',
++    check_result: pins.length ? 'worker_reported_exact_pin' : workerRuns.length ? 'worker_reported_unpinned' : 'no_receipt',
++    bridge_verified: false,
++    ...(limited ? { next_action: 'Use a worker and runtime already authorized for this selector, or request an eligible host-side check.' } : {}),
++  }};
++}
+diff --git a/src/owner-worker-check-capability.test.mjs b/src/owner-worker-check-capability.test.mjs
+new file mode 100644
+index 0000000..0a7211e
+--- /dev/null
++++ b/src/owner-worker-check-capability.test.mjs
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { ownerWorkerCheckCapability } from './owner-worker-check-capability.mjs';
++
++const assignment = { execution_scope: 'read-only', inputs: [{ github_repo: 'fixture/read' }] };
++test('a worker reporting the selector unavailable does not confer permission or claim a pass', () => {
++  const response = { assignment, worker_run_limit: 'inert runtime limitation', worker_runs: [] };
++  const { worker_check_capability: c } = ownerWorkerCheckCapability(response, 'worker');
++  assert.equal(c.requested_source_access, 'read_only');
++  assert.equal(c.worker_execution_permission, 'not_asserted_by_bridge');
++  assert.equal(c.worker_runtime, 'limitation_reported');
++  assert.equal(c.check_result, 'no_receipt');
++  assert.equal(c.exact_checkout, 'not_attested');
++  assert.equal(c.bridge_verified, false);
++  assert.equal(typeof c.next_action, 'string');
++  assert.equal(JSON.stringify(c).includes(response.worker_run_limit), false);
++  assert.equal(assignment.scope_paths, undefined);
++});
++
++test('an exact worker receipt stays separate from both an unpinned run and host verification', () => {
++  const response = { assignment, worker_runs: [{ exit_code: 0 }] };
++  const project = (value, route = 'worker') => ownerWorkerCheckCapability(value, route).worker_check_capability;
++  assert.equal(project(response).check_result, 'worker_reported_unpinned');
++  const report = { workspace_evidence: { worker_pin_checks: [{ source: 'worker_reported', bridge_verified: false }] } };
++  assert.equal(project({ ...response, report }).check_result, 'worker_reported_exact_pin');
++  assert.equal(project({ ...response, report }).bridge_verified, false);
++  assert.equal(project(response, 'host'), undefined);
++});

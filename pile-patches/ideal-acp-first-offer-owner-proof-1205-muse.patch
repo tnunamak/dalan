@@ -1,0 +1,90 @@
+diff --git a/scripts/acp-e2e.mjs b/scripts/acp-e2e.mjs
+index 461632e..ca2257d 100644
+--- a/scripts/acp-e2e.mjs
++++ b/scripts/acp-e2e.mjs
+@@ -811,7 +811,7 @@ exec "$FIXTURE_REAL_GIT" "$@"
+     assert.equal((await pending).result?.stopReason, 'cancelled');
+     assert.match(child.rawText('agent_message_chunk'), /worker_state: withdrawal_scheduled/);
+     await assert.rejects(adminRequest(socket,'/cancel-grace',{method:'POST',
+-      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),/invalid owner capability/);
++      payload:{id:workId,intent:'unowned-fixture-intent',action:'keep'}}),/The original work is unavailable to this requester\./);
+     const denied=await fetch(`http://127.0.0.1:${port}/${bridgeSecret}/mcp`,{
+       method:'POST',headers:{'content-type':'application/json'},
+       body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',
+@@ -921,7 +921,7 @@ exec "$FIXTURE_REAL_GIT" "$@"
+     await writeFile(operatorFile,'wrong-operator-key',{mode:0o600});
+     assert.notEqual(operator('get',facadeId,'--json').status,0,'invalid operator key cannot read the work');
+   } finally {await writeFile(operatorFile,operatorBytes,{mode:0o600});}
+-  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),/invalid owner capability/);
++  await assert.rejects(adminRequest(socket,'/get?id='+facadeId),/The original work is unavailable to this requester\./);
+   const localReceipt=join(home,'.local/share/dot-bridge/receipts',sha256(facadeId)+'.json');
+   await mkdir(join(localReceipt,'..'),{recursive:true});
+   await writeFile(localReceipt,JSON.stringify({request_id:facadeId,token:'wrong-owner-capability',body:'{}'}),{mode:0o600});
+diff --git a/src/owner-capability.mjs b/src/owner-capability.mjs
+index 52f523f..3b7a973 100644
+--- a/src/owner-capability.mjs
++++ b/src/owner-capability.mjs
+@@ -26,9 +26,13 @@ export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id
+ 
+ // A private ACP adapter can ask about the *absence* of a fresh intent only
+ // after proving the same derived capability used when it submits that ID.
++// The router namespace is the bounded request-id shape the adapter itself
++// accepts ([-\w]{8,128}, including acp-<24hex> roots and _r<n> attempts);
++// the exact per-intent HMAC proof below is what authorizes the absence
++// answer, so a wrong token still gets the opaque owner denial.
+ export function asFreshAcpIntent({file,requestId,token}) {
+   if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token)||
+-    !/^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId))return false;
++    typeof requestId!=='string'||!/^[-\w]{8,128}$/.test(requestId))return false;
+   try {
+     if((fs.statSync(file).mode&0o777)!==0o600)return false;
+     const secret=fs.readFileSync(file,'utf8').trim();
+diff --git a/src/requester-boundary-repair.test.mjs b/src/requester-boundary-repair.test.mjs
+index b98442c..0aa7d39 100644
+--- a/src/requester-boundary-repair.test.mjs
++++ b/src/requester-boundary-repair.test.mjs
+@@ -65,5 +65,13 @@ test('typed ownership denials have one wire shape; only a genuine local ACP inte
+     assert.equal(asFreshAcpIntent({file,requestId,token}),true);
+     assert.equal(asFreshAcpIntent({file,requestId:requestId+'_r2',token}),false);
+     assert.equal(asFreshAcpIntent({file,requestId,token:'b'.repeat(64)}),false);
++    // Router-namespace roots (e.g. dec_roundtrip_1) prove absence the same way:
++    // exact per-intent token only, never a token minted for another id.
++    const routerId='dec_roundtrip_1';
++    assert.equal(asFreshAcpIntent({file,requestId:routerId,token:ownerToken(secret,routerId)}),true);
++    assert.equal(asFreshAcpIntent({file,requestId:routerId+'_r2',token:ownerToken(secret,routerId+'_r2')}),true);
++    assert.equal(asFreshAcpIntent({file,requestId:routerId,token}),false);
++    assert.equal(asFreshAcpIntent({file,requestId:'short',token:ownerToken(secret,'short')}),false);
++    assert.equal(asFreshAcpIntent({file,requestId:'bad id with spaces',token:ownerToken(secret,'bad id with spaces')}),false);
+   } finally {rmSync(dir,{recursive:true,force:true});}
+ });
+diff --git a/src/server.mjs b/src/server.mjs
+index 692ed0e..948bc56 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2474,7 +2474,6 @@ const adminServer=http.createServer(async(req,res)=>{
+     }
+     json(res,404,{error:'not found'});
+   } catch(e) {
+-    if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
+     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
+     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
+@@ -2482,12 +2481,17 @@ const adminServer=http.createServer(async(req,res)=>{
+     // A dry run answers every verdict with a 200 and stores nothing, including a refusal raised before the compiler ran.
+     if(dryRequested&&reasons) {
+       let advice;
+-      if(previewMayReportAdmission&&admission) {
++      // A preview refusal is a verdict, even when the prior-owner proof failed:
++      // the reason carries no prior bytes/exclusions, and admission advice is
++      // withheld when owner authority is unavailable. Non-preview owner
++      // denials below stay opaque.
++      if(e.owner_access_unavailable!==true&&previewMayReportAdmission&&admission) {
+         try { advice=admission(); } catch { /* Advice must not hide the original refusal. */ }
+       }
+       log({kind:'submit_dry_run',...rejected,verdict,reason_codes:reasons.map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
+       return json(res,200,{dry_run:true,stored:false,request_id:rejected?.request_id??null,verdict,reasons,bytes:e.bytes??null,warnings:[],...(advice?{admission:advice}:{})});
+     }
++    if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+     if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:e.message.slice(0,300),...(reasons?{verdict,reason_codes:reasons.map(r=>r.code)}:{}),bytes:e.bytes??null,attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
+     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
+     const shown=publicErrorText(e,'admin request');

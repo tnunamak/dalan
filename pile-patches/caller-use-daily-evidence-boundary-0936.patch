@@ -1,0 +1,65 @@
+diff --git a/src/worker-adoption-report.mjs b/src/worker-adoption-report.mjs
+index c7b0169..53f44f0 100644
+--- a/src/worker-adoption-report.mjs
++++ b/src/worker-adoption-report.mjs
+@@ -8,7 +8,7 @@ const dayMs=86_400_000;
+ const elapsed=(a,b)=>Math.max(0,b-a);
+ const clean=Math.round;
+ 
+-export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[]}){
++export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[],resultEvidence}){
+   const start=Date.parse(day+'T00:00:00.000Z');
+   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
+     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
+@@ -76,9 +76,25 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
+   }
+   return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work',
+     workers:output,excluded_attempts:excluded,unattributed_attempts:unattributed,
++    ...(resultEvidence===undefined?{}:{results:resultEvidenceSummary(resultEvidence,start,end,byJob,fleetFiller)}),
+     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
+ }
+ 
++function resultEvidenceSummary(rows,start,end,byJob,fleetFiller){
++  const reads=new Set(), uses=new Set();
++  for(const row of rows){
++    const at=ms(row.at),job=byJob.get(row.request_id);
++    if(!Number.isFinite(at)||at<start||at>=end||job?.caller_waiting!==1||!job.owner_bound||
++      job.classification==='fleet_filler'||fleetFiller.has(row.request_id)||isProbe(row.request_id)||
++      typeof row.result_id!=='string'||!row.result_id)continue;
++    const key=JSON.stringify([row.request_id,row.result_id]);
++    if(row.kind==='exact_read')reads.add(key);
++    if(row.kind==='explicit_use'&&typeof row.receipt_id==='string'&&row.receipt_id)uses.add(key);
++  }
++  return {unique_exact_reads:reads.size,unique_explicit_uses:uses.size,
++    coverage:'supplied exact result and explicit use evidence only; neither is inferred from claims or delivery'};
++}
++
+ export function collectReleaseAdoption(db,{day,now,handoffs}){
+   // No prompt, result, note, token or user text is selected from the database.
+   const jobs=db.prepare(`SELECT a.request_id,a.caller_waiting,a.owner_hash IS NOT NULL AS bound,
+diff --git a/src/worker-adoption-evidence.test.mjs b/src/worker-adoption-evidence.test.mjs
+new file mode 100644
+index 0000000..4759ffc
+--- /dev/null
++++ b/src/worker-adoption-evidence.test.mjs
+@@ -0,0 +1,20 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {releaseAdoptionReport} from './worker-adoption-report.mjs';
++const row=(kind,at,extra={})=>({kind,at,request_id:'ordinary',result_id:'stable-result',...extra});
++const day='2026-12-06',edge=day+'T00:00:00.000Z', prior='2026-12-05T23:59:59.999Z', later='2026-12-06T01:00:00.000Z';
++const fixture={day,now:Date.parse(later),jobs:[{request_id:'ordinary',caller_waiting:1,owner_bound:true}],events:[],claims:[]};
++test('exact result reads and explicit use are separate UTC-day counts',()=>{
++  const data=[row('exact_read',edge),row('exact_read',edge),row('exact_read',later,{result_id:'future'}),
++    row('exact_read',prior,{result_id:'old'}),row('delivered',edge),row('explicit_use',edge,{result_id:'other'}),
++    row('explicit_use',edge,{receipt_id:'receipt'}),row('explicit_use',edge,{receipt_id:'receipt'})];
++  const report=releaseAdoptionReport({...fixture,resultEvidence:data});
++  assert.equal(report.results.unique_exact_reads,1);
++  assert.equal(report.results.unique_explicit_uses,1);
++  assert.equal(report.workers.dot.claimed_slot_hours,0);
++  assert.doesNotMatch(JSON.stringify(report),/stable-result|ordinary/);
++});
++test('missing evidence is different from a supplied empty observation set',()=>{
++  assert.equal(releaseAdoptionReport(fixture).results,undefined);
++  assert.equal(releaseAdoptionReport({...fixture,resultEvidence:[]}).results.unique_exact_reads,0);
++});

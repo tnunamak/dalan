@@ -1,0 +1,246 @@
+diff --git a/scripts/host-check-withheld-claim-test.mjs b/scripts/host-check-withheld-claim-test.mjs
+index 1d6d754..05e8288 100755
+--- a/scripts/host-check-withheld-claim-test.mjs
++++ b/scripts/host-check-withheld-claim-test.mjs
+@@ -95,6 +95,45 @@ try {
+     return { id: request_id, admitted: stored };
+   };
+ 
++  // Actual owner wire: only an opted-in, quiet continuing read-only job retains root scope.
++  const filteredId = `req_${randomUUID()}`;
++  const filteredOwner = 'synthetic-filtered-check-owner';
++  const filteredHandle = 'sg_' + randomUUID().replaceAll('-', '');
++  const { request: ownerRequest } = await import('node:http');
++  const { adminSocketPath } = await import('../src/admin-socket.mjs');
++  const sendOwner = (assignment, action) => new Promise((resolve,reject) => {
++    const bytes = JSON.stringify({assignment,subagent_id:filteredHandle,owner_token:filteredOwner,
++      execution:'host',delivery:'none',worker:'dot',exclude_sensitive:true});
++    const req = ownerRequest({socketPath:adminSocketPath(path.join(home,'.local/share/dot-bridge')),
++      path:action,method:'POST',headers:{'x-owner-capability':filteredOwner,
++        'content-type':'application/json','content-length':Buffer.byteLength(bytes)}}, res => {
++      let raw=''; res.on('data', chunk=>raw+=chunk);
++      res.on('end',()=>{try { resolve({status:res.statusCode,body:JSON.parse(raw)}); } catch(error) { reject(error); }});
++    });
++    req.on('error',reject); req.end(bytes);
++  });
++  const filteredAssignment = {schema_version:1,request_id:filteredId,brief:'Run the approved probe.',
++    expected_output:'Check evidence',execution_scope:'read-only',scope_paths:['.'],
++    inputs:[{github_repo:'example-owner/fixture',base_sha:baseOne}]};
++  const forecast = await sendOwner(filteredAssignment,'/submit-preview');
++  assert.equal(forecast.status,200);
++  assert.equal(forecast.body.verdict,'admissible',JSON.stringify(forecast.body));
++  assert.equal(forecast.body.stored,false);
++  const submitted = await sendOwner(filteredAssignment,'/submit');
++  assert.equal(submitted.status,200,JSON.stringify(submitted.body));
++  const filteredGrant = await call('claim',{request_id:filteredId,claimant:'dot'});
++  assert.equal(filteredGrant.assignment.execution_scope,'read-only');
++  assert.deepEqual(filteredGrant.available_checks,['default']);
++  const listed = await call('list_files',{request_id:filteredId,claim_id:filteredGrant.claim_id});
++  assert.ok(!listed.files.includes('.env'));
++  const checked = await call('run_check',{request_id:filteredId,claim_id:filteredGrant.claim_id,check_id:'default'});
++  assert.equal(checked.exit_code,0,JSON.stringify(checked));
++  assert.match(checked.output_preview,/WITHHELD_ABSENT_OK/);
++  assert.ok(!checked.output_preview.includes('SECRET_A'));
++  const explicitlyForbidden=await sendOwner({...filteredAssignment,request_id:`req_${randomUUID()}`,scope_paths:['.','.env']},'/submit-preview');
++  assert.notEqual(explicitlyForbidden.body.verdict,'admissible');
++  await call('finish',{request_id:filteredId,claim_id:filteredGrant.claim_id,outcome:'blocked',result:'Fixture is done.'});
++
+   // 1. Admission withholds the one sensitive file; claim and get report the checks as available.
+   const one = open(baseOne);
+   assert.deepEqual(one.admitted.scope_excluded.map(e => e.path), ['.env'], 'admission withholds the sensitive file');
+diff --git a/src/host-execution-policy.mjs b/src/host-execution-policy.mjs
+index 7950edd..2488f6a 100644
+--- a/src/host-execution-policy.mjs
++++ b/src/host-execution-policy.mjs
+@@ -31,10 +31,19 @@ export function hostCheckAuthorization(repo, checkId, expectedSpec = null, assig
+   return { spec };
+ }
+ 
++export function isFilteredHostRead(assignment) {
++  const input=assignment?.inputs?.length===1?assignment.inputs[0]:null;
++  return assignment?.filtered_host_read===true&&assignment.execution_scope==='read-only'&&
++    assignment.scope_paths?.length===1&&assignment.scope_paths[0]==='.'&&
++    Array.isArray(assignment.scope_excluded)&&assignment.scope_excluded.length>0&&
++    !assignment.paged_read_scope&&!assignment.output_paths?.length&&assignment.checks===undefined&&
++    typeof input?.github_repo==='string'&&/^[a-f0-9]{40}$/.test(input.base_sha??'')&&
++    (!input.head_sha||input.head_sha===input.base_sha)&&input.input_patch===undefined;
++}
+ export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expectedSpec=null,excludedPathsAbsent=false) {
+   const scope=assignment.scope_paths;
+   const narrow=Array.isArray(scope)&&scope.length&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
+-  if(assignment.paged_read_scope===true||narrow||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
++  if(assignment.paged_read_scope===true||narrow||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
+     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
+   }
+   if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
+diff --git a/src/server.mjs b/src/server.mjs
+index d39395c..dea1dd9 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -56,6 +56,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
+ import { preflightPR } from './pr-preflight.mjs';
+ import { admitImplementation } from './check-readiness.mjs';
+ import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
++import { isFilteredHostRead } from './host-execution-policy.mjs';
+ import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
+ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
+@@ -523,7 +524,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
+   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
+   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
+   const enriched={...response,...questionGuidance,...pinReadiness,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+-  if(!workspaceEnabled||response.assignment?.execution_scope!=='implementation') return enriched;
++  if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
+   if(workerSurface&&workspaceAllowed===null) {
+     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
+     catch(error) {
+@@ -2344,6 +2345,7 @@ const adminServer=http.createServer(async(req,res)=>{
+           },
+           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+             privateOwnerProse,
++            filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
+             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
+             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
+           admitReadiness:p=>{
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 98bc061..324b9d8 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -455,8 +455,9 @@ export function validateSubmission(assignment,options={}) {
+   }
+   return validateSubmissionBase(assignment,options,false);
+ }
+-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
++function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
+   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
++  if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
+   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
+   let p;
+   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
+@@ -587,6 +588,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+   // Every implementation directory keeps its write grant while withholding sensitive files.
+   // This must not depend on an opt-in: the worker receives no access to hard or soft secret paths.
+   const withholdImplementation=rendered.execution_scope==='implementation';
++  const filtered=inertOwnerProse&&filteredHostRead===true&&excludeSensitive===true&&rendered.execution_scope==='read-only'&&
++    !review&&input&&scope.length===1&&scope[0]==='.'&&rendered.scope_paths?.length===1&&
++    input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha)&&
++    !rendered.output_paths?.length&&rendered.checks===undefined&&sensitiveScopeOverride===null;
++  const physicalWithholding=withholdImplementation||filtered;
+   const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null;
+   const firstPass=mentionedPaths(text,scope);
+   for(const file of firstPass) {
+@@ -746,7 +752,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+       if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
+         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
+       }
+-      if((withholdImplementation||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
++      if((physicalWithholding||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
+         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
+       }
+       try { inspectPath(file); }
+@@ -763,7 +769,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+     for(const file of scan.symlinks||[]) {
+       if(!within(file,scope)) continue;
+       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
+-      if(withholdImplementation||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
++      if(physicalWithholding||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
+         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
+       }
+     }
+@@ -771,7 +777,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+       const refused=dropped.filter(({reason})=>reason.startsWith('refused:'));
+       if(refused.length) warn(`Sharing refused for ${refused.slice(0,5).map(({path,reason})=>`${path} (${reason.slice('refused: '.length)})`).join(', ')}${refused.length>5?', and '+(refused.length-5)+' more':''}`);
+       try {
+-        narrowedScope=withholdImplementation?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
++        narrowedScope=physicalWithholding?scope:narrowScope(scope,[...new Set([...scan.files,...scan.diffFiles])],dropped.map(d=>d.path));
+       } catch(error) {
+         if(error.code!=='scope_representation_limit'||!canPage||!Array.isArray(scan.regularFiles)) throw error;
+         // Persist exact approved files in the ordinary scope field. Older bridge
+@@ -817,7 +823,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+   const final=renderAssignment({...assignment,scope_paths:narrowedScope});
+   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
+   const brief=final.brief+note;
+-  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
++  const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
+   const finalBriefBytes=bytes(brief);
+   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
+   warn(`${dropped.length} sensitive file(s) dropped from the directory scope (reasons in scope_excluded): ${dropped.slice(0,5).map(d=>d.path).join(', ')}${dropped.length>5?', ...':''}`);
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index 752e450..9c1b266 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -12,7 +12,7 @@ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheld
+ import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
+ import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+-import { hostCheckRefusal, hostCheckAuthorization } from './host-execution-policy.mjs';
++import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
+ import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
+ import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
+ import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
+@@ -139,7 +139,7 @@ function scopeOf(assignment) {
+   const paths=!scope.length||scope.includes('.')?null:scope;
+   const outputs=outputsOf(assignment);
+   const denyTerms=assignment.deny_path_terms;
+-  const sensitive=assignment.execution_scope==='implementation'&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
++  const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
+   if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
+   return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
+ }
+@@ -447,7 +447,7 @@ export function sensitiveMasks(dir,repo,copyDir) {
+ // Excluded implementation files never enter the runner's source tree. Skip-worktree
+ // keeps these deliberate omissions out of the worker's patch without reading blobs.
+ function withholdExcludedPaths(dir,assignment) {
+-  if(assignment.execution_scope!=='implementation'||!assignment.scope_excluded?.length) return;
++  if((assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))||!assignment.scope_excluded?.length) return;
+   const excluded=assignment.scope_excluded.map(entry=>relative(entry.path));
+   for(const file of excluded) {
+     const parent=path.posix.dirname(file);
+@@ -1180,7 +1180,9 @@ export class Workspace {
+     return evidence;
+   }
+   async check(requestId,claimId,subject,checkId,worker='dot') {
+-    const context=this.context(requestId,claimId,subject,true,worker);
++    const context=this.context(requestId,claimId,subject,false,worker);
++    const filtered=isFilteredHostRead(context.a.assignment);
++    if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
+     // Execution capability (design section 3): only a host job runs repository code on this host, and never without the executor.
+     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
+     const refuse=reason=>{
+@@ -1258,6 +1260,8 @@ export class Workspace {
+       const firstSnap=await timed(()=>treeDigest(dir,scratch,a.assignment.scope_excluded?.map(entry=>entry.path)));
+       const sourceCopyDir=path.join(scratch,'source-exemptions');fs.mkdirSync(sourceCopyDir,{mode:0o700});
+       const masked=sensitiveMasks(dir,input.github_repo,sourceCopyDir);
++      if(filtered&&(masked.policyError||masked.paths.length||masked.sourceExemptions.length))
++        throw new Error('scope_paths_read_isolation_unavailable: a filtered check must not mount any sensitive source');
+       // One service reservation and one cumulative envelope cover preparation,
+       // install and check. Mutations stay in the private tmpfs execution copy.
+       assertCurrentAuthority();
+diff --git a/src/filtered-host-read.test.mjs b/src/filtered-host-read.test.mjs
+new file mode 100644
+index 0000000..272164f
+--- /dev/null
++++ b/src/filtered-host-read.test.mjs
+@@ -0,0 +1,22 @@
++import {test} from 'node:test';
++import assert from 'node:assert/strict';
++import {isFilteredHostRead,hostCheckRefusal} from './host-execution-policy.mjs';
++const input={github_repo:'example/fixture',base_sha:'a'.repeat(40)};
++const grant={filtered_host_read:true,execution_scope:'read-only',scope_paths:['.'],scope_excluded:[{path:'.env'}],inputs:[input]};
++test('filtered host read is exact, read-only, root-only and fails closed without absence',()=>{
++  assert.equal(isFilteredHostRead(grant),true);
++  assert.match(hostCheckRefusal(grant),/scope_paths_read_isolation_unavailable/);
++  for(const invalid of [{scope_paths:['test']},{scope_paths:['.','test']},{output_paths:['new']},
++    {paged_read_scope:true},{checks:[{}]},{scope_excluded:[]},{inputs:[{...input,head_sha:'b'.repeat(40)}]},
++    {inputs:[{...input,input_patch:'not permitted'}]}]){
++    const a={...grant,...invalid};
++    assert.equal(isFilteredHostRead(a),false);
++    assert.match(hostCheckRefusal(a,null,null,null,true),/scope_paths_read_isolation_unavailable/);
++  }
++});
++test('proven absence still does not bypass the host execution switch',()=>{
++  const prior=process.env.DALAN_HOST_CHECKS;
++  process.env.DALAN_HOST_CHECKS='0';
++  try {assert.match(hostCheckRefusal(grant,null,null,null,true),/resource_limits_unavailable/);}
++  finally {if(prior===undefined)delete process.env.DALAN_HOST_CHECKS;else process.env.DALAN_HOST_CHECKS=prior;}
++});

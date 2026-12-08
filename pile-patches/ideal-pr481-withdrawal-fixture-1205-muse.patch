@@ -1,0 +1,117 @@
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+index 013a628..865cfb2 100644
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -5,10 +5,15 @@ import assert from 'node:assert/strict';
+ import { readFile } from 'node:fs/promises';
+ import { runInNewContext } from 'node:vm';
+ import { Store } from '../src/store.mjs';
+-import { parsePrompt } from '../src/acp-bridge.mjs';
++import { parsePrompt, Refusal } from '../src/acp-bridge.mjs';
+ 
+ const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
+ const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function readRowOrThrow(', start);
++// The VM exercises the production keyed-withdrawal helpers, not a parallel rule.
++const withdrawalAt=source.indexOf('\nconst isKeyedWithdrawal = ');
++const withdrawalEnd=source.indexOf('\n// Find the assignment',withdrawalAt);
++assert(withdrawalAt>=0&&withdrawalEnd>withdrawalAt,'keyed-withdrawal helpers not found');
++const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
+ assert.ok(start >= 0 && end > start, 'waitLoop not found');
+ const keepAlive = setInterval(() => {}, 1000); // AbortSignal.timeout timers do not hold the process open
+ setTimeout(() => { console.error('FAIL worker-break-wait-test exceeded 10 s (a wait was not bounded)'); process.exit(1); }, 10000).unref();
+@@ -21,7 +26,8 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
+   let index = 0, now = 0;
+   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
+   const seen = [];
+-  const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
++  const run = runInNewContext(withdrawalHelpers + source.slice(start, end) + '\nwaitLoop', {
++    Refusal,
+     Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
+     sleep, transient: () => false, publishPending: () => {},
+     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
+@@ -50,7 +56,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
+     seen.push([channel,text]);
+     if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
+   };
+-  return { completion: run({},ctl,say),seen,ctl };
++  const session={}; return { completion: run(session,ctl,say),seen,ctl,session };
+ }
+ 
+ // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
+@@ -153,6 +159,17 @@ for (const active of [true, 'absent', null]) {
+   assert.equal(settled.text,'synthetic result','a sibling legacy release does not end the owned wait');
+   assert.ok(s.seen.some(([,text])=>text.includes('usage break')));
+ }
++// A cancelled keyed offer stays withdrawn through waitLoop: exact identity is
++// recorded, pending clears, and the single scripted wait is the only call
++// (scenario's call stub asserts on any extra call, so no replacement submit).
++{
++  const s=scenario(['cancelled'],false,5,{row:()=>({request_id:'fixture',status:'cancelled',
++    offer:{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'}})});
++  await assert.rejects(s.completion,/withdrawn_while_queued before acceptance\. No replacement work was submitted\./);
++  assert.equal(s.ctl.pending,null);
++  assert.equal(s.session.cancelledRid,'fixture');
++  assert.equal(s.session.keyedWithdrawal,true);
++}
+ clearInterval(keepAlive);
+ console.log('worker-break-wait-test: PASS (held-break, worker isolation and cancel scenarios)');
+ 
+@@ -171,10 +188,12 @@ console.log('worker-break-wait-test: PASS (held-break, worker isolation and canc
+     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+       currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
+     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
++    const Refusal=seams.Refusal;
++    ${withdrawalHelpers}
+     ${sourceSlice}
+     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
+   `)({
+-    parsePrompt,readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
++    parsePrompt,Refusal,readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
+     writeJsonPrivate:(_file,value)=>{marker=value;},readJsonPrivate:()=>marker,
+     currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
+     publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
+@@ -202,8 +221,9 @@ for (const failFirst of [false, true]) {
+   const ctl={pending:saved.pending};
+   const session={id:'test',ctl,cancelledRid:null};
+   let intent=null, requests=0, retries=0;
+-  const run=runInNewContext(source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
+-    currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
++  const run=runInNewContext(withdrawalHelpers+source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
++    Refusal,
++    currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;saved.keyedWithdrawal=s.keyedWithdrawal;},
+     cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
+     readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
+     readRowOrThrow:async()=>({status:'claimed'}), sleep:()=>new Promise(()=>{}),
+@@ -227,3 +247,32 @@ for (const failFirst of [false, true]) {
+   assert.equal(intent,null);
+   assert.equal(requests,failFirst?2:1);
+ }
++
++// cancelPending on an already-withdrawn keyed offer records the exact identity
++// and makes no backend cancel/submit call.
++{
++  const start=source.indexOf('\nasync function withdrawSavedCancellation(');
++  const end=source.indexOf('\n}', source.indexOf('\nasync function cancelPending(',start));
++  assert(start>=0 && end>start);
++  const saved={pending:{rid:'withdrawn-job'},cancelledRid:null,keyedWithdrawal:false};
++  const ctl={pending:saved.pending};
++  const session={id:'test',ctl,cancelledRid:null};
++  let intent={rid:'withdrawn-job'}, backendCalls=0;
++  const run=runInNewContext(withdrawalHelpers+source.slice(start,end+2)+'\n({cancelPending})',{
++    Refusal,
++    currentTurn:(s,c)=>s.ctl===c,
++    publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;saved.keyedWithdrawal=s.keyedWithdrawal;},
++    cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
++    readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
++    readRowOrThrow:async rid=>({request_id:rid,status:'cancelled',
++      offer:{state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued'}}),
++    sleep:()=>new Promise(()=>{}), CANCEL_BUDGET_MS:1000, CANCEL_GRACE_MS:2000, log(){}, retryWithdrawal(){},
++    async call(){ backendCalls++; throw new Error('must not submit or cancel again'); },
++  });
++  await run.cancelPending(session,ctl);
++  assert.equal(saved.pending,null);
++  assert.equal(saved.cancelledRid,'withdrawn-job');
++  assert.equal(saved.keyedWithdrawal,true);
++  assert.equal(backendCalls,0);
++  assert.equal(intent,null);
++}

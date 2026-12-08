@@ -1,0 +1,411 @@
+diff --git a/integrations/harnesses/goose/README.md b/integrations/harnesses/goose/README.md
+index 61555a8..b0033aa 100644
+--- a/integrations/harnesses/goose/README.md
++++ b/integrations/harnesses/goose/README.md
+@@ -19,3 +19,5 @@ No hooks.
+ 
+ Source: https://goose-docs.ai/docs/guides/context-engineering/subagents/
+ Check: `node --test integrations/harnesses/goose/dalan-contract.test.mjs`
++
++Installed journey qualification (opt-in, owner host only): `node scripts/goose-owner-journey.mjs --help` prints the exact preflight/run sequence. It runs this packaged recipe with the installed goose CLI against a disposable loopback bridge and inert work, keeping the real user Goose configuration separate (disposable `--goose-home` required), binds the exact native entry, original request, stored receipt and result bytes, then sends one distinct follow-up on the same Dalan handle. Missing goose/dalan/config/bridge fails with a named disposition. `--shape-test` and the package contract check are not installed qualification.
+diff --git a/scripts/goose-owner-journey.mjs b/scripts/goose-owner-journey.mjs
+new file mode 100644
+index 0000000..f031dde
+--- /dev/null
++++ b/scripts/goose-owner-journey.mjs
+@@ -0,0 +1,302 @@
++#!/usr/bin/env node
++// Bounded owner-host driver for the installed Goose delegation journey.
++//
++// The packaged dalan recipe is the native entry. This driver proves, on the
++// owner host only: the installed goose CLI runs that exact recipe against a
++// disposable loopback bridge, the original inert job's stored receipt and
++// result bytes bind to the recipe output, and one distinct follow-up lands
++// on the same Dalan handle. The inert worker is the bridge's own demo
++// worker (real OAuth pairing + real claim/finish tools, exact-phrase
++// report); it proves the bridge side, never Goose. A package check alone
++// is not installed qualification, and --shape-test can never qualify.
++//
++// Isolation: the bridge home is a fresh temp directory the driver creates
++// and removes; Goose runs with HOME set to an operator-prepared disposable
++// --goose-home (provider config lives there, never the real user config,
++// which the driver refuses), and GOOSE_RECIPE_PATH pointing at a temp copy
++// of the packaged recipe. Nothing touches production.
++import {spawn} from 'node:child_process';
++import {createHash, randomUUID} from 'node:crypto';
++import {copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {dirname, join, resolve} from 'node:path';
++import {pathToFileURL} from 'node:url';
++
++export const TOOLS = ['dalan_work_offer', 'dalan_work_recover', 'dalan_work_follow',
++  'dalan_work_questions', 'dalan_work_answer', 'dalan_wait'];
++export const INERT_RESULT = 'goose journey inert result';
++const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
++
++export function operatorCommand() {
++  return [
++    '# On the owner host, from the Dalan checkout, with goose and dalan installed:',
++    '# Prepare a disposable Goose home with provider config (never your real ~/.config/goose):',
++    '#   mkdir -p /tmp/goose-journey-home/.config/goose && cp <provider config> /tmp/goose-journey-home/.config/goose/config.yaml',
++    'node scripts/goose-owner-journey.mjs preflight --goose-home /tmp/goose-journey-home',
++    'node scripts/goose-owner-journey.mjs run --i-opt-in-owner-host-run \\',
++    '  --goose-home /tmp/goose-journey-home',
++  ].join('\n');
++}
++
++export function recipeContract(yaml) {
++  const problems = [];
++  if (!/^id: dalan$/m.test(yaml)) problems.push('recipe id is not dalan');
++  if (!/type: stdio/.test(yaml) || !/name: dalan/.test(yaml) || !/cmd: dalan/.test(yaml))
++    problems.push('recipe dalan extension is not the packaged stdio dalan mcp entry');
++  for (const tool of TOOLS)
++    if (!new RegExp(`available_tools:[\\s\\S]*- ${tool}`).test(yaml))
++      problems.push(`recipe available_tools misses ${tool}`);
++  if (!/key: work_order/.test(yaml)) problems.push('recipe has no work_order parameter');
++  return problems;
++}
++
++// Dispositions are stable codes so a missing tool/config/bridge is a clear
++// failure, never a silent pass or a package-check substitute.
++export async function preflight({gooseBin = 'goose', dalanBin = 'dalan', gooseHome,
++  recipePath, realHome = process.env.HOME, run = runCommand} = {}) {
++  const checks = [];
++  const check = (name, ok, disposition, detail = '') =>
++    checks.push({name, ok, disposition: ok ? 'ok' : disposition, detail});
++  const version = async (bin, disposition) => {
++    try {
++      const out = await run(bin, ['--version'], {timeoutMs: 15_000});
++      const text = `${out.stdout} ${out.stderr}`.trim();
++      return out.code === 0 && /\d+\.\d+/.test(text) ? text.split('\n')[0] : null;
++    } catch { return null; }
++  };
++  const gooseVersion = await version(gooseBin, 'goose_unavailable');
++  check('goose_cli', Boolean(gooseVersion), 'goose_unavailable',
++    gooseVersion ?? `${gooseBin} --version did not report a version`);
++  const dalanVersion = await version(dalanBin, 'dalan_unavailable');
++  check('dalan_cli', Boolean(dalanVersion), 'dalan_unavailable',
++    dalanVersion ?? `${dalanBin} --version did not report a version`);
++  let recipeProblems = ['recipe file unreadable'];
++  try { recipeProblems = recipeContract(readFileSync(recipePath, 'utf8')); } catch {}
++  check('recipe_contract', recipeProblems.length === 0, 'recipe_contract_mismatch',
++    recipeProblems.join('; '));
++  const configPath = gooseHome ? join(gooseHome, '.config', 'goose', 'config.yaml') : null;
++  const configOk = Boolean(gooseHome) && resolve(gooseHome) !== resolve(realHome ?? '/nonexistent')
++    && existsSync(configPath);
++  check('goose_config', configOk, 'goose_config_unavailable',
++    configOk ? 'disposable goose home has provider config'
++      : 'pass --goose-home pointing at a disposable home containing .config/goose/config.yaml (not your real home)');
++  return {ok: checks.every(c => c.ok), goose_version: gooseVersion,
++    dalan_version: dalanVersion, checks};
++}
++
++const digest = text => createHash('sha256').update(text, 'utf8').digest('hex');
++
++export function evaluateJourney(input) {
++  const failures = [];
++  const fail = (gate, why) => { failures.push(`${gate}: ${why}`); return false; };
++  const gates = {};
++  gates.native_entry = input.recipeId === 'dalan' && input.gooseExitCode === 0
++    || fail('native_entry', 'installed goose did not run the packaged dalan recipe to exit 0');
++  gates.original_binding =
++    ID.test(input.requestId ?? '') && ID.test(input.subagentId ?? '') &&
++    input.storedRequestId === input.requestId &&
++    input.storedSubagentId === input.subagentId &&
++    Boolean(input.receiptId) &&
++    input.storedResult === INERT_RESULT &&
++    String(input.gooseOutput ?? '').includes(INERT_RESULT)
++    || fail('original_binding', 'recipe output does not bind the exact original request, handle, stored receipt and result bytes');
++  gates.follow_up_same_handle =
++    ID.test(input.followRequestId ?? '') &&
++    input.followRequestId !== input.requestId &&
++    input.followPriorRequestId === input.requestId &&
++    input.followSubagentId === input.subagentId &&
++    Boolean(input.followReceiptId) && input.followReceiptId !== input.receiptId &&
++    input.followStoredResult === INERT_RESULT &&
++    String(input.followGooseOutput ?? '').includes(INERT_RESULT)
++    || fail('follow_up_same_handle', 'follow-up is not one distinct job on the same Dalan handle with its own receipt');
++  gates.disposable_bridge = input.disposableBridge === true && input.productionAccess !== true
++    || fail('disposable_bridge', 'journey did not run solely on the disposable bridge');
++  gates.installed_qualification = input.mode === 'owner-host'
++    || fail('installed_qualification', 'shape-test fixtures are not installed qualification');
++  return {
++    schema_version: 1, kind: 'goose-owner-journey', mode: input.mode,
++    qualified: Object.values(gates).every(Boolean),
++    goose_version: input.gooseVersion ?? null,
++    identity: {recipe_id: input.recipeId ?? null, request_id: input.requestId ?? null,
++      subagent_id: input.subagentId ?? null, follow_request_id: input.followRequestId ?? null},
++    original: {receipt_id: input.receiptId ?? null,
++      result_sha256: input.storedResult ? digest(input.storedResult) : null,
++      result_bytes: input.storedResult ? Buffer.byteLength(input.storedResult) : null},
++    follow_up: {receipt_id: input.followReceiptId ?? null,
++      result_sha256: input.followStoredResult ? digest(input.followStoredResult) : null},
++    gates, failures,
++  };
++}
++
++export function shapeTestJourney() {
++  return evaluateJourney({
++    mode: 'shape-test', recipeId: 'dalan', gooseExitCode: 0, gooseVersion: 'fixture',
++    requestId: 'goose-journey-1', subagentId: 'sg_fixture',
++    storedRequestId: 'goose-journey-1', storedSubagentId: 'sg_fixture',
++    receiptId: 'report_fixture_1', storedResult: INERT_RESULT, gooseOutput: INERT_RESULT,
++    followRequestId: 'goose-journey-2', followPriorRequestId: 'goose-journey-1',
++    followSubagentId: 'sg_fixture', followReceiptId: 'report_fixture_2',
++    followStoredResult: INERT_RESULT, followGooseOutput: INERT_RESULT,
++    disposableBridge: true, productionAccess: false,
++  });
++}
++
++export function workOrder({requestId, worker, follow}) {
++  const assignment = {
++    schema_version: 1, request_id: requestId,
++    brief: `Report the exact phrase: ${INERT_RESULT}. Do not read files, run commands or call external services.`,
++    inputs: [], expected_output: `The exact text ${INERT_RESULT}.`,
++    execution_scope: 'read-only',
++  };
++  return JSON.stringify(follow
++    ? {tool: 'dalan_work_follow', subagent_id: follow.subagentId,
++       prior_request_id: follow.priorRequestId, assignment, execution: 'none'}
++    : {tool: 'dalan_work_offer', worker, assignment, execution: 'none'});
++}
++
++function runCommand(command, argv, {env, timeoutMs = 120_000} = {}) {
++  return new Promise((resolvePromise, reject) => {
++    const child = spawn(command, argv, {env, stdio: ['ignore', 'pipe', 'pipe']});
++    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
++    let stdout = '', stderr = '';
++    child.stdout.setEncoding('utf8').on('data', v => stdout += v);
++    child.stderr.setEncoding('utf8').on('data', v => stderr += v);
++    child.on('error', err => { clearTimeout(timer); reject(err); });
++    child.on('close', code => { clearTimeout(timer); resolvePromise({code, stdout, stderr}); });
++  });
++}
++
++const sleep = ms => new Promise(r => setTimeout(r, ms));
++
++async function runJourney({gooseBin, dalanBin, gooseHome, recipePath, repoRoot}) {
++  const pre = await preflight({gooseBin, dalanBin, gooseHome, recipePath});
++  if (!pre.ok) {
++    const bad = pre.checks.find(c => !c.ok);
++    throw Error(`${bad.disposition}: ${bad.detail}`);
++  }
++  const {beginPairing, DEMO_REDIRECT, workJob} =
++    await import(pathToFileURL(join(repoRoot, 'src', 'demo-worker.mjs')).href);
++  const home = mkdtempSync(join(tmpdir(), 'dalan-goose-journey-'));
++  const recipeDir = mkdtempSync(join(tmpdir(), 'goose-recipe-'));
++  const port = 20000 + Math.floor(Math.random() * 20000);
++  const worker = 'inert';
++  const env = {...process.env, DALAN_HOME: home, DALAN_LOOPBACK: '1',
++    DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port)};
++  const dalan = async (...argv) => {
++    const out = await runCommand(dalanBin, argv, {env});
++    if (out.code !== 0) throw Error(`dalan ${argv.join(' ')} exited ${out.code}: ${out.stderr.trim().slice(0, 400)}`);
++    return out.stdout;
++  };
++  let server;
++  try {
++    await dalan('init', '--worker', worker, '--public-url', `http://127.0.0.1:${port}`, '--json');
++    server = spawn(process.execPath, [join(repoRoot, 'src', 'server.mjs')],
++      {env: {...env, HOME: home}, stdio: ['ignore', 'pipe', 'pipe']});
++    let up = false;
++    for (let i = 0; i < 60 && !up; i++) {
++      try { JSON.parse(await dalan('status', '--json')); up = true; }
++      catch { await sleep(500); }
++    }
++    if (!up) throw Error('bridge_unavailable: disposable bridge did not answer status on its admin socket');
++    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m
++      .exec(readFileSync(join(home, '.config', 'dalan', 'env'), 'utf8'))?.[1];
++    if (!secret) throw Error('bridge_unavailable: disposable bridge secret not found in its own home');
++    const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
++    await dalan('connect', 'allow-callback', 'http://127.0.0.1/callback');
++    await dalan('connect', 'start', '--worker', worker);
++    const pairing = await beginPairing(mcpUrl, {});
++    await dalan('connect', 'approve', pairing.code, '--worker', worker,
++      '--confirm-redirect', DEMO_REDIRECT, '--replace');
++    const token = await pairing.complete();
++
++    copyFileSync(recipePath, join(recipeDir, 'dalan.yaml'));
++    const gooseEnv = {...env, HOME: gooseHome, GOOSE_RECIPE_PATH: recipeDir};
++    const runRecipe = async (order, requestId) => {
++      const goosePromise = runCommand(gooseBin,
++        ['run', '--recipe', join(recipeDir, 'dalan.yaml'), '--params', `work_order=${order}`],
++        {env: gooseEnv, timeoutMs: 600_000});
++      // Complete the inert job through the real claim/finish path while the
++      // recipe waits on it.
++      let row = null;
++      for (let i = 0; i < 240; i++) {
++        try { row = JSON.parse(await dalan('get', requestId, '--json')); break; }
++        catch { await sleep(500); }
++      }
++      if (!row) throw Error(`native_bridge_unavailable: recipe never offered ${requestId} to the disposable bridge`);
++      await workJob(mcpUrl, token, requestId, {report: INERT_RESULT});
++      const goose = await goosePromise;
++      const stored = JSON.parse(await dalan('get', requestId, '--json'));
++      return {goose, stored};
++    };
++
++    const requestId = `goose-journey-${randomUUID()}`;
++    const first = await runRecipe(workOrder({requestId, worker}), requestId);
++    const subagentId = first.stored.subagent_id;
++    const followRequestId = `goose-journey-${randomUUID()}`;
++    const second = await runRecipe(
++      workOrder({requestId: followRequestId, worker,
++        follow: {subagentId, priorRequestId: requestId}}), followRequestId);
++    return evaluateJourney({
++      mode: 'owner-host', recipeId: 'dalan', gooseExitCode: first.goose.code,
++      gooseVersion: pre.goose_version,
++      requestId, subagentId,
++      storedRequestId: first.stored.request_id, storedSubagentId: subagentId,
++      receiptId: first.stored.report?.receipt_id, storedResult: first.stored.report?.result,
++      gooseOutput: first.goose.stdout,
++      followRequestId, followPriorRequestId: requestId,
++      followSubagentId: second.stored.subagent_id,
++      followReceiptId: second.stored.report?.receipt_id,
++      followStoredResult: second.stored.report?.result,
++      followGooseOutput: second.goose.stdout,
++      disposableBridge: true, productionAccess: false,
++    });
++  } finally {
++    server?.kill('SIGTERM');
++    rmSync(home, {recursive: true, force: true});
++    rmSync(recipeDir, {recursive: true, force: true});
++  }
++}
++
++function argValue(args, name) {
++  const i = args.indexOf(name);
++  return i === -1 ? undefined : args[i + 1];
++}
++
++export async function main(argv) {
++  const [command, ...args] = argv;
++  const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), '..');
++  const recipePath = argValue(args, '--recipe') ??
++    join(repoRoot, 'integrations', 'harnesses', 'goose', 'dalan.yaml');
++  if (!command || command === '--help') { console.log(operatorCommand()); return 0; }
++  if (command === '--shape-test') {
++    const evidence = shapeTestJourney();
++    console.log(JSON.stringify(evidence, null, 2));
++    return !evidence.qualified && evidence.gates.original_binding ? 0 : 1;
++  }
++  if (command === 'preflight') {
++    const result = await preflight({
++      gooseBin: argValue(args, '--goose-bin') ?? 'goose',
++      dalanBin: argValue(args, '--dalan-bin') ?? 'dalan',
++      gooseHome: argValue(args, '--goose-home'), recipePath});
++    console.log(JSON.stringify(result, null, 2));
++    return result.ok ? 0 : 3;
++  }
++  if (command === 'run') {
++    if (!args.includes('--i-opt-in-owner-host-run'))
++      throw Error('refusing: pass --i-opt-in-owner-host-run to run the installed Goose journey');
++    const evidence = await runJourney({
++      gooseBin: argValue(args, '--goose-bin') ?? 'goose',
++      dalanBin: argValue(args, '--dalan-bin') ?? 'dalan',
++      gooseHome: argValue(args, '--goose-home'), recipePath, repoRoot});
++    console.log(JSON.stringify(evidence, null, 2));
++    return evidence.qualified ? 0 : 3;
++  }
++  throw Error(`unknown command ${command}; run with --help`);
++}
++
++if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
++  main(process.argv.slice(2)).then(
++    code => { process.exitCode = code; },
++    err => { console.error(String(err?.message ?? err)); process.exitCode = 2; },
++  );
++}
+diff --git a/scripts/goose-owner-journey.test.mjs b/scripts/goose-owner-journey.test.mjs
+new file mode 100644
+index 0000000..92c2b82
+--- /dev/null
++++ b/scripts/goose-owner-journey.test.mjs
+@@ -0,0 +1,75 @@
++import assert from 'node:assert/strict';
++import {mkdtempSync, mkdirSync, writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {test} from 'node:test';
++import {
++  evaluateJourney, operatorCommand, preflight, recipeContract,
++  shapeTestJourney, workOrder,
++} from './goose-owner-journey.mjs';
++
++const recipePath = join(import.meta.dirname, '..', 'integrations', 'harnesses', 'goose', 'dalan.yaml');
++
++test('packaged recipe binds the dalan native entry and six tools', async () => {
++  const {readFileSync} = await import('node:fs');
++  assert.deepEqual(recipeContract(readFileSync(recipePath, 'utf8')), []);
++  assert.ok(recipeContract('id: other\n').length >= 3);
++});
++
++test('preflight dispositions fail clearly without production access', async () => {
++  const gooseHome = mkdtempSync(join(tmpdir(), 'goose-home-'));
++  const missing = await preflight({gooseHome, recipePath, realHome: '/real/home',
++    run: async () => { throw Error('ENOENT'); }});
++  assert.equal(missing.ok, false);
++  assert.deepEqual(missing.checks.map(c => c.disposition),
++    ['goose_unavailable', 'dalan_unavailable', 'ok', 'goose_config_unavailable']);
++  mkdirSync(join(gooseHome, '.config', 'goose'), {recursive: true});
++  writeFileSync(join(gooseHome, '.config', 'goose', 'config.yaml'), 'provider: fixture\n');
++  const ready = await preflight({gooseHome, recipePath, realHome: '/real/home',
++    run: async bin => ({code: 0, stdout: `${bin} 1.2.3`, stderr: ''})});
++  assert.equal(ready.ok, true);
++  const realConfig = await preflight({gooseHome: '/real/home', recipePath, realHome: '/real/home',
++    run: async bin => ({code: 0, stdout: `${bin} 1.2.3`, stderr: ''})});
++  assert.equal(realConfig.checks.at(-1).disposition, 'goose_config_unavailable');
++});
++
++test('shape test binds original and follow-up but cannot qualify', () => {
++  const e = shapeTestJourney();
++  assert.equal(e.qualified, false);
++  assert.equal(e.gates.installed_qualification, false);
++  for (const gate of ['native_entry', 'original_binding', 'follow_up_same_handle', 'disposable_bridge'])
++    assert.equal(e.gates[gate], true, gate);
++  assert.notEqual(e.original.receipt_id, e.follow_up.receipt_id);
++});
++
++test('mismatched receipt, handle, or follow-up fails its gate', () => {
++  const base = {
++    mode: 'owner-host', recipeId: 'dalan', gooseExitCode: 0,
++    requestId: 'r1', subagentId: 'sg_1', storedRequestId: 'r1', storedSubagentId: 'sg_1',
++    receiptId: 'rcpt-1', storedResult: 'goose journey inert result',
++    gooseOutput: 'goose journey inert result',
++    followRequestId: 'r2', followPriorRequestId: 'r1', followSubagentId: 'sg_1',
++    followReceiptId: 'rcpt-2', followStoredResult: 'goose journey inert result',
++    followGooseOutput: 'goose journey inert result',
++    disposableBridge: true, productionAccess: false,
++  };
++  assert.equal(evaluateJourney(base).qualified, true);
++  assert.equal(evaluateJourney({...base, storedResult: 'tampered'}).gates.original_binding, false);
++  assert.equal(evaluateJourney({...base, followSubagentId: 'sg_2'}).gates.follow_up_same_handle, false);
++  assert.equal(evaluateJourney({...base, followRequestId: 'r1'}).gates.follow_up_same_handle, false);
++  assert.equal(evaluateJourney({...base, productionAccess: true}).gates.disposable_bridge, false);
++});
++
++test('work orders are inert and follow-up links the same handle', () => {
++  const first = JSON.parse(workOrder({requestId: 'r1', worker: 'inert'}));
++  assert.equal(first.tool, 'dalan_work_offer');
++  assert.equal(first.assignment.request_id, 'r1');
++  assert.equal(first.execution, 'none');
++  const follow = JSON.parse(workOrder({requestId: 'r2', worker: 'inert',
++    follow: {subagentId: 'sg_1', priorRequestId: 'r1'}}));
++  assert.equal(follow.tool, 'dalan_work_follow');
++  assert.equal(follow.subagent_id, 'sg_1');
++  assert.equal(follow.prior_request_id, 'r1');
++  assert.equal(follow.assignment.request_id, 'r2');
++  assert.match(operatorCommand(), /run --i-opt-in-owner-host-run/);
++});
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..cc9391d 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -64,6 +64,7 @@
+   "node --test src/owner-report-return.test.mjs src/a2a-owner-worker.test.mjs src/a2a-requester.test.mjs src/owner-wake-envelope.test.mjs src/owner-feed-cloud-events.test.mjs",
+   "node --test scripts/owner-http-v1-e2e.test.mjs src/owner-feed-cloud-events.socket.test.mjs",
+   "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs",
++  "node --test scripts/goose-owner-journey.test.mjs",
+   "node --test scripts/schema-subset-test.mjs",
+   "node scripts/schema-subset-length-test.mjs",
+   "node --test scripts/tool-registry-test.mjs",

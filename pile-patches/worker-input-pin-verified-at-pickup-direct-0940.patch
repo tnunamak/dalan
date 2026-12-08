@@ -1,0 +1,151 @@
+diff --git a/src/server.mjs b/src/server.mjs
+index 8ec1965..e2c6ab5 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -56,6 +56,7 @@ import { admitImplementation } from './check-readiness.mjs';
+ import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
+ import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
++import { pickupInputAvailability } from './input-pin-receipt.mjs';
+ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
+ import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
+ import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
+@@ -1093,7 +1094,7 @@ function compactPickupEntry(row) {
+ function compactClaimGrant(grant) {
+   if(!grant.claim_id||grant.error) return grant;
+   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at',
+-    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal'];
++    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','input_availability'];
+   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
+     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
+     guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
+@@ -1707,9 +1708,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       assertNewWorkOpen();
+       const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
+       const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
++      const inputAvailability=claimed.claim_id&&!claimed.terminal?pickupInputAvailability(row.assignment,retry||claimed.duplicate):null;
+       if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
+       const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+-      return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
++      return withAvailableChecks({...claimed,...(inputAvailability?{input_availability:inputAvailability}:{}),lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
+         heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
+         run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
+       }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+@@ -1930,6 +1932,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
+         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
++        if(e.pinned_source_unavailable===true)error.structuredContent={code:'pinned_source_unavailable',input_availability:{status:'unavailable',next_action:'restore_exact_worker_mirror'}};
+         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
+         return error;
+       }
+diff --git a/src/store.mjs b/src/store.mjs
+index 0bc23e2..8d95404 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import { qualifiedInputPin } from './input-pin-receipt.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+ import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+@@ -1888,7 +1889,7 @@ export class Store {
+   }
+   requireRepositoryReady(assignment,worker) {
+     if(!this.repositoryReady(assignment,worker))
+-      throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
++      throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE',pinned_source_unavailable:true});
+   }
+   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
+   submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined) {
+@@ -3578,7 +3579,13 @@ export class Store {
+       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
+       .filter(a=>a.caller_waiting===1||filler-- > 0);
+     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
+-    const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
++    const displayed=assignments.slice(0,50).map(a=>{
++      const assignment=JSON.parse(a.payload);
++      const pin=a.blocked?null:qualifiedInputPin(assignment);
++      return {kind:'assignment',request_id:a.request_id,title:assignment.brief.slice(0,160),created_at:a.created_at,
++        ...(pin?{qualified_input:pin}:{}),
++        ...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(assignment,a))};
++    });
+     if(batch||handoffExclusions!==null) return displayed;
+     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+     const resumeAssignment=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?');
+diff --git a/src/input-pin-receipt.mjs b/src/input-pin-receipt.mjs
+new file mode 100644
+index 0000000..92ee057
+--- /dev/null
++++ b/src/input-pin-receipt.mjs
+@@ -0,0 +1,18 @@
++import { assignmentInput } from './projects.mjs';
++
++// An offer names the Git tree it qualified, not a checkout grant, patch body or host path.
++export function qualifiedInputPin(assignment) {
++  try {
++    const { github_repo, base_sha, head_sha } = assignmentInput(assignment);
++    return { github_repo, base_sha, ...(head_sha ? { head_sha } : {}) };
++  } catch {
++    return null;
++  }
++}
++
++// The Store checks the mirror again inside a new claim. An exact retry adds no
++// authority and must not imply that the current mirror was checked again.
++export function pickupInputAvailability(assignment, retry = false) {
++  const subject = qualifiedInputPin(assignment);
++  return subject ? { ...subject, status: retry ? 'previously_verified' : 'mirror_verified' } : null;
++}
+diff --git a/src/input-pin-receipt.test.mjs b/src/input-pin-receipt.test.mjs
+new file mode 100644
+index 0000000..3cf56f1
+--- /dev/null
++++ b/src/input-pin-receipt.test.mjs
+@@ -0,0 +1,47 @@
++import assert from 'node:assert/strict';
++import { execFileSync } from 'node:child_process';
++import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { dirname, join } from 'node:path';
++import { test } from 'node:test';
++import { qualifiedInputPin, pickupInputAvailability } from './input-pin-receipt.mjs';
++import { mirrorPath, pinnedMirrorReady } from './projects.mjs';
++
++test('pickup names the exact pin but a retry does not claim new mirror verification', () => {
++  const input = { github_repo: 'fixture/pin', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) };
++  const job = { execution_scope: 'read-only', inputs: [{ ...input, input_patch: 'fixture-only body' }] };
++  assert.deepEqual(qualifiedInputPin(job), input);
++  assert.deepEqual(pickupInputAvailability(job), { ...input, status: 'mirror_verified' });
++  assert.deepEqual(pickupInputAvailability(job, true), { ...input, status: 'previously_verified' });
++  assert.equal(qualifiedInputPin({ ...job, inputs: [{ ...input, base_sha: 'main' }] }), null);
++});
++
++test('a commit object without its exact blob does not qualify a new pickup', () => {
++  const root = mkdtempSync(join(tmpdir(), 'dalan-pickup-pin-'));
++  const old = process.env.DALAN_WORKSPACE_ROOT;
++  process.env.DALAN_WORKSPACE_ROOT = root;
++  try {
++    const dir = join(root, 'source');
++    mkdirSync(dir);
++    const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
++    git('init', '-q');
++    writeFileSync(join(dir, 'readme.txt'), 'Disposable fixture\n');
++    git('add', 'readme.txt');
++    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
++    const base_sha = git('rev-parse', 'HEAD');
++    const github_repo = 'fixture/complete-pin';
++    const mirror = mirrorPath(github_repo, { worker: 'dot' });
++    mkdirSync(dirname(mirror), { recursive: true });
++    git('clone', '--bare', dir, mirror);
++    const job = { execution_scope: 'read-only', inputs: [{ github_repo, base_sha }] };
++    assert.equal(pinnedMirrorReady(job, 'dot'), true);
++    const blob = git('rev-parse', 'HEAD:readme.txt');
++    rmSync(join(mirror, 'objects', blob.slice(0, 2), blob.slice(2)));
++    assert.equal(execFileSync('git', ['-C', mirror, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), base_sha);
++    assert.equal(pinnedMirrorReady(job, 'dot'), false);
++  } finally {
++    if (old === undefined) delete process.env.DALAN_WORKSPACE_ROOT;
++    else process.env.DALAN_WORKSPACE_ROOT = old;
++    rmSync(root, { recursive: true, force: true });
++  }
++});

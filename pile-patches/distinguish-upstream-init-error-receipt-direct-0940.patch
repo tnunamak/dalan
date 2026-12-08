@@ -1,0 +1,86 @@
+diff --git a/scripts/fault-claim-reply-e2e.mjs b/scripts/fault-claim-reply-e2e.mjs
+index b9b2bda..3ba3590 100644
+--- a/scripts/fault-claim-reply-e2e.mjs
++++ b/scripts/fault-claim-reply-e2e.mjs
+@@ -14,6 +14,7 @@ import { join } from 'node:path';
+ import { tmpdir } from 'node:os';
+ import { fileURLToPath } from 'node:url';
+ import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
++import { requesterTransportReceipt } from '../src/requester-transport-receipt.mjs';
+ 
+ const repo = fileURLToPath(new URL('..', import.meta.url));
+ const seed = Number(process.env.CLAIM_REPLY_SEED ?? 20261007);
+@@ -156,6 +157,9 @@ async function recover(id, claimant, before, occupied) {
+   await start();
+   assert.deepEqual(inspect(id), before, 'restart changed durable claim/report state');
+   assert.equal(await count(), occupied, 'restart changed claimed_outer_count');
++  const receipt = requesterTransportReceipt({ method: 'tools/call', tool: 'claim' });
++  assert.equal(receipt.claim_certainty, 'unconfirmed');
++  assert.equal(receipt.next_action, 'reconcile_same_acquisition');
+   const retry = await tool('claim', { request_id: id, claimant, acquisition_id: acquisitionFor(id) });
+   assert.ok(retry.claim_id, JSON.stringify(retry));
+   assert.equal(retry.duplicate, before.claims.length === 1);
+diff --git a/src/requester-transport-receipt.mjs b/src/requester-transport-receipt.mjs
+new file mode 100644
+index 0000000..d7a1d4d
+--- /dev/null
++++ b/src/requester-transport-receipt.mjs
+@@ -0,0 +1,22 @@
++// Classify the request that failed, not the proxy's body. A bootstrap failure is
++// evidence an application claim has not been attempted; a sent claim with no
++// authoritative result is never declared declined.
++export function requesterTransportReceipt({ method, tool, status, contentType, bodyEmpty } = {}) {
++  const bootstrap = method === 'initialize' || method === 'server/discover';
++  const claim = method === 'tools/call' && tool === 'claim';
++  const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
++  const media = typeof contentType === 'string' ? contentType.split(';', 1)[0].trim().toLowerCase() : '';
++  const contentClass = httpStatus === null ? 'no_response'
++    : bodyEmpty === true ? 'empty'
++    : media === 'text/html' || media === 'application/xhtml+xml' ? 'html'
++    : media === 'application/json' || /^application\/[a-z0-9.-]+\+json$/u.test(media) ? 'json'
++    : media === 'text/event-stream' ? 'event_stream'
++    : 'other';
++  return {
++    method_phase: bootstrap ? 'initialization' : claim ? 'claim' : 'other_rpc',
++    http_status: httpStatus,
++    content_class: contentClass,
++    claim_certainty: bootstrap ? 'not_attempted' : claim ? 'unconfirmed' : 'not_applicable',
++    next_action: bootstrap ? 'retry_initialization' : claim ? 'reconcile_same_acquisition' : 'inspect_transport',
++  };
++}
+diff --git a/src/requester-transport-receipt.test.mjs b/src/requester-transport-receipt.test.mjs
+new file mode 100644
+index 0000000..0e91d18
+--- /dev/null
++++ b/src/requester-transport-receipt.test.mjs
+@@ -0,0 +1,30 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { requesterTransportReceipt } from './requester-transport-receipt.mjs';
++
++test('blank or HTML bootstrap 502 is distinct from a claim whose reply was lost', () => {
++  const common = {
++    method_phase: 'initialization', http_status: 502,
++    claim_certainty: 'not_attempted', next_action: 'retry_initialization',
++  };
++  assert.deepEqual(requesterTransportReceipt({ method: 'initialize', status: 502, bodyEmpty: true }),
++    { ...common, content_class: 'empty' });
++  assert.deepEqual(requesterTransportReceipt({ method: 'server/discover', status: 502, contentType: 'Text/HTML; charset=utf-8' }),
++    { ...common, content_class: 'html' });
++  const uncertainClaim = {
++    method_phase: 'claim', http_status: null, content_class: 'no_response',
++    claim_certainty: 'unconfirmed', next_action: 'reconcile_same_acquisition',
++  };
++  assert.deepEqual(requesterTransportReceipt({ method: 'tools/call', tool: 'claim' }), uncertainClaim);
++  assert.deepEqual(requesterTransportReceipt({ method: 'tools/call', tool: 'claim', status: 502, bodyEmpty: true }),
++    { ...uncertainClaim, http_status: 502, content_class: 'empty' });
++});
++
++test('receipt does not forward response media text or request details', () => {
++  const r = requesterTransportReceipt({ method: 'other label', tool: 'unused label', status: 502,
++    contentType: 'custom/opaque-label', body: 'ignored fixture body', url: 'ignored fixture location' });
++  assert.deepEqual(r, {
++    method_phase: 'other_rpc', http_status: 502, content_class: 'other',
++    claim_certainty: 'not_applicable', next_action: 'inspect_transport',
++  });
++});

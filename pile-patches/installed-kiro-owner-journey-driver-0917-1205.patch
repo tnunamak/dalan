@@ -1,0 +1,403 @@
+diff --git a/integrations/harnesses/kiro/README.md b/integrations/harnesses/kiro/README.md
+index b7ad915..d3328d4 100644
+--- a/integrations/harnesses/kiro/README.md
++++ b/integrations/harnesses/kiro/README.md
+@@ -19,3 +19,14 @@ into the generated agent; regenerate after changing either. No hooks.
+ Sources: https://kiro.dev/docs/cli/v3/agent-config/ ,
+ https://kiro.dev/docs/mcp/configuration/
+ Check: `node --test integrations/harnesses/kiro/dalan-contract.test.mjs`
++
++Installed qualification is opt-in and runs only on the owner host: with
++`kiro-cli` >= 3.3.0 installed and `KIRO_API_KEY` set (the temporary HOME
++cannot see a stored login), run
++`DALAN_KIRO_INSTALLED_JOURNEY=1 node integrations/harnesses/kiro/installed-journey.mjs`
++from a Dalan checkout. It uses a disposable bridge and temporary HOME,
++drives the installed CLI through offer, exact receipt/result recovery and a
++distinct follow-up on the same Dalan handle, and emits a typed unqualified
++result instead of a pass when the CLI, version, auth or bridge is
++unavailable. The package contract check alone is not installed
++qualification.
+diff --git a/integrations/harnesses/kiro/dalan-contract.test.mjs b/integrations/harnesses/kiro/dalan-contract.test.mjs
+index 5d98cda..c3262e9 100644
+--- a/integrations/harnesses/kiro/dalan-contract.test.mjs
++++ b/integrations/harnesses/kiro/dalan-contract.test.mjs
+@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+ import {existsSync,readFileSync} from 'node:fs';
+ import {join} from 'node:path';
++import {exactBytes,journeyPrompt,parseEnvelope,parseVersion,unqualified,versionAtLeast,MIN_KIRO_VERSION} from './installed-journey.mjs';
+ 
+ const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait'];
+ function sharedContract(){
+@@ -28,3 +29,20 @@ test('kiro agent is the dalan type with only its Dalan MCP server',()=>{
+   assert.doesNotMatch(a.prompt,/integrations\/harnesses\/shared/);
+   assert.deepEqual(a.tools,TOOLS.map(tool=>'@dalan/'+tool));
+ });
++
++test('installed journey driver is opt-in and fails typed without claiming a pass',()=>{
++  const driver=readFileSync(join(import.meta.dirname,'installed-journey.mjs'),'utf8');
++  assert.match(driver,/DALAN_KIRO_INSTALLED_JOURNEY/);
++  assert.doesNotMatch(driver,/trust-all-tools/);
++  assert.match(driver,/--require-mcp-startup/);
++  assert.match(driver,/mkdtempSync/);
++  assert.match(driver,/KIRO_API_KEY/);
++  assert.match(driver,/bridge_admin_socket_unavailable/);
++  assert.equal(unqualified('kiro_cli_not_found','x').qualified,false);
++  assert.equal(versionAtLeast(parseVersion('kiro-cli 3.3.0'),MIN_KIRO_VERSION),true);
++  assert.equal(versionAtLeast(parseVersion('3.2.9'),MIN_KIRO_VERSION),false);
++  const envelope=parseEnvelope('banner {"subagent_id":"sg_x","request_id":"r1","receipt_id":"rcpt","result":"a\\n"} tail');
++  assert.equal(envelope.result,'a\n');
++  assert.equal(exactBytes('a\n','a'),false);
++  assert.match(journeyPrompt({kind:'follow',assignment:{request_id:'r2'},subagentId:'sg_x',priorRequestId:'r1'}),/dalan_work_follow/);
++});
+diff --git a/integrations/harnesses/kiro/installed-journey.mjs b/integrations/harnesses/kiro/installed-journey.mjs
+new file mode 100644
+index 0000000..8588c39
+--- /dev/null
++++ b/integrations/harnesses/kiro/installed-journey.mjs
+@@ -0,0 +1,345 @@
++#!/usr/bin/env node
++// Opt-in installed Kiro qualification driver. This is NOT a package check:
++// it starts a disposable Dalan bridge, installs the shipped Kiro `dalan`
++// agent alone into a temporary HOME, and drives the real installed Kiro CLI
++// headlessly through offer -> wait/recover -> follow-up on the same Dalan
++// handle, binding the stored receipt and exact result bytes at each step.
++// Without the opt-in, the CLI, a supported version, or headless auth it
++// emits a typed unqualified result and claims no native pass.
++//
++// Owner-host command (from a Dalan checkout, with KIRO_API_KEY set):
++//   DALAN_KIRO_INSTALLED_JOURNEY=1 node integrations/harnesses/kiro/installed-journey.mjs
++import { spawn, execFile } from 'node:child_process';
++import { createHash, randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import net from 'node:net';
++import os from 'node:os';
++import path from 'node:path';
++import { beginPairing, DEMO_REDIRECT, workJob } from '../../../src/demo-worker.mjs';
++
++export const TOOLS = ['dalan_work_offer', 'dalan_work_recover', 'dalan_work_follow',
++  'dalan_work_questions', 'dalan_work_answer', 'dalan_wait'];
++// --trust-tools=@dalan/<tool> in a --no-interactive V3 run needs Kiro CLI 3.3.0+.
++export const MIN_KIRO_VERSION = [3, 3, 0];
++const WORKER = 'local';
++const repoRoot = path.resolve(import.meta.dirname, '../../..');
++const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
++
++export function parseVersion(text) {
++  const match = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '');
++  return match ? match.slice(1).map(Number) : null;
++}
++export function versionAtLeast(version, minimum) {
++  if (!version) return false;
++  for (let i = 0; i < 3; i++) {
++    if (version[i] !== minimum[i]) return version[i] > minimum[i];
++  }
++  return true;
++}
++export function unqualified(reason, detail, extra = {}) {
++  return { type: 'kiro_installed_journey', qualified: false, reason, detail, ...extra };
++}
++// The agent is told to answer with one JSON envelope; tolerate banner text
++// around it, but only accept an object carrying the terminal fields.
++export function parseEnvelope(text) {
++  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
++    let depth = 0, inString = false, escaped = false;
++    for (let i = start; i < text.length; i++) {
++      const ch = text[i];
++      if (inString) {
++        if (escaped) escaped = false;
++        else if (ch === '\\') escaped = true;
++        else if (ch === '"') inString = false;
++      } else if (ch === '"') inString = true;
++      else if (ch === '{') depth++;
++      else if (ch === '}' && --depth === 0) {
++        try {
++          const value = JSON.parse(text.slice(start, i + 1));
++          if (value && typeof value.receipt_id === 'string' && typeof value.result === 'string'
++            && typeof value.request_id === 'string' && typeof value.subagent_id === 'string') return value;
++        } catch { /* keep scanning */ }
++        break;
++      }
++    }
++  }
++  return null;
++}
++export const exactBytes = (a, b) => Buffer.from(a ?? '', 'utf8').equals(Buffer.from(b ?? '', 'utf8'));
++export function journeyPrompt({ kind, assignment, subagentId, priorRequestId }) {
++  const call = kind === 'follow'
++    ? `Call dalan_work_follow exactly once with subagent_id ${JSON.stringify(subagentId)}, `
++      + `prior_request_id ${JSON.stringify(priorRequestId)}, worker "local", execution "none", `
++      + `and this assignment: ${JSON.stringify(assignment)}`
++    : `Call dalan_work_offer exactly once with worker "local", execution "none", `
++      + `and this assignment: ${JSON.stringify(assignment)}`;
++  return [
++    'Qualification journey. Use only the dalan MCP tools; do not do the work locally.',
++    call + '.',
++    'Save the returned subagent_id and request_id. Then call dalan_wait with that request_id '
++      + 'and timeout_seconds 120, repeating until status is finished.',
++    'Then call dalan_work_recover with the saved subagent_id and request_id.',
++    'Your final answer must be exactly one JSON object and nothing else: '
++      + '{"subagent_id":<saved subagent_id>,"request_id":<saved request_id>,'
++      + '"receipt_id":<report receipt_id>,"result":<exact report result string>}. '
++      + 'Copy the result string byte for byte; do not trim, reflow or summarize it.',
++  ].join('\n');
++}
++
++class JourneyError extends Error {
++  constructor(reason, detail, exitCode = 1) { super(detail); this.reason = reason; this.exitCode = exitCode; }
++}
++const unavailable = (reason, detail) => new JourneyError(reason, detail, 2);
++
++function run(command, args, { env, cwd, timeoutMs = 30_000 } = {}) {
++  return new Promise(resolve => {
++    execFile(command, args, { env, cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
++      (error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr, error }));
++  });
++}
++function resolveExecutable(name, env) {
++  if (name.includes('/')) return fs.existsSync(name) ? path.resolve(name) : null;
++  for (const dir of (env.PATH ?? '').split(path.delimiter)) {
++    const candidate = path.join(dir || '.', name);
++    try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch { /* keep looking */ }
++  }
++  return null;
++}
++const freePort = () => new Promise((resolve, reject) => {
++  const probe = net.createServer();
++  probe.once('error', reject);
++  probe.listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
++});
++
++async function startBridge({ root, redact }) {
++  const home = path.join(root, 'bridge-home');
++  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
++  const port = await freePort();
++  const baseEnv = {
++    PATH: process.env.PATH, LANG: process.env.LANG ?? 'C.UTF-8', HOME: home, DALAN_HOME: home,
++    DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_ENABLE_WORKSPACE: '1',
++    DALAN_WORKSPACE_ROOT: path.join(home, 'workspace'),
++    DALAN_MIN_FREE_BYTES: String(256 * 2 ** 20), DALAN_PORT: String(port),
++  };
++  const dalanBin = path.join(repoRoot, 'bin/dalan.mjs');
++  const dalan = async args => {
++    const result = await run(process.execPath, [dalanBin, ...args], { env: baseEnv, cwd: repoRoot });
++    if (result.code !== 0) {
++      throw unavailable('bridge_command_failed',
++        `dalan ${args.slice(0, 2).join(' ')} failed: ${redact((result.stderr || result.stdout).trim()).slice(0, 500)}`);
++    }
++    return result.stdout;
++  };
++  await dalan(['init', '--worker', WORKER, '--enable-workspace', '--public-url', `http://127.0.0.1:${port}`]);
++  const logFile = path.join(home, 'server.log');
++  const log = fs.openSync(logFile, 'w', 0o600);
++  const server = spawn(process.execPath, [path.join(repoRoot, 'src/server.mjs')],
++    { env: baseEnv, cwd: repoRoot, stdio: ['ignore', log, log] });
++  fs.closeSync(log);
++  let exited = false;
++  server.once('exit', () => { exited = true; });
++  const stop = async () => {
++    if (!exited) { server.kill('SIGTERM'); await Promise.race([new Promise(r => server.once('exit', r)), sleep(5000)]); }
++    if (!exited) server.kill('SIGKILL');
++  };
++  try {
++    for (let waited = 0; !/MCP listening/.test(fs.readFileSync(logFile, 'utf8')); waited += 100) {
++      if (exited || waited > 20_000) {
++        const tail = redact(fs.readFileSync(logFile, 'utf8').trim().split('\n').slice(-5).join('\n')).slice(0, 800);
++        throw unavailable(/EACCES|EPERM|admin.*socket|socket.*bind/i.test(tail)
++          ? 'bridge_admin_socket_unavailable' : 'bridge_start_failed',
++          `disposable bridge did not start; last log lines: ${tail}`);
++      }
++      await sleep(100);
++    }
++    const configDir = path.join(home, '.config/dot-bridge');
++    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
++    if (!secret) throw unavailable('bridge_start_failed', 'disposable bridge wrote no path secret');
++    redact.secret = secret;
++    const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
++    await dalan(['connect', 'allow-callback', 'http://127.0.0.1/callback']);
++    await dalan(['connect', 'start', '--worker', WORKER]);
++    const pairing = await beginPairing(mcpUrl, {});
++    await dalan(['connect', 'approve', pairing.code, '--worker', WORKER,
++      '--confirm-redirect', DEMO_REDIRECT, '--replace']);
++    const token = await pairing.complete();
++    const getJob = async requestId => {
++      const result = await run(process.execPath, [dalanBin, 'get', requestId, '--json'],
++        { env: baseEnv, cwd: repoRoot });
++      if (result.code !== 0) return null;
++      try { return JSON.parse(result.stdout); } catch { return null; }
++    };
++    return { home, port, mcpUrl, token, getJob, stop };
++  } catch (error) {
++    await stop();
++    if (error instanceof JourneyError) throw error;
++    throw unavailable('bridge_connection_unavailable', redact(error.message).slice(0, 500));
++  }
++}
++
++async function kiroPhase({ kiroBin, env, cwd, prompt, requestId, report, bridge, redact, timeoutMs }) {
++  const args = ['chat', '--v3', '--no-interactive', '--agent', 'dalan', '--require-mcp-startup',
++    `--trust-tools=${TOOLS.map(tool => `@dalan/${tool}`).join(',')}`, prompt];
++  const child = spawn(kiroBin, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
++  let stdout = '', stderr = '';
++  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
++  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
++  const exited = new Promise(resolve => child.once('exit', code => resolve(code)));
++  const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
++  // The inert synthetic work is finished by the paired demo worker as soon as
++  // the native entry has actually reached the disposable bridge.
++  let worker = null, childDone = false;
++  exited.then(() => { childDone = true; });
++  while (!childDone && !worker) {
++    const job = await bridge.getJob(requestId);
++    if (job && job.status !== 'finished') {
++      worker = workJob(bridge.mcpUrl, bridge.token, requestId, { claimant: 'kiro-journey-demo', report });
++      worker.catch(() => {});
++    } else if (job?.status === 'finished') break;
++    else await sleep(500);
++  }
++  const code = await exited;
++  clearTimeout(timer);
++  if (worker) await worker.catch(error => {
++    throw new JourneyError('synthetic_worker_failed', redact(error.message).slice(0, 500));
++  });
++  if (code !== 0) {
++    throw new JourneyError('kiro_run_failed',
++      `kiro-cli exited ${code}: ${redact(stderr.trim()).slice(0, 800)}`);
++  }
++  const envelope = parseEnvelope(stdout);
++  if (!envelope) {
++    throw new JourneyError('envelope_missing',
++      `kiro-cli returned no receipt/result envelope: ${redact(stdout.trim()).slice(0, 800)}`);
++  }
++  const stored = await bridge.getJob(requestId);
++  if (envelope.request_id !== requestId || stored?.status !== 'finished'
++    || envelope.receipt_id !== stored.report?.receipt_id
++    || !exactBytes(envelope.result, stored.report?.result)
++    || !exactBytes(stored.report?.result, report)) {
++    throw new JourneyError('receipt_or_result_mismatch',
++      'agent envelope does not bind the stored receipt and exact result bytes');
++  }
++  return envelope;
++}
++
++export async function main(env = process.env) {
++  const secrets = [env.KIRO_API_KEY].filter(Boolean);
++  const redact = text => {
++    let out = String(text ?? '');
++    for (const secret of [...secrets, redact.secret].filter(Boolean)) out = out.split(secret).join('<redacted>');
++    return out;
++  };
++  if (env.DALAN_KIRO_INSTALLED_JOURNEY !== '1') {
++    return { code: 2, body: unqualified('opt_in_required',
++      'set DALAN_KIRO_INSTALLED_JOURNEY=1 to run the installed Kiro journey') };
++  }
++  if (Number(process.versions.node.split('.')[0]) < 24) {
++    return { code: 2, body: unqualified('node_version_unsupported',
++      `dalan requires Node >=24, this is ${process.versions.node}`) };
++  }
++  const kiroBin = resolveExecutable(env.KIRO_CLI_BIN || 'kiro-cli', env);
++  if (!kiroBin) {
++    return { code: 2, body: unqualified('kiro_cli_not_found',
++      'kiro-cli is not on PATH (or set KIRO_CLI_BIN to the installed executable)') };
++  }
++  const versionRun = await run(kiroBin, ['--version'], { env });
++  const kiroVersion = parseVersion(versionRun.stdout + versionRun.stderr);
++  if (!versionAtLeast(kiroVersion, MIN_KIRO_VERSION)) {
++    return { code: 2, body: unqualified('kiro_version_unsupported',
++      `kiro-cli ${kiroVersion?.join('.') ?? 'unknown'}; need >=${MIN_KIRO_VERSION.join('.')} `
++      + 'for --v3 headless --trust-tools=@dalan/<tool>', { kiro: { executable: kiroBin, version: kiroVersion?.join('.') ?? null } }) };
++  }
++  if (!env.KIRO_API_KEY) {
++    return { code: 2, body: unqualified('kiro_auth_unavailable',
++      'KIRO_API_KEY is not set; the temporary HOME cannot see a stored login, '
++      + 'so headless auth must come from KIRO_API_KEY') };
++  }
++  const agent = JSON.parse(fs.readFileSync(
++    path.join(import.meta.dirname, 'agents/dalan.json'), 'utf8'));
++  if (agent.name !== 'dalan' || agent.includeMcpJson !== false
++    || agent.mcpServers?.dalan?.command !== 'dalan'
++    || JSON.stringify(agent.mcpServers.dalan.args) !== '["mcp"]'
++    || JSON.stringify(agent.tools) !== JSON.stringify(TOOLS.map(tool => `@dalan/${tool}`))) {
++    return { code: 2, body: unqualified('package_agent_mismatch',
++      'shipped Kiro dalan agent does not declare exactly the six Dalan MCP tools') };
++  }
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-kiro-journey-'));
++  let bridge = null;
++  try {
++    const kiroHome = path.join(root, 'kiro-home');
++    const workspace = path.join(root, 'workspace');
++    const binDir = path.join(root, 'bin');
++    fs.mkdirSync(path.join(kiroHome, '.kiro/agents'), { recursive: true, mode: 0o700 });
++    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
++    fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
++    // Install the shipped agent alone, globally in the temporary HOME, and put
++    // the actual native dalan package on PATH as the `dalan` it invokes.
++    fs.copyFileSync(path.join(import.meta.dirname, 'agents/dalan.json'),
++      path.join(kiroHome, '.kiro/agents/dalan.json'));
++    const shim = path.join(binDir, 'dalan');
++    fs.writeFileSync(shim,
++      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} `
++      + `${JSON.stringify(path.join(repoRoot, 'bin/dalan.mjs'))} "$@"\n`, { mode: 0o700 });
++    const dalanVersion = (await run(shim, ['--version'], { env })).stdout.trim();
++    bridge = await startBridge({ root, redact });
++    const kiroEnv = {
++      PATH: `${binDir}${path.delimiter}${env.PATH ?? ''}`, HOME: kiroHome,
++      DALAN_HOME: bridge.home, KIRO_API_KEY: env.KIRO_API_KEY,
++      LANG: env.LANG ?? 'C.UTF-8', TMPDIR: root,
++    };
++    const timeoutMs = Number(env.DALAN_KIRO_JOURNEY_TIMEOUT_MS) || 600_000;
++    const suffix = randomUUID().slice(0, 8);
++    const phases = [];
++    let handle = null, prior = null;
++    for (const kind of ['offer', 'follow']) {
++      const requestId = `kiro-journey-${kind}-${suffix}`;
++      const report = `kiro installed journey ${kind}: exact ✓\nsecond line  \n`;
++      const assignment = {
++        schema_version: 1, request_id: requestId,
++        brief: `Return the exact phrase for the ${kind} synthetic qualification job. `
++          + 'Do not read files, run commands or call external services.',
++        inputs: [], expected_output: 'The exact synthetic phrase.',
++        execution_scope: 'read-only',
++      };
++      const envelope = await kiroPhase({
++        kiroBin, env: kiroEnv, cwd: workspace, requestId, report, bridge, redact, timeoutMs,
++        prompt: journeyPrompt({ kind, assignment, subagentId: handle, priorRequestId: prior }),
++      });
++      if (handle && envelope.subagent_id !== handle) {
++        throw new JourneyError('handle_mismatch', 'follow-up did not stay on the same Dalan handle');
++      }
++      handle = envelope.subagent_id;
++      prior = requestId;
++      phases.push({
++        request_id: requestId, subagent_id: envelope.subagent_id,
++        receipt_id: envelope.receipt_id,
++        result_sha256: createHash('sha256').update(envelope.result, 'utf8').digest('hex'),
++      });
++    }
++    return {
++      code: 0,
++      body: {
++        type: 'kiro_installed_journey', qualified: true,
++        kiro: { executable: kiroBin, version: kiroVersion.join('.') },
++        dalan_version: dalanVersion, agent: 'dalan', tools: TOOLS,
++        original: phases[0], follow_up: phases[1],
++        same_handle: true, exact_result_bytes: true,
++        ...(env.DALAN_KIRO_KEEP_HOME === '1' ? { kept_home: root } : {}),
++      },
++    };
++  } catch (error) {
++    if (error instanceof JourneyError) {
++      return { code: error.exitCode, body: unqualified(error.reason, redact(error.message)) };
++    }
++    return { code: 1, body: unqualified('journey_failed', redact(error.message).slice(0, 800)) };
++  } finally {
++    await bridge?.stop();
++    if (env.DALAN_KIRO_KEEP_HOME !== '1') fs.rmSync(root, { recursive: true, force: true });
++  }
++}
++
++if (import.meta.main) {
++  const { code, body } = await main();
++  process.stdout.write(`${JSON.stringify(body)}\n`);
++  process.exitCode = code;
++}

@@ -1,0 +1,64 @@
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index c9204c1..83884fe 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -205,7 +205,10 @@ const codeSecretName=/(?:^|\/)(?:credentials?|secrets?|private[-_.]?key|recovery
+ // Password stores are secret material by name in any form.
+ const passwordName=/(?:^|\/)(?:\.?htpasswd|shadow|[^/]*passw(?:or)?ds?(?:\.[^/]*)?)$/i;
+ const secretDirectory=/(?:^|\/)(?:secrets?|credentials?)\//i;
+-const hardName=file=>passwordName.test(file)||(codeFile.test(file)?alwaysHard.test(file)||codeSecretName.test(file)||secretDirectory.test(file):hardPath.test(file));
++// Name only the narrow TypeScript operations, not generic password stores.
++const passwordVerificationSource=/(?:^|\/)(?:verify|check|validate)[-_.]password(?:[-_.](?:test|spec))?\.tsx?$/i;
++const hardName=file=>(passwordName.test(file)&&!passwordVerificationSource.test(file))||
++  (codeFile.test(file)?alwaysHard.test(file)||codeSecretName.test(file)||secretDirectory.test(file):hardPath.test(file));
+ // The soft rule reads the file name only: a directory named for what its code does (provider-auth/, unified-auth-data-access/)
+ // marks no secret. The hard rules still read every segment (secrets/, .ssh/).
+ // A name without an extension is usually a directory (add-agent-authored-connectors): only the credential-token pattern applies.
+diff --git a/src/scope-password-source.test.mjs b/src/scope-password-source.test.mjs
+new file mode 100644
+index 0000000..e1d64bb
+--- /dev/null
++++ b/src/scope-password-source.test.mjs
+@@ -0,0 +1,42 @@
++import assert from 'node:assert/strict';
++import {execFileSync} from 'node:child_process';
++import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join,dirname} from 'node:path';
++import {test} from 'node:test';
++import {pinnedScopedSource} from './workspace.mjs';
++import {isSensitiveRepoPath,withheldRepoPath,isSourceExemptionPath} from './submission-policy.mjs';
++import {registerSecret} from './redaction.mjs';
++
++test('password verification code is selectable but stores, protected paths and secret bytes are not',async()=>{
++  const root=await mkdtemp(join(tmpdir(),'scope-password-source-'));
++  const safe='src/verify-password.ts',opaque='src/check-password.ts';
++  const abandoned='src/passwords.json',protectedFile='credentials/verify-password.ts';
++  const ownerExcluded='src/validate-password.ts',fixture='fixture-secret-marker-only';
++  const contents='export const mode = "fixture";\n';
++  registerSecret(fixture);
++  const files={[safe]:contents,[opaque]:`const demonstration="${fixture}";\n`,[abandoned]:'{}\n',
++    [protectedFile]:contents,[ownerExcluded]:contents,'src/.env.fixture':'INERT=1\n','src/object.key':'inert\n'};
++  const git=(...args)=>execFileSync('git',['-C',root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],
++    {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
++  try {
++    git('init','-q');
++    for(const [file,bytes] of Object.entries(files)){
++      const target=join(root,file);await mkdir(dirname(target),{recursive:true});await writeFile(target,bytes);
++    }
++    git('add','.');git('commit','-qm','fixture');const pin=git('rev-parse','HEAD');
++    assert.equal(isSensitiveRepoPath(safe),false);
++    assert.equal(isSensitiveRepoPath('src/password.ts'),true);
++    assert.equal(isSensitiveRepoPath('src/passwords.ts'),true);
++    assert.equal(isSensitiveRepoPath('src/verify-password.sql'),true);
++    assert.equal(withheldRepoPath(protectedFile),true);
++    assert.equal(withheldRepoPath(safe,['src']),true);
++    assert.equal(isSourceExemptionPath(safe),false,'host source exemption has not been broadened');
++    const assignment={schema_version:1,request_id:'fixture_scope_src',brief:'Read fixture source.',expected_output:'One answer',
++      inputs:[{github_repo:'fixture/example',base_sha:pin}],execution_scope:'read-only',scope_paths:Object.keys(files),
++      scope_excluded:[{path:ownerExcluded,reason:'fixture owner exclusion'}]};
++    const {manifest,blobs}=pinnedScopedSource(root,assignment);
++    assert.deepEqual(manifest.files.map(x=>x.path),[safe]);
++    assert.equal(blobs.get(safe).toString(),contents);
++  } finally { await rm(root,{recursive:true,force:true}); }
++});

@@ -1,0 +1,81 @@
+diff --git a/scripts/claim-hint-server-test.mjs b/scripts/claim-hint-server-test.mjs
+index 22ebef7..4a87490 100644
+--- a/scripts/claim-hint-server-test.mjs
++++ b/scripts/claim-hint-server-test.mjs
+@@ -47,6 +47,24 @@ test_H0338();
+   assert.equal(capacity(4,4,1),'claim with next=1 now');
+   assert.equal(capacity(0,1,4,1),'claim with next=1 now');
+   assert.match(capacity(3,1,0),/No ready queued work/);
++  const summary=(name,reply,{paused=false,ready=3,available=2,slots=2}={})=>runInNewContext(source.slice(start,end)
++    +'\nname==="error"?claimErrorPickupReply(reply):batchCapacityReply(name,reply,{worker:"dot",subject:"fixture"},undefined,undefined,slots)',{
++    name,reply,slots,describePullOffer,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
++    store:{batchClaimRoom:()=>({free_lanes:available,ready:Array.from({length:ready},()=>({})),available}),paused:()=>paused},
++  });
++  for(const name of ['list_pending','claim','finish']) {
++    for(const reply of [{},{claims:[{claim_id:'fixture'}]}])
++      assert.match(summary(name,reply).pickup_summary,/2 free lanes; 3 eligible ready jobs; batch claim 2 additional jobs/);
++  }
++  assert.match(summary('finish',{next_job:{request_id:'granted',claim_id:'existing'}},{slots:2}).pickup_summary,/batch claim 1 additional job/);
++  assert.match(summary('finish',{}, {ready:0}).pickup_summary,/0 eligible ready jobs; batch claim 0 additional jobs.*No ready queued work/);
++  assert.match(summary('claim',{}, {paused:true}).pickup_summary,/batch claim 0 additional jobs.*Claims are paused/);
++  assert.match(summary('claim',{}, {available:0}).pickup_summary,/0 free lanes.*finish one/);
++  const prior={code:'claim_retry_same_acquisition',claim_state:'queued_no_grant',retry:'same_acquisition_id'};
++  const typed=summary('error',{structuredContent:prior,content:[{type:'text',text:'fixed typed response'}],isError:true});
++  assert.equal(typed.structuredContent.code,prior.code);
++  assert.match(typed.structuredContent.pickup_summary,/verified still queued.*same acquisition_id/);
++  assert.match(summary('error',{isError:true,content:[]}).content[0].text,/Claim state unknown/);
+ 
+   let at=0;
+   const signals=[];
+diff --git a/src/server.mjs b/src/server.mjs
+index 27caa5a..2fd84c7 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1098,12 +1098,29 @@ function compactClaimGrant(grant) {
+     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
+     guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
+ }
++function claimErrorPickupReply(reply) {
++  const detail=reply.structuredContent??{};
++  const typed=detail.code==='claim_retry_same_acquisition'&&detail.retry==='same_acquisition_id';
++  const summary=typed&&detail.claim_state==='queued_no_grant'
++    ? 'The assignment was verified still queued without a grant. Retry the exact claim with the same acquisition_id.'
++    :typed&&detail.claim_state==='original_grant_observed'
++      ? 'The original grant was observed. Retry the exact claim with the same acquisition_id.'
++      : 'Claim state unknown. Reconcile the named job before retrying with the same acquisition_id.';
++  return {...reply,structuredContent:{...detail,pickup_summary:summary},content:[...(reply.content??[]),{type:'text',text:summary}]};
++}
+ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
+   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
+   const recordListing=name==='list_pending'&&!!callId;
+   if(!batchClaimProfile) {
+     if(recordListing) logPendingReply(reply,principal,callId);
+-    return reply;
++    if(name==='progress')return reply;
++    const {worker,subject}=principal;
++    const state=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
++    const free=state.free_lanes,ready=state.queued;
++    const reason=quiescing()?restartQuiesceText:store.paused()?'Claims are paused; check again later.':
++      free===0?'All lanes are full; finish held work before claiming more.':
++      ready===0?'No eligible ready work.':'This route does not offer batch claims; use eligible exact IDs only.';
++    return {...reply,pickup_summary:`${free} free lanes; ${ready} eligible ready jobs; batch claim 0 additional jobs. ${reason}`};
+   }
+   if(name==='list_pending'&&Array.isArray(reply.assignments)) {
+     const assignments=reply.assignments.map(compactPickupEntry);
+@@ -1139,6 +1156,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
+     arguments:{next:recommended_claims,...(acquisition_id&&worker?{claimant:worker,acquisition_id}:{})},
+     guidance:'Use this batch call. Replay the same arguments on an uncertain reply. Use a fresh acquisition_id for a new batch.'}:null;
+   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,...(name==='list_pending'?{claim_offer:evidence}:{})};
++  if(name!=='progress')response.pickup_summary=`${free_lanes} free lanes; ${ready_queued} eligible ready jobs; batch claim ${recommended_claims} additional job${recommended_claims===1?'':'s'}. ${action}`;
+   if(recordListing) {
+     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
+@@ -1934,7 +1952,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
+         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
+         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
+-        return error;
++        return p.name==='claim'?claimErrorPickupReply(error):error;
+       }
+     }
+     case 'events/list': return {events:[event]};

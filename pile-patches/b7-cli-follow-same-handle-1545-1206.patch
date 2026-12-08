@@ -1,0 +1,165 @@
+diff --git a/bin/dalan.mjs b/bin/dalan.mjs
+index f324aac..db7e846 100755
+--- a/bin/dalan.mjs
++++ b/bin/dalan.mjs
+@@ -66,8 +66,8 @@ if (help) {
+     }
+     process.argv.splice(2, 2, 'submit', '--revises', id);
+   }
+-  if (command === 'offer') {
+-    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3));
++  if (command === 'offer' || command === 'follow') {
++    await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow'});
+   } else if (READ_API_COMMANDS.includes(command)) {
+     (await import('../src/read-api.mjs')).readMain(command, process.argv.slice(3), os.homedir());
+   } else await import('./dot-worker.mjs');
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 75edeed..1eb8aec 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -55,6 +55,9 @@ export const COMMANDS = [
+   { name: 'offer', group: 'everyday', summary: 'Offer work with one selected local text file',
+     usage: 'dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none --json',
+     detail: ['Uses the current bridge and the local operator-configured requester root. The owner route validates the selected evidence. JSON output contains work IDs or a typed refusal, never the attachment.'] },
++  { name: 'follow', group: 'everyday', summary: 'Follow up with the same Dalan subagent',
++    usage: 'dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json',
++    detail: ['Use the subagent and request IDs printed by the earlier offer.', 'Choose a distinct request ID for the follow-up. It keeps the selected worker and can include one selected local text file.', 'If a reply is uncertain, look up that exact request ID before retrying.'] },
+   { name: 'submit', group: 'everyday', summary: 'Queue a job for a worker', usage: 'dalan submit (--file PATH | --stdin | --brief TEXT) [options]',
+     detail: ['Queues a job. Give it a JSON assignment (request_id, inputs, brief, ...) or, with --brief, plain text for a question that needs no files.', 'Prints the request ID.', '',
+       'Options:', '  --file PATH | --stdin | --brief TEXT', '                            where the job comes from (exactly one). --brief makes a read-only job with', '                            no repository from TEXT, used exactly as typed', '  --eligible LIST           route one read-only result to explicit workers; job needs valid_until', '  --policy PATH             JSON routing policy and optional destination_revisions', `                            pool setup and worker flow: ${docsUrl('docs/pull-queue.md')}`, '  --worker NAME             queue for a named worker (default: the profile\'s only worker;', '                            required when the profile has several)',
+diff --git a/src/requester-evidence-offer.mjs b/src/requester-evidence-offer.mjs
+index 9994099..6ccca6c 100644
+--- a/src/requester-evidence-offer.mjs
++++ b/src/requester-evidence-offer.mjs
+@@ -23,6 +23,26 @@ export function parseEvidenceOffer(argv) {
+     options.get('--execution')!=='none'||!workerName.test(options.get('--worker')))return null;
+   return {file:options.get('--file'),local_context_file:options.get('--context-file'),worker:options.get('--worker'),execution:'none'};
+ }
++const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json';
++export function parseEvidenceFollow(argv) {
++  const [handle,prior,...rest]=argv;
++  if(!subagentId.test(handle??'')||!requestId.test(prior??''))return null;
++  const flags=new Map();
++  const allowed=new Set(['--file','--request-id','--brief','--context-file','--execution']);
++  for(let i=0;i<rest.length;i++){
++    const flag=rest[i];
++    if(flags.has(flag))return null;
++    if(flag==='--json'){flags.set(flag,true);continue;}
++    if(!allowed.has(flag))return null;
++    const value=rest[++i];
++    if(typeof value!=='string'||!value.trim()||value.startsWith('-')||value.includes('\0'))return null;
++    flags.set(flag,value);
++  }
++  if(!flags.has('--json')||(flags.has('--execution')&&flags.get('--execution')!=='none'))return null;
++  const file=flags.get('--file'), id=flags.get('--request-id'), brief=flags.get('--brief');
++  if(file?(id!==undefined||brief!==undefined):(!requestId.test(id??'')||!brief||id===prior))return null;
++  return {handle,prior,file,id,brief,local_context_file:flags.get('--context-file'),execution:'none'};
++}
+ function readAssignment(file) {
+   const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+   try {
+@@ -46,18 +66,25 @@ function readAssignment(file) {
+ export async function requesterEvidenceOffer(argv, {
+   work=async (name,args)=>(await import('./mcp-stdio.mjs')).localRequesterWork(name,args),
+   read=readAssignment,
++  follow=false,
+ }={}) {
+-  const flags=parseEvidenceOffer(argv);
+-  if(!flags)return {exitCode:2,value:{code:'invalid_offer_arguments',error:usage,request_certainty:'not_sent'}};
++  const flags=follow?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
++  if(!flags)return {exitCode:2,value:{code:follow?'invalid_follow_arguments':'invalid_offer_arguments',error:follow?followUsage:usage,request_certainty:'not_sent'}};
+   let assignment;
+-  try { assignment=read(flags.file); } catch {
++  try {
++    assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
++    if(follow&&assignment.request_id===flags.prior)throw new Error('same request');
++  } catch {
+     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
+   }
+   let result;
+   try {
+-    result=await work('dalan_work_offer',{
+-      assignment,local_context_file:flags.local_context_file,require_local_context:true,
+-      worker:flags.worker,execution:flags.execution,
++    result=await work(follow?'dalan_work_follow':'dalan_work_offer',{
++      assignment,execution:flags.execution,
++      ...(follow?{
++        subagent_id:flags.handle,prior_request_id:flags.prior,
++        ...(flags.local_context_file?{local_context_file:flags.local_context_file,require_local_context:true}:{}),
++      }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
+     });
+   } catch {
+     return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
+@@ -72,7 +99,7 @@ export async function requesterEvidenceOffer(argv, {
+       'The offer was refused. No new work was created.';
+     return {exitCode:1,value:{code,request_certainty,error}};
+   }
+-  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')){
++  if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(follow&&reply.subagent_id!==flags.handle)){
+     return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
+   }
+   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
+@@ -82,8 +109,8 @@ export async function requesterEvidenceOffer(argv, {
+     ...(reply.duplicate===true?{duplicate:true}:{})}};
+ }
+ 
+-export async function requesterEvidenceOfferMain(argv) {
+-  const {exitCode,value}=await requesterEvidenceOffer(argv);
++export async function requesterEvidenceOfferMain(argv,options) {
++  const {exitCode,value}=await requesterEvidenceOffer(argv,options);
+   (exitCode===0?process.stdout:process.stderr).write(JSON.stringify(value)+'\n');
+   process.exitCode=exitCode;
+ }
+diff --git a/scripts/requester-evidence-follow.test.mjs b/scripts/requester-evidence-follow.test.mjs
+new file mode 100644
+index 0000000..843fa32
+--- /dev/null
++++ b/scripts/requester-evidence-follow.test.mjs
+@@ -0,0 +1,47 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
++
++const handle='sg_'+'a'.repeat(43);
++const prior='fixture_prior_done';
++const next='fixture_follow_new';
++const briefArgs=[handle,prior,'--request-id',next,'--brief','Summarize the same work.','--json'];
++const success=(duplicate=false)=>({structuredContent:{subagent_id:handle,request_id:next,status:'queued',selected_worker:'muse',cli_receipt:'saved',duplicate}});
++test('CLI follow keeps the supplied handle, inherits worker, and reuses exact owner intent',async()=>{
++  const calls=[];
++  for(const duplicate of [false,true]){
++    const r=await requesterEvidenceOffer(briefArgs,{follow:true,work:async(name,body)=>{calls.push({name,body});return success(duplicate);}});
++    assert.equal(r.exitCode,0);
++    assert.equal(r.value.subagent_id,handle);
++    assert.equal(r.value.selected_worker,'muse');
++    assert.equal(r.value.cli_receipt,'saved');
++    assert.equal(r.value.duplicate,duplicate||undefined);
++  }
++  assert.deepEqual(calls[0],calls[1]);
++  assert.equal(calls[0].name,'dalan_work_follow');
++  assert.equal(calls[0].body.prior_request_id,prior);
++  assert.equal(calls[0].body.assignment.request_id,next);
++  assert.equal(calls[0].body.subagent_id,handle);
++  assert.equal(calls[0].body.worker,undefined);
++});
++test('file and optional evidence are explicit; no output copies the evidence',async()=>{
++  const args=[handle,prior,'--file','assignment.json','--context-file','next.md','--json'];
++  const r=await requesterEvidenceOffer(args,{follow:true,read:()=>({request_id:next}),work:async(name,body)=>{
++    assert.equal(name,'dalan_work_follow');
++    assert.equal(body.local_context_file,'next.md');
++    assert.equal(body.require_local_context,true);
++    return {...success(),content:[{type:'text',text:'do not expose fixture'}]};
++  }});
++  assert.equal(r.exitCode,0);
++  assert.ok(!JSON.stringify(r).includes('do not expose fixture'));
++});
++test('malformed or self-follow fails locally; mismatched receipt stays uncertain',async()=>{
++  for(const args of [['invalid',...briefArgs.slice(1)],[handle,prior,'--request-id',prior,'--brief','again','--json']]){
++    const r=await requesterEvidenceOffer(args,{follow:true,work:async()=>assert.fail('must not offer')});
++    assert.equal(r.value.request_certainty,'not_sent');
++  }
++  const mismatch=await requesterEvidenceOffer(briefArgs,{follow:true,work:async()=>({structuredContent:{...success().structuredContent,subagent_id:'sg_'+'b'.repeat(43)}})});
++  assert.equal(mismatch.value.request_certainty,'unconfirmed');
++  const foreign=await requesterEvidenceOffer(briefArgs,{follow:true,work:async()=>({isError:true,structuredContent:{code:'owner_access_unavailable',request_certainty:'not_sent'}})});
++  assert.equal(foreign.value.request_certainty,'not_sent');
++});

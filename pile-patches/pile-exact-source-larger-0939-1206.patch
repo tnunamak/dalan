@@ -1,0 +1,225 @@
+diff --git a/src/requester-local-context.mjs b/src/requester-local-context.mjs
+--- a/src/requester-local-context.mjs
++++ b/src/requester-local-context.mjs
+@@ -4,7 +4,7 @@
+ import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
+ import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+ 
+-export const requesterLocalContextMaxBytes = 64 * 1024;
++export const requesterLocalContextMaxBytes = 256 * 1024;
+ const maxBytes = requesterLocalContextMaxBytes;
+ export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
+ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+diff --git a/src/work-order.mjs b/src/work-order.mjs
+--- a/src/work-order.mjs
++++ b/src/work-order.mjs
+@@ -79,7 +79,7 @@
+ export function reasonsFromError(error) {
+   const message = String(error?.message ?? error);
+   if(error?.code==='context_too_large'||message==='context_too_large')
+-    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:'selected local text is over 65,536 UTF-8 bytes',fix:'select a smaller Markdown or text file'}];
++    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${requesterLocalContextMaxBytes.toLocaleString('en-US')} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
+   const out = [];
+   const lines = message.split('\n');
+   if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -25,7 +25,7 @@
+ import { writeAtomic } from './as-files.mjs';
+ import { serviceHomeFor } from './default-home.mjs';
+ import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+-import { captureRequesterLocalContext, withRequesterLocalContext } from './requester-local-context.mjs';
++import { captureRequesterLocalContext, requesterLocalContextMaxBytes, withRequesterLocalContext } from './requester-local-context.mjs';
+ import { sensitivePolicyPaths } from './submission-policy.mjs';
+ import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
+ 
+@@ -473,7 +473,7 @@
+         catch(e) {
+           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
+           throw unavailable(code,code==='context_too_large'
+-            ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
++            ? `Select Markdown or text up to ${requesterLocalContextMaxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
+             : 'The selected local text could not be shared. No request was submitted.');
+         }
+       }
+diff --git a/src/requester-usable-briefs.test.mjs b/src/requester-usable-briefs.test.mjs
+--- a/src/requester-usable-briefs.test.mjs
++++ b/src/requester-usable-briefs.test.mjs
+@@ -3,7 +3,7 @@
+ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+ import {join} from 'node:path';
+-import {captureRequesterLocalContext,decodeRequesterLocalContext,withRequesterLocalContext} from './requester-local-context.mjs';
++import {captureRequesterLocalContext,decodeRequesterLocalContext,requesterLocalContextMaxBytes,withRequesterLocalContext} from './requester-local-context.mjs';
+ import {validateSubmission} from './submission-policy.mjs';
+ import {Store} from './store.mjs';
+ import {redactOutput} from './redaction.mjs';
+@@ -12,13 +12,13 @@
+ 
+ const base={schema_version:1,request_id:'fixture-long-context',brief:'The note mentions /home/example/paper.md and .env as prose.',inputs:[],
+   execution_scope:'read-only',expected_output:'one finding'};
+-test('64 KiB exact selection and inert filename references preserve authorized owner work',()=>{
++test('Exact byte-limit selection and inert filename references preserve authorized owner work',()=>{
+   const root=mkdtempSync(join(tmpdir(),'dalan-inert-brief-'));
+   const make=selection=>captureRequesterLocalContext({root,selection,localRequester:true,
+     policy:{excludedPaths:[],credentialPathTerms:[]}});
+   try{
+     const seed='This is a note about /home/example/example.md and .env, not files to open.\r\n';
+-    const text=seed+'z'.repeat(65536-Buffer.byteLength(seed));
++    const text=seed+'z'.repeat(requesterLocalContextMaxBytes-Buffer.byteLength(seed));
+     writeFileSync(join(root,'example.md'),text);writeFileSync(join(root,'secrets.txt'),'benign fixture');
+     writeFileSync(join(root,'too-large.md'),text+'z');
+     const snap=make('example.md');
+@@ -29,7 +29,7 @@
+     assert.throws(()=>validateSubmission(wire),/brief|sensitive/);
+     const validated=validateSubmission(wire,{privateOwnerProse:true});
+     assert.deepEqual(decodeRequesterLocalContext(validated.brief),snap);
+-    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,65536);
++    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,requesterLocalContextMaxBytes);
+     assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).over_by.brief,0);
+     assert(accountBytes(wire,validated).over_by.brief>0);
+     assert.throws(()=>validateSubmission({...wire,brief:wire.brief+'bad'},{privateOwnerProse:true}),x=>x.code==='context_too_large');
+@@ -49,7 +49,7 @@
+     let calls=0;
+     const requester=createRequesterWorkRoute({call:()=>{calls++;throw Error('wire should not open');},credential:()=>{throw Error('owner should not resolve');},capture:make});
+     return requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true})
+-      .then(r=>{assert.equal(r.structuredContent.code,'context_too_large');assert.match(r.structuredContent.error,/65,536/);assert.equal(calls,0);});
++      .then(r=>{assert.equal(r.structuredContent.code,'context_too_large');assert(r.structuredContent.error.includes(requesterLocalContextMaxBytes.toLocaleString('en-US')));assert.equal(calls,0);});
+   }finally{rmSync(root,{recursive:true,force:true});}
+ });
+ 
+diff --git a/scripts/continuing-requester-cli.test.mjs b/scripts/continuing-requester-cli.test.mjs
+--- a/scripts/continuing-requester-cli.test.mjs
++++ b/scripts/continuing-requester-cli.test.mjs
+@@ -19,7 +19,7 @@
+ import { harness } from './fault-cancel-finish-e2e.mjs';
+ import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+ import { ownerToken } from '../src/owner-capability.mjs';
+-import { decodeRequesterLocalContext } from '../src/requester-local-context.mjs';
++import { decodeRequesterLocalContext, requesterLocalContextMaxBytes } from '../src/requester-local-context.mjs';
+ 
+ test('selected local text through actual stdio and owner socket survives replay and follow-up', { timeout: 55_000 }, async()=>{
+   const h=await harness('continuing-text',{legacyHome:true,isolatedServiceHome:true});
+@@ -32,7 +32,7 @@
+   const first='fixture_continuing_initial',follow='fixture_continuing_follow';
+   const choice='Plan.md',opening='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
+   const intro=opening+'Discuss /home/operator/review.md and .env only as prose.\r\n';
+-  const text=intro+'x'.repeat(65536-Buffer.byteLength(intro));
++  const text=intro+'x'.repeat(requesterLocalContextMaxBytes-Buffer.byteLength(intro));
+   const options={assignment:{request_id:first,schema_version:1,brief:'Summarize these notes.',
+     inputs:[],execution_scope:'read-only',expected_output:'One result'},require_local_context:true};
+   async function rpc(name,args) {
+@@ -136,3 +136,57 @@
+     assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
+   } finally { await h.close(); }
+ });
++
++test('selected large exact text reaches an ordinary worker over the requester wire', {timeout:55000}, async()=>{
++  const h=await harness('continuing-large-text',{legacyHome:true,isolatedServiceHome:true});
++  const root=join(h.home,'context');
++  const env={PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,
++    DOT_ACP_SECRET_FILE:join(h.home,'owner-fixture'),DALAN_REQUESTER_CONTEXT_ROOT:root};
++  function options(request_id,local_context_file) {
++    return {assignment:{schema_version:1,request_id,brief:'Summarize this synthetic source fixture.',
++      inputs:[],execution_scope:'read-only',expected_output:'One finding.'},
++      local_context_file,require_local_context:true};
++  }
++  async function call(args) {
++    const cp=spawn(process.execPath,['bin/dalan.mjs','mcp'],{env,stdio:['pipe','pipe','pipe']});
++    const stop=setTimeout(()=>cp.kill('SIGKILL'),12000);
++    try {
++      let stdout='';
++      cp.stdout.setEncoding('utf8').on('data',v=>stdout+=v);
++      cp.stderr.resume();
++      cp.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
++        params:{name:'dalan_work_offer',arguments:args}})+'\n');
++      const [status]=await once(cp,'close');
++      assert.equal(status,0,'requester process did not complete');
++      return JSON.parse(stdout).result;
++    } finally { clearTimeout(stop); }
++  }
++  const content=n=>{
++    const seed='Café ☕\r\nA synthetic note.\t\n';
++    return seed+'x'.repeat(n-Buffer.byteLength(seed));
++  };
++  try {
++    await mkdir(root,{recursive:true});
++    await h.start();
++    for(const [id,n] of [['fixture_packet_mid',192*1024],['fixture_packet_boundary',256*1024]]) {
++      const file=id+'.md',expected=content(n);
++      await writeFile(join(root,file),expected);
++      const offered=await call(options(id,file));
++      assert.equal(offered?.structuredContent?.request_id,id,offered?.structuredContent?.code);
++      const lease=await h.tool('claim',{request_id:id,claimant:'fixture runner'});
++      assert.equal(Boolean(lease.claim_id),true,'worker did not receive the named job');
++      const exact=await h.tool('get',{request_id:id,claim_id:lease.claim_id});
++      const received=decodeRequesterLocalContext(exact.assignment.brief);
++      assert.equal(received?.manifest.byte_length,n);
++      assert.equal(received?.manifest.sha256,createHash('sha256').update(expected).digest('hex'));
++      assert.equal(received?.text===expected,true,'the worker text changed on the wire');
++      await h.tool('finish',{request_id:id,claim_id:lease.claim_id,outcome:'completed',result:'Fixture finished.'});
++    }
++    const rejected='fixture_packet_over';
++    await writeFile(join(root,'over.md'),content(256*1024+1));
++    const refusal=await call(options(rejected,'over.md'));
++    assert.equal(refusal?.structuredContent?.code,'context_too_large');
++    assert.match(refusal.structuredContent.error,/262,144/);
++    assert.equal(h.inspect(s=>s.hasAssignment(rejected)),false);
++  } finally { await h.close(); }
++});
+diff --git a/src/requester-context-larger-unit.test.mjs b/src/requester-context-larger-unit.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/requester-context-larger-unit.test.mjs
+@@ -0,0 +1,50 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {captureRequesterLocalContext,decodeRequesterLocalContext,requesterLocalContextMaxBytes,withRequesterLocalContext} from './requester-local-context.mjs';
++import {validateSubmission} from './submission-policy.mjs';
++import {Store} from './store.mjs';
++import {createRequesterWorkRoute} from './mcp-stdio.mjs';
++import {accountBytes} from './work-order.mjs';
++import {redactOutput} from './redaction.mjs';
++
++test('larger selected text preserves exact bytes in requester serialization and worker projection', async()=>{
++ const root=mkdtempSync(join(tmpdir(),'context-unit-'));
++ const db=new Store(':memory:');
++ const base={schema_version:1,brief:'Summarize the synthetic sample.',inputs:[],execution_scope:'read-only',expected_output:'One finding.'};
++ const capture=selection=>captureRequesterLocalContext({root,selection,localRequester:true,policy:{excludedPaths:[],credentialPathTerms:[]}});
++ const textFor=n=>{const seed='Café ☕\r\nLine two.\t\n';return seed+'z'.repeat(n-Buffer.byteLength(seed));};
++ try {
++   assert.equal(requesterLocalContextMaxBytes,256*1024);
++   for(const [request_id,b] of [['fixture_packet_mid',192*1024],['fixture_packet_boundary',256*1024]]){
++     const txt=textFor(b),name=request_id+'.md';writeFileSync(join(root,name),txt);
++     const snapshot=capture(name);
++     const wire=JSON.parse(JSON.stringify(withRequesterLocalContext({...base,request_id},snapshot)));
++     const validated=validateSubmission(wire,{privateOwnerProse:true});
++     const preview=accountBytes(wire,validated,{privateOwnerProse:true});
++     assert.equal(preview.selected_context_bytes,b);
++     assert.equal(preview.selected_context_limit,requesterLocalContextMaxBytes);
++     assert.equal(preview.over_by.brief,0);
++     db.submit(validated,{mode:'none'},null,'fixture owner',false);
++     const claim=db.claim(request_id,'fixture worker','fixture subject',4);
++     const response=JSON.parse(JSON.stringify(redactOutput(claim)));
++     const worker=decodeRequesterLocalContext(response.assignment.brief);
++     assert.equal(worker.text===txt,true);
++     assert.equal(worker.manifest.byte_length,b);
++     assert.equal(worker.manifest.sha256,createHash('sha256').update(txt).digest('hex'));
++   }
++   const tooLarge='fixture_packet_over';
++   writeFileSync(join(root,'over.md'),textFor(requesterLocalContextMaxBytes+1));
++   let calls=0;
++   const route=createRequesterWorkRoute({capture,call:()=>{calls++;throw Error('would reach transport');},
++     credential:()=>{throw Error('no request should resolve');}});
++   const reply=await route('dalan_work_offer',{assignment:{...base,request_id:tooLarge},local_context_file:'over.md',require_local_context:true});
++   assert.equal(reply.structuredContent.code,'context_too_large');
++   assert.match(reply.structuredContent.error,/262,144/);
++   assert.equal(calls,0);
++   assert.equal(db.hasAssignment(tooLarge),false);
++ } finally {db.db.close();rmSync(root,{recursive:true,force:true});}
++});

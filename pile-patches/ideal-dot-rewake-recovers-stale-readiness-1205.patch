@@ -1,0 +1,118 @@
+diff --git a/src/store.mjs b/src/store.mjs
+index 4374f4a..e2ed3f8 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -2736,8 +2736,10 @@ export class Store {
+     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
+     const observed=this.db.prepare('SELECT observed_at,free_lanes FROM ordinary_rewake_capacity WHERE worker=? AND subject=? AND connection_id=?')
+       .get(sub.worker,sub.principal,connection?.connection_id??'');
+-    if(!observed||observed.free_lanes<1||observed.observed_at>now||
+-      now-observed.observed_at>Math.min(300_000,cadence+60_000))return false;
++    if(!connection?.connection_id||observed?.observed_at>now)return false;
++    const recent=observed&&now-observed.observed_at<=Math.min(300_000,cadence+60_000);
++    // Fresh negative feedback vetoes this wake. Silence does not veto verified capacity on the exact live connection.
++    if((recent&&observed.free_lanes<1)||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)<=0)return false;
+     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
+     if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
+     const approved=this.destinationApproval(id);
+@@ -2809,10 +2811,12 @@ export class Store {
+       const last=lastWake.get(sub.id).at;
+       if(last&&rewakeMs&&now-Date.parse(last)<rewakeMs) continue;
+       const eligible=this.rewakeCandidates(sub.id,limits);
+-      if(!eligible.length||this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,eligible[0].request_id)<=0) continue;
+-      const id=eligible[0].request_id, strict=this.ordinaryRewake(sub,id);
+-      if(strict&&!this.ordinaryRewakeEligible(sub,id,limits))continue;
+-      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
++      const selected=eligible.find(({request_id:id})=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,undefined,id)>0&&
++        (!this.ordinaryRewake(sub,id)||this.ordinaryRewakeEligible(sub,id,limits)));
++      if(!selected)continue;
++      const id=selected.request_id,strict=this.ordinaryRewake(sub,id);
++      const ordered=selected===eligible[0]?eligible:[selected,...eligible.filter(row=>row!==selected)];
++      const eventId=this.queueEvent(id,sub,true,this.queueHeadTitle(ordered,this.subscriptionFreeLanes(sub,limits.laneCapacity??6)),'rewake');
+       if(!eventId)continue;
+       if(strict)this.db.prepare(`INSERT INTO assignment_reannouncements(request_id,subscription_id,count,last_announced_at,next_due_at)
+         VALUES(?,?,1,?,?) ON CONFLICT(request_id,subscription_id) DO UPDATE SET
+@@ -2858,7 +2862,7 @@ export class Store {
+     if(this.capacityHoldUntil(sub.worker)) return 'the worker reported a capacity denial; waiting for a slot';
+     if(!this.rewakeCandidates(row.subscription_id).some(x=>x.request_id===row.request_id)) return 'head no longer eligible';
+     if(this.ordinaryRewake(sub,row.request_id)&&!this.ordinaryRewakeEligible(sub,row.request_id,this.limits,{eventId:row.id}))
+-      return 'original delivery or recent capacity is not verified';
++      return 'original delivery or current capacity is not verified';
+     return null;
+   }
+   subscribe(id, url, secret, expires, principal='local-principal',worker='dot',connection=null) {
+diff --git a/src/worker-rewake.test.mjs b/src/worker-rewake.test.mjs
+index 149bcd1..9deaa3c 100644
+--- a/src/worker-rewake.test.mjs
++++ b/src/worker-rewake.test.mjs
+@@ -17,11 +17,15 @@ function fixture(t){
+   store.subscribe(sub,'https://inert-rewake.invalid/hook','synthetic-fixture-key',
+     new Date(now+3600000).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
+   const p={schema_version:1,request_id:request,expected_output:'exact fixture',brief:'synthetic authorized caller work',inputs:[],execution_scope:'read-only'};
+-  store.submit(p,{mode:'none'},null,'fixture-owner',false,null,'normal',null,p,null,'dot','worker','worker',
+-    null,null,null,null,null,null,null,null,null,null,true);
+-  const list=()=>store.db.prepare("SELECT * FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid").all(request);
++  const submit=id=>{
++    const assignment={...p,request_id:id};
++    store.submit(assignment,{mode:'none'},null,'fixture-owner',false,null,'normal',null,assignment,null,'dot','worker','worker',
++      null,null,null,null,null,null,null,null,null,null,true);
++  };
++  submit(request);
++  const list=(id=request)=>store.db.prepare("SELECT * FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid").all(id);
+   const observe=(freeLanes,connectionId=connection)=>store.recordOrdinaryRewakeCapacity({worker:'dot',subject,connectionId,freeLanes,accepting:true});
+-  return {get store(){return store},tick:()=>store.reannounceQueued().announced, list, observe, advance:ms=>{now+=ms;},
++  return {get store(){return store},tick:()=>store.reannounceQueued().announced, list, submit, observe, advance:ms=>{now+=ms;},
+     closeReopen(){store.db.close();store=new Store(file,options);}, revoke(){live=false;}};
+ }
+ test('lost callback acknowledgement does not generate another wake across restart',t=>{
+@@ -51,13 +55,12 @@ test('lost callback acknowledgement does not generate another wake across restar
+   assert.equal(receiver.size,2);
+   assert.equal(f.store.ordinaryRewakeStatus().generations_for_retained_jobs,1);
+ });
+-test('no recent free capacity, wrong connection, and concurrent claim/revocation never start the re-wake',t=>{
++test('fresh zero, wrong connection, and concurrent claim/revocation never start the re-wake',t=>{
+   const f=fixture(t), item=f.list()[0];
+   const dispatched=f.store.startAttempt(item.id,null);
+   assert(dispatched);
+   f.store.finishAttempt(item.id,dispatched.attempt_id,'delivered');
+   f.advance(100_000);
+-  assert.equal(f.tick(),0);
+   f.observe(0);assert.equal(f.tick(),0);
+   f.observe(3,'other-connection');assert.equal(f.tick(),0);
+   f.observe(3);assert.equal(f.tick(),1);
+@@ -67,3 +70,35 @@ test('no recent free capacity, wrong connection, and concurrent claim/revocation
+   assert.equal(f.store.startAttempt(queued.id,null),null);
+   f.revoke();assert.equal(f.tick(),0);
+ });
++for(const useExpired of [false,true]) test(`free exact connection may re-wake after ${useExpired?'expired':'absent'} poll evidence`,t=>{
++  const f=fixture(t), initial=f.list()[0], sent=f.store.startAttempt(initial.id,null);
++  assert(sent);
++  f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
++  if(useExpired) f.observe(3);
++  f.advance(301_000);
++  assert.equal(f.tick(),1);
++  const retry=f.list().at(-1);
++  assert.notEqual(retry.id,initial.id);
++  f.observe(0);
++  assert.equal(f.store.startAttempt(retry.id,null),null,'fresh explicit zero stops send');
++});
++
++test('a delayed head cannot starve another eligible assignment on the same connection',t=>{
++  const f=fixture(t),second='fixture_second_job';
++  f.advance(10);
++  f.submit(second);
++  for(const id of [request,second]){
++    const initial=f.list(id)[0], sent=f.store.startAttempt(initial.id,null);
++    assert(sent);
++    f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
++  }
++  f.advance(100_000);
++  f.observe(2);
++  f.store.db.prepare('INSERT INTO assignment_reannouncements VALUES(?,?,?,?,?)')
++    .run(request,sub,1,f.store.stamp(),f.store.nowMs()+120_000);
++  assert.equal(f.tick(),1);
++  assert.equal(f.list(request).length,1);
++  const retry=f.list(second).at(-1);
++  assert.equal(JSON.parse(retry.body).data.request_id,second);
++  assert.equal(retry.wake_kind,'rewake');
++});

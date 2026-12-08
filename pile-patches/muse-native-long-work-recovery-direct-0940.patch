@@ -1,0 +1,125 @@
+diff --git a/scripts/dalan-mcp-test.mjs b/scripts/dalan-mcp-test.mjs
+index a01fb4a..6e4dc5c 100644
+--- a/scripts/dalan-mcp-test.mjs
++++ b/scripts/dalan-mcp-test.mjs
+@@ -17,6 +17,15 @@ import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS }
+ import { DatabaseSync } from 'node:sqlite';
+ import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+ 
++if(process.argv.includes('--muse-long-fixture-only')) {
++  const {checkMuseLongContinuing}=await import('./muse-long-continuing-fixture.mjs');
++  for(const harness of ['Claude Code','Codex']) {
++    await checkMuseLongContinuing(harness);
++    console.log(`PASS ${harness} contract fixture: recover one long Muse offer and link one follow-up`);
++  }
++  process.exit(0);
++}
++
+ // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
+ if(process.argv.includes('--continuing-fixture-only')) {
+   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
+diff --git a/scripts/muse-long-continuing-fixture.mjs b/scripts/muse-long-continuing-fixture.mjs
+new file mode 100644
+index 0000000..5cd8844
+--- /dev/null
++++ b/scripts/muse-long-continuing-fixture.mjs
+@@ -0,0 +1,99 @@
++import assert from 'node:assert/strict';
++import { createRequesterWorkRoute, handleFrame } from '../src/mcp-stdio.mjs';
++
++const elapsed = 31 * 60_000;
++
++// A disposable owner models an execution that outlives the parent's bounded wait.
++// The real stdio dispatch is used; no installed agent, bridge process or model runs.
++export async function checkMuseLongContinuing(harness) {
++  const tag = harness.toLowerCase().replaceAll(' ', '_');
++  const ids = { original: `fixture_muse_${tag}_original`, follow: `fixture_muse_${tag}_follow` };
++  let now = 1_800_000_000_000;
++  const ownerSecret = 'local qualification fixture';
++  const jobs = new Map();
++  const writes = [];
++  let handle;
++  let sequence = 0;
++  const call = async (route, { method, token, payload }) => {
++    assert.equal(token, ownerSecret);
++    const url = new URL(route, 'http://fixture.invalid');
++    if (url.pathname === '/subagent') {
++      if (!jobs.size) throw Object.assign(new Error('subagent_unavailable'), { http_status: 400 });
++      assert.equal(url.searchParams.get('id'), handle);
++      return { subagent_id: handle, work: [...jobs.values()] };
++    }
++    if (url.pathname === '/submit') {
++      assert.equal(method, 'POST');
++      writes.push(payload);
++      assert.equal(payload.worker, 'muse');
++      assert.equal(payload.command_key, payload.assignment.request_id);
++      handle ??= payload.subagent_id;
++      assert.equal(payload.subagent_id, handle);
++      const job = {
++        request_id: payload.assignment.request_id, subagent_id: handle, status: 'claimed',
++        selected_worker: 'muse', started_at: now,
++      };
++      jobs.set(job.request_id, job);
++      return job;
++    }
++    if (url.pathname === '/get') {
++      assert.equal(method, 'GET');
++      assert.equal(url.searchParams.get('peek'), '1');
++      const job = jobs.get(url.searchParams.get('id'));
++      assert.ok(job);
++      return job;
++    }
++    throw new Error('unexpected fixture owner route');
++  };
++  const open = () => {
++    const requesterWork = createRequesterWorkRoute({ call, credential: () => ownerSecret });
++    return async (name, args) => {
++      const frame = await handleFrame({ jsonrpc: '2.0', id: ++sequence, method: 'tools/call',
++        params: { name, arguments: args } }, { requesterWork });
++      assert.equal(frame.error, undefined);
++      assert.equal(frame.result.isError, undefined);
++      assert.ok(!JSON.stringify(frame).includes(ownerSecret));
++      return frame.result.structuredContent;
++    };
++  };
++  const assignment = { request_id: ids.original, schema_version: 1, inputs: [], execution_scope: 'read-only',
++    expected_output: 'The exact sample result', brief: 'Review the synthetic sample.' };
++  const first = await open()('dalan_work_offer', { assignment, worker: 'muse' });
++  const key = JSON.parse(JSON.stringify({ subagent_id: first.subagent_id, request_id: first.request_id }));
++  assert.equal(first.selected_worker, 'muse');
++  assert.equal(key.request_id, ids.original);
++
++  // A new requester session (the parent has returned pending) sees the same open job.
++  now += 20_000;
++  const pending = await open()('dalan_work_recover', key);
++  assert.equal(pending.status, 'claimed');
++  assert.equal(pending.subagent_id, key.subagent_id);
++  assert.equal(pending.report, undefined);
++  assert.equal(writes.length, 1, 'recover must not offer again');
++
++  now += elapsed;
++  const original = jobs.get(ids.original);
++  assert(now - original.started_at > 30 * 60_000);
++  const exact = 'Completed disposable review.\nKeep whitespace and cafés unchanged.\n';
++  const report = { receipt_id: `fixture_${tag}_receipt`, result: exact, outcome: 'completed' };
++  jobs.set(ids.original, { ...original, status: 'finished', report });
++  // Recover in another fresh session without any in-process requester state.
++  const completed = await open()('dalan_work_recover', key);
++  assert.equal(completed.request_id, key.request_id);
++  assert.equal(completed.subagent_id, key.subagent_id);
++  assert.equal(completed.selected_worker, 'muse');
++  assert.equal(completed.report.receipt_id, report.receipt_id);
++  assert.equal(completed.report.result, exact);
++  assert.equal(writes.length, 1, 'completed recovery must not offer again');
++
++  const follow = await open()('dalan_work_follow', {
++    subagent_id: key.subagent_id, prior_request_id: key.request_id, worker: 'muse',
++    assignment: { ...assignment, request_id: ids.follow, brief: 'One follow-up to the synthetic review.' },
++  });
++  assert.equal(follow.subagent_id, key.subagent_id);
++  assert.equal(follow.request_id, ids.follow);
++  assert.equal(writes.length, 2);
++  assert.equal(writes[1].follows.prior_id, ids.original);
++  assert.equal(writes[1].subagent_id, key.subagent_id);
++  assert.equal(writes.filter(item => item.assignment.request_id === ids.original).length, 1);
++}

@@ -1,0 +1,305 @@
+diff --git a/src/lifecycle.mjs b/src/lifecycle.mjs
+index 66f80ba..a4e03f1 100644
+--- a/src/lifecycle.mjs
++++ b/src/lifecycle.mjs
+@@ -6,7 +6,7 @@ import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKin
+ // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
+ export const controlTypes=['detach','interrupt_foreground','withdraw_work','revoke_grant'];
+ export const controlOutcomes=['done','confirmed','unknown'];
+-export const lifecycleTypes=['queued','claimed','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held',...controlTypes];
++export const lifecycleTypes=['queued','claimed','work_started','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held',...controlTypes];
+ export const retentionDays=90;
+ // Two consecutive claim activity events no more than this far apart count as working time (see docs/usage.md, "Metrics").
+ export const activeGapMs=20*60000;
+diff --git a/src/server.mjs b/src/server.mjs
+index 4c6babd..acb0d10 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -866,7 +866,7 @@ function waitSummary(requestId, attention=null) {
+   const report = status==='finished' ? row.report : null;
+   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL} : {};
+   const advice=lifecycleAdvice({...row,...failure,status});
+-  return {status,request_id:requestId,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
++  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+ }
+ function notifyAttachedWaiter(requestId) {
+   const waiter=waiters.get(requestId);
+diff --git a/src/store.mjs b/src/store.mjs
+index f8fd6ef..1fba83c 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {collectWorkTiming,summarizeWorkTiming,WORK_TIMING_TYPES} from './work-timing.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+ import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+@@ -2611,7 +2612,10 @@ export class Store {
+       const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+         ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
+         WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
+-      if(first.changes)continuingEvent(this.db,id,'started',at,claim);
++      if(first.changes){
++        this.lifecycle(id,'work_started','system',null,claim);
++        continuingEvent(this.db,id,'started',at,claim);
++      }
+     }
+ 
+   }); }
+@@ -2963,7 +2967,11 @@ export class Store {
+     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
+     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
+     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
+-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
++    const workTiming=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
++      FROM lifecycle_events WHERE request_id=? AND source='live' AND type IN (${WORK_TIMING_TYPES}) ORDER BY id`).all(id);
++    const timing=summarizeWorkTiming(collectWorkTiming(workTiming),id,a.status);
++
++    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events:this.db.prepare("SELECT type,at,actor,reason FROM lifecycle_events WHERE request_id=? ORDER BY id").all(id),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+   }
+   // D9: store the worker's own run receipts in the report transaction.
+   recordWorkerRuns(id,claimId,{runs,run_limit}) {
+diff --git a/src/worker-adoption-report.mjs b/src/worker-adoption-report.mjs
+index c7b0169..773e21b 100644
+--- a/src/worker-adoption-report.mjs
++++ b/src/worker-adoption-report.mjs
+@@ -1,9 +1,9 @@
++import {attemptKey,collectWorkTiming,WORK_TIMING_TYPES} from './work-timing.mjs';
+ const ms=value=>typeof value==='number'?value:Date.parse(value??'');
+ const workers=['dot','muse'];
+ const workerSet=new Set(workers);
+-const endings=new Set(['completed','cancelled','abandoned','detach','revoke_grant','withdraw_work']);
+ const isProbe=id=>/^release_probe_[a-f0-9]{44}$/.test(id);
+-const identity=(row)=>JSON.stringify([row.request_id,row.claim_id,row.epoch]);
++const identity=attemptKey;
+ const dayMs=86_400_000;
+ const elapsed=(a,b)=>Math.max(0,b-a);
+ const clean=Math.round;
+@@ -16,27 +16,17 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
+   const output=Object.fromEntries(workers.map(w=>[w,{claimed_ms:0,attributed_closed_attempts:0,attributed_active_attempts:0,unknown_attempt_ends:0}]));
+   const byJob=new Map(jobs.map(j=>[j.request_id,j]));
+   const active=new Map(claims.filter(c=>c.state==='active').map(c=>[identity(c),c]));
+-  const started=new Map(), terminal=new Map(), finalJob=new Map();
+-  for(const e of events){
+-    if(e.source!=='live'||!Number.isFinite(ms(e.at)))continue;
+-    const at=ms(e.at),k=identity(e);
+-    if(e.type==='claimed'&&e.claim_id&&Number.isInteger(e.epoch)){
+-      const prior=started.get(k);
+-      if(!prior||at<ms(prior.at))started.set(k,e);
+-    }
+-    if(endings.has(e.type)&&(!['detach','revoke_grant','withdraw_work'].includes(e.type)||e.outcome==='done')){
+-      if(e.claim_id)terminal.set(k,Math.min(terminal.get(k)??Infinity,at));
+-      if(['completed','cancelled','withdraw_work'].includes(e.type))finalJob.set(e.request_id,Math.min(finalJob.get(e.request_id)??Infinity,at));
+-    }
+-  }
+   const fleetFiller=new Set(handoffs.filter(h=>h.kind==="fleet_filler"&&typeof h.request_id==="string").map(h=>h.request_id));
+-  const grouped=new Map();let excluded=0,unattributed=0;
+-  for(const [key,entry] of started){
+-    const begin=ms(entry.at), job=byJob.get(entry.request_id), worker=entry.worker;
++  const grouped=new Map(), observed=new Map();let excluded=0,unattributed=0;
++  const timing=collectWorkTiming(events);
++  for(const row of Object.values(output))Object.assign(row,{observed_substantive_ms:0,unknown_substantive_starts:0});
++  const add=(groups,key,lo,hi)=>{ if(hi>lo){const list=groups.get(key)??[];list.push([lo,hi]);groups.set(key,list);} };
++  for(const [requestId,attempts] of timing.byJob)for(const entry of attempts){
++    const key=entry.key, begin=entry.claimed, job=byJob.get(requestId), worker=entry.worker;
+     if(!workerSet.has(worker)||begin>=end)continue;
+-    const claim=active.get(key), seenEnd=Math.min(terminal.get(key)??Infinity,finalJob.get(entry.request_id)??Infinity);
++    const claim=active.get(key), seenEnd=entry.end;
+     if(seenEnd<=start)continue;
+-    if(isProbe(entry.request_id)||job?.classification==='fleet_filler'||fleetFiller.has(entry.request_id)){excluded++;continue;}
++    if(isProbe(requestId)||job?.classification==='fleet_filler'||fleetFiller.has(requestId)){excluded++;continue;}
+     if(job?.caller_waiting!==1||!job?.owner_bound){unattributed++;continue;}
+     // Active time is a lease interval, not evidence someone was computing.
+     // An old attempt without a known close or current active lease stays unknown.
+@@ -46,17 +36,23 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
+     const lo=Math.max(start,begin), hi=Math.min(end,close);
+     if(hi<=lo)continue;
+     output[worker][Number.isFinite(seenEnd)?'attributed_closed_attempts':'attributed_active_attempts']++;
+-    const groupKey=JSON.stringify([worker,entry.request_id]),group=grouped.get(groupKey)??[];
+-    group.push([lo,hi]);grouped.set(groupKey,group);
++    const groupKey=JSON.stringify([worker,requestId]);
++    add(grouped,groupKey,lo,hi);
++    const substantive=entry.started;
++    if(!Number.isFinite(substantive))output[worker].unknown_substantive_starts++;
++    else add(observed,groupKey,Math.max(lo,substantive),hi);
+   }
+-  for(const [k,intervals] of grouped){
++  for(const [groups,field] of [[grouped,'claimed_ms'],[observed,'observed_substantive_ms']])for(const [k,intervals] of groups){
+     const worker=JSON.parse(k)[0];
+     intervals.sort((a,b)=>a[0]-b[0]);
+     let lo=intervals[0][0],hi=intervals[0][1],total=0;
+     for(const [a,b] of intervals.slice(1)){if(a>hi){total+=elapsed(lo,hi);lo=a;hi=b;}else hi=Math.max(hi,b);}
+-    output[worker].claimed_ms+=total+elapsed(lo,hi);
++    output[worker][field]+=total+elapsed(lo,hi);
++  }
++  for(const row of Object.values(output)){
++    row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
++    row.observed_substantive_slot_hours=clean(row.observed_substantive_ms/3600)/1000;
+   }
+-  for(const row of Object.values(output))row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
+   const counts={observed_eligible:0,verified_dalan:0,observed_local:0,unknown_route:0,denominator:null};
+   const unique=new Map();
+   for(const row of handoffs){
+@@ -86,8 +82,8 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
+     OR EXISTS(SELECT 1 FROM continuing_subagent_jobs s WHERE s.request_id=a.request_id) AS offer
+     FROM assignments a`).all().map(j=>({request_id:j.request_id,caller_waiting:j.caller_waiting,owner_bound:j.bound===1,durable_offer:j.offer===1}));
+   const events=db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
+-    FROM lifecycle_events WHERE source='live' AND type IN ('claimed','completed','cancelled','abandoned','detach','revoke_grant','withdraw_work')
++    FROM lifecycle_events WHERE source='live' AND type IN (${WORK_TIMING_TYPES})
+     AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
+-  const claims=db.prepare("SELECT request_id,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
++  const claims=db.prepare("SELECT request_id,worker,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
+   return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
+ }
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+index eb86dbe..4adc80e 100644
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -13,7 +13,7 @@ test('crossing and concurrent claims, known replay exclusions and unknown covera
+     event('alpha','x',1,'claimed',a),event('alpha','x',1,'claimed',a),event('alpha','x',1,'abandoned',c),
+     event('alpha','y',2,'claimed',b),event('alpha','y',2,'completed',d),event('beta','b',1,'claimed',b,'muse'),
+     event('missing','m',1,'claimed',b),event('filler','f',1,'claimed',b),event(probe,'p',1,'claimed',b)],
+-    claims:[{request_id:'beta',claim_id:'b',epoch:1,state:'active',lease_deadline_at:d}],handoffs:[
++    claims:[{request_id:'beta',claim_id:'b',epoch:1,state:'active',lease_deadline_at:d,worker:'muse'}],handoffs:[
+       {id:'routed',at:b,eligible:true,route:'dalan',request_id:'alpha'},
+       {id:'routed',at:b,eligible:true,route:'dalan',request_id:'alpha'},
+       {id:'local',at:b,eligible:true,route:'local'},
+@@ -41,13 +41,26 @@ test('historical report counts the in-day portion of a claim that completed just
+     store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,'dot','worker','worker',
+       null,null,'original-command',null,null,null,null,null,null,null,true);
+     const claim=store.claim(request_id,'fixture-worker','fixture-subject',4);
+-    wall+=60_000;
++    assert.equal(store.get(request_id).timing.first_substantive_at,null);
++    wall+=1_000;
++    store.recordToolActivity(request_id,'fixture-subject','dot','read_file',{workspace:true,claimId:'wrong'});
++    assert.equal(store.get(request_id).timing.first_substantive_at,null);
++    store.recordToolActivity(request_id,'fixture-subject','dot','read_file',{workspace:true,claimId:claim.claim_id});
++    const first=new Date(wall).toISOString();
++    assert.equal(store.get(request_id).timing.first_substantive_at,first);
++    wall+=1_000;
++    store.recordToolActivity(request_id,'fixture-subject','dot','read_file',{workspace:true,claimId:claim.claim_id});
++    assert.equal(store.get(request_id).timing.first_substantive_at,first);
++    assert.equal(store.get(request_id).timing.ended_at,null);
++    wall+=58_000;
+     store.finish(request_id,claim.claim_id,'completed','fixture summary','owner private output, inert fixture','fixture-subject');
+     store.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id=?").run(request_id);
+     const report=collectReleaseAdoption(store.db,{day:'2026-12-05',now:wall+60_000,handoffs:[{
+       id:'known handoff',at:claimAt,eligible:true,route:'dalan',request_id,
+     }]});
+     assert.equal(report.workers['dot'].claimed_ms,30_000);
++    assert.equal(report.workers['dot'].observed_substantive_ms,29_000);
++    assert.equal(store.get(request_id).timing.ended_at,new Date(wall).toISOString());
+     assert.equal(report.handoffs.verified_dalan,1);
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+diff --git a/src/work-timing.mjs b/src/work-timing.mjs
+new file mode 100644
+index 0000000..8c43e2a
+--- /dev/null
++++ b/src/work-timing.mjs
+@@ -0,0 +1,52 @@
++const ms=value=>typeof value==='number'?value:Date.parse(value??'');
++const stamp=n=>Number.isFinite(n)?new Date(n).toISOString():null;
++export const WORK_TIMING_TYPES="'claimed','work_started','completed','cancelled','abandoned','withdraw_work'";
++const jobTerminal=new Set(['completed','cancelled','withdraw_work']);
++const attemptTerminal=new Set([...jobTerminal,'abandoned']);
++const include=e=>e.type!=='withdraw_work'||['done','confirmed'].includes(e.outcome);
++export const attemptKey=e=>JSON.stringify([e.request_id,e.worker,e.claim_id,e.epoch]);
++const usable=e=>typeof e.claim_id==='string'&&e.claim_id.length>0&&Number.isInteger(e.epoch)&&
++  typeof e.worker==='string'&&e.worker!=='unknown';
++
++export function collectWorkTiming(events){
++  const claims=new Map(), starts=new Map(), closes=new Map(), jobCloses=new Map();
++  for(const e of events){
++    const t=ms(e.at);
++    if(e.source!=='live'||!Number.isFinite(t)||!include(e))continue;
++    if(jobTerminal.has(e.type))jobCloses.set(e.request_id,Math.min(t,jobCloses.get(e.request_id)??Infinity));
++    if(!usable(e))continue;
++    const k=attemptKey(e);
++    if(e.type==='claimed'&&(!claims.has(k)||t<ms(claims.get(k).at)))claims.set(k,e);
++    if(e.type==='work_started'){
++      if(!starts.has(k))starts.set(k,[]);
++      starts.get(k).push(t);
++    }
++    if(attemptTerminal.has(e.type)){
++      if(!closes.has(k))closes.set(k,[]);
++      closes.get(k).push(t);
++    }
++  }
++  const byJob=new Map();
++  for(const [k,entry] of claims){
++    const claimed=ms(entry.at),jobEnd=jobCloses.get(entry.request_id)??Infinity;
++    const end=Math.min(...(closes.get(k)??[]).filter(t=>t>=claimed&&t<=jobEnd));
++    const started=Math.min(...(starts.get(k)??[]).filter(t=>t>=claimed&&t<=Math.min(jobEnd,end)));
++    const row={key:k,worker:entry.worker,epoch:entry.epoch,claimed,started,end};
++    if(!byJob.has(entry.request_id))byJob.set(entry.request_id,[]);
++    byJob.get(entry.request_id).push(row);
++  }
++  return {byJob,jobCloses};
++}
++
++export function summarizeWorkTiming(timing,requestId,status){
++  const rows=timing.byJob.get(requestId)??[];
++  const terminal=status==='finished'||status==='cancelled';
++  return {
++    first_substantive_at:stamp(Math.min(...rows.map(r=>r.started))),
++    ended_at:terminal?stamp(timing.jobCloses.get(requestId)):null,
++    attempts:rows.sort((a,b)=>a.claimed-b.claimed||a.epoch-b.epoch).map(row=>({
++      worker:row.worker,epoch:row.epoch,claimed_at:stamp(row.claimed),
++      first_substantive_at:stamp(row.started),ended_at:stamp(row.end),
++    })),
++  };
++}
+diff --git a/src/work-timing.test.mjs b/src/work-timing.test.mjs
+new file mode 100644
+index 0000000..249a9ef
+--- /dev/null
++++ b/src/work-timing.test.mjs
+@@ -0,0 +1,48 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
++import {releaseAdoptionReport} from './worker-adoption-report.mjs';
++const clock=h=>'2026-12-05T'+String(h).padStart(2,'0')+':00:00.000Z';
++const timed=(j,c,epoch,type,h,worker='dot')=>({request_id:j,claim_id:c,epoch,type,at:clock(h),worker,source:'live'});
++const job=request_id=>({request_id,caller_waiting:1,owner_bound:true});
++const a=[
++  timed('regrant','a',1,'claimed',0),timed('regrant','a',1,'work_started',1),timed('regrant','a',1,'work_started',1),
++  timed('regrant','a',1,'abandoned',2),timed('regrant','b',2,'claimed',3),timed('regrant','b',2,'work_started',4),
++  timed('regrant','b',2,'completed',5),timed('regrant','b',2,'work_started',4,'muse'),
++];
++test('start and end are separate, and an abandoned attempt is not the job end',()=>{
++  const t=collectWorkTiming(a);
++  const v=summarizeWorkTiming(t,'regrant','finished');
++  assert.equal(v.first_substantive_at,clock(1));
++  assert.equal(v.ended_at,clock(5));
++  assert.deepEqual(v.attempts.map(x=>[x.claimed_at,x.first_substantive_at,x.ended_at]),[[clock(0),clock(1),clock(2)],[clock(3),clock(4),clock(5)]]);
++});
++test('legacy, active and queued work are not given a fabricated time',()=>{
++  const t=collectWorkTiming([timed('live','a',1,'claimed',0),{...timed('live','a',1,'work_started',1),source:'backfill'}]);
++  assert.equal(summarizeWorkTiming(t,'live','claimed').first_substantive_at,null);
++  assert.equal(summarizeWorkTiming(t,'live','claimed').ended_at,null);
++  assert.deepEqual(summarizeWorkTiming(t,'queued','queued'),{first_substantive_at:null,ended_at:null,attempts:[]});
++  assert.equal(summarizeWorkTiming(t,'live','finished').ended_at,null);
++});
++test('window clips work, two concurrently occupied slots both count, and failed start remains unknown',()=>{
++  const events=[...a,
++    timed('parallel','p',1,'claimed',1),timed('parallel','p',1,'work_started',2),
++    timed('missing','m',1,'claimed',1),timed('missing','m',1,'cancelled',2)];
++  const r=releaseAdoptionReport({day:'2026-12-05',now:Date.parse(clock(4)),jobs:['regrant','parallel','missing'].map(job),events,
++    claims:[{request_id:'parallel',worker:'dot',claim_id:'p',epoch:1,state:'active',lease_deadline_at:clock(6)}]});
++  assert.equal(r.workers.dot.claimed_slot_hours,7);
++  assert.equal(r.workers.dot.observed_substantive_slot_hours,3);
++  assert.equal(r.workers.dot.unknown_substantive_starts,1);
++});
++test('cancellation with no claim remains a known job end but no start',()=>{
++  const t=collectWorkTiming([timed('c',null,null,'cancelled',2,'unknown')]);
++  assert.deepEqual(summarizeWorkTiming(t,'c','cancelled'),{first_substantive_at:null,ended_at:clock(2),attempts:[]});
++});
++
++test('a later completed job does not invent the missing end of an older attempt',()=>{
++  const t=collectWorkTiming([
++    timed('j','a',1,'claimed',0),timed('j','a',1,'work_started',1),
++    timed('j','b',2,'claimed',2),timed('j','b',2,'completed',3),
++  ]);
++  assert.deepEqual(summarizeWorkTiming(t,'j','finished').attempts.map(x=>x.ended_at),[null,clock(3)]);
++});

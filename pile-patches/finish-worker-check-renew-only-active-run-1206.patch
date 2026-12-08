@@ -1,0 +1,168 @@
+diff --git a/src/host-budget.mjs b/src/host-budget.mjs
+index 7065a87..4750218 100644
+--- a/src/host-budget.mjs
++++ b/src/host-budget.mjs
+@@ -104,7 +104,7 @@ export async function runHostBudget(options) {
+   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
+ }
+ 
+-async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
++async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, onActiveCheck, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
+   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
+   budgets = parseHostBudget(budgets);
+@@ -206,7 +206,15 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
+   });
+   child.stderr.on('data', chunk => { if (diagnostic.length < 8192) diagnostic += chunk.toString('utf8').slice(0, 8192 - diagnostic.length); });
+   child.stdin.on('error', () => {});
+-  const poll = setInterval(() => { if (cancelled()) cancel(); }, 50);
++  const poll = setInterval(() => {
++    try {
++      if (cancelled()) { cancel(); return; }
++      // Only trusted launch evidence for the check phase, and only while the
++      // exact supervisor is still live without a terminal frame.
++      if (!cancellationSent && !message && !stopped && launched.includes('check') &&
++          child.exitCode === null && child.signalCode === null) onActiveCheck?.('check');
++    } catch (error) { callbackError=error; cancel(); }
++  }, 50);
+   const exit = await new Promise(resolve => { child.once('error', e => resolve({ code: null, error: e.message })); child.once('close', (code, signal) => resolve({ code, signal })); });
+   clearInterval(poll);
+   child.stdin.end();
+diff --git a/src/server.mjs b/src/server.mjs
+index 78e1c6f..ef1e258 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1683,7 +1683,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
+       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
+       return patchResult;
+     }
+-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
++    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,connectionId);
+     case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
+     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
+   }
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index a489836..f1ba0d7 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -19,6 +19,7 @@ import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFile
+ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
+ import { withCheckCoverage } from './check-coverage.mjs';
+ import { runHostBudget, parseHostBudget } from './host-budget.mjs';
++import {boundHostCheckRenewal} from './host-check-claim-renewal.mjs';
+ import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
+ import { reverifyHostStop } from './host-stop-reverify.mjs';
+ 
+@@ -1157,7 +1158,7 @@ export class Workspace {
+       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
+     return evidence;
+   }
+-  async check(requestId,claimId,subject,checkId,worker='dot') {
++  async check(requestId,claimId,subject,checkId,worker='dot',connectionId=undefined) {
+     const context=this.context(requestId,claimId,subject,true,worker);
+     // Execution capability (design section 3): only a host job runs repository code on this host, and never without the executor.
+     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
+@@ -1242,7 +1243,9 @@ export class Workspace {
+       const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,spec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+       if(launchRefusal) throw new Error(launchRefusal);
+       await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
+-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:spec,cancelled:()=>{
++      const renew=connectionId===undefined?undefined:boundHostCheckRenewal({store:this.store,requestId,claimId,
++        epoch:claim.epoch,subject,worker,connectionId,checkRunId,leaseMs:this.store.claimLeaseMs(claim)});
++      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:spec,onActiveCheck:renew,cancelled:()=>{
+         try { assertCurrentAuthority(); return false; } catch { return true; }
+       }});
+       hostInvoked=!hosted.notStarted;
+@@ -1407,7 +1410,7 @@ export class Workspace {
+     const sumInBase=(()=>{try{git(['-C',dir,'cat-file','-e',`${baseSha}:go.sum`]);return true;}catch{return false;}})();
+     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(sumInBase?['go.mod','go.sum']:['go.mod'])&&(sumInBase||!fs.existsSync(path.join(dir,'go.sum')))) await prepareGoModulesInChild(dir);
+   }
+-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null}={}) {
++  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,onActiveCheck}={}) {
+     // Policy is rechecked at the only launch boundary; repository metadata
+     // cannot opt the operator in or bypass the whole-repository read grant.
+     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+@@ -1420,7 +1423,7 @@ export class Workspace {
+     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
+     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
+     return runHostBudget({dir,budgets,...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+-      phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
++      onActiveCheck,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
+       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
+   }
+ 
+diff --git a/src/host-check-claim-renewal.mjs b/src/host-check-claim-renewal.mjs
+new file mode 100644
+index 0000000..e9b8ced
+--- /dev/null
++++ b/src/host-check-claim-renewal.mjs
+@@ -0,0 +1,21 @@
++// Called only by the live host supervisor loop after its trusted check-start
++// frame. It is not a worker-supplied liveness witness or permission.
++export function boundHostCheckRenewal({store,requestId,claimId,epoch,subject,worker,connectionId,checkRunId,leaseMs,clock=()=>performance.now()}) {
++  const interval=Math.max(1,Math.floor(leaseMs/3));
++  let last=-Infinity;
++  return phase=>{
++    if(phase!=='check')return;
++    const now=clock();
++    if(now-last<interval)return;
++    last=now;
++    store.inTransaction(()=>{
++      if(store.isProtocolJob(requestId))return;
++      const attempt=store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND status='running'")
++        .get(checkRunId,requestId,claimId);
++      if(!attempt)return;
++      const claim=store.liveHeldClaim(requestId,claimId,subject,worker);
++      if(claim?.epoch!==epoch)return;
++      store.touchClaim(requestId,claimId,subject,worker,connectionId);
++    });
++  };
++}
+diff --git a/src/host-check-claim-renewal.test.mjs b/src/host-check-claim-renewal.test.mjs
+new file mode 100644
+index 0000000..dbc1c34
+--- /dev/null
++++ b/src/host-check-claim-renewal.test.mjs
+@@ -0,0 +1,42 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from './store.mjs';
++import {boundHostCheckRenewal} from './host-check-claim-renewal.mjs';
++
++test('trusted check steps renew only the live bound legacy attempt',()=>{
++  let now=Date.parse('2026-12-06T02:00:00Z');
++  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:120},resumeIdleMs:0});
++  const id='fixture_active_check_job', run='check_fixture';
++  try {
++    store.submit({schema_version:1,request_id:id,brief:'Fixture check',inputs:[],expected_output:'Check evidence',execution_scope:'read-only'},
++      {mode:'none'},null,'fixture-owner');
++    const first=store.claim(id,'first','local-principal',6);
++    const deadline=Date.parse(store.get(id).claim.lease_expires_at);
++    store.db.prepare('INSERT INTO check_jobs (id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES (?,?,?,?,?,?,?)')
++      .run(run,id,first.claim_id,'default','fixture-diff','running',store.stamp());
++    const tick=boundHostCheckRenewal({store,requestId:id,claimId:first.claim_id,epoch:first.epoch,subject:'local-principal',worker:'dot',
++      checkRunId:run,leaseMs:120,clock:()=>now});
++    now+=80;
++    tick('install');
++    assert.equal(Date.parse(store.get(id).claim.lease_expires_at),deadline);
++    tick('check');
++    const renewed=Date.parse(store.get(id).claim.lease_expires_at);
++    assert.ok(renewed>deadline);
++    now=deadline+1;
++    assert.equal(store.assertClaim(id,first.claim_id,'local-principal','dot').epoch,first.epoch);
++    store.db.prepare("UPDATE check_jobs SET status='failed' WHERE id=?").run(run);
++    now+=30;
++    tick('check');
++    assert.equal(Date.parse(store.get(id).claim.lease_expires_at),renewed);
++    now=renewed;
++    assert.throws(()=>store.claim(id,'second','local-principal',6),/claim_effects_unverified/);
++    // The real host records this only after verified stop, not from a test timeout.
++    store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id=?").run(run);
++    const next=store.claim(id,'second','local-principal',6);
++    const nextDeadline=store.get(id).claim.lease_expires_at;
++    tick('check');
++    assert.equal(store.get(id).claim.lease_expires_at,nextDeadline);
++    assert.throws(()=>store.finish(id,first.claim_id,'completed','Fixture','Stale result'),/claim/);
++    assert.equal(next.epoch,first.epoch+1);
++  } finally {store.db.close();}
++});

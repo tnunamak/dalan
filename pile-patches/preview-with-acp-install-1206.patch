@@ -1,0 +1,122 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 65e01d4..1f4c079 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -175,10 +175,10 @@ const artifactIdPattern=/^art_[-\w]{8,128}$/;
+ function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
+ function canonical(value) { if(Array.isArray(value)) return value.map(canonical); if(value&&typeof value==='object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])); return value; }
+ function receiptPath(id) { if(!/^[-\w]{8,128}$/.test(id)) throw Object.assign(new Error(`invalid request ID ${JSON.stringify(String(id).slice(0,140))}: a request ID has 8 to 128 letters, digits, _ or -`),{fix:[`check the ID, or list your jobs with: ${cli} inbox --all`]}); return ownerReceiptFile(receipts,id); }
+-function receipt(id) {
++function receipt(id,{allowAcp=true}={}) {
+   let text;
+   try { text=fs.readFileSync(receiptPath(id),'utf8'); }
+-  catch(e) { if(e.code!=='ENOENT') throw e; const acp=acpReceipt(id); if(acp) return acp;
++  catch(e) { if(e.code!=='ENOENT') throw e; const acp=allowAcp?acpReceipt(id):null; if(acp) return acp;
+     // Every job this home submitted has a receipt, so a missing one means the ID is mistyped or the job came from another home.
+     throw Object.assign(new Error(`no job "${id}" in this bridge home: ${home} has no receipt for it`),{code:'ENOENT',local_code:'unknown_request',fix:[`check the ID and DALAN_HOME, or list your jobs with: ${cli} inbox --all`]}); }
+   const value=JSON.parse(text); if(value.request_id!==id) throw new Error('receipt mismatch'); return value;
+@@ -610,8 +610,16 @@ async function main() {
+       const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
+       let saved;
+       if(dryRun) {
+-        try { saved=receipt(id); }
+-        catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background,body:input,...(routing?{routing,destination_revisions:destinationRevisions}:{}),...(followsGiven?{follows:followsGiven}:{})}; }
++        // ACP can derive a capability for any ID, but that is not a saved CLI body.
++        // Preview needs only the saved CLI receipt or an in-memory candidate; it persists neither.
++        try { saved=receipt(id,{allowAcp:false}); }
++        catch(error) {
++          if(error.code!=='ENOENT') throw error;
++          saved={request_id:id,token,delivery,review,background,body:JSON.stringify(body),
++            ...(routing?{routing,destination_revisions:destinationRevisions}:{}),
++            ...(revisesGiven?{revises:revisesGiven}:{}),...(followsGiven?{follows:followsGiven}:{}),
++            ...(callerWaiting?{caller_waiting:true}:{})};
++        }
+       } else saved=write();
+       if (callerWaiting && saved.token !== token && saved.caller_waiting !== true)
+         throw Object.assign(new Error('--caller-waiting cannot be added to a saved request; reconcile the saved request before submitting a new request ID'), {local_code:'receipt_conflict'});
+diff --git a/src/cli-preview-local-receipt.test.mjs b/src/cli-preview-local-receipt.test.mjs
+new file mode 100644
+index 0000000..7665b79
+--- /dev/null
++++ b/src/cli-preview-local-receipt.test.mjs
+@@ -0,0 +1,80 @@
++import assert from 'node:assert/strict';
++import { execFile } from 'node:child_process';
++import fs from 'node:fs';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { fileURLToPath } from 'node:url';
++import { promisify } from 'node:util';
++import { defaultPath, ownerReceiptFile } from './paths.mjs';
++import { fixtureEnv } from './test-support/fixture-env.mjs';
++
++const cli=fileURLToPath(new URL('../bin/dot-worker.mjs',import.meta.url));
++const call=promisify(execFile);
++
++async function fixture(t) {
++  const home=fs.mkdtempSync(path.join(tmpdir(),'d-acp-'));
++  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
++  const bridge=defaultPath(home,'.local/share/dot-bridge');
++  const receipts=path.join(bridge,'receipts');
++  fs.mkdirSync(receipts,{recursive:true,mode:0o700});
++  const acp=path.join(home,'fixture-acp');
++  fs.writeFileSync(acp,'synthetic fixture secret not used elsewhere', {mode:0o600});
++  const transport=path.join(home,'mock-preview.mjs');
++  const capture=path.join(home,'preview-capture.json');
++  fs.writeFileSync(transport,`
++import { EventEmitter } from 'node:events';
++import fs from 'node:fs';
++import http from 'node:http';
++http.request=(options, callback)=>{
++  const request=new EventEmitter();
++  request.setTimeout=()=>request;
++  request.end=(bytes)=>{
++    const body=JSON.parse(bytes);
++    if(options.method!=='POST'||options.path!=='/submit-preview'||body.dry_run!==true)
++      throw Error('the fixture must never mutate bridge work');
++    fs.appendFileSync(process.env.FIXTURE_PREVIEW_CAPTURE,JSON.stringify({method:options.method,route:options.path,body})+'\\n');
++    queueMicrotask(()=>{
++      const response=new EventEmitter();
++      response.statusCode=200;
++      callback(response);
++      response.emit('data',JSON.stringify({verdict:'admissible',reasons:[]}));
++      response.emit('end');
++    });
++  };
++  return request;
++};
++`);
++  const requests=()=>fs.existsSync(capture)?fs.readFileSync(capture,'utf8').trim().split('\n').map(JSON.parse):[];
++  const assignment={schema_version:1,request_id:'req_preview_fixture',inputs:[],brief:'Synthetic preview',expected_output:'No work sent',execution_scope:'read-only'};
++  const job=path.join(home,'job.json');
++  fs.writeFileSync(job,JSON.stringify(assignment));
++  const env=fixtureEnv(home,{DALAN_HOME:home,DOT_ACP_SECRET_FILE:acp,FIXTURE_PREVIEW_CAPTURE:capture});
++  const preview=(args=[])=>call(process.execPath,['--import',transport,cli,'submit','--file',job,'--dry-run','--json',...args],{env});
++  return {assignment,requests,preview,receipt:ownerReceiptFile(receipts,assignment.request_id)};
++}
++
++test('ACP capability alone is not a saved body: fresh preview stores nothing',async t=>{
++  const f=await fixture(t);
++  const run=await f.preview();
++  assert.equal(JSON.parse(run.stdout).verdict,'admissible');
++  assert.equal(f.requests().length,1);
++  assert.deepEqual(f.requests().map(({method,route})=>[method,route]),[['POST','/submit-preview']]);
++  assert.equal(f.requests()[0].body.dry_run,true);
++  assert.deepEqual(f.requests()[0].body.assignment,f.assignment);
++  assert.equal(fs.existsSync(f.receipt),false);
++  await f.preview(['--caller-waiting']);
++  assert.equal(f.requests().length,2);
++  assert.equal(f.requests()[1].route,'/submit-preview');
++  assert.equal(f.requests()[1].body.caller_waiting,true);
++  assert.equal(fs.existsSync(f.receipt),false);
++});
++
++test('a conflicting saved CLI receipt still blocks before the owner preview',async t=>{
++  const f=await fixture(t);
++  const saved=JSON.stringify({request_id:f.assignment.request_id,token:'a'.repeat(64),delivery:'none',body:JSON.stringify({...f.assignment,brief:'Different saved purpose'})});
++  fs.writeFileSync(f.receipt,saved,{mode:0o600});
++  await assert.rejects(f.preview(),error=>/request_id conflict with local receipt/.test(error.stderr||error.stdout));
++  assert.equal(f.requests().length,0);
++  assert.equal(fs.readFileSync(f.receipt,'utf8'),saved);
++});

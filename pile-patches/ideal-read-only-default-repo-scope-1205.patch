@@ -1,0 +1,121 @@
+diff --git a/scripts/submission-lint-test.mjs b/scripts/submission-lint-test.mjs
+index 5305b57..0d9ac36 100644
+--- a/scripts/submission-lint-test.mjs
++++ b/scripts/submission-lint-test.mjs
+@@ -221,3 +221,17 @@ await test('explicit local text is lossless in an ordinary repository-less brief
+     finally { fs.readSync=previous; }
+   } finally { fs.rmSync(root,{recursive:true,force:true}); }
+ });
++
++await test('an omitted pinned read-only scope uses the approved repository, never the excluded files',()=>{
++  const fixture=['safe.txt','.env.fixture','deploy/server.key','notes/link.txt'];
++  const scanInput=()=>({files:fixture,regularFiles:fixture.slice(0,3),symlinks:['notes/link.txt'],diff:'',diffFiles:[]});
++  const read={...task('Summarize the fixture.'),scope_paths:undefined,expected_output:'One finding',execution_scope:'read-only'};
++  const result=validateSubmission(read,{scanInput});
++  assert.deepEqual(result.scope_paths,['safe.txt']);
++  assert.deepEqual(new Set(result.scope_excluded.map(({path})=>path)),new Set(fixture.slice(1)));
++  assert.deepEqual(validateSubmission({...read,scope_paths:['safe.txt']},{scanInput}).scope_paths,['safe.txt']);
++  assert.throws(()=>validateSubmission({...read,scope_paths:[]},{scanInput}),/scope_paths required/);
++  assert.throws(()=>validateSubmission({...read,read_paths:['safe.txt']},{scanInput}),/scope_paths required/);
++  assert.throws(()=>validateSubmission({...read,execution_scope:'implementation'},{scanInput}),/scope_paths required/);
++  assert.equal(validateSubmission({...read,inputs:[]},{scanInput}).scope_paths,undefined);
++});
+diff --git a/scripts/submission-policy-e2e.mjs b/scripts/submission-policy-e2e.mjs
+index 7556568..44d945e 100644
+--- a/scripts/submission-policy-e2e.mjs
++++ b/scripts/submission-policy-e2e.mjs
+@@ -154,7 +154,14 @@ try {
+   await denied(scoped({scope_paths:['host-module.mjs']}),/sensitive scope/);
+   assert.equal((await submit(scoped({scope_paths:['host-module.mjs']}),{sensitive_scope_override:'inert-host-module'})).code,200);
+   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:sensitiveHead}]}),/hard sensitive/);
+-  await denied(scoped({scope_paths:undefined}),/unknown repository scope/);
++  {
++    const broad=scoped({scope_paths:undefined,execution_scope:'read-only'});
++    const preview=await admin('/submit-preview',{delivery:'none',assignment:broad,owner_token:'policy-test-owner'});
++    assert.equal(preview.body.verdict,'admissible',JSON.stringify(preview.body.reasons));
++    assert.equal(preview.body.repository_scope.scope_paths.includes('safe.txt'),true);
++    assert.equal(preview.body.repository_scope.scope_paths.includes('.env.fixture'),false);
++    await denied(scoped({scope_paths:undefined,execution_scope:'implementation'}),/unknown repository scope/);
++  }
+   await denied(scoped({read_list:['auth-config.json']}),/contradictory/);
+   {
+     const a=scoped({read_paths:['safe.txt']});
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 01f3de7..addf7f1 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -94,15 +94,25 @@ function warnOutputDirectoryMentions(outputs,text,warn) {
+   }
+ }
+ const outputBlock=list=>`${outputPathsHeading}\n${list.join('\n')}`;
++// An explicitly chosen pinned repository is a read request, not a write grant.
++function omittedPinnedReadScope(assignment) {
++  const input=assignment.inputs?.length===1?assignment.inputs[0]:null;
++  return assignment.execution_scope==='read-only'&&assignment.scope_paths===undefined&&assignment.read_paths===undefined&&
++    assignment.read_list===undefined&&assignment.scope_text===undefined&&assignment.protocol===undefined&&
++    (assignment.output_paths===undefined||assignment.output_paths.length===0)&&
++    typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
++    (input.head_sha===undefined||input.head_sha===input.base_sha)&&input.input_patch===undefined;
++}
+ export function renderAssignment(assignment) {
+   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
+   if(assignment.objective===undefined&&assignment.stop_rule===undefined) return assignment;
+   if(typeof assignment.objective!=='string'||!assignment.objective.trim()||typeof assignment.stop_rule!=='string'||!assignment.stop_rule.trim()) throw new Error('structured assignment requires objective and stop_rule');
+   const scope=assignment.scope_paths===undefined||assignment.scope_paths?.length===0?[]:paths(assignment.scope_paths,'scope_paths');
+-  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length) throw new Error('structured repository assignment requires scope_paths');
++  const defaultsToRepository=omittedPinnedReadScope(assignment);
++  if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length&&!defaultsToRepository) throw new Error('structured repository assignment requires scope_paths');
+   const revisions=(assignment.inputs||[]).map(i=>i.github_repo?`${i.github_repo} at ${i.head_sha||i.base_sha}`:JSON.stringify(i)).join('\n')||'No repository inputs';
+   const outs=Array.isArray(assignment.output_paths)&&assignment.output_paths.length&&assignment.output_paths.every(p=>typeof p==='string')?`\n\n${outputBlock(assignment.output_paths)}`:'';
+-  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\nRead allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
++  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
+ }
+ function loadPolicy() {
+   const policyName='.config/dot-bridge/submission-policy.json';
+@@ -490,7 +500,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+   }
+   const input=rendered.execution_scope==='implementation'||rendered.inputs?.some(i=>i.github_repo!==undefined)?assignmentInput(rendered):null;
+   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
+-  const scope=rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
++  const defaultsToRepository=!!input&&!pagedReadPrior&&inheritedExclusions.length===0&&sensitiveScopeOverride===null&&omittedPinnedReadScope(rendered);
++  const scope=defaultsToRepository?['.']:rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
++  const narrowSensitive=excludeSensitive||defaultsToRepository;
+   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
+   if(rendered.read_paths!==undefined) {
+     const reads=paths(rendered.read_paths,'read_paths');
+@@ -535,7 +547,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+     }
+   }
+   const outputSet=new Set(outputs);
+-  const canPage=allowPagedReadScope&&excludeSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
++  const canPage=allowPagedReadScope&&narrowSensitive&&sensitiveScopeOverride===null&&rendered.execution_scope==='read-only'&&
+     !outputs.length&&input&&input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha);
+   if(pagedReadPrior) {
+     const prior=assignmentInput(pagedReadPrior),priorFiles=new Set(pagedReadPrior.scope_paths);
+@@ -746,7 +758,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+       if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
+         dropped.push({path:file,reason:'refused: configured credential path term'});continue;
+       }
+-      if(withholdImplementation&&withheldRepoPath(file,p.sensitive_paths)) {
++      if((withholdImplementation||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
+         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
+       }
+       if(rendered.execution_scope!=='implementation'&&softName(file)&&!hardSensitive(file)&&!policyEntry(file)&&file!==exception?.path) {
+@@ -755,7 +767,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+       try { inspectPath(file); }
+       catch(error) {
+         if(!/^(?:hard sensitive path exclusion|sensitive scope path): /.test(error.message)) throw error;
+-        if(!excludeSensitive) throw error;
++        if(!narrowSensitive) throw error;
+         dropped.push({path:file,reason:sensitiveReason(file)});
+       }
+     }
+@@ -766,7 +778,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
+     for(const file of scan.symlinks||[]) {
+       if(!within(file,scope)) continue;
+       if(explicit.has(outputPathKeys[3](file))) throw new Error(`symlink in repository scope: ${file}`);
+-      if(withholdImplementation||(excludeSensitive&&rendered.execution_scope!=='implementation')) {
++      if(withholdImplementation||(narrowSensitive&&rendered.execution_scope!=='implementation')) {
+         if(!dropped.some(d=>d.path===file)) dropped.push({path:file,reason:'symlink (the workspace never follows symlinks)'});
+       }
+     }
